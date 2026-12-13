@@ -1,0 +1,125 @@
+# Glacier.Strix Benchmarks
+
+All hardware measurements below were recorded on a single 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370 12C/24T Zen 5, Radeon 890M 16 CU RDNA 3.5 `gfx1150`, XDNA 2 NPU, 64 GiB LPDDR5X-7500 UMA, Fedora 45), paired against `llama.cpp` (Vulkan RADV) on the same hardware and model family.
+
+---
+
+## 1. Strix Point Hardware Bus Shootout
+
+| Backend / Bus Path | Measured UMA Read BW | 400-Dispatch Submit Latency | Key Finding |
+| :--- | ---: | ---: | :--- |
+| **Vulkan 1.4 RADV (`gfx1150`)** | **111.4 GB/s** | **344 us** | Zero GTT cliff across full unified memory; fastest dispatch and clean 2 MiB huge-page arenas. |
+| ROCm 7.2 HIP (`gfx1150`) | 108.0 GB/s | 690 us | 2x higher dispatch latency on small MoE/GDN kernels; higher kernel launch overhead. |
+| Zen 5 CPU AVX-512 (24T) | ~92 GB/s | — | Useful for L3-resident scalar/embedding/shortlist work, but shares the same LPDDR5X memory controller. |
+| Concurrent CPU + iGPU + XDNA 2 NPU | ~112 GB/s aggregate | — | **Shared-bus wall:** running CPU or NPU GEMMs concurrently with the 890M splits the same ~112 GB/s LPDDR5X bus instead of adding bandwidth. |
+
+---
+
+## 2. Quantized Profiles vs. `llama.cpp`
+
+| Engine & Quant Profile | Model Size | Cold Load | Plain Decode (`tg128`) | Hybrid MTP + Lookup | Prefill (`pp`) | V2 Coding Suite | V3 Gauntlet | Turn-2 Cached TTFT |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `llama.cpp` (`UD-Q4_K_XL`, stock) | 22.9 GiB | ~12.0 s | 18.6 tok/s | 25.9 tok/s *(MTP)* | 363–429 tok/s | 150 / 200 | 105 / 180 | 0.56 s |
+| `Glacier.Strix` (`UD-Q4_K_XL`, Tier 1) | 22.9 GiB | 3.00 s | 25.8–26.5 tok/s | 35.2–40.0 *(MTP)* / **71.9** *(lookup)* | 429–514 tok/s | **163 / 200 (+13)** | **135 / 180 (+30)** | **0.27 s** |
+| **`Glacier.Strix` (`Strix-Q4K-Hadamard`)** *(daily driver)* | **19.27 GiB** | **2.75 s** | **32.66 tok/s (+76%)** | **34.4–51.3** *(V2)* / **48.5–60.6** *(C# edit)* / **77.7–82.9** *(lookup)* | **458–474 tok/s** | **164 / 200 (+14)** | **105 / 180** *(255.9s, -18.2% wall)* | **0.19–0.25 s** |
+| `Glacier.Strix` (`Strix-Q3K-Hadamard`) | 15.29 GiB | 1.76 s | **33.10 tok/s (+78%)** | **38.0–43.8 tok/s** *(MTP)* | 432 tok/s | 149 / 200 | 120 / 180 | 0.22 s |
+
+Profile composition:
+- **`Strix-Q4K-Hadamard` (`19.27 GiB`, recommended):** 256-slice `imatrix` `Q4_K` routed MoE experts, `Q5_K` on edge layers (`blk.0`, `blk.39`), QSA projections, Hyper-Connections, shared experts, and `blk.40` MTP, `Q6_K` `lm_head`, `F16` `ple_conv1d`, zero `Q3_K` tensors, and `H_2048` Walsh-Hadamard rotation on Attn/GDN inputs (`strix.hadamard_attn=true`). Companion GGUF pack: [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF).
+- **`Strix-Q3K-Hadamard` (`15.29 GiB`, max speed):** 256-slice `imatrix` `Q3_K` routed MoE experts + `H_2048` Attn/GDN inputs. Fastest raw token rate (`33.1` plain / `43.8` peak MTP) with modest coding-accuracy trade-off relative to `Strix-Q4K-Hadamard` and `UD-Q4_K_XL`.
+
+---
+
+## 3. Per-Batch 40-Layer GPU Kernel Speedup & End-to-End Suites
+
+Measured via `vkCmdWriteTimestamp` across all 40 trunk layers on the Radeon 890M (Fused-Q8 MoE `MODE 6/7` + LDS TreeWY + Small-B Guarded FP16 WMMA for `B >= 6`) on `Strix-Q4K-Hadamard`:
+
+| Batch `B` | Prior 40L GPU Time | Optimized 40L GPU Time | Speedup | Speculative Role |
+| :--- | ---: | ---: | ---: | :--- |
+| `B=1` | 27.78 ms | **23.71 ms** | **1.17x** (`-4.07 ms`) | Plain single-token decode |
+| `B=3` | 42.14 ms | **35.69 ms** | **1.18x** (`-6.45 ms`) | Embedded `blk.40` MTP depth-2 |
+| `B=5` | 59.12 ms | **49.18 ms** | **1.20x** (`-9.94 ms`) | Embedded `blk.40` MTP depth-4 / Lookup-4 probe |
+| `B=6` | 69.21 ms | **55.60 ms** | **1.24x** (`-13.61 ms`) | Prompt-Lookup-5 (Small-B WMMA active) |
+| `B=8` | 82.22 ms | **64.46 ms** | **1.28x** (`-17.76 ms`) | Prompt-Lookup-7 (`82.86 tok/s` synthetic, `0.0 ms` draft) |
+
+Real-world verification on `Strix-Q4K-Hadamard` (`strix-serve --mtp 1 --mtp-adaptive --prompt-lookup --lookup-max 6`):
+- **`eval_grand_suite_v2.py` (`200-pt` native tool suite):** **`164/200`** (`25/30`, `+14` pts over `llama.cpp`), **`34.4 tok/s`** avg (peak **`51.3 tok/s`**), **`337.6 tok/s`** prefill (`+33.2%` over `llama.cpp`).
+- **`eval_v3_weakness_gauntlet.py` (`180-pt`):** **`105/180`**, **`33.7 tok/s`** avg (peak **`42.8 tok/s`** on cached Turn-2 tool repair with `91.7%` lookup acceptance), **`359.5 tok/s`** prefill, **`255.9 s`** wall (`-18.2%` vs `llama.cpp`'s `312.8 s`).
+- **`qwen4_agentic_sweep.py` (6-tier up to `10.2K` tok):** **`6/6 PASS`**, **`45.1 tok/s`** Test 1, **`0.25 s` TTFT / `37.6 tok/s`** Test 5 cached.
+- **Realistic C# file refactoring (`384` gen tok):** `31.4 tok/s` plain -> `35.3 tok/s` MTP-only -> **`48.5–60.6 tok/s`** Hybrid-6 (`78–91%` lookup accept rate, zero prose false positives).
+
+Verified `UD-Q4_K_XL` live EVO-X1 suite (`--ctx 131072 --batch 512 --kv int8 --mtp 1 --mtp-adaptive --prompt-lookup --lookup-max 6`, `effort=off`):
+- **CRT-fixed V3 Weakness Gauntlet (`180-pt`):** **`135/180`** (`9/12`, `+30` pts over `Strix-Q4K-Hadamard`), **`33.0 tok/s`** avg `tg`, **`378.4 tok/s`** `pp`, **`231.5 s`** wall (`100%` on Long-Context, C# Systems, SQL, and Agent).
+- **44-Item 6-Axis Extended Limits Suite:** **`39/44` (`88.64%`)** standalone in fast `effort=off` mode (**`8/8`** `long_horizon` up to `21.9K` actual prompt tokens, **`10/10`** `sycophancy`, **`6/6`** `agentic_root_cause`, **`7/7`** balanced controls, `425.0 pp / 30.7 tg tok/s`).
+- **Paired with `Glacier.MemEx.Gateway --enable-symbolic-verifier` (Pattern B+ fail-open post-hoc Python verifier, `tools=[]` across all turns):** **`43/44` (`97.73%`)** strict (`+4 W->R` fixing all 4 symbolic failures, **`0` `R->W`**, **`7/7`** controls, Brier **`0.0202`** [`-78.1%`], ECE-5 **`0.0039`** [`-95.4%`], **`100%`** live Turn-1 KV prefix reuse, `+15.64%` amortized wall), plus **`150/180`** on V3 (`v3_quant_exact_mod_math` fixed).
+
+---
+
+## 4. `2026-12-09` R&D Integrated Suite (`Strix-T2A-Outlier24`)
+
+Integrated BEFORE (`63c10b5`) vs AFTER (`6e9ea21`, default ON with zero env overrides: `HybridDrafterRouter`, `CN=16` GDN prefill, concurrent shared-expert overlap, two-stage chunk-extrema greedy LM head; `--ctx 32768 --kv int8 --hadamard` + Engram FP8 + Shortlist 16K + Dec7-Q4_K + DFlash2-Q8 `d=5` + `--mtp-adaptive`):
+
+| Benchmark | BEFORE | AFTER | Delta |
+| :--- | ---: | ---: | :---: |
+| `strix-bench` `pp512` / `pp2048` / `pp8192` / `pp16384` (median-of-3) | `435.0` / `384.2` / `348.1` / `339.4` | **`446.7` / `431.9` / `411.0` / `396.7` tok/s** | **`+2.7%` / `+12.4%` / `+18.1%` / `+16.9%`** |
+| `strix-bench` plain decode (`tg128`, no spec) | `31.01 tok/s` | **`33.21 tok/s`** | **`+7.1%`** |
+| `strix-bench --bench` (`pp715` / `tg128`, `pp2608` / `tg128`) | `399.1 / 62.81`, `387.9 / 60.77` | **`463.5 / 73.17`**, **`461.9 / 70.42`** | **`+16.5%` / `+15.9%` tg** |
+| `strix-serve` `prose_T0` / `prose_T07` | `26.1` / `24.3 tok/s` | **`28.65` / `29.02 tok/s`** | **`+9.8%` / `+19.4%`** |
+| `strix-serve` `code_T0` / `code_T07` | `28.2` / `26.2 tok/s` | **`30.30` / `28.67 tok/s`** | **`+7.4%` / `+9.4%`** |
+| `strix-serve` `ctx16k_T0` / `ctx16k_T07` | `24.9` / `21.6 tok/s` | **`29.06` / `28.85 tok/s`** | **`+16.7%` / `+33.6%`** |
+| `qwen4_agentic_sweep.py` (6-tier) | `6/6 PASS` (`34.2` Turn-2) | **`6/6 PASS`** (`40.5` Turn-2, `51.4` BugFix) | **`+18.4%` Turn-2** |
+| `kl_quality_gate.py` & `16K/32K` 3-Needle | Baseline | **`100.00%` tm PASS**, **`3/3` needles** (`25K`/`32K`) | Exact parity |
+
+### `StrixSpinPool` CPU Pool Microbenchmarks (WSL Ubuntu Zen 5, Ryzen AI 9 HX 370)
+
+Replacing `libgomp` with `StrixSpinPool` cut interleaved `ple(4T) -> shortlist(12T) -> csv_svd(4T)` from `35.99 ms` (both default and `OMP_WAIT_POLICY=ACTIVE`) to **`0.70–0.93 ms`** (**`39x–51x`** faster), while `ple_gather` p99 dropped `8.0 -> 0.7 us`, `shortlist_lmhead` p95 `342.7 -> 297.5 us`, and `csv_svd_select` p95 `576.7 -> 491.3 us` at `0.0e+00` bit parity and `0%` idle CPU.
+
+---
+
+## 5. Long-Context Scaling (`128K`–`256K`) & Multi-Slot Prefix Cache
+
+Because 30 of Qwen4's 40 layers are fixed-state Gated DeltaNet recurrences and the remaining 10 QSA layers attend to at most 2,051 Lightning-Indexer-selected KV cells regardless of prompt length, decode throughput stays flat from `32K` past `100K` context.
+
+Live production telemetry (`--ctx 131072`, `Strix-Q4K-Hadamard`, concurrent with `Glacier.MemEx.Gateway` and XDNA 2 NPU `flm serve`):
+- **Sustained `99K–111K` Context Throughput:** **`41.0–55.2 tok/s`** decode and **`187–251 ms` TTFT** (`99.9%–100.0%` prefix cache hits, **`4.01M` total cached tokens** across a live multi-turn agentic session) — zero context-length decode cliff from `32K -> 111K`, with **`18 GiB` host RAM still free**.
+- **Live Production Cross-Session GPU KV Restores:** **`10.41 ms`** for `385 MiB` (`13K` tokens) after idle sleep consolidation dreaming, and **`18.40–20.55 ms`** for `832–963 MiB` (`31K–36K` tokens) after background side-requests.
+
+### Controlled 5-Request Interleaved Parity Proof (`--ctx 65536`, `qsa_active=1`, `temperature=0.0`)
+
+| Request | Prompt Tokens | Cache Hit | GPU Restore Time | Server TTFT | Client E2E TTFT | Parity vs Clean Baseline |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `req#1` Session A Turn 1 (cold) | 6,136 | 0 (0.0%) | — | 16,429 ms | 16,484 ms | Exact match |
+| `req#2` Unrelated Side-Request B (wipes live KV) | 3,007 | 0 (0.0%) | — | 7,746 ms | 7,807 ms | — |
+| `req#3` Session A Turn 2 (post-3K wipe) | 6,198 | **6,159 (99.4%)** | **4.72 ms** (216.1 MiB) | **277 ms** | 283 ms (base 258 ms) | **100% token-exact** |
+| `req#4` Longer Side-Request C (7.5K > Session A) | 7,499 | 0 (0.0%) | — | 20,101 ms | 20,109 ms | — |
+| `req#5` Session A Turn 3 (post-7.5K wipe) | 6,266 | **6,236 (99.5%)** | **4.97 ms** (218.0 MiB) | **237 ms** | 244 ms (base 232 ms) | **100% token-exact** |
+
+UMA memory headroom after populating all 4 slots at 64K context: **31 GiB available**. Near-tail / previous-message-boundary prefix checkpointing lifts turn-edit prefix hits to **`99.6%`** (`7,764 / 7,794` tokens; **`12.8x`** live `strix-serve` TTFT speedup, `2,257 -> 176.5 ms`).
+
+### Verified 3-Needle (`[A=1 B=1 G=1]`) Long-Context Runs (`46 GiB` allocatable UMA, `T2Safe-Colab`, `--batch 512`)
+
+| Context & KV Mode | Prompt Tokens | Total UMA | State Arena | Prefill (`pp`) | Decode (`tg`) | 3-Needle Pass |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `32K` (`fp16`) | 33,013 | 20.50 GiB | — | **436.3 tok/s** (`75.7 s`) | 33.34 tok/s | **3 / 3** |
+| `32K` (`int8`) | 33,013 | **20.25 GiB** | — | 419.7 tok/s (`78.7 s`) | **35.63 tok/s** | **3 / 3** |
+| `128K` (`fp16`) | 131,344 | 25.00 GiB | 5.75 GiB | **341.8 tok/s** (`384.3 s`) | **30.99 tok/s** | **3 / 3** |
+| `128K` (`int8`) | 131,344 | **21.75 GiB** | **2.50 GiB (-3.25 GiB)** | 334.1 tok/s (`393.2 s`) | 28.47 tok/s | **3 / 3** |
+| `256K` (`int8`) | 262,376 | **25.25 GiB** | **6.00 GiB** | 259.2 tok/s (`1,012.3 s`) | **25.35 tok/s** | **3 / 3** |
+
+---
+
+## 6. Agentic Coding & Multi-Node Fleet Verification
+
+### OpenCode + `Glacier.MemEx.Gateway` Multi-File C# / .NET 10 Builds
+
+| Run | Stack State | Total Wall Time | Decode Speed | Prefix Cache Hit | Warm TTFT | Outcome |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `ConsoleApp02` | Early `UD-Q4_K_XL` + baseline prompts | 386.7 s (`6m 26s`) | ~26 tok/s | ~85% | ~450 ms | Build & pass |
+| `ConsoleApp05` | `Strix-Q4K-Hadamard` + MemEx v1 (hit 179s side-request cache wipe) | 377.4 s (`6m 17s`) | 31–33 tok/s | 91% (wiped on side-req) | 220 ms (179s on wipe) | Build & pass |
+| **`ConsoleApp06`** | **`Strix-Q4K-Hadamard` + 4-Slot GPU KV Backup + MemEx v2 (utility/domain gated)** | **197.7 s (`3m 17s`)** | **32.3–34.8 tok/s** | **98.88%** | **186–224 ms** | **Build & pass, 28/28 recall follow-through, tool errors 3 -> 1** |
+
+### 4-Node Fleet & Disk Prefix Cache (`bench_fleet.py`, Dec 10)
+
+- **Fleet Health & Wire Compression:** `4/4` healthy peers over `strixs` (`X25519+ML-KEM-768+ChaCha20-Poly1305`), `24.42%` aggregate wire savings, SSE dispatch `4/4 OK` (`1.36x` speedup, `1.26x` Neuralese shorthand compression).
+- **Throughput Across Fleet Profiles:** `code_spsc 46.1 tok/s`, `rare_python_ctypes 47.1 tok/s`, `prose 36.9 tok/s`, `cross_turn_a 60.1 tok/s`, and `cross_turn_b_lookup 40.3 tok/s`.
+- **Persistent `--cache-disk` Checkpoints:** `1,648` tokens restored in `71.9 ms` warm hit (vs `3,321.6 ms` cold miss).
