@@ -2,6 +2,7 @@
 
 # Glacier.Strix
 
+[![CI](https://github.com/ian-cowley/Glacier.Strix/actions/workflows/ci.yml/badge.svg)](https://github.com/ian-cowley/Glacier.Strix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
 [![Engine](https://img.shields.io/badge/Engine-C%2B%2B20%20%7C%20Vulkan%201.4-512bd4.svg)](docs/architecture.md)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
