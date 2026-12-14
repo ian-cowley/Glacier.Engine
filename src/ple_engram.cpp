@@ -163,6 +163,68 @@ inline void dequant_q8_0_row(const uint8_t* src, float* dst, int32_t head_dim, f
     }
 }
 
+static constexpr int8_t kValuesIQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+// Exact GGML block_iq4_nl row dequantizer (18 B / 32 weights, split-half nibble order 0..15 / 16..31).
+inline void dequant_iq4_nl_row(const uint8_t* src, float* dst, int32_t head_dim, float extra_scale) {
+    const int32_t nb = head_dim / 32;
+#if defined(__AVX512F__) && (defined(__SSSE3__) || defined(__AVX2__) || defined(_MSC_VER))
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kValuesIQ4NL));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        const __m512  vd = _mm512_set1_ps(fp16_to_fp32(dh) * extra_scale);
+        const __m128i q  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m0f));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+        const __m512  f0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo)), vd);
+        const __m512  f1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi)), vd);
+        float* out = dst + static_cast<size_t>(b) * 32;
+        _mm512_storeu_ps(out,      f0);
+        _mm512_storeu_ps(out + 16, f1);
+    }
+#elif defined(__AVX2__)
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kValuesIQ4NL));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        const __m256  vd = _mm256_set1_ps(fp16_to_fp32(dh) * extra_scale);
+        const __m128i q  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m0f));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+        const __m256  f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), vd);
+        const __m256  f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), vd);
+        const __m256  f2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), vd);
+        const __m256  f3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), vd);
+        float* out = dst + static_cast<size_t>(b) * 32;
+        _mm256_storeu_ps(out +  0, f0);
+        _mm256_storeu_ps(out +  8, f1);
+        _mm256_storeu_ps(out + 16, f2);
+        _mm256_storeu_ps(out + 24, f3);
+    }
+#else
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        const float d = fp16_to_fp32(dh) * extra_scale;
+        const uint8_t* qs = blk + 2;
+        float* out = dst + static_cast<size_t>(b) * 32;
+        for (int l = 0; l < 16; ++l) {
+            out[l +  0] = static_cast<float>(kValuesIQ4NL[qs[l] & 0x0F]) * d;
+            out[l + 16] = static_cast<float>(kValuesIQ4NL[qs[l] >> 4])   * d;
+        }
+    }
+#endif
+}
+
 inline void dequant_row_any(GgmlType table_type,
                             const uint8_t* src,
                             float* out,
@@ -173,6 +235,8 @@ inline void dequant_row_any(GgmlType table_type,
         dequant_q8_0_row(src, out, hdim, table_scale);
     } else if (table_type == GgmlType::I8) {
         dequant_fp8_e4m3_row(src, out, hdim, table_scale, fp8_lut);
+    } else if (table_type == GgmlType::IQ4_NL) {
+        dequant_iq4_nl_row(src, out, hdim, table_scale);
     } else if (table_type == GgmlType::BF16) {
         const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
         for (int32_t d = 0; d < hdim; ++d) out[d] = bf16_to_fp32(s16[d]) * table_scale;
@@ -895,10 +959,34 @@ bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std
         return true;
     }
 
-    if (static_cast<int32_t>(ti->ne[0]) != cfg_.head_dim) {
+    if (cfg_.head_dim <= 0 || static_cast<uint64_t>(cfg_.head_dim) != ti->ne[0]) {
         if (err) {
             *err = "PLE table head_dim mismatch: tensor ne[0]=" + std::to_string(ti->ne[0]) +
                    " vs config=" + std::to_string(cfg_.head_dim);
+        }
+        return false;
+    }
+
+    const bool supported_type =
+        (ti->type == GgmlType::Q8_0) ||
+        (ti->type == GgmlType::I8) ||
+        (ti->type == GgmlType::IQ4_NL) ||
+        (ti->type == GgmlType::BF16) ||
+        (ti->type == GgmlType::F16) ||
+        (ti->type == GgmlType::F32);
+    if (!supported_type) {
+        if (err) {
+            *err = std::string("Unsupported PLE table type: ") + ggml_type_name(ti->type) +
+                   " (id=" + std::to_string(static_cast<uint32_t>(ti->type)) +
+                   "); supported: Q8_0, I8(FP8), IQ4_NL, BF16, F16, F32";
+        }
+        return false;
+    }
+
+    if ((ti->type == GgmlType::Q8_0 || ti->type == GgmlType::IQ4_NL) && (cfg_.head_dim % 32) != 0) {
+        if (err) {
+            *err = std::string("PLE table type ") + ggml_type_name(ti->type) +
+                   " requires head_dim divisible by 32 (got " + std::to_string(cfg_.head_dim) + ")";
         }
         return false;
     }
@@ -916,11 +1004,14 @@ bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std
     total_rows_     = static_cast<int64_t>(ti->ne[1]);
     const uint64_t table_abs_offset = mf.data_offset + ti->offset;
     const size_t rb = ggml_row_bytes(table_type_, cfg_.head_dim);
-    if (direct_enabled_ && (rb == 0 || rb > Impl::kMaxInlineRowBytes)) {
+    if (rb == 0 || (direct_enabled_ && rb > Impl::kMaxInlineRowBytes)) {
         if (err) {
-            *err = "PLE direct mode unsupported row_bytes=" + std::to_string(rb);
+            *err = "PLE unsupported row_bytes=" + std::to_string(rb) +
+                   (direct_enabled_ ? " in direct mode" : "");
         }
+        table_ptr_      = nullptr;
         direct_enabled_ = false;
+        total_rows_     = 0;
         return false;
     }
 

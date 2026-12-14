@@ -1,4 +1,6 @@
 #include "strix/avx512_kernels.h"
+#include "strix/gguf.h"
+#include "strix/ple_engram.h"
 #include "strix/vk_runtime.h"
 
 #include <algorithm>
@@ -7,8 +9,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1948,6 +1953,232 @@ void test_vk_round2_parity() {
     rt.free_command_buffer(cb);
 }
 
+// ============================================================================
+// 10. PLE Engram IQ4_NL (mmap + direct) & Split-Shard Path Resolution
+// ============================================================================
+void write_synthetic_gguf(const std::filesystem::path& path,
+                          const char* tensor_name,
+                          uint32_t ggml_type,
+                          uint64_t ne0,
+                          uint64_t ne1,
+                          const void* data,
+                          size_t data_bytes) {
+    std::vector<uint8_t> buf;
+    auto push_pod = [&](const auto& v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + sizeof(v));
+    };
+    auto push_str = [&](const char* s) {
+        const uint64_t len = s ? std::strlen(s) : 0;
+        push_pod(len);
+        if (len > 0) {
+            buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + len);
+        }
+    };
+
+    const uint32_t magic      = 0x46554747u; // "GGUF"
+    const uint32_t version    = 3u;
+    const uint64_t tensor_cnt = tensor_name ? 1ULL : 0ULL;
+    const uint64_t kv_cnt     = 0ULL;
+    push_pod(magic);
+    push_pod(version);
+    push_pod(tensor_cnt);
+    push_pod(kv_cnt);
+
+    if (tensor_name) {
+        push_str(tensor_name);
+        const uint32_t n_dims = 2u;
+        const uint64_t offset = 0ULL;
+        push_pod(n_dims);
+        push_pod(ne0);
+        push_pod(ne1);
+        push_pod(ggml_type);
+        push_pod(offset);
+    }
+
+    while ((buf.size() % 32u) != 0u) {
+        buf.push_back(0u);
+    }
+    if (data && data_bytes > 0) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        buf.insert(buf.end(), p, p + data_bytes);
+    }
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    EXPECT_TRUE(ofs.good(), "open synthetic GGUF for writing");
+    ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    ofs.flush();
+    EXPECT_TRUE(ofs.good(), "write synthetic GGUF");
+}
+
+void test_ple_iq4_nl_and_split_shard() {
+    std::printf("[test] 10. PleEngramEngine IQ4_NL (mmap + direct) & split-shard resolution...\n");
+
+    // 10a. Sibling -00001-of-00002.gguf -> -00002-of-00002.gguf path resolution helper
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf") ==
+                    "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+                "resolve_split_gguf_second_shard bare filename");
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("C:\\models\\LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf") ==
+                    "C:\\models\\LuceQwen4-35B-Fast-UD-Q4_K_XL-00002-of-00002.gguf",
+                "resolve_split_gguf_second_shard Windows path");
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("/nvme/models/LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf") ==
+                    "/nvme/models/LuceQwen4-35B-Fast-UD-Q4_K_XL-00002-of-00002.gguf",
+                "resolve_split_gguf_second_shard POSIX path");
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("").empty(), "resolve_split_gguf_second_shard empty");
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("single.gguf").empty(), "resolve_split_gguf_second_shard non-split");
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("m-00002-of-00002.gguf").empty(), "resolve_split_gguf_second_shard shard 2");
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("m-00001-of-00003.gguf").empty(), "resolve_split_gguf_second_shard 3 shards");
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard("m-00001-of-00002.gguf.bak").empty(), "resolve_split_gguf_second_shard trailing suffix");
+
+    // 10b. Synthetic IQ4_NL GGUF parity (mmap + direct)
+    EXPECT_TRUE(strix::ggml_row_bytes(strix::GgmlType::IQ4_NL, 128) == 72u, "IQ4_NL head_dim=128 row_bytes == 72");
+
+    TestRng rng{1001};
+    constexpr int32_t n_rows   = 128;
+    constexpr int32_t head_dim = 128;
+    constexpr int32_t nb       = head_dim / 32;
+    constexpr int32_t n_heads  = 16;
+
+    std::vector<RefIQ4_NL> table(static_cast<size_t>(n_rows) * nb);
+    for (auto& blk : table) {
+        blk.d = f32_to_f16_ref(rng.next_f32(-0.5f, 0.5f));
+        for (int l = 0; l < 16; ++l) blk.qs[l] = rng.next_u8();
+    }
+
+    auto dequant_row_ref_iq4 = [&](int64_t row, float* out) {
+        if (row < 0 || row >= n_rows) {
+            std::memset(out, 0, static_cast<size_t>(head_dim) * sizeof(float));
+            return;
+        }
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = table[static_cast<size_t>(row) * nb + b];
+            const float d = f16_to_f32_ref(blk.d);
+            for (int l = 0; l < 16; ++l) {
+                out[b * 32 + l +  0] = static_cast<float>(REF_IQ4NL[blk.qs[l] & 0x0F]) * d;
+                out[b * 32 + l + 16] = static_cast<float>(REF_IQ4NL[blk.qs[l] >> 4])   * d;
+            }
+        }
+    };
+
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::filesystem::path trunk_path  = tmp_dir / "strix_test_ple_iq4nl-00001-of-00002.gguf";
+    const std::filesystem::path shard2_path = tmp_dir / "strix_test_ple_iq4nl-00002-of-00002.gguf";
+    const std::filesystem::path bad_path    = tmp_dir / "strix_test_ple_unsupported.gguf";
+
+    EXPECT_TRUE(strix::resolve_split_gguf_second_shard(trunk_path.string()) == shard2_path.string(),
+                "resolve_split_gguf_second_shard temp trunk -> shard2");
+
+    write_synthetic_gguf(trunk_path, nullptr, 0u, 0ULL, 0ULL, nullptr, 0u);
+    write_synthetic_gguf(shard2_path,
+                         "per_layer_token_embd.weight",
+                         static_cast<uint32_t>(strix::GgmlType::IQ4_NL),
+                         static_cast<uint64_t>(head_dim),
+                         static_cast<uint64_t>(n_rows),
+                         table.data(),
+                         table.size() * sizeof(RefIQ4_NL));
+
+    // Includes row 56 (straddles 4096-byte page boundary: 56*72 = 4032..4104), duplicates, -1, and out-of-range
+    const int64_t test_rows[n_heads] = {
+        0, 56, 57, 58, 127, -1, 128, 3,
+        56, 71, 99, 12, 64, 65, 1, 126
+    };
+    std::vector<float> ref_2048(static_cast<size_t>(n_heads) * head_dim, 0.0f);
+    for (int h = 0; h < n_heads; ++h) {
+        dequant_row_ref_iq4(test_rows[h], ref_2048.data() + static_cast<size_t>(h) * head_dim);
+    }
+
+    strix::PleConfig pcfg{};
+    pcfg.head_dim = head_dim;
+    for (int h = 0; h < n_heads; ++h) {
+        pcfg.head_offsets[h]     = static_cast<uint64_t>(h * 8);
+        pcfg.head_vocab_sizes[h] = 8ULL;
+    }
+
+    for (bool direct : {false, true}) {
+        strix::GgufArchive arch;
+        std::string err;
+        EXPECT_TRUE(arch.open(trunk_path.string(), &err), "open synthetic trunk GGUF");
+        const std::string resolved_shard2 = strix::resolve_split_gguf_second_shard(trunk_path.string());
+        EXPECT_TRUE(arch.attach_shard(resolved_shard2, /*overwrite=*/false, /*random_access=*/true, &err, /*no_mmap=*/direct),
+                    direct ? "attach synthetic IQ4_NL shard (direct)" : "attach synthetic IQ4_NL shard (mmap)");
+
+        strix::PleEngramEngine ple;
+        EXPECT_TRUE(ple.init(arch, pcfg, &err), direct ? "PleEngramEngine::init IQ4_NL direct" : "PleEngramEngine::init IQ4_NL mmap");
+        EXPECT_TRUE(ple.is_enabled(), "PleEngramEngine IQ4_NL enabled");
+        EXPECT_TRUE(ple.is_direct() == direct, "PleEngramEngine is_direct matches attach mode");
+        EXPECT_TRUE(ple.table_type() == strix::GgmlType::IQ4_NL, "PleEngramEngine table_type == IQ4_NL");
+        EXPECT_NEAR(ple.table_scale(), 1.0f, 0.0f, "PleEngramEngine default scale == 1.0f");
+
+        for (bool parallel_cold : {false, true}) {
+            std::vector<float> got(static_cast<size_t>(n_heads) * head_dim, -999.0f);
+            ple.gather_to_host(test_rows, got.data(), parallel_cold);
+            for (size_t i = 0; i < ref_2048.size(); ++i) {
+                EXPECT_NEAR(got[i], ref_2048[i], 1e-6f,
+                            direct ? (parallel_cold ? "ple_iq4_nl_direct_par" : "ple_iq4_nl_direct_ser")
+                                   : (parallel_cold ? "ple_iq4_nl_mmap_par" : "ple_iq4_nl_mmap_ser"));
+            }
+            // Second pass exercises the 2-way raw quantized row cache hit path
+            std::vector<float> got_cached(static_cast<size_t>(n_heads) * head_dim, -999.0f);
+            ple.gather_to_host(test_rows, got_cached.data(), parallel_cold);
+            for (size_t i = 0; i < ref_2048.size(); ++i) {
+                EXPECT_NEAR(got_cached[i], ref_2048[i], 1e-6f,
+                            direct ? "ple_iq4_nl_direct_cache" : "ple_iq4_nl_mmap_cache");
+            }
+        }
+
+        // Batch gather parity (exercises gather_batch + rolling prev window + dedup/sort)
+        const int32_t toks[3] = {101, 202, 303};
+        std::vector<float> got_batch(3u * static_cast<size_t>(n_heads) * head_dim, -999.0f);
+        ple.reset();
+        ple.gather_batch(toks, 3, got_batch.data(), /*advance_state=*/true);
+
+        int32_t prev[2] = {-1, -1};
+        for (int t = 0; t < 3; ++t) {
+            int64_t r[16]{};
+            strix::ple_compute_ngram_rows(pcfg, toks[t], prev, 2, r);
+            for (int h = 0; h < n_heads; ++h) {
+                std::vector<float> ref_row(head_dim, 0.0f);
+                dequant_row_ref_iq4(r[h], ref_row.data());
+                const size_t base = (static_cast<size_t>(t) * n_heads + h) * head_dim;
+                for (int d = 0; d < head_dim; ++d) {
+                    EXPECT_NEAR(got_batch[base + d], ref_row[d], 1e-6f,
+                                direct ? "ple_iq4_nl_batch_direct" : "ple_iq4_nl_batch_mmap");
+                }
+            }
+            prev[0] = prev[1];
+            prev[1] = toks[t];
+        }
+    }
+
+    // 10c. Unsupported PLE table type must fail init cleanly with non-empty error
+    {
+        std::vector<RefQ4_K> bad_data(4);
+        std::memset(bad_data.data(), 0, bad_data.size() * sizeof(RefQ4_K));
+        write_synthetic_gguf(bad_path,
+                             "per_layer_token_embd.weight",
+                             static_cast<uint32_t>(strix::GgmlType::Q4_K),
+                             256ULL,
+                             4ULL,
+                             bad_data.data(),
+                             bad_data.size() * sizeof(RefQ4_K));
+        strix::GgufArchive bad_arch;
+        std::string err;
+        EXPECT_TRUE(bad_arch.open(bad_path.string(), &err), "open synthetic unsupported-type GGUF");
+        strix::PleConfig bad_cfg{};
+        bad_cfg.head_dim = 256;
+        strix::PleEngramEngine bad_ple;
+        std::string ple_err;
+        EXPECT_TRUE(!bad_ple.init(bad_arch, bad_cfg, &ple_err), "PleEngramEngine rejects unsupported Q4_K type");
+        EXPECT_TRUE(!ple_err.empty(), "PleEngramEngine provides error message on unsupported type");
+        EXPECT_TRUE(!bad_ple.is_enabled(), "PleEngramEngine stays disabled on unsupported type");
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove(trunk_path, rm_ec);
+    std::filesystem::remove(shard2_path, rm_ec);
+    std::filesystem::remove(bad_path, rm_ec);
+}
+
 } // namespace
 
 int main() {
@@ -1961,6 +2192,7 @@ int main() {
     test_tmac_2bit();
     test_spin_pool_concurrency();
     test_vk_round2_parity();
+    test_ple_iq4_nl_and_split_shard();
 
     if (g_failures == 0) {
         std::printf("[PASS] All strix::avx512 SIMD & StrixSpinPool parity tests passed!\n");

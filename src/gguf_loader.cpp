@@ -18,9 +18,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
+#include <string_view>
 
 namespace strix {
 
@@ -142,6 +145,21 @@ size_t ggml_row_bytes(GgmlType t, uint64_t ne0) {
 
 size_t ggml_tensor_bytes(GgmlType t, uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t ne3) {
     return ggml_row_bytes(t, ne0) * static_cast<size_t>(ne1) * static_cast<size_t>(ne2) * static_cast<size_t>(ne3);
+}
+
+std::string resolve_split_gguf_second_shard(const std::string& trunk_gguf_path) {
+    static constexpr std::string_view kFirstSuffix  = "-00001-of-00002.gguf";
+    static constexpr std::string_view kSecondSuffix = "-00002-of-00002.gguf";
+    if (trunk_gguf_path.size() < kFirstSuffix.size()) {
+        return {};
+    }
+    if (trunk_gguf_path.compare(trunk_gguf_path.size() - kFirstSuffix.size(),
+                                kFirstSuffix.size(), kFirstSuffix) != 0) {
+        return {};
+    }
+    std::string sibling = trunk_gguf_path.substr(0, trunk_gguf_path.size() - kFirstSuffix.size());
+    sibling.append(kSecondSuffix);
+    return sibling;
 }
 
 // ============================================================================
@@ -1014,6 +1032,19 @@ bool load_qwen4_weights(VkRuntime& rt,
     if (!opts.engram_gguf_path.empty()) {
         if (!out_weights.archive.attach_shard(opts.engram_gguf_path, /*overwrite=*/false, /*random_access=*/true, err, /*no_mmap=*/use_engram_direct)) {
             return false;
+        }
+    } else {
+        const std::string shard2_path = resolve_split_gguf_second_shard(trunk_gguf_path);
+        if (!shard2_path.empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(std::filesystem::path(shard2_path), ec) && !ec) {
+                std::fprintf(stderr,
+                             "[strix] Auto-attaching split shard 2/2: %s (engram_direct=%d)\n",
+                             shard2_path.c_str(), use_engram_direct ? 1 : 0);
+                if (!out_weights.archive.attach_shard(shard2_path, /*overwrite=*/false, /*random_access=*/true, err, /*no_mmap=*/use_engram_direct)) {
+                    return false;
+                }
+            }
         }
     }
 

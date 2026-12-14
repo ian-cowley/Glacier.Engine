@@ -61,6 +61,10 @@ size_t ggml_row_bytes(GgmlType t, uint64_t ne0);
 // Exact byte size of a tensor with GGUF dimensions ne[0..3].
 size_t ggml_tensor_bytes(GgmlType t, uint64_t ne0, uint64_t ne1 = 1, uint64_t ne2 = 1, uint64_t ne3 = 1);
 
+// If trunk_gguf_path ends with "-00001-of-00002.gguf", returns the sibling
+// "-00002-of-00002.gguf" path; otherwise returns an empty string.
+std::string resolve_split_gguf_second_shard(const std::string& trunk_gguf_path);
+
 struct GgufTensorInfo {
     std::string    name;
     uint32_t       n_dims = 0;

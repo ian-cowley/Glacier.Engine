@@ -59,7 +59,7 @@ public:
     PleEngramEngine& operator=(const PleEngramEngine&) = delete;
 
     // Bind to the loaded GgufArchive containing `per_layer_token_embd.weight`.
-    // Supports Q8_0 (136 B/row), FP8 E4M3FN stored as GgmlType::I8 (128 B/row), BF16, F16, and F32.
+    // Supports Q8_0 (136 B/row), FP8 E4M3FN stored as GgmlType::I8 (128 B/row), IQ4_NL (72 B/row), BF16, F16, and F32.
     bool init(const GgufArchive& archive, const PleConfig& cfg, std::string* err = nullptr);
     void destroy();
 

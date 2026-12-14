@@ -45,6 +45,7 @@ Measured on a 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (Ryzen A
 | **4-Slot GPU Prefix Cache** | **4.72 ms** restore (`216.1 MiB`) · **99.6%** turn-edit hit · **71.9 ms** disk hit | Protects coding KV + 30 GDN states + `DFlash2` ring across side-requests and `--cache-disk` restarts |
 | **Hybrid Drafter & Shaders** | **`1.17x–1.28x`** 40L GPU speedup · **`39x–51x`** `StrixSpinPool` vs `libgomp` | `CN=16` GDN prefill, chunk-extrema LM head, `HybridDrafterRouter` (`DFlash2` + `blk.40` MTP) |
 | **Multi-Node Team Fleet** | **4/4** encrypted `strixs://` peers · **1.36x** SSE dispatch speedup | `X25519+ML-KEM-768+ChaCha20-Poly1305` links with `delta.reasoning_content` & `prefer_member` routing |
+| **`IQ4_NL` PLE Split Shards** | Native `GGML_TYPE_IQ4_NL` PLE Engram + auto shard 2/2 attach | Loads split-shard GGUF PLE Engram tables (e.g., `LuceQwen4-35B-Fast-UD-Q4_K_XL` with embedded `blk.40` MTP) with SIMD parity |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for the hardware bus shootout, `2026-12-09` R&D suite, 5-request parity proof, and OpenCode progression.
 
