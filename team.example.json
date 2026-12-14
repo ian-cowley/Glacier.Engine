@@ -4,7 +4,7 @@
   "default_neuralese": "shorthand",
   "unhealthy_cooldown_sec": 15,
   "security": {
-    "psk_file": "/home/ian/.strix_cluster_psk",
+    "psk_file": "~/.strix_cluster_psk",
     "psk_env": "STRIX_CLUSTER_KEY",
     "compress": true
   },
