@@ -72,6 +72,7 @@ void test_struct_layout_and_offsets() {
     EXPECT_EQ_U64(offsetof(strix_load_params_t, moe_cpu_layers),       164u, "offset(moe_cpu_layers)");
 
     EXPECT_EQ_U64(sizeof(strix_gen_params_t), 32u, "sizeof(strix_gen_params_t)");
+    EXPECT_EQ_U64(offsetof(strix_gen_params_t, max_think_tokens), 28u, "offset(max_think_tokens)");
     EXPECT_EQ_U64(sizeof(strix_metrics_t), 72u, "sizeof(strix_metrics_t)");
 }
 
@@ -114,6 +115,7 @@ void test_abi_version_and_defaults() {
     EXPECT_TRUE(gp.max_tokens == 512, "default gen max_tokens == 512");
     EXPECT_TRUE(gp.top_k == 20, "default gen top_k == 20");
     EXPECT_TRUE(gp.enable_thinking == 0, "default gen enable_thinking == 0");
+    EXPECT_TRUE(gp.max_think_tokens == 0, "default gen max_think_tokens == 0");
 }
 
 void test_load_guards() {

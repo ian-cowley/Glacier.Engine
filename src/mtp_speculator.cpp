@@ -718,7 +718,7 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
         // Save a boundary checkpoint right before the last user/tool turn (2nd-to-last <|im_start|>)
         // and an evictable tail checkpoint near prompt end (n_prompt - 128) on long prompts.
         int32_t prev_boundary = 0;
-        if (enable_prefix_cache && n_prompt >= 256) {
+        if (enable_prefix_cache && n_prompt >= 48) {
             const int32_t im_start = runner.tokenizer().im_start_id();
             if (im_start >= 0) {
                 int32_t gen_start = n_prompt;
@@ -728,7 +728,7 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
                         break;
                     }
                 }
-                for (int32_t i = gen_start - 1; i >= 256; --i) {
+                for (int32_t i = gen_start - 1; i >= 16; --i) {
                     if (prompt_tokens[i] == im_start) {
                         prev_boundary = i;
                         break;
@@ -798,6 +798,52 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
     int32_t generated = 0;
     const int32_t max_tokens = gen.max_tokens > 0 ? gen.max_tokens : 128;
+
+    auto resolve_think_budget = [](int32_t req_budget, int32_t max_tok) -> int32_t {
+        if (req_budget == 0) return 0;
+        if (req_budget < 0) {
+            if (max_tok <= 1) return 0;
+            const int32_t reserve = (max_tok > 256)
+                ? std::min<int32_t>(256, max_tok / 4)
+                : std::max<int32_t>(1, max_tok / 3);
+            const int32_t share = std::max<int32_t>(1, static_cast<int32_t>(max_tok * 0.65));
+            return std::max<int32_t>(1, std::min<int32_t>(share, max_tok - reserve));
+        }
+        return req_budget;
+    };
+
+    const int32_t resolved_think_budget = resolve_think_budget(gen.max_think_tokens, max_tokens);
+    int32_t think_id     = runner.tokenizer().piece_to_id("<think>");
+    int32_t end_think_id = runner.tokenizer().piece_to_id("</think>");
+    if (think_id < 0) {
+        const auto ids = runner.tokenizer().encode("<think>", true);
+        if (ids.size() == 1) think_id = ids[0];
+    }
+    if (end_think_id < 0) {
+        const auto ids = runner.tokenizer().encode("</think>", true);
+        if (ids.size() == 1) end_think_id = ids[0];
+    }
+
+    bool in_think = false;
+    if (think_id >= 0 && end_think_id >= 0) {
+        for (int32_t i = 0; i < n_prompt; ++i) {
+            if (prompt_tokens[i] == think_id) {
+                in_think = true;
+            } else if (prompt_tokens[i] == end_think_id) {
+                in_think = false;
+            }
+        }
+    } else if (resolved_think_budget > 0) {
+        const std::string prompt_txt = runner.tokenizer().decode(prompt_tokens, static_cast<size_t>(n_prompt), false);
+        const size_t last_open  = prompt_txt.rfind("<think>");
+        const size_t last_close = prompt_txt.rfind("</think>");
+        if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
+            in_think = true;
+        }
+    }
+    int32_t think_toks         = 0;
+    bool    forced_think_close = false;
+
     std::vector<int32_t> turn_emitted;
     turn_emitted.reserve(static_cast<size_t>(std::min<int32_t>(max_tokens, 4096)));
 
@@ -807,6 +853,16 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
         }
         ++generated;
         turn_emitted.push_back(tok);
+        if (!forced_think_close && resolved_think_budget > 0) {
+            if (think_id >= 0 && tok == think_id) {
+                in_think   = true;
+                think_toks = 0;
+            } else if (end_think_id >= 0 && tok == end_think_id) {
+                in_think = false;
+            } else if (in_think) {
+                ++think_toks;
+            }
+        }
         if (callback) {
             std::string piece = runner.tokenizer().decode_token(tok, /*skip_special=*/false);
             if (callback(tok, piece.c_str(), user_data) != 0) {
@@ -823,10 +879,78 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     int32_t pos = n_prompt;
     int32_t emitted_buf[8] = {};
 
+    auto maybe_force_close_think = [&]() {
+        if (!keep_going || forced_think_close || !in_think || resolved_think_budget <= 0 ||
+            think_toks < resolved_think_budget || pos >= cfg.max_seq_len - 8) {
+            return;
+        }
+        forced_think_close = true;
+        in_think           = false;
+
+        std::vector<int32_t> close_ids;
+        if (end_think_id >= 0) {
+            auto pfx = runner.tokenizer().encode("\n", false);
+            auto sfx = runner.tokenizer().encode("\n\n", false);
+            close_ids.reserve(pfx.size() + 1 + sfx.size());
+            close_ids.insert(close_ids.end(), pfx.begin(), pfx.end());
+            close_ids.push_back(end_think_id);
+            close_ids.insert(close_ids.end(), sfx.begin(), sfx.end());
+        } else {
+            close_ids = runner.tokenizer().encode("\n</think>\n\n", true);
+        }
+
+        const bool close_empty = close_ids.empty();
+        int32_t next_after = runner.forward_single(cur_tok, pos, nullptr, close_empty);
+        ++pos;
+        if (next_after < 0) {
+            keep_going = false;
+            return;
+        }
+
+        for (size_t c = 0; c < close_ids.size(); ++c) {
+            if (!keep_going || pos >= cfg.max_seq_len - 8) {
+                break;
+            }
+            const int32_t ctok = close_ids[c];
+            keep_going = emit_one(ctok);
+            speculator.push_context_token(ctok);
+            const bool is_last_close = (c + 1 == close_ids.size());
+            if (!keep_going) {
+                break;
+            }
+            next_after = runner.forward_single(ctok, pos, nullptr, is_last_close);
+            ++pos;
+            if (next_after < 0) {
+                keep_going = false;
+                break;
+            }
+            if (is_last_close) {
+                cur_tok = (gen.temperature <= 0.0f)
+                    ? next_after
+                    : avx512::sample_top_k_top_p(
+                          static_cast<const float*>(runner.scratch().logits.host_ptr),
+                          cfg.vocab_size,
+                          gen.temperature,
+                          gen.top_k > 0 ? gen.top_k : 20,
+                          gen.top_p > 0.0f ? gen.top_p : 0.95f,
+                          &rng_state);
+                keep_going = emit_one(cur_tok);
+                speculator.push_context_token(cur_tok);
+            }
+        }
+        if (round_flush_cb) round_flush_cb(round_flush_ud);
+    };
+
+    maybe_force_close_think();
+
     while (keep_going && pos < cfg.max_seq_len - 8) {
         const int32_t rem = max_tokens - generated;
+        int32_t step_max_out = std::min<int32_t>(8, rem + 1);
+        if (in_think && !forced_think_close && resolved_think_budget > 0) {
+            step_max_out = std::min<int32_t>(step_max_out, std::max<int32_t>(1, resolved_think_budget - think_toks));
+        }
         const int32_t n_got = speculator.step(cur_tok, pos, gen, &rng_state,
-                                              emitted_buf, std::min<int32_t>(8, rem + 1), nullptr);
+                                              emitted_buf, step_max_out, nullptr);
         if (n_got <= 0) break;
 
         for (int32_t i = 0; i < n_got; ++i) {
@@ -837,6 +961,7 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
         }
         if (round_flush_cb) round_flush_cb(round_flush_ud);
         pos = runner.current_pos();
+        maybe_force_close_think();
     }
     const double t_d1 = now_ms();
 
