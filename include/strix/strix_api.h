@@ -75,6 +75,7 @@ typedef struct strix_gen_params_t {
     float    top_p;                   // default 0.95f
     uint64_t seed;
     int32_t  enable_thinking;         // 0 = --reasoning off
+    int32_t  max_think_tokens;        // 0 = unlimited, <0 = auto (65% of max_tokens), >0 = cap inside <think>
 } strix_gen_params_t;
 
 typedef struct strix_metrics_t {

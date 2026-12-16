@@ -10,6 +10,8 @@
 #include <string>
 
 static_assert(sizeof(strix_load_params_t) == 168, "strix_load_params_t ABI v2 must be 168 bytes");
+static_assert(sizeof(strix_gen_params_t) == 32, "strix_gen_params_t ABI v2 must be 32 bytes");
+static_assert(offsetof(strix_gen_params_t, max_think_tokens) == 28, "strix_gen_params_t::max_think_tokens must occupy offset 28");
 
 struct strix_engine_t {
     strix::StrixEngineImpl impl;
@@ -94,8 +96,9 @@ STRIX_API void strix_default_gen_params(strix_gen_params_t* params) {
     params->temperature     = 0.0f;
     params->top_k           = 20;
     params->top_p           = 0.95f;
-    params->seed            = 0;
-    params->enable_thinking = 0;
+    params->seed             = 0;
+    params->enable_thinking  = 0;
+    params->max_think_tokens = 0;
 }
 
 STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* err_buf, size_t err_buf_len) {

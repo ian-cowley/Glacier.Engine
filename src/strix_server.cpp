@@ -1250,6 +1250,116 @@ struct ServerContext {
     PrefillCoordState       coord;
 };
 
+inline std::string to_lower_ascii(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+inline constexpr const char* kVerifiedDraftDirective =
+    "During internal reasoning, use ultra-concise symbolic steps or terse bullet points (<=8 words per step), "
+    "end reasoning with a 1-line check of the exact requirement and arithmetic, and keep prose minimal.";
+
+bool normalize_reasoning_effort(const std::string& raw, std::string& out_effort, bool& out_draft_mode) {
+    const std::string low = to_lower_ascii(trim_ws(raw));
+    out_draft_mode = false;
+    if (low.empty()) {
+        out_effort.clear();
+        return true;
+    }
+    if (low == "off" || low == "none") {
+        out_effort = "off";
+        return true;
+    }
+    if (low == "low" || low == "medium" || low == "high") {
+        out_effort = low;
+        return true;
+    }
+    if (low == "draft" || low == "concise" || low == "cod" || low == "fast") {
+        out_effort     = "low";
+        out_draft_mode = true;
+        return true;
+    }
+    out_effort = low;
+    return false;
+}
+
+void apply_verified_draft_directive(std::vector<RichMessage>& msgs) {
+    for (const auto& m : msgs) {
+        const std::string r = to_lower_ascii(trim_ws(m.role));
+        if ((r == "system" || r == "developer") &&
+            m.content.find(kVerifiedDraftDirective) != std::string::npos) {
+            return;
+        }
+    }
+    for (auto& m : msgs) {
+        const std::string r = to_lower_ascii(trim_ws(m.role));
+        if (r == "system" || r == "developer") {
+            if (trim_ws(m.content).empty()) {
+                m.content = kVerifiedDraftDirective;
+            } else {
+                m.content += "\n\n";
+                m.content += kVerifiedDraftDirective;
+            }
+            return;
+        }
+    }
+    RichMessage sys;
+    sys.role    = "system";
+    sys.content = kVerifiedDraftDirective;
+    msgs.insert(msgs.begin(), std::move(sys));
+}
+
+bool parse_think_budget_from_obj(const std::string& obj, bool& out_found, int32_t& out_budget) {
+    static constexpr const char* kKeys[] = {
+        "max_think_tokens", "max_thinking_tokens", "max_reasoning_tokens", "reasoning_budget"
+    };
+    for (const char* key : kKeys) {
+        std::string raw;
+        if (!find_top_level_value(obj, key, raw)) continue;
+        raw = trim_ws(raw);
+        if (raw.empty() || raw == "null") continue;
+        if (raw == "false") {
+            out_found  = true;
+            out_budget = 0;
+            return true;
+        }
+        if (raw == "true") {
+            out_found  = true;
+            out_budget = -1;
+            return true;
+        }
+        std::string str_val;
+        if (raw.front() == '\"') {
+            size_t p = 0;
+            str_val = to_lower_ascii(trim_ws(parse_json_string(raw, p)));
+        } else {
+            str_val = to_lower_ascii(raw);
+        }
+        if (str_val == "auto") {
+            out_found  = true;
+            out_budget = -1;
+            return true;
+        }
+        if (str_val == "off" || str_val == "none" || str_val == "unlimited") {
+            out_found  = true;
+            out_budget = 0;
+            return true;
+        }
+        char* endp = nullptr;
+        long long parsed = std::strtoll(str_val.c_str(), &endp, 10);
+        if (endp != str_val.c_str() && *endp == '\0' && parsed >= -1 && parsed <= INT32_MAX) {
+            out_found  = true;
+            out_budget = static_cast<int32_t>(parsed);
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
 struct LocalPreparedReq {
     uint64_t           req_seq    = 0;
     std::string        req_id;
@@ -1263,6 +1373,8 @@ struct LocalPreparedReq {
     float              temp        = 0.0f;
     float              top_p       = 0.95f;
     int32_t            top_k       = 20;
+    int32_t            max_think_tokens    = 0;
+    bool               draft_mode          = false;
     bool               enable_thinking_eff = false;
     bool               raw_effort_empty    = false;
 };
@@ -1273,7 +1385,7 @@ LocalPreparedReq prepare_local_chat_req(const std::string& body) {
     p.req_id     = "chatcmpl-strix-" + std::to_string(p.req_seq);
     p.created_ts = static_cast<int64_t>(std::time(nullptr));
 
-    const auto msgs = parse_messages_rich(body);
+    auto msgs       = parse_messages_rich(body);
     p.tools         = parse_tools(body);
     p.stream        = get_json_bool(body, "stream", false);
 
@@ -1288,22 +1400,50 @@ LocalPreparedReq prepare_local_chat_req(const std::string& body) {
 
     bool has_en = false;
     p.thinking = get_json_bool(body, "enable_thinking", false, &has_en);
-    p.effort   = get_json_str(body, "reasoning_effort", "");
+    std::string raw_eff = get_json_str(body, "reasoning_effort", "");
     std::string ctk_raw;
     if (find_top_level_value(body, "chat_template_kwargs", ctk_raw) && !ctk_raw.empty() && ctk_raw[0] == '{') {
         bool ctk_has_en = false;
         bool ctk_en = get_json_bool(ctk_raw, "enable_thinking", p.thinking, &ctk_has_en);
         if (ctk_has_en) { p.thinking = ctk_en; has_en = true; }
         std::string ctk_eff = get_json_str(ctk_raw, "reasoning_effort", "");
-        if (!ctk_eff.empty()) p.effort = ctk_eff;
+        if (!ctk_eff.empty()) raw_eff = ctk_eff;
     }
+
+    bool draft_mode = false;
+    (void)normalize_reasoning_effort(raw_eff, p.effort, draft_mode);
     p.raw_effort_empty = p.effort.empty();
     if (p.effort.empty()) {
         p.effort = (has_en && p.thinking) ? "high" : "off";
     } else if (has_en && !p.thinking) {
-        p.effort = "off";
+        p.effort   = "off";
+        draft_mode = false;
     }
+    p.draft_mode          = draft_mode;
     p.enable_thinking_eff = (p.effort != "off");
+
+    bool has_budget = false;
+    int32_t parsed_budget = 0;
+    if (!parse_think_budget_from_obj(body, has_budget, parsed_budget)) {
+        has_budget = false;
+    }
+    if (!has_budget) {
+        std::string opts_raw;
+        if (find_top_level_value(body, "options", opts_raw) && !opts_raw.empty() && opts_raw[0] == '{') {
+            if (!parse_think_budget_from_obj(opts_raw, has_budget, parsed_budget)) {
+                has_budget = false;
+            }
+        }
+    }
+    if (p.enable_thinking_eff) {
+        p.max_think_tokens = has_budget ? parsed_budget : (draft_mode ? -1 : 0);
+    } else {
+        p.max_think_tokens = 0;
+    }
+
+    if (p.draft_mode && p.enable_thinking_eff) {
+        apply_verified_draft_directive(msgs);
+    }
     p.prompt = format_qwen4_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
     return p;
 }
@@ -1623,11 +1763,12 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
     }
 
     strix_gen_params_t gp{};
-    gp.max_tokens      = max_tok;
-    gp.temperature     = p.temp;
-    gp.top_k           = p.top_k;
-    gp.top_p           = p.top_p;
-    gp.enable_thinking = p.enable_thinking_eff ? 1 : 0;
+    gp.max_tokens       = max_tok;
+    gp.temperature      = p.temp;
+    gp.top_k            = p.top_k;
+    gp.top_p            = p.top_p;
+    gp.enable_thinking  = p.enable_thinking_eff ? 1 : 0;
+    gp.max_think_tokens = p.max_think_tokens;
 
     strix_metrics_t metrics{};
     std::string full_text;
@@ -1743,11 +1884,12 @@ bool handle_local_chat_http(ServerContext&      ctx,
     }
 
     strix_gen_params_t gp{};
-    gp.max_tokens      = max_tok;
-    gp.temperature     = p.temp;
-    gp.top_k           = p.top_k;
-    gp.top_p           = p.top_p;
-    gp.enable_thinking = p.enable_thinking_eff ? 1 : 0;
+    gp.max_tokens       = max_tok;
+    gp.temperature      = p.temp;
+    gp.top_k            = p.top_k;
+    gp.top_p            = p.top_p;
+    gp.enable_thinking  = p.enable_thinking_eff ? 1 : 0;
+    gp.max_think_tokens = p.max_think_tokens;
 
     strix_metrics_t metrics{};
 
