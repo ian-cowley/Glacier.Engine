@@ -103,8 +103,8 @@ int32_t PromptLookupIndex::lookup(const Qwen4Tokenizer& tok,
     if (N < 5 || max_draft < min_draft || !out_draft) return 0;
 
     auto is_boundary = [&](int32_t id) -> bool {
-        // Stop before turn sentinels (<0) or EOS / stop tokens / <|im_start|> (248045) / <|endoftext|> (248044)
-        return id < 0 || tok.is_stop_token(id) || id == 248045 || id == 248044;
+        // Stop before turn sentinels (<0), EOS/stop tokens, or model-specific special control tokens
+        return id < 0 || tok.is_stop_token(id) || tok.is_special_token(id);
     };
 
     auto scan_chain = [&](const std::vector<int32_t>& head,
@@ -296,9 +296,12 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         return 1;
     }
 
-    // 3. Embedded blk.40 MTP speculation (Tree-5 or Adaptive Chain)
+    // 3. Embedded blk.40 MTP speculation (Tree-5, Confidence-Gated Nemochonk, or Adaptive Chain)
     if (opts.use_tree_mtp && max_out >= 3) {
         return step_tree5(cur_token, pos, gen, rng_state, out_tokens, max_out, out_first_logits);
+    }
+    if (runner_->is_nemochonk() && max_out >= 2) {
+        return step_nemochonk_gated(cur_token, pos, gen, rng_state, out_tokens, max_out, out_first_logits);
     }
     return step_chain(cur_token, pos, gen, rng_state, out_tokens, max_out, out_first_logits);
 }
@@ -563,6 +566,121 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
                         out_tokens, out_first_logits);
 }
 
+int32_t MtpSpeculator::step_nemochonk_gated(int32_t cur_token,
+                                            int32_t pos,
+                                            const strix_gen_params_t& gen,
+                                            uint64_t* rng_state,
+                                            int32_t* out_tokens,
+                                            int32_t max_out,
+                                            float* out_first_logits) {
+    const auto& cfg = runner_->config();
+
+    int32_t d1a = 0, d1b = 0;
+    float p1 = 0.0f, p2 = 0.0f;
+    const double t0 = now_ms();
+    const bool ok1 = runner_->mtp_draft_step(cur_token, pos, /*h_in=*/0, /*h_out=*/1, &d1a, &d1b, &p1, &p2);
+    double t1 = now_ms();
+
+    // 1. Confidence Bailout (Eigenswarm cand_r12_a30 TauSkipToSingleB1 ~0.185):
+    //    Since blk.40 draft cost is already sunk, only bail out when confidence p1 < 0.20f.
+    if (!ok1 || p1 < 0.20f) {
+        const double tv0 = now_ms();
+        int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, true);
+        if (next_tok < 0) return -1;
+        if (gen.temperature > 0.0f) {
+            next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
+                                          cfg.vocab_size, gen, rng_state);
+        }
+        const double tv1 = now_ms();
+        out_tokens[0] = next_tok;
+        stats_.rounds += 1;
+        stats_.emitted_tokens += 1;
+        stats_.draft_ms += (t1 - t0);
+        stats_.verify_ms += (tv1 - tv0);
+        return 1;
+    }
+
+    // 2. Conditional Depth-2 Chain: draft step 2 when p1 >= 0.90, and only commit B=3 verify
+    //    if joint confidence p1 * d2p1 >= 0.55; otherwise fall through to B=2 verify on d1a.
+    if (runner_->options().mtp_depth >= 2 && p1 >= 0.90f && max_out >= 3 && (pos + 2) < cfg.max_seq_len) {
+        int32_t d2a = 0;
+        float d2p1 = 0.0f;
+        const bool ok2 = runner_->mtp_draft_step(d1a, pos + 1, /*h_in=*/1, /*h_out=*/2, &d2a, nullptr, &d2p1, nullptr);
+        t1 = now_ms();
+        if (ok2 && (p1 * d2p1) >= 0.55f) {
+            const int32_t drafts[2] = {d1a, d2a};
+            const float probs[2]    = {std::max(p1, 1e-6f), std::max(d2p1, 1e-6f)};
+            return verify_chain(cur_token, pos, drafts, probs, 2,
+                                /*is_lookup=*/false, /*is_dflash2=*/false, t1 - t0, gen, rng_state,
+                                out_tokens, out_first_logits);
+        }
+    }
+
+    // 3. Genuine 2-Way Tie Width-2 Tree-3 [cur, d1a, d1b] for greedy decoding
+    if (gen.temperature <= 0.0f && d1b != d1a && max_out >= 2 && p2 >= 0.32f) {
+        const int32_t tokens[3]   = {cur_token, d1a, d1b};
+        const int32_t parents[3]  = {-1, 0, 0};
+        const int32_t node_pos[3] = {pos, pos + 1, pos + 1};
+
+        const double tv0 = now_ms();
+        if (!runner_->forward_verify_tree(tokens, parents, node_pos, 3, pos, true)) {
+            return -1;
+        }
+        const double tv1 = now_ms();
+
+        const float* all_logits    = static_cast<const float*>(runner_->scratch().logits.host_ptr);
+        const uint32_t* gpu_argmax = static_cast<const uint32_t*>(runner_->scratch().argmax_out.host_ptr);
+        if (out_first_logits) {
+            std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+        }
+
+        const int32_t t1_tok = static_cast<int32_t>(gpu_argmax[0]);
+        int32_t accept_nodes[2] = {0, 0};
+        int32_t n_commit = 1;
+        int32_t n_emitted = 0;
+        out_tokens[n_emitted++] = t1_tok;
+
+        if (!runner_->tokenizer().is_stop_token(t1_tok) && n_emitted < max_out) {
+            if (t1_tok == d1a) {
+                accept_nodes[n_commit++] = 1;
+                out_tokens[n_emitted++] = static_cast<int32_t>(gpu_argmax[1]);
+            } else if (t1_tok == d1b) {
+                accept_nodes[n_commit++] = 2;
+                out_tokens[n_emitted++] = static_cast<int32_t>(gpu_argmax[2]);
+            }
+        }
+
+        if (!runner_->commit_verify_path(tokens, accept_nodes, n_commit, pos)) {
+            return -1;
+        }
+        const double tv2 = now_ms();
+        runner_->set_mtp_kv_pos(pos + n_commit);
+
+        stats_.rounds          += 1;
+        stats_.drafted_tokens  += 1;
+        stats_.accepted_tokens += (n_commit - 1);
+        stats_.emitted_tokens  += n_emitted;
+        stats_.mtp_rounds      += 1;
+        stats_.mtp_drafted     += 1;
+        stats_.mtp_accepted    += (n_commit - 1);
+        stats_.blk40_rounds    += 1;
+        stats_.blk40_drafted   += 1;
+        stats_.blk40_accepted  += (n_commit - 1);
+        stats_.blk40_emitted   += n_emitted;
+        stats_.draft_ms        += (t1 - t0);
+        stats_.verify_ms       += (tv1 - tv0);
+        stats_.commit_ms       += (tv2 - tv1);
+        return n_emitted;
+    }
+
+    // 4. Default Depth-1 Verify (B=2)
+    const int32_t drafts[1] = {d1a};
+    const float probs[1]    = {std::max(p1, 1e-6f)};
+    return verify_chain(cur_token, pos, drafts, probs, 1,
+                        /*is_lookup=*/false, /*is_dflash2=*/false, t1 - t0, gen, rng_state,
+                        out_tokens, out_first_logits);
+}
+
 int32_t MtpSpeculator::step_tree5(int32_t cur_token,
                                   int32_t pos,
                                   const strix_gen_params_t& gen,
@@ -734,6 +852,22 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
                         break;
                     }
                 }
+            } else if (runner.tokenizer().is_nemochonk()) {
+                int32_t inst_id = -1;
+                int32_t tool_id = -1;
+                {
+                    auto v = runner.tokenizer().encode("[INST]", true);
+                    if (v.size() == 1) inst_id = v[0];
+                    auto vt = runner.tokenizer().encode("[TOOL_RESULTS]", true);
+                    if (vt.size() == 1) tool_id = vt[0];
+                }
+                for (int32_t i = n_prompt - 2; i >= 16; --i) {
+                    if ((inst_id >= 0 && prompt_tokens[i] == inst_id) ||
+                        (tool_id >= 0 && prompt_tokens[i] == tool_id)) {
+                        prev_boundary = i;
+                        break;
+                    }
+                }
             }
             if (prev_boundary == 0 && n_prompt >= 4096) {
                 prev_boundary = n_prompt - 512;
@@ -813,14 +947,20 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     };
 
     const int32_t resolved_think_budget = resolve_think_budget(gen.max_think_tokens, max_tokens);
-    int32_t think_id     = runner.tokenizer().piece_to_id("<think>");
-    int32_t end_think_id = runner.tokenizer().piece_to_id("</think>");
+    int32_t think_id     = runner.tokenizer().is_nemochonk()
+                             ? runner.tokenizer().think_start_id()
+                             : runner.tokenizer().piece_to_id("<think>");
+    int32_t end_think_id = runner.tokenizer().is_nemochonk()
+                             ? runner.tokenizer().think_end_id()
+                             : runner.tokenizer().piece_to_id("</think>");
+    const char* think_open_str  = runner.tokenizer().is_nemochonk() ? "[THINK]" : "<think>";
+    const char* think_close_str = runner.tokenizer().is_nemochonk() ? "[/THINK]" : "</think>";
     if (think_id < 0) {
-        const auto ids = runner.tokenizer().encode("<think>", true);
+        const auto ids = runner.tokenizer().encode(think_open_str, true);
         if (ids.size() == 1) think_id = ids[0];
     }
     if (end_think_id < 0) {
-        const auto ids = runner.tokenizer().encode("</think>", true);
+        const auto ids = runner.tokenizer().encode(think_close_str, true);
         if (ids.size() == 1) end_think_id = ids[0];
     }
 
@@ -835,8 +975,8 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
         }
     } else if (resolved_think_budget > 0) {
         const std::string prompt_txt = runner.tokenizer().decode(prompt_tokens, static_cast<size_t>(n_prompt), false);
-        const size_t last_open  = prompt_txt.rfind("<think>");
-        const size_t last_close = prompt_txt.rfind("</think>");
+        const size_t last_open  = prompt_txt.rfind(think_open_str);
+        const size_t last_close = prompt_txt.rfind(think_close_str);
         if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
             in_think = true;
         }
@@ -889,14 +1029,18 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
         std::vector<int32_t> close_ids;
         if (end_think_id >= 0) {
-            auto pfx = runner.tokenizer().encode("\n", false);
-            auto sfx = runner.tokenizer().encode("\n\n", false);
-            close_ids.reserve(pfx.size() + 1 + sfx.size());
-            close_ids.insert(close_ids.end(), pfx.begin(), pfx.end());
-            close_ids.push_back(end_think_id);
-            close_ids.insert(close_ids.end(), sfx.begin(), sfx.end());
+            if (runner.tokenizer().is_nemochonk()) {
+                close_ids.push_back(end_think_id);
+            } else {
+                auto pfx = runner.tokenizer().encode("\n", false);
+                auto sfx = runner.tokenizer().encode("\n\n", false);
+                close_ids.reserve(pfx.size() + 1 + sfx.size());
+                close_ids.insert(close_ids.end(), pfx.begin(), pfx.end());
+                close_ids.push_back(end_think_id);
+                close_ids.insert(close_ids.end(), sfx.begin(), sfx.end());
+            }
         } else {
-            close_ids = runner.tokenizer().encode("\n</think>\n\n", true);
+            close_ids = runner.tokenizer().encode(runner.tokenizer().is_nemochonk() ? "[/THINK]" : "\n</think>\n\n", true);
         }
 
         const bool close_empty = close_ids.empty();

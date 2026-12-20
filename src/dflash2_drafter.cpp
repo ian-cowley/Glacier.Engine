@@ -1167,6 +1167,8 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
     }
 
     // 5. CPU Candidate Selector (reads ONLY n_draft*K top-K entries + masked rows 1..n_draft of blk_norm_!)
+    if (n_draft > 8u || K <= 0 || K > 32) return false;
+    if (anchor_tok < 0 || anchor_tok >= vocab_size_) return false;
     const int32_t R = selector_rank_;
     std::memcpy(h_norm_cache_.data() + D,
                 static_cast<const float*>(blk_norm_.host_ptr) + D,

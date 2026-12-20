@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Deterministic non-atomic combine across topk weighted expert partials: out[b, K] = sum_{e=0..topk-1} partial[b*topk+e, K].
+// Dispatch: gx = ceil(K / 256), gy = B, gz = 1 (local_size_x = 256).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t partial_addr; // float [B * topk, K]
+    uint64_t out_addr;     // float [B, K]
+    uint K;
+    uint B;
+    uint topk;
+    uint _pad;
+} pc;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (k >= pc.K || b >= pc.B) return;
+
+    F32Buf P = F32Buf(pc.partial_addr);
+    float acc = 0.0;
+    uint base_pair = b * pc.topk;
+    for (uint e = 0u; e < pc.topk; ++e) {
+        acc += P.d[(base_pair + e) * pc.K + k];
+    }
+    F32OutBuf(pc.out_addr).d[b * pc.K + k] = acc;
+}

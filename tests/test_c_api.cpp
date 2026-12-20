@@ -1,4 +1,5 @@
 #include "strix/strix_api.h"
+#include "strix/nemochonk_moe.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +81,7 @@ void test_struct_layout_and_offsets() {
 void test_abi_version_and_defaults() {
     std::printf("[test] 2. Verifying strix_abi_version, strix_version, and default params...\n");
     EXPECT_TRUE(strix_abi_version() == STRIX_ABI_VERSION, "strix_abi_version() must equal STRIX_ABI_VERSION");
+    EXPECT_TRUE(strix_m5_has_layer(-1) == 0, "strix_m5_has_layer(-1) must return 0");
     const char* ver = strix_version();
     EXPECT_TRUE(ver != nullptr && std::strcmp(ver, STRIX_VERSION_STRING) == 0, "strix_version() matches STRIX_VERSION_STRING");
 
@@ -146,6 +148,11 @@ void test_load_guards() {
     std::memset(err, 0, sizeof(err));
     EXPECT_TRUE(strix_load(&missing_path, err, sizeof(err)) == nullptr, "strix_load rejects null model_gguf_path");
     EXPECT_TRUE(std::strstr(err, "model_gguf_path") != nullptr, "error mentions model_gguf_path");
+
+    // STRIXM5 header overflow / truncated data_offset guard
+    EXPECT_TRUE(strix_m5_open_dir(nullptr, err, sizeof(err)) < 0, "strix_m5_open_dir rejects nullptr");
+    EXPECT_TRUE(strix_m5_open_dir("", err, sizeof(err)) < 0, "strix_m5_open_dir rejects empty path");
+    strix_m5_forward_moe_task(0, nullptr, nullptr, nullptr, 1, nullptr, -1, 1); // must safely no-op on bad ith/ptrs
 }
 #endif
 

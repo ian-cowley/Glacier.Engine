@@ -1,0 +1,320 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Exact NemoChonk (Mistral 5 Nano) Householder-3 GDP Mamba-2 Recurrent Layer
+// Constants verified against llama.cpp nemochonk.cpp + delta-net-base.cpp + ggml/ops.cpp:
+//   H = 24 groups, D = 128 state size, V = 64 values/group (inner = 1536), R = 3 Householder steps,
+//   conv_kernel = 4, conv_channels = 16896 (= 3072 Q + 9216 K + 4608 V),
+//   qkvgba row stride = 18528 (= 16896 qkv + 1536 attn_gate + 72 ssm_beta + 24 ssm_alpha),
+//   state S layout = [24, 64, 128] F32 (768 KiB per GDP layer!),
+//   output scale = 1/sqrt(128), post-recurrence gate = SiLU(attn_gate) BEFORE per-group-64 RMSNorm * ssm_norm!
+//
+// Modes:
+//   0: Causal Conv1d(k=4) + SiLU (gx = 132, local_size_x = 128)
+//      flags bit 0 == 1: commit mode (roll conv_state in-place for all batch tokens)
+//      flags bit 0 == 0: verify mode (keep conv_state untouched, save post-conv snapshots in conv_snap_addr)
+//   1: Per-Head L2 Norm (eps=1e-6) on Q(24) + K(72) & Beta/Decay Gate Transform -> ba_addr [B, 96]
+//      (gx = (B*97 + 3)/4, local_size_x = 128)
+//   2: Householder-3 DeltaNet Recurrence (gx = 384, local_size_x = 128 = 4 Wave32 subgroups)
+//      Each subgroup handles one (h in 0..23, j in 0..63) pair; 32 lanes hold 128 cols in 1 vec4!
+//      When y_addr_snap != 0 (conv_snap_addr != 0 in verify mode), does NOT mutate state_addr, saves snap_state[b]!
+//   3: Fused y *= SiLU(attn_gate) + per-group-64 RMSNorm(eps=1e-5) * ssm_norm -> y in-place
+//      (gx = (B*24 + 3)/4, local_size_x = 128, 1 Wave32 subgroup per head via vec2)
+//   4: B=1 Single-Token Fused Conv1d + SiLU + History Update + Q/K L2 Norm + Beta/Decay Gates
+//      (gx = 34, local_size_x = 128 -> 136 subgroups: 0..95 Q+K, 96..131 V, 132 beta/decay)
+//   5: Snapshot State Restore (copy state_snap[slot] -> state_addr for speculative commit; gx = 384, local_size_x = 128)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Vec2Buf { vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qkvgba_addr;    // [B, 18528] F32 (mode 2/5: unused or state_snap_addr)
+    uint64_t conv_w_addr;    // [16896, 4] F32
+    uint64_t conv_st_addr;   // [3, 16896] F32
+    uint64_t conv_out_addr;  // [B, 16896] F32
+    uint64_t ba_addr;        // [B, 96] F32 ([0..71]=beta[3,24], [72..95]=decay0[24])
+    uint64_t state_addr;     // [24, 64, 128] F32
+    uint64_t y_addr;         // [B, 1536] F32
+    uint64_t aux_a_addr;     // mode 0: conv_snap_addr | mode 1/4: ssm_a_addr | mode 2: state_snap_addr | mode 3: ssm_norm_addr
+    uint64_t aux_b_addr;     // mode 1/4: ssm_dt_addr
+    uint     mode;
+    uint     batch;
+    uint     flags;          // mode 0: bit0=commit | mode 2: bit0=write_snap_no_commit | mode 5: snap_idx
+    float    eps;            // 1e-6 (mode 1/4 L2) or 1e-5 (mode 3 RMSNorm)
+} pc;
+
+const uint H = 24u;
+const uint D = 128u;
+const uint V = 64u;
+const uint R = 3u;
+const uint C_CONV = 16896u;
+const uint STRIDE_ALL = 18528u;
+const uint BA_STRIDE = 96u;
+
+void main() {
+    if (pc.mode == 0u) {
+        uint ch = gl_GlobalInvocationID.x;
+        if (ch >= C_CONV) return;
+
+        F32Buf QKV = F32Buf(pc.qkvgba_addr);
+        F32Buf CW  = F32Buf(pc.conv_w_addr);
+        F32Buf ST  = F32Buf(pc.conv_st_addr);
+        F32Buf OUT = F32Buf(pc.conv_out_addr);
+
+        float w0 = CW.d[ch * 4u + 0u];
+        float w1 = CW.d[ch * 4u + 1u];
+        float w2 = CW.d[ch * 4u + 2u];
+        float w3 = CW.d[ch * 4u + 3u];
+
+        float h0 = ST.d[0u * C_CONV + ch];
+        float h1 = ST.d[1u * C_CONV + ch];
+        float h2 = ST.d[2u * C_CONV + ch];
+
+        bool commit = (pc.flags & 1u) != 0u;
+        bool tree_mode = ((pc.flags & 2u) != 0u) && (pc.aux_b_addr != 0ul);
+        F32Buf SNAP = F32Buf(pc.aux_a_addr);
+        U32Buf META = U32Buf(pc.aux_b_addr);
+
+        for (uint b = 0u; b < pc.batch; b++) {
+            if (tree_mode) {
+                uint parent = META.d[b];
+                if (parent == 0xFFFFFFFFu) {
+                    h0 = ST.d[0u * C_CONV + ch];
+                    h1 = ST.d[1u * C_CONV + ch];
+                    h2 = ST.d[2u * C_CONV + ch];
+                } else {
+                    uint psb = parent * 3u * C_CONV;
+                    h0 = SNAP.d[psb + 0u * C_CONV + ch];
+                    h1 = SNAP.d[psb + 1u * C_CONV + ch];
+                    h2 = SNAP.d[psb + 2u * C_CONV + ch];
+                }
+            }
+            float cur = QKV.d[b * STRIDE_ALL + ch];
+            float cv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+            OUT.d[b * C_CONV + ch] = cv / (1.0 + exp(-cv));
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+            if (!commit && pc.aux_a_addr != 0ul) {
+                uint sb = b * 3u * C_CONV;
+                SNAP.d[sb + 0u * C_CONV + ch] = h0;
+                SNAP.d[sb + 1u * C_CONV + ch] = h1;
+                SNAP.d[sb + 2u * C_CONV + ch] = h2;
+            }
+        }
+        if (commit) {
+            ST.d[0u * C_CONV + ch] = h0;
+            ST.d[1u * C_CONV + ch] = h1;
+            ST.d[2u * C_CONV + ch] = h2;
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint sgGlobal = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint b = sgGlobal / 97u;
+        uint sub = sgGlobal - b * 97u;
+        if (b >= pc.batch) return;
+
+        if (sub < 96u) {
+            Vec4Buf OUT4 = Vec4Buf(pc.conv_out_addr);
+            uint ch4 = b * (C_CONV >> 2u) + sub * 32u + lane;
+            vec4 v = OUT4.d[ch4];
+            float ss = dot(v, v);
+            float inv = inversesqrt(subgroupAdd(ss) + pc.eps);
+            OUT4.d[ch4] = v * inv;
+        } else {
+            F32Buf QKV = F32Buf(pc.qkvgba_addr);
+            F32Buf BA  = F32Buf(pc.ba_addr);
+            F32Buf SA  = F32Buf(pc.aux_a_addr);
+            F32Buf DT  = F32Buf(pc.aux_b_addr);
+
+            uint rowBase = b * STRIDE_ALL;
+            uint baBase  = b * BA_STRIDE;
+            // lane 0..23 handle 3 beta steps and 1 alpha/decay each
+            for (uint st = 0u; st < 3u; st++) {
+                if (lane < H) {
+                    float br = QKV.d[rowBase + 18432u + st * H + lane];
+                    BA.d[baBase + st * H + lane] = 1.0 / (1.0 + exp(-br));
+                }
+            }
+            if (lane < H) {
+                float ar = QKV.d[rowBase + 18504u + lane];
+                float x = ar + DT.d[lane];
+                float sp = (x > 20.0) ? x : log(1.0 + exp(x));
+                BA.d[baBase + 72u + lane] = exp(SA.d[lane] * sp);
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint sgGlobal = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+        if (sgGlobal >= 1536u) return;
+        uint lane = gl_SubgroupInvocationID;
+        uint h = sgGlobal >> 6u;  // 0..23
+        uint j = sgGlobal & 63u;  // 0..63
+
+        Vec4Buf S4    = Vec4Buf(pc.state_addr);
+        Vec4Buf CONV4 = Vec4Buf(pc.conv_out_addr);
+        F32Buf  CONVF = F32Buf(pc.conv_out_addr);
+        F32Buf  BA    = F32Buf(pc.ba_addr);
+        F32Buf  Y     = F32Buf(pc.y_addr);
+        const float INV_SQRT_128 = 0.08838834764831844;
+
+        uint stateIdx = (h * V + j) * 32u + lane;
+        vec4 s = S4.d[stateIdx];
+
+        bool verify_snap = (pc.flags & 1u) != 0u && (pc.aux_a_addr != 0ul);
+        bool tree_mode   = ((pc.flags & 2u) != 0u) && (pc.aux_b_addr != 0ul);
+        Vec4Buf SNAP4 = Vec4Buf(pc.aux_a_addr);
+        U32Buf  META  = U32Buf(pc.aux_b_addr);
+
+        for (uint b = 0u; b < pc.batch; b++) {
+            if (tree_mode) {
+                uint parent = META.d[b];
+                s = (parent == 0xFFFFFFFFu)
+                    ? S4.d[stateIdx]
+                    : SNAP4.d[parent * (1536u * 32u) + stateIdx];
+            }
+            float decay0 = BA.d[b * BA_STRIDE + 72u + h];
+            s *= decay0;
+
+            uint cBase4 = b * (C_CONV >> 2u);
+            uint cBaseF = b * C_CONV;
+            uint baBase = b * BA_STRIDE;
+
+            for (uint st = 0u; st < R; st++) {
+                uint kIdx = cBase4 + (3072u >> 2u) + st * (3072u >> 2u) + h * 32u + lane;
+                vec4 kv = CONV4.d[kIdx];
+                float vh = CONVF.d[cBaseF + 12288u + st * 1536u + h * V + j];
+                float beta = BA.d[baBase + st * H + h];
+
+                float kv_dot = subgroupAdd(dot(s, kv));
+                float delta = (vh - kv_dot) * beta;
+                s = fma(vec4(delta), kv, s);
+            }
+
+            vec4 qv = CONV4.d[cBase4 + h * 32u + lane];
+            float y_val = subgroupAdd(dot(s, qv)) * INV_SQRT_128;
+            if (lane == 0u) {
+                Y.d[b * 1536u + h * V + j] = y_val;
+            }
+
+            if (verify_snap) {
+                SNAP4.d[b * (1536u * 32u) + stateIdx] = s;
+            }
+        }
+
+        if (!verify_snap) {
+            S4.d[stateIdx] = s;
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Y = RMSNorm_per_group64(Y * SiLU(gate), eps=1e-5) * ssm_norm
+        uint sgGlobal = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint b = sgGlobal / H;
+        uint h = sgGlobal - b * H;
+        if (b >= pc.batch) return;
+
+        Vec2Buf Y2 = Vec2Buf(pc.y_addr);
+        Vec2Buf G2 = Vec2Buf(pc.qkvgba_addr);
+        Vec2Buf W2 = Vec2Buf(pc.aux_a_addr);
+
+        uint yIdx = b * (1536u >> 1u) + h * 32u + lane;
+        uint gIdx = b * (STRIDE_ALL >> 1u) + (16896u >> 1u) + h * 32u + lane;
+        vec2 yv = Y2.d[yIdx];
+        vec2 gv = G2.d[gIdx];
+        vec2 wv = W2.d[h * 32u + lane];
+
+        vec2 silu_g = gv / (vec2(1.0) + exp(-gv));
+        vec2 yg = yv * silu_g;
+        float ss = subgroupAdd(dot(yg, yg));
+        float invRms = inversesqrt(ss * (1.0 / 64.0) + pc.eps);
+        Y2.d[yIdx] = (yg * invRms) * wv;
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // B=1 Single-Token Fused Conv1d + SiLU + History Update + Q/K L2 Norm + Beta/Decay
+        uint sgGlobal = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        if (sgGlobal < 132u) {
+            uint chBase = sgGlobal * 128u + lane * 4u;
+            uint ch4 = chBase >> 2u;
+            uint c4Stride = C_CONV >> 2u;
+
+            Vec4Buf QKV4 = Vec4Buf(pc.qkvgba_addr);
+            Vec4Buf CW4  = Vec4Buf(pc.conv_w_addr);
+            Vec4Buf ST4  = Vec4Buf(pc.conv_st_addr);
+            Vec4Buf OUT4 = Vec4Buf(pc.conv_out_addr);
+
+            vec4 cur = QKV4.d[ch4];
+            vec4 h0  = ST4.d[0u * c4Stride + ch4];
+            vec4 h1  = ST4.d[1u * c4Stride + ch4];
+            vec4 h2  = ST4.d[2u * c4Stride + ch4];
+            vec4 w0  = CW4.d[chBase + 0u];
+            vec4 w1  = CW4.d[chBase + 1u];
+            vec4 w2  = CW4.d[chBase + 2u];
+            vec4 w3  = CW4.d[chBase + 3u];
+
+            vec4 cv = vec4(
+                w0.x * h0.x + w0.y * h1.x + w0.z * h2.x + w0.w * cur.x,
+                w1.x * h0.y + w1.y * h1.y + w1.z * h2.y + w1.w * cur.y,
+                w2.x * h0.z + w2.y * h1.z + w2.z * h2.z + w2.w * cur.z,
+                w3.x * h0.w + w3.y * h1.w + w3.z * h2.w + w3.w * cur.w
+            );
+            vec4 silu = cv / (vec4(1.0) + exp(-cv));
+
+            ST4.d[0u * c4Stride + ch4] = h1;
+            ST4.d[1u * c4Stride + ch4] = h2;
+            ST4.d[2u * c4Stride + ch4] = cur;
+
+            if (sgGlobal < 96u) {
+                float ss = dot(silu, silu);
+                float inv = inversesqrt(subgroupAdd(ss) + pc.eps);
+                OUT4.d[ch4] = silu * inv;
+            } else {
+                OUT4.d[ch4] = silu;
+            }
+        } else if (sgGlobal == 132u) {
+            F32Buf QKV = F32Buf(pc.qkvgba_addr);
+            F32Buf BA  = F32Buf(pc.ba_addr);
+            F32Buf SA  = F32Buf(pc.aux_a_addr);
+            F32Buf DT  = F32Buf(pc.aux_b_addr);
+            for (uint st = 0u; st < 3u; st++) {
+                if (lane < H) {
+                    float br = QKV.d[18432u + st * H + lane];
+                    BA.d[st * H + lane] = 1.0 / (1.0 + exp(-br));
+                }
+            }
+            if (lane < H) {
+                float ar = QKV.d[18504u + lane];
+                float x = ar + DT.d[lane];
+                float sp = (x > 20.0) ? x : log(1.0 + exp(x));
+                BA.d[72u + lane] = exp(SA.d[lane] * sp);
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        // Restore state_addr from aux_a_addr[flags]
+        uint sgGlobal = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+        if (sgGlobal >= 1536u) return;
+        uint lane = gl_SubgroupInvocationID;
+        uint idx = sgGlobal * 32u + lane;
+        Vec4Buf DST4  = Vec4Buf(pc.state_addr);
+        Vec4Buf SNAP4 = Vec4Buf(pc.aux_a_addr);
+        DST4.d[idx] = SNAP4.d[pc.flags * (1536u * 32u) + idx];
+    }
+}

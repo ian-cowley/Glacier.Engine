@@ -236,6 +236,9 @@ public:
                     uint64_t* out_wire_bytes = nullptr,
                     std::string* out_err = nullptr);
 
+    // Polls fd_ for readability up to timeout_ms: returns 1 if readable, 0 on timeout, -1 if closed/error.
+    int wait_readable(int timeout_ms) const noexcept;
+
     bool     established() const noexcept { return established_; }
     double   handshake_ms() const noexcept { return handshake_ms_; }
     uint64_t send_seq() const noexcept { return tx_.seq; }

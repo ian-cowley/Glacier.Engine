@@ -1,4 +1,5 @@
 #include "engine_internal.h"
+#include "strix/nemochonk_runner.h"
 
 #ifndef STRIX_DEFAULT_SHADER_DIR
 #define STRIX_DEFAULT_SHADER_DIR "build/shaders"
@@ -859,6 +860,21 @@ bool align_tokens_to_candidate(const Qwen4Tokenizer& tok,
     return true;
 }
 
+int32_t Qwen4Runner::current_pos() const {
+    return nemochonk_ ? nemochonk_->current_pos() : cur_pos_;
+}
+void Qwen4Runner::set_current_pos(int32_t p) {
+    if (nemochonk_) nemochonk_->set_current_pos(p);
+    cur_pos_ = p;
+}
+int32_t Qwen4Runner::mtp_kv_pos() const {
+    return nemochonk_ ? nemochonk_->mtp_kv_pos() : mtp_kv_pos_;
+}
+void Qwen4Runner::set_mtp_kv_pos(int32_t p) {
+    if (nemochonk_) nemochonk_->set_mtp_kv_pos(p);
+    mtp_kv_pos_ = p;
+}
+
 Qwen4Runner::~Qwen4Runner() {
     destroy();
 }
@@ -873,6 +889,40 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
         return false;
     }
 
+    {
+        GgufArchive arch_probe;
+        if (arch_probe.open(trunk_gguf_path, err)) {
+            const std::string arch = arch_probe.get_str("general.architecture");
+            if (arch == "nemochonk") {
+                opts_.use_tree_mtp = false; // Nemochonk uses chain verify + STRIXM5 MoE
+                if (opts_.mtp_depth <= 0) opts_.mtp_depth = 1;
+                const std::string shader_dir = opts_.shader_dir.empty()
+                    ? std::string(STRIX_DEFAULT_SHADER_DIR)
+                    : opts_.shader_dir;
+                if (!vk_.init(&rt_, shader_dir, err) || !tokenizer_.init(arch_probe, err)) {
+                    arch_probe.close();
+                    destroy();
+                    return false;
+                }
+                arch_probe.close();
+
+                nemochonk_ = std::make_unique<NemochonkRunner>();
+                if (!nemochonk_->init(opts_, trunk_gguf_path, tokenizer_, rt_, vk_, scratch_, weights_.cfg, err)) {
+                    destroy();
+                    return false;
+                }
+                weights_.has_mtp_layer = true;
+                cur_pos_ = 0;
+                mtp_kv_pos_ = 0;
+                active_kv_tokens_.clear();
+                initialized_ = true;
+                return true;
+            }
+            arch_probe.close();
+        }
+    }
+
+    if (opts_.mtp_depth <= 0) opts_.mtp_depth = 2;
     if (!load_qwen4_weights(rt_, trunk_gguf_path, opts_, weights_, err)) {
         destroy();
         return false;
@@ -1156,9 +1206,13 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
 }
 
 void Qwen4Runner::destroy() {
-    if (!initialized_ && rt_.device() == VK_NULL_HANDLE) return;
+    if (!initialized_ && rt_.device() == VK_NULL_HANDLE && !nemochonk_) return;
     if (rt_.device() != VK_NULL_HANDLE) {
         rt_.wait_idle();
+    }
+    if (nemochonk_) {
+        nemochonk_->destroy();
+        nemochonk_.reset();
     }
     dflash2_.destroy();
     shortlist_.destroy(rt_);
@@ -1218,6 +1272,13 @@ void Qwen4Runner::destroy() {
 
 void Qwen4Runner::reset() {
     if (!initialized_) return;
+    if (nemochonk_) {
+        nemochonk_->reset();
+        cur_pos_ = 0;
+        mtp_kv_pos_ = 0;
+        active_kv_tokens_.clear();
+        return;
+    }
     // Reset LIVE working state ONLY — keep independent multi-slot GPU prefix backups intact across side-requests!
     reset_qwen4_state(rt_, scratch_);
     ple_.reset();
@@ -1230,6 +1291,10 @@ void Qwen4Runner::reset() {
 }
 
 void Qwen4Runner::clear_prefix_cache() {
+    if (nemochonk_) {
+        nemochonk_->clear_prefix_cache();
+        return;
+    }
     std::lock_guard<std::mutex> lk(prefix_meta_mu_);
     for (auto& vs : vram_slots_) {
         vs.ckpt_idx = -1;
@@ -1941,6 +2006,11 @@ bool Qwen4Runner::spill_vram_slot_to_host(int32_t vram_slot) {
 }
 
 void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, int32_t steer_tag) {
+    if (nemochonk_) {
+        nemochonk_->save_prefix_checkpoint(
+            is_boundary, has_end_state, steer_tag >= 0 ? steer_tag : static_cast<int32_t>(prefix_steer_tag_));
+        return;
+    }
     if (!initialized_ || !prefix_state_pool_.valid() || cur_pos_ <= 0) return;
     if (static_cast<int32_t>(active_kv_tokens_.size()) != cur_pos_) return;
     if (prefix_max_slots_ <= 0) return;
@@ -2202,6 +2272,10 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
 }
 
 int32_t Qwen4Runner::estimate_cached_prefix_len(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag) const {
+    if (nemochonk_) {
+        return nemochonk_->estimate_cached_prefix_len(
+            prompt_tokens, n_prompt, steer_tag >= 0 ? steer_tag : static_cast<int32_t>(prefix_steer_tag_));
+    }
     if (!initialized_ || !prefix_state_pool_.valid() || !prompt_tokens || n_prompt <= 1) return 0;
     const uint8_t tag = (steer_tag >= 0) ? static_cast<uint8_t>(steer_tag) : prefix_steer_tag_;
     std::lock_guard<std::mutex> lk(prefix_meta_mu_);
@@ -2230,6 +2304,10 @@ int32_t Qwen4Runner::estimate_cached_prefix_len(const int32_t* prompt_tokens, in
 }
 
 bool Qwen4Runner::align_to_live_frontier(std::vector<int32_t>& prompt_tokens, int32_t steer_tag) const {
+    if (nemochonk_) {
+        return nemochonk_->align_to_live_frontier(
+            tokenizer_, prompt_tokens, steer_tag >= 0 ? steer_tag : static_cast<int32_t>(prefix_steer_tag_));
+    }
     if (!initialized_ || prompt_tokens.size() < 32) return false;
     const uint8_t tag = (steer_tag >= 0) ? static_cast<uint8_t>(steer_tag) : prefix_steer_tag_;
 
@@ -2267,6 +2345,14 @@ bool Qwen4Runner::align_to_live_frontier(std::vector<int32_t>& prompt_tokens, in
 }
 
 int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag) {
+    if (nemochonk_) {
+        const int32_t restored = nemochonk_->try_restore_prefix(
+            prompt_tokens, n_prompt, steer_tag >= 0 ? steer_tag : static_cast<int32_t>(prefix_steer_tag_));
+        cur_pos_          = nemochonk_->current_pos();
+        mtp_kv_pos_       = nemochonk_->mtp_kv_pos();
+        active_kv_tokens_ = nemochonk_->active_kv_tokens();
+        return restored;
+    }
     if (!initialized_ || !prefix_state_pool_.valid() || !prompt_tokens || n_prompt <= 1) return 0;
     const uint8_t tag = (steer_tag >= 0) ? static_cast<uint8_t>(steer_tag) : prefix_steer_tag_;
 
@@ -2713,6 +2799,7 @@ int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_
 
 bool Qwen4Runner::eval_lm_head_from_final_hidden(float* out_logits) {
     if (!initialized_) return false;
+    if (nemochonk_) return nemochonk_->eval_lm_head_from_final_hidden(out_logits);
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
     rt_.begin_cmd(work_cb_, true);
@@ -3093,6 +3180,14 @@ void Qwen4Runner::record_prerecorded_single_cb() {
 bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits,
                           bool compute_logits, PrefillCoordHook* coord_hook) {
     if (!initialized_ || !tokens || n_tokens <= 0) return false;
+    if (nemochonk_) {
+        (void)coord_hook;
+        const bool ok = nemochonk_->prefill(tokens, n_tokens, start_pos, out_logits, compute_logits);
+        cur_pos_ = nemochonk_->current_pos();
+        mtp_kv_pos_ = nemochonk_->mtp_kv_pos();
+        active_kv_tokens_ = nemochonk_->active_kv_tokens();
+        return ok;
+    }
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
 
@@ -3386,6 +3481,13 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
 }
 
 int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_logits, bool compute_full_lmhead) {
+    if (nemochonk_) {
+        const int32_t tok = nemochonk_->forward_single(token_id, pos, out_logits, compute_full_lmhead);
+        cur_pos_ = nemochonk_->current_pos();
+        mtp_kv_pos_ = nemochonk_->mtp_kv_pos();
+        active_kv_tokens_ = nemochonk_->active_kv_tokens();
+        return tok;
+    }
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
 
@@ -3472,6 +3574,84 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
     return static_cast<int32_t>(*static_cast<const uint32_t*>(sc.argmax_out.host_ptr));
 }
 
+int32_t Qwen4Runner::forward_single_latent(const float* soft_embed,
+                                           int32_t pos,
+                                           float* out_logits,
+                                           bool compute_full_lmhead,
+                                           float* out_hidden) {
+    if (!initialized_ || !soft_embed) return -1;
+    const auto& cfg = weights_.cfg;
+    auto& sc = scratch_;
+
+    std::memcpy(sc.emb_in.host_ptr, soft_embed, static_cast<size_t>(cfg.d_model) * sizeof(float));
+    if (ple_.is_enabled() && sc.ple_emb.host_ptr && sc.ple_emb.size > 0) {
+        std::memset(sc.ple_emb.host_ptr, 0, sc.ple_emb.size);
+    }
+
+    auto* ctrl = static_cast<StepControlBlock*>(sc.step_ctrl.host_ptr);
+    fill_step_ctrl(ctrl, static_cast<uint32_t>(pos), static_cast<uint32_t>(mtp_kv_pos_), 1);
+
+    if (opts_.use_prerecorded_cb && single_cb_valid_) {
+        rt_.submit_and_wait(compute_full_lmhead ? single_cb_ : single_nolm_cb_);
+        if (dflash2_.valid()) {
+            rt_.begin_cmd(work_cb_, true);
+            rt_.cmd_barrier_transfer_to_compute(work_cb_);
+            dflash2_.cmd_inject_context(work_cb_, static_cast<uint32_t>(pos), 1u);
+            rt_.cmd_barrier_host_read(work_cb_);
+            rt_.end_cmd(work_cb_);
+            rt_.submit_and_wait(work_cb_);
+        }
+    } else {
+        rt_.begin_cmd(work_cb_, true);
+        rt_.cmd_barrier_transfer_to_compute(work_cb_);
+        vk_.cmd_hc_broadcast(work_cb_, sc.emb_in.bda, sc.res_hc.bda,
+                             static_cast<uint32_t>(cfg.d_model), static_cast<uint32_t>(cfg.hc_count), 1);
+        rt_.cmd_barrier_compute(work_cb_);
+        for (int32_t il = 0; il < cfg.n_layers; ++il) {
+            record_layer(work_cb_, weights_.layers[il], static_cast<uint32_t>(pos), 1,
+                         false, false, false);
+        }
+        if (dflash2_.valid()) {
+            rt_.cmd_barrier_compute(work_cb_);
+            dflash2_.cmd_inject_context(work_cb_, static_cast<uint32_t>(pos), 1u);
+        }
+        vk_.cmd_copy_f32(work_cb_, sc.res_hc.bda, sc.mtp_h_in.bda, static_cast<uint32_t>(cfg.hc_dim()));
+        vk_.cmd_hc_mix(work_cb_, weights_.output_hc_norm, TensorRef{},
+                       weights_.output_hc_down, TensorRef{}, weights_.output_hc_up,
+                       sc.res_hc.bda, sc.hc_xn.bda, sc.hc_lo_inj.bda, sc.hc_up.bda,
+                       sc.q8_act_q.bda, sc.q8_act_ds.bda, sc.final_hidden.bda,
+                       static_cast<uint32_t>(cfg.d_model), static_cast<uint32_t>(cfg.hc_count),
+                       static_cast<uint32_t>(cfg.hc_low_rank), cfg.rms_eps, 1, false);
+        rt_.cmd_barrier_compute(work_cb_);
+        if (compute_full_lmhead) {
+            vk_.cmd_lm_head_and_argmax(work_cb_, weights_.output, sc, cfg, 1);
+        }
+        rt_.cmd_barrier_host_read(work_cb_);
+        rt_.end_cmd(work_cb_);
+        rt_.submit_and_wait(work_cb_);
+    }
+
+    cur_pos_ = pos + 1;
+    high_water_pos_ = std::max(high_water_pos_, cur_pos_);
+    if (static_cast<int32_t>(active_kv_tokens_.size()) > pos) {
+        active_kv_tokens_.resize(static_cast<size_t>(pos));
+    }
+    active_kv_tokens_.push_back(-1);
+
+    if (out_hidden && sc.final_hidden.host_ptr) {
+        std::memcpy(out_hidden, sc.final_hidden.host_ptr, static_cast<size_t>(cfg.d_model) * sizeof(float));
+    }
+
+    if (!compute_full_lmhead) {
+        return -1;
+    }
+
+    if (out_logits) {
+        std::memcpy(out_logits, sc.logits.host_ptr, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+    }
+    return static_cast<int32_t>(*static_cast<const uint32_t*>(sc.argmax_out.host_ptr));
+}
+
 bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
                                       const int32_t* parents,
                                       const int32_t* node_pos,
@@ -3479,6 +3659,9 @@ bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
                                       int32_t start_pos,
                                       bool compute_full_lmhead) {
     if (!initialized_ || n_nodes <= 0 || n_nodes > weights_.cfg.max_verify_k) return false;
+    if (nemochonk_) {
+        return nemochonk_->forward_verify_tree(tokens, parents, node_pos, n_nodes, start_pos, compute_full_lmhead);
+    }
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
 
@@ -3572,6 +3755,13 @@ bool Qwen4Runner::commit_verify_path(const int32_t* tokens,
                                      int32_t n_accept,
                                      int32_t start_pos) {
     if (!initialized_ || n_accept <= 0) return false;
+    if (nemochonk_) {
+        const bool ok = nemochonk_->commit_verify_path(tokens, accept_nodes, n_accept, start_pos);
+        cur_pos_ = nemochonk_->current_pos();
+        mtp_kv_pos_ = nemochonk_->mtp_kv_pos();
+        active_kv_tokens_ = nemochonk_->active_kv_tokens();
+        return ok;
+    }
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
 
@@ -3728,6 +3918,12 @@ bool Qwen4Runner::mtp_draft_step(int32_t token_id,
                                  float* out_top1_prob,
                                  float* out_top2_prob) {
     if (!initialized_ || !weights_.has_mtp_layer) return false;
+    if (nemochonk_) {
+        const bool ok = nemochonk_->mtp_draft_step(token_id, mtp_pos, h_in_slot, h_out_slot,
+                                                   out_top1, out_top2, out_top1_prob, out_top2_prob);
+        mtp_kv_pos_ = nemochonk_->mtp_kv_pos();
+        return ok;
+    }
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
 

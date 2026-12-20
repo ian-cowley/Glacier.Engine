@@ -61,6 +61,14 @@ size_t ggml_row_bytes(GgmlType t, uint64_t ne0);
 // Exact byte size of a tensor with GGUF dimensions ne[0..3].
 size_t ggml_tensor_bytes(GgmlType t, uint64_t ne0, uint64_t ne1 = 1, uint64_t ne2 = 1, uint64_t ne3 = 1);
 
+// Overflow-checked variant returning false on integer overflow.
+bool ggml_tensor_bytes_checked(GgmlType t,
+                               uint64_t ne0,
+                               uint64_t ne1,
+                               uint64_t ne2,
+                               uint64_t ne3,
+                               size_t* out_bytes);
+
 // If trunk_gguf_path ends with "-00001-of-00002.gguf", returns the sibling
 // "-00002-of-00002.gguf" path; otherwise returns an empty string.
 std::string resolve_split_gguf_second_shard(const std::string& trunk_gguf_path);
@@ -95,6 +103,7 @@ struct GgufMappedFile {
     int         fd           = -1;
     void*       win_handle   = nullptr; // Win32 HANDLE kept open in direct (no_mmap) mode
     bool        no_mmap      = false;
+    bool        borrowed     = false; // true when mmap_base is caller-owned (open_buffer)
     uint8_t*    mmap_base    = nullptr;
     size_t      file_size    = 0;
     uint64_t    data_offset  = 0;
@@ -117,6 +126,9 @@ public:
 
     // Open primary GGUF file (sets metadata + tensors).
     bool open(const std::string& path, std::string* err = nullptr);
+
+    // Parse an in-memory GGUF buffer without taking ownership (caller must keep buffer alive).
+    bool open_buffer(const uint8_t* data, size_t size, std::string* err = nullptr);
 
     // Attach an auxiliary GGUF file (e.g. engram PLE table or standalone MTP).
     // When overwrite_tensors is true (e.g. standalone Q8_0 MTP), matching tensor names replace trunk entries.

@@ -1,5 +1,6 @@
 #include "strix/strix_api.h"
 #include "strix/avx512_kernels.h"
+#include "strix/nemochonk_moe.h"
 #include "engine_internal.h"
 
 #include <algorithm>
@@ -138,7 +139,7 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
         opts.use_mtp              = params->use_mtp != 0;
         opts.mtp_depth            = params->mtp_depth > 0 ? params->mtp_depth : 2;
         opts.use_tree_mtp         = params->use_tree_mtp != 0;
-        opts.use_shortlist_lmhead = !opts.shortlist_path.empty();
+        opts.use_shortlist_lmhead = (!params->shortlist_path || std::strcmp(params->shortlist_path, "none") != 0);
         opts.use_cpu_shortlist    = params->use_cpu_shortlist != 0;
         opts.use_csv_svd          = params->use_csv_svd != 0;
         opts.adaptive_k_threshold = params->adaptive_k_threshold > 0.0f ? params->adaptive_k_threshold : 1.0f;
@@ -162,6 +163,9 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
         if (!eng->impl.runner.init(opts, params->model_gguf_path, &err)) {
             write_err(err_buf, err_buf_len, err.empty() ? "Qwen4Runner::init failed." : err);
             return nullptr;
+        }
+        if (eng->impl.runner.is_nemochonk() && (params->lookup_max <= 0 || params->lookup_max == 6)) {
+            eng->impl.speculator.set_prompt_lookup(enable_prompt_lookup, 4, 3);
         }
 
         const bool both_drafters = eng->impl.runner.dflash2().valid() && opts.use_mtp && eng->impl.runner.weights().has_mtp_layer;
@@ -337,5 +341,17 @@ STRIX_API const char* strix_version(void) {
 STRIX_API int32_t strix_abi_version(void) {
     return STRIX_ABI_VERSION;
 }
+
+// Force linker retention of exported NemoChonk MoE C ABI symbols from static strix_engine archive.
+#if defined(_MSC_VER)
+static const void* const kStrixM5SymbolAnchors[] = {
+#else
+__attribute__((used)) static const void* const kStrixM5SymbolAnchors[] = {
+#endif
+    reinterpret_cast<const void*>(&strix_m5_open_dir),
+    reinterpret_cast<const void*>(&strix_m5_has_layer),
+    reinterpret_cast<const void*>(&strix_m5_close_all),
+    reinterpret_cast<const void*>(&strix_m5_forward_moe_task),
+};
 
 } // extern "C"

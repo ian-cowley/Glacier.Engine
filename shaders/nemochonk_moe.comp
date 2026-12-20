@@ -1,0 +1,911 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Native Vulkan STRIXM5 ForwardHybrid HTQ3 (3.25 bpw Up) + WHT64 + HTQ2 (2.25 bpw Down) MoE
+// Phase-2 Wave32 Squeeze:
+//   - 2-row-per-subgroup register blocking in BOTH Mode 2 (HTQ3 Up, 8 iters) and Mode 3 (HTQ2 Down, 4 uvec2 iters, gx=96)
+//   - Uvec2Buf 64-bit weight loads + block scale factoring (8x fewer scale loads)
+//   - Zero VGPR scratch arrays across SPEC_B1 specializations:
+//       SPEC_B1 == 1: B=1 scalar fast path
+//       SPEC_B1 == 2: Speculative verify B<=3 (max_cnt=2, cnt==1 fast scalar branch + cnt==2 scalar)
+//       SPEC_B1 == 8: Batched prefill B>=4 (max_cnt=8 groups -> halves hot-expert DRAM traffic vs cnt<=4!)
+//   - Optional blk.40 drafter top_k via (pc.flags >> 8u) & 0xFFu (0 -> 10)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_MODE = 99u; // 99 = dynamic pc.mode; 0..4 = specialized
+layout(constant_id = 1) const uint SPEC_B1   = 0u;  // 1=B1, 2=Verify(max_cnt=2), 8=Prefill(max_cnt=8)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer U16Buf { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint64_t f_addr;
+    uint64_t g_addr;
+    uint64_t h_addr;
+    uint     mode;
+    uint     batch;
+    uint     flags;         // bit0: b1_direct | bit1: mode1 max_cnt=2 | bits[8..15]: active_topk (0=10)
+    float    routed_scale;  // 3.1600000858306885
+    float    relu_clamp;    // 16.0
+    uint     _pad;
+} pc;
+
+const uint D_LAT = 768u;
+const uint H_EXP = 4096u;
+const uint N_EXP = 512u;
+const uint TOP_K = 10u;
+const uint STRIDE_BYTES  = 2162688u;
+const uint UP_SC_OFF     = 1179648u;
+const uint DN_Q2_OFF     = 1277952u;
+const uint DN_SC_OFF     = 2064384u;
+const uint STRIDE2_BYTES = 1769472u;
+const uint UP_SC2_OFF    = 786432u;
+const uint DN_Q2_2_OFF   = 884736u;
+const uint DN_SC2_OFF    = 1671168u;
+const uint GRP_STRIDE    = 20u; // [0]=eid, [1]=cnt(1..8), [2..9]=tokIdx[0..7], [10..17]=pairIdx[0..7], [18..19]=pad
+
+const float HTQ3_LUT[8] = float[8](
+    -2.1519927, -1.3439093, -0.7560053, -0.2450942,
+     0.2450942,  0.7560053,  1.3439093,  2.1519927
+);
+const float HTQ2_LUT[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+
+const uint BUF_LEN    = (SPEC_MODE == 0u || SPEC_MODE == 99u) ? 768u
+                      : ((SPEC_MODE == 2u) ? ((SPEC_B1 == 1u) ? 64u : ((SPEC_B1 == 2u) ? 128u : 512u)) : 1u);
+const uint ROUTER_LEN = (SPEC_MODE == 0u || SPEC_MODE == 99u) ? 512u : 1u;
+const uint GRP_LEN    = (SPEC_MODE == 1u || SPEC_MODE == 99u) ? 512u : 1u;
+
+shared float sBuf768[BUF_LEN];
+shared float sScore[ROUTER_LEN];
+shared float sProb[ROUTER_LEN];
+shared uint  sCnt[GRP_LEN];
+shared uint  sCur[GRP_LEN];
+shared float sMaxW[(SPEC_MODE == 0u || SPEC_MODE == 99u) ? 4u : 1u];
+shared uint  sMaxI[(SPEC_MODE == 0u || SPEC_MODE == 99u) ? 4u : 1u];
+
+uint read_24bits(uint64_t baseAddr, uint byteOff) {
+    U32Buf W = U32Buf(baseAddr + uint64_t(byteOff & ~3u));
+    uint shift = (byteOff & 3u) * 8u;
+    uint64_t pair64 = uint64_t(W.d[0]) | (uint64_t(W.d[1]) << 32);
+    return uint(pair64 >> shift) & 0xFFFFFFu;
+}
+
+vec4 lut2_4(uint bval) {
+    return vec4(
+        HTQ2_LUT[bval & 3u],
+        HTQ2_LUT[(bval >> 2u) & 3u],
+        HTQ2_LUT[(bval >> 4u) & 3u],
+        HTQ2_LUT[(bval >> 6u) & 3u]
+    );
+}
+
+uint resolve_topk() {
+    uint k = (pc.flags >> 8u) & 0xFFu;
+    return (k == 0u || k > TOP_K) ? TOP_K : k;
+}
+
+float eval_act(float u, float invClamp) {
+    if (u <= 0.0) return 0.0;
+    float cl = pc.relu_clamp * tanh(u * invClamp);
+    return cl * cl;
+}
+
+void wht64_emit(uint t, uint cnt, uint rowBlockBase, uint pairIdx0, uint pairIdx1,
+                uint pairIdx2, uint pairIdx3, uint pairIdx4, uint pairIdx5, uint pairIdx6, uint pairIdx7,
+                F32Buf OUTF) {
+    uint halfW = t >> 6u; // 0 or 1
+    uint l64   = t & 63u;
+    for (uint c0 = 0u; c0 < cnt; c0 += 2u) {
+        uint c = c0 + halfW;
+        bool activeC = (c < cnt);
+        uint base = c * 64u;
+        for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+            if (activeC && (l64 & stride) == 0u) {
+                uint i0 = base + l64;
+                uint i1 = i0 + stride;
+                float u = sBuf768[i0];
+                float v = sBuf768[i1];
+                sBuf768[i0] = u + v;
+                sBuf768[i1] = u - v;
+            }
+            barrier();
+        }
+        if (activeC) {
+            uint pIdx = 0u;
+            if      (c == 0u) pIdx = pairIdx0;
+            else if (c == 1u) pIdx = pairIdx1;
+            else if (c == 2u) pIdx = pairIdx2;
+            else if (c == 3u) pIdx = pairIdx3;
+            else if (c == 4u) pIdx = pairIdx4;
+            else if (c == 5u) pIdx = pairIdx5;
+            else if (c == 6u) pIdx = pairIdx6;
+            else              pIdx = pairIdx7;
+            OUTF.d[pIdx * H_EXP + rowBlockBase + l64] = sBuf768[base + l64] * 0.125;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint mode = (SPEC_MODE != 99u) ? SPEC_MODE : pc.mode;
+
+    if (mode == 0u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.batch) return;
+        uint topK = resolve_topk();
+
+        F32Buf LAT  = F32Buf(pc.a_addr);
+        F32Buf XROT = F32Buf(pc.c_addr);
+        uint latBase = b * D_LAT;
+
+        if (pc.b_addr != 0ul) {
+            F32Buf INVS = F32Buf(pc.b_addr);
+            for (uint i = t; i < D_LAT; i += 128u) {
+                sBuf768[i] = LAT.d[latBase + i] * INVS.d[i];
+            }
+        } else {
+            for (uint i = t; i < D_LAT; i += 128u) {
+                sBuf768[i] = LAT.d[latBase + i];
+            }
+        }
+        barrier();
+
+        uint blkHalf = t >> 6u;
+        uint lane64  = t & 63u;
+        for (uint b0 = 0u; b0 < 12u; b0 += 2u) {
+            uint blk = b0 + blkHalf;
+            uint base = blk * 64u;
+            for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+                if ((lane64 & stride) == 0u) {
+                    uint i0 = base + lane64;
+                    uint i1 = i0 + stride;
+                    float u = sBuf768[i0];
+                    float v = sBuf768[i1];
+                    sBuf768[i0] = u + v;
+                    sBuf768[i1] = u - v;
+                }
+                barrier();
+            }
+        }
+        for (uint i = t; i < D_LAT; i += 128u) {
+            XROT.d[latBase + i] = sBuf768[i] * 0.125;
+        }
+
+        F32Buf LOG = F32Buf(pc.d_addr);
+        uint rBase = b * N_EXP;
+        for (uint e = t; e < N_EXP; e += 128u) {
+            float prob = 1.0 / (1.0 + exp(-LOG.d[rBase + e]));
+            float sc = prob;
+            if (pc.e_addr != 0ul) {
+                sc += F32Buf(pc.e_addr).d[e];
+            }
+            sProb[e]  = prob;
+            sScore[e] = sc;
+        }
+        barrier();
+
+        U32Buf IDS = U32Buf(pc.f_addr);
+        F32Buf WTS = F32Buf(pc.g_addr);
+        float selProb[10];
+        float wSum = 0.0;
+
+        for (uint k = 0u; k < topK; k++) {
+            float myBest = -1e30;
+            uint  myIdx  = 0xFFFFFFFFu;
+            for (uint e = t; e < N_EXP; e += 128u) {
+                float sc = sScore[e];
+                if (isnan(sc)) sc = -1e30;
+                if (sc > myBest || (sc == myBest && e < myIdx)) {
+                    myBest = sc;
+                    myIdx  = e;
+                }
+            }
+            float sgMax = subgroupMax(myBest);
+            uint  sgCand = (myBest == sgMax) ? myIdx : 0xFFFFFFFFu;
+            uint  sgMinI = subgroupMin(sgCand);
+            if (lane == 0u) {
+                sMaxW[sg] = sgMax;
+                sMaxI[sg] = sgMinI;
+            }
+            barrier();
+            if (t == 0u) {
+                float gBest = sMaxW[0];
+                uint  gIdx  = sMaxI[0];
+                for (uint w = 1u; w < 4u; w++) {
+                    if (sMaxW[w] > gBest || (sMaxW[w] == gBest && sMaxI[w] < gIdx)) {
+                        gBest = sMaxW[w];
+                        gIdx  = sMaxI[w];
+                    }
+                }
+                if (gIdx >= N_EXP) gIdx = 0u;
+                selProb[k] = sProb[gIdx];
+                wSum += sProb[gIdx];
+                sScore[gIdx] = -1e30;
+                IDS.d[b * topK + k] = gIdx;
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            uint keptK = topK;
+            float keptSum = wSum;
+            if (pc.relu_clamp > 0.0 && pc.relu_clamp < 0.999) {
+                uint minK = (pc.flags >> 16u) & 0xFFu;
+                if (minK == 0u || minK > topK) minK = min(4u, topK);
+                float targetMass = pc.relu_clamp * wSum;
+                float cum = 0.0;
+                for (uint k = 0u; k < topK; k++) {
+                    cum += selProb[k];
+                    if (k + 1u >= minK && cum >= targetMass) {
+                        keptK = k + 1u;
+                        keptSum = cum;
+                        break;
+                    }
+                }
+            }
+            if (keptSum < 6.103515625e-5) keptSum = 6.103515625e-5;
+            float mult = pc.routed_scale / keptSum;
+            for (uint k = 0u; k < topK; k++) {
+                if (k < keptK) {
+                    WTS.d[b * topK + k] = selProb[k] * mult;
+                } else {
+                    IDS.d[b * topK + k] = 0xFFFFFFFFu;
+                    WTS.d[b * topK + k] = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    if (mode == 1u) {
+        // Group expert pairs (max_cnt = 2 if flags&2 else 8) + write Indirect cmds (Down gx = 96!)
+        uint topK = resolve_topk();
+        bool cap2 = (pc.flags & 2u) != 0u;
+        uint cap  = cap2 ? 2u : 8u;
+        uint shft = cap2 ? 1u : 3u;
+        uint mask = cap - 1u;
+
+        for (uint e = t; e < N_EXP; e += 128u) {
+            sCnt[e] = 0u;
+            sCur[e] = 0u;
+        }
+        barrier();
+
+        U32Buf IDS = U32Buf(pc.a_addr);
+        uint totalPairs = pc.batch * topK;
+        for (uint p = t; p < totalPairs; p += 128u) {
+            uint eid = IDS.d[p];
+            if (eid < N_EXP) atomicAdd(sCnt[eid], 1u);
+        }
+        barrier();
+
+        if (t == 0u) {
+            uint gCursor = 0u;
+            for (uint e = 0u; e < N_EXP; e++) {
+                uint c = sCnt[e];
+                sCur[e] = gCursor;
+                if (c > 0u) {
+                    gCursor += (c + mask) >> shft;
+                }
+            }
+            U32Buf(pc.c_addr).d[0] = gCursor;
+            U32Buf IND = U32Buf(pc.d_addr);
+            IND.d[0] = 64u;     // Up: 4096 / 64 = 64 WGs
+            IND.d[1] = gCursor;
+            IND.d[2] = 1u;
+            IND.d[3] = 0u;
+            IND.d[4] = 96u;     // Down: 768 / 8 = 96 WGs (2 rows/subgroup!)
+            IND.d[5] = gCursor;
+            IND.d[6] = 1u;
+            IND.d[7] = 0u;
+        }
+        barrier();
+
+        U32Buf GRP = U32Buf(pc.b_addr);
+        for (uint e = t; e < N_EXP; e += 128u) {
+            uint totalE = sCnt[e];
+            if (totalE > 0u) {
+                uint nG = (totalE + mask) >> shft;
+                uint gBase = sCur[e];
+                for (uint j = 0u; j < nG; j++) {
+                    uint off = (gBase + j) * GRP_STRIDE;
+                    GRP.d[off + 0u] = e;
+                    GRP.d[off + 1u] = min(cap, totalE - j * cap);
+                }
+            }
+            sCnt[e] = 0u;
+        }
+        barrier();
+
+        if (t == 0u) {
+            for (uint p = 0u; p < totalPairs; p++) {
+                uint eid = IDS.d[p];
+                if (eid >= N_EXP) continue;
+                uint localIdx = sCnt[eid];
+                sCnt[eid] = localIdx + 1u;
+                uint gIdx = sCur[eid] + (localIdx >> shft);
+                uint slot = localIdx & mask;
+                uint off = gIdx * GRP_STRIDE;
+                GRP.d[off + 2u  + slot] = p / topK;
+                GRP.d[off + 10u + slot] = p;
+            }
+        }
+        return;
+    }
+
+    if (mode == 2u) {
+        // Fused HTQ3/HTQ2 Up + Clamped ReLU^2 + In-LDS WHT64 with 2-row activation register blocking (8 iters!)
+        uint grpIdx = gl_WorkGroupID.y;
+        uint rowBlockBase = gl_WorkGroupID.x * 64u;
+        Vec4Buf X4   = Vec4Buf(pc.b_addr);
+        F32Buf  OUTF = F32Buf(pc.d_addr);
+        uint blkIn4 = lane >> 3u;
+        uint grpIn8 = lane & 7u;
+        float invClamp = (pc.relu_clamp > 0.0) ? (1.0 / pc.relu_clamp) : 0.0;
+        bool isUp2 = (pc.flags & 4u) != 0u;
+        uint strideBytes = isUp2 ? STRIDE2_BYTES : STRIDE_BYTES;
+        uint upScOff     = isUp2 ? UP_SC2_OFF    : UP_SC_OFF;
+        uint64_t upRowStride = isUp2 ? 192ul : 288ul;
+
+        if (SPEC_B1 == 1u) {
+            uint eid = U32Buf(pc.c_addr).d[grpIdx];
+            if (eid >= N_EXP) return;
+            uint64_t expBase  = pc.a_addr + uint64_t(eid) * uint64_t(strideBytes);
+            uint64_t upQBase  = expBase;
+            U16Buf   WSC      = U16Buf(expBase + uint64_t(upScOff));
+
+            for (uint rp = 0u; rp < 8u; rp++) {
+                uint rIn64A = rp * 8u + sg;
+                uint rIn64B = rIn64A + 4u;
+                uint rowA   = rowBlockBase + rIn64A;
+                uint rowB   = rowBlockBase + rIn64B;
+                float accA = 0.0, accB = 0.0;
+                uint64_t addrA = upQBase + uint64_t(rowA) * upRowStride;
+                uint64_t addrB = upQBase + uint64_t(rowB) * upRowStride;
+                uint scOffA = rowA * 12u;
+                uint scOffB = rowB * 12u;
+
+                for (uint b0 = 0u; b0 < 12u; b0 += 4u) {
+                    uint blk   = b0 + blkIn4;
+                    float wscA = unpackHalf2x16(uint(WSC.d[scOffA + blk])).x;
+                    float wscB = unpackHalf2x16(uint(WSC.d[scOffB + blk])).x;
+
+                    uint x4Off = blk * 16u + grpIn8 * 2u;
+                    vec4 x0 = X4.d[x4Off + 0u];
+                    vec4 x1 = X4.d[x4Off + 1u];
+
+                    vec4 wA0, wA1, wB0, wB1;
+                    if (isUp2) {
+                        uint sh = (grpIn8 & 1u) * 16u;
+                        uint wIdx = grpIn8 >> 1u;
+                        uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                        uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                        wA0 = lut2_4(pkA & 0xFFu) * wscA;
+                        wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
+                        wB0 = lut2_4(pkB & 0xFFu) * wscB;
+                        wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                    } else {
+                        uint qOff = blk * 24u + grpIn8 * 3u;
+                        uint pkA  = read_24bits(addrA, qOff);
+                        uint pkB  = read_24bits(addrB, qOff);
+                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
+                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
+                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
+                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                    }
+                    accA += dot(wA0, x0) + dot(wA1, x1);
+                    accB += dot(wB0, x0) + dot(wB1, x1);
+                }
+
+                float uA = subgroupAdd(accA);
+                float uB = subgroupAdd(accB);
+                if (lane == 0u) {
+                    sBuf768[rIn64A] = eval_act(uA, invClamp);
+                    sBuf768[rIn64B] = eval_act(uB, invClamp);
+                }
+            }
+            barrier();
+
+            for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+                if (t < 64u && (t & stride) == 0u) {
+                    uint i0 = t;
+                    uint i1 = i0 + stride;
+                    float u = sBuf768[i0];
+                    float v = sBuf768[i1];
+                    sBuf768[i0] = u + v;
+                    sBuf768[i1] = u - v;
+                }
+                barrier();
+            }
+            if (t < 64u) {
+                OUTF.d[grpIdx * H_EXP + rowBlockBase + t] = sBuf768[t] * 0.125;
+            }
+            return;
+        }
+
+        U32Buf GRP = U32Buf(pc.c_addr);
+        uint off = grpIdx * GRP_STRIDE;
+        uint eid = GRP.d[off + 0u];
+        uint cnt = GRP.d[off + 1u];
+        if (cnt == 0u) return;
+
+        uint tok0 = GRP.d[off + 2u], tok1 = GRP.d[off + 3u];
+        uint tok2 = (SPEC_B1 != 2u && cnt > 2u) ? GRP.d[off + 4u] : 0u;
+        uint tok3 = (SPEC_B1 != 2u && cnt > 3u) ? GRP.d[off + 5u] : 0u;
+        uint tok4 = (SPEC_B1 != 2u && cnt > 4u) ? GRP.d[off + 6u] : 0u;
+        uint tok5 = (SPEC_B1 != 2u && cnt > 5u) ? GRP.d[off + 7u] : 0u;
+        uint tok6 = (SPEC_B1 != 2u && cnt > 6u) ? GRP.d[off + 8u] : 0u;
+        uint tok7 = (SPEC_B1 != 2u && cnt > 7u) ? GRP.d[off + 9u] : 0u;
+
+        uint pair0 = GRP.d[off + 10u], pair1 = GRP.d[off + 11u];
+        uint pair2 = (SPEC_B1 != 2u && cnt > 2u) ? GRP.d[off + 12u] : 0u;
+        uint pair3 = (SPEC_B1 != 2u && cnt > 3u) ? GRP.d[off + 13u] : 0u;
+        uint pair4 = (SPEC_B1 != 2u && cnt > 4u) ? GRP.d[off + 14u] : 0u;
+        uint pair5 = (SPEC_B1 != 2u && cnt > 5u) ? GRP.d[off + 15u] : 0u;
+        uint pair6 = (SPEC_B1 != 2u && cnt > 6u) ? GRP.d[off + 16u] : 0u;
+        uint pair7 = (SPEC_B1 != 2u && cnt > 7u) ? GRP.d[off + 17u] : 0u;
+
+        if (eid >= N_EXP) return;
+        uint64_t expBase  = pc.a_addr + uint64_t(eid) * uint64_t(strideBytes);
+        uint64_t upQBase  = expBase;
+        U16Buf   WSC      = U16Buf(expBase + uint64_t(upScOff));
+        uint lat4Stride = D_LAT >> 2u;
+
+        if (cnt == 1u) {
+            uint tb0 = tok0 * lat4Stride;
+            for (uint rp = 0u; rp < 8u; rp++) {
+                uint rIn64A = rp * 8u + sg;
+                uint rIn64B = rIn64A + 4u;
+                uint rowA   = rowBlockBase + rIn64A;
+                uint rowB   = rowBlockBase + rIn64B;
+                float accA = 0.0, accB = 0.0;
+                uint64_t addrA = upQBase + uint64_t(rowA) * upRowStride;
+                uint64_t addrB = upQBase + uint64_t(rowB) * upRowStride;
+                uint scOffA = rowA * 12u;
+                uint scOffB = rowB * 12u;
+
+                for (uint b0 = 0u; b0 < 12u; b0 += 4u) {
+                    uint blk   = b0 + blkIn4;
+                    float wscA = unpackHalf2x16(uint(WSC.d[scOffA + blk])).x;
+                    float wscB = unpackHalf2x16(uint(WSC.d[scOffB + blk])).x;
+
+                    uint x4Off = tb0 + blk * 16u + grpIn8 * 2u;
+                    vec4 x0 = X4.d[x4Off + 0u];
+                    vec4 x1 = X4.d[x4Off + 1u];
+
+                    vec4 wA0, wA1, wB0, wB1;
+                    if (isUp2) {
+                        uint sh = (grpIn8 & 1u) * 16u;
+                        uint wIdx = grpIn8 >> 1u;
+                        uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                        uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                        wA0 = lut2_4(pkA & 0xFFu) * wscA;
+                        wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
+                        wB0 = lut2_4(pkB & 0xFFu) * wscB;
+                        wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                    } else {
+                        uint qOff  = blk * 24u + grpIn8 * 3u;
+                        uint pkA   = read_24bits(addrA, qOff);
+                        uint pkB   = read_24bits(addrB, qOff);
+                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
+                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
+                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
+                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                    }
+                    accA += dot(wA0, x0) + dot(wA1, x1);
+                    accB += dot(wB0, x0) + dot(wB1, x1);
+                }
+
+                float uA = subgroupAdd(accA);
+                float uB = subgroupAdd(accB);
+                if (lane == 0u) {
+                    sBuf768[rIn64A] = eval_act(uA, invClamp);
+                    sBuf768[rIn64B] = eval_act(uB, invClamp);
+                }
+            }
+            barrier();
+            for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+                if (t < 64u && (t & stride) == 0u) {
+                    uint i0 = t;
+                    uint i1 = i0 + stride;
+                    float u = sBuf768[i0];
+                    float v = sBuf768[i1];
+                    sBuf768[i0] = u + v;
+                    sBuf768[i1] = u - v;
+                }
+                barrier();
+            }
+            if (t < 64u) {
+                OUTF.d[pair0 * H_EXP + rowBlockBase + t] = sBuf768[t] * 0.125;
+            }
+            return;
+        }
+
+        if (cnt == 2u) {
+            uint tb0 = tok0 * lat4Stride;
+            uint tb1 = tok1 * lat4Stride;
+            for (uint rp = 0u; rp < 8u; rp++) {
+                uint rIn64A = rp * 8u + sg;
+                uint rIn64B = rIn64A + 4u;
+                uint rowA   = rowBlockBase + rIn64A;
+                uint rowB   = rowBlockBase + rIn64B;
+                float a0 = 0.0, a1 = 0.0, b0v = 0.0, b1v = 0.0;
+                uint64_t addrA = upQBase + uint64_t(rowA) * upRowStride;
+                uint64_t addrB = upQBase + uint64_t(rowB) * upRowStride;
+                uint scOffA = rowA * 12u;
+                uint scOffB = rowB * 12u;
+
+                for (uint b0 = 0u; b0 < 12u; b0 += 4u) {
+                    uint blk   = b0 + blkIn4;
+                    float wscA = unpackHalf2x16(uint(WSC.d[scOffA + blk])).x;
+                    float wscB = unpackHalf2x16(uint(WSC.d[scOffB + blk])).x;
+                    vec4 wA0, wA1, wB0, wB1;
+                    if (isUp2) {
+                        uint sh = (grpIn8 & 1u) * 16u;
+                        uint wIdx = grpIn8 >> 1u;
+                        uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                        uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                        wA0 = lut2_4(pkA & 0xFFu) * wscA;
+                        wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
+                        wB0 = lut2_4(pkB & 0xFFu) * wscB;
+                        wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                    } else {
+                        uint qOff  = blk * 24u + grpIn8 * 3u;
+                        uint pkA   = read_24bits(addrA, qOff);
+                        uint pkB   = read_24bits(addrB, qOff);
+                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
+                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
+                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
+                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                    }
+
+                    uint xOff = blk * 16u + grpIn8 * 2u;
+                    vec4 x00 = X4.d[tb0 + xOff + 0u], x01 = X4.d[tb0 + xOff + 1u];
+                    vec4 x10 = X4.d[tb1 + xOff + 0u], x11 = X4.d[tb1 + xOff + 1u];
+                    a0  += dot(wA0, x00) + dot(wA1, x01);
+                    b0v += dot(wB0, x00) + dot(wB1, x01);
+                    a1  += dot(wA0, x10) + dot(wA1, x11);
+                    b1v += dot(wB0, x10) + dot(wB1, x11);
+                }
+                float uA0 = subgroupAdd(a0),  uA1 = subgroupAdd(a1);
+                float uB0 = subgroupAdd(b0v), uB1 = subgroupAdd(b1v);
+                if (lane == 0u) {
+                    sBuf768[0u * 64u + rIn64A] = eval_act(uA0, invClamp);
+                    sBuf768[0u * 64u + rIn64B] = eval_act(uB0, invClamp);
+                    sBuf768[1u * 64u + rIn64A] = eval_act(uA1, invClamp);
+                    sBuf768[1u * 64u + rIn64B] = eval_act(uB1, invClamp);
+                }
+            }
+            barrier();
+            wht64_emit(t, 2u, rowBlockBase, pair0, pair1, 0u, 0u, 0u, 0u, 0u, 0u, OUTF);
+            return;
+        }
+
+        // General cnt in 3..8 (SPEC_B1 == 8 / prefill): scalar registers, zero local arrays!
+        uint tb0 = tok0 * lat4Stride, tb1 = tok1 * lat4Stride, tb2 = tok2 * lat4Stride, tb3 = tok3 * lat4Stride;
+        uint tb4 = tok4 * lat4Stride, tb5 = tok5 * lat4Stride, tb6 = tok6 * lat4Stride, tb7 = tok7 * lat4Stride;
+        for (uint rp = 0u; rp < 8u; rp++) {
+            uint rIn64A = rp * 8u + sg;
+            uint rIn64B = rIn64A + 4u;
+            uint rowA   = rowBlockBase + rIn64A;
+            uint rowB   = rowBlockBase + rIn64B;
+            float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
+            float b0v=0,b1v=0,b2v=0,b3v=0,b4v=0,b5v=0,b6v=0,b7v=0;
+            uint64_t addrA = upQBase + uint64_t(rowA) * upRowStride;
+            uint64_t addrB = upQBase + uint64_t(rowB) * upRowStride;
+            uint scOffA = rowA * 12u;
+            uint scOffB = rowB * 12u;
+
+            for (uint b0 = 0u; b0 < 12u; b0 += 4u) {
+                uint blk   = b0 + blkIn4;
+                float wscA = unpackHalf2x16(uint(WSC.d[scOffA + blk])).x;
+                float wscB = unpackHalf2x16(uint(WSC.d[scOffB + blk])).x;
+                vec4 wA0, wA1, wB0, wB1;
+                if (isUp2) {
+                    uint sh = (grpIn8 & 1u) * 16u;
+                    uint wIdx = grpIn8 >> 1u;
+                    uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                    uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
+                    wA0 = lut2_4(pkA & 0xFFu) * wscA;
+                    wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
+                    wB0 = lut2_4(pkB & 0xFFu) * wscB;
+                    wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                } else {
+                    uint qOff  = blk * 24u + grpIn8 * 3u;
+                    uint pkA   = read_24bits(addrA, qOff);
+                    uint pkB   = read_24bits(addrB, qOff);
+                    wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
+                    wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
+                    wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
+                    wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                }
+                uint xOff = blk * 16u + grpIn8 * 2u;
+
+                { vec4 x0=X4.d[tb0+xOff], x1=X4.d[tb0+xOff+1u]; a0+=dot(wA0,x0)+dot(wA1,x1); b0v+=dot(wB0,x0)+dot(wB1,x1); }
+                { vec4 x0=X4.d[tb1+xOff], x1=X4.d[tb1+xOff+1u]; a1+=dot(wA0,x0)+dot(wA1,x1); b1v+=dot(wB0,x0)+dot(wB1,x1); }
+                { vec4 x0=X4.d[tb2+xOff], x1=X4.d[tb2+xOff+1u]; a2+=dot(wA0,x0)+dot(wA1,x1); b2v+=dot(wB0,x0)+dot(wB1,x1); }
+                if (cnt > 3u) { vec4 x0=X4.d[tb3+xOff], x1=X4.d[tb3+xOff+1u]; a3+=dot(wA0,x0)+dot(wA1,x1); b3v+=dot(wB0,x0)+dot(wB1,x1); }
+                if (cnt > 4u) { vec4 x0=X4.d[tb4+xOff], x1=X4.d[tb4+xOff+1u]; a4+=dot(wA0,x0)+dot(wA1,x1); b4v+=dot(wB0,x0)+dot(wB1,x1); }
+                if (cnt > 5u) { vec4 x0=X4.d[tb5+xOff], x1=X4.d[tb5+xOff+1u]; a5+=dot(wA0,x0)+dot(wA1,x1); b5v+=dot(wB0,x0)+dot(wB1,x1); }
+                if (cnt > 6u) { vec4 x0=X4.d[tb6+xOff], x1=X4.d[tb6+xOff+1u]; a6+=dot(wA0,x0)+dot(wA1,x1); b6v+=dot(wB0,x0)+dot(wB1,x1); }
+                if (cnt > 7u) { vec4 x0=X4.d[tb7+xOff], x1=X4.d[tb7+xOff+1u]; a7+=dot(wA0,x0)+dot(wA1,x1); b7v+=dot(wB0,x0)+dot(wB1,x1); }
+            }
+
+            float uA0=subgroupAdd(a0), uB0=subgroupAdd(b0v), uA1=subgroupAdd(a1), uB1=subgroupAdd(b1v), uA2=subgroupAdd(a2), uB2=subgroupAdd(b2v);
+            float uA3 = (cnt > 3u) ? subgroupAdd(a3) : 0.0, uB3 = (cnt > 3u) ? subgroupAdd(b3v) : 0.0;
+            float uA4 = (cnt > 4u) ? subgroupAdd(a4) : 0.0, uB4 = (cnt > 4u) ? subgroupAdd(b4v) : 0.0;
+            float uA5 = (cnt > 5u) ? subgroupAdd(a5) : 0.0, uB5 = (cnt > 5u) ? subgroupAdd(b5v) : 0.0;
+            float uA6 = (cnt > 6u) ? subgroupAdd(a6) : 0.0, uB6 = (cnt > 6u) ? subgroupAdd(b6v) : 0.0;
+            float uA7 = (cnt > 7u) ? subgroupAdd(a7) : 0.0, uB7 = (cnt > 7u) ? subgroupAdd(b7v) : 0.0;
+            if (lane == 0u) {
+                sBuf768[0u * 64u + rIn64A] = eval_act(uA0, invClamp); sBuf768[0u * 64u + rIn64B] = eval_act(uB0, invClamp);
+                sBuf768[1u * 64u + rIn64A] = eval_act(uA1, invClamp); sBuf768[1u * 64u + rIn64B] = eval_act(uB1, invClamp);
+                sBuf768[2u * 64u + rIn64A] = eval_act(uA2, invClamp); sBuf768[2u * 64u + rIn64B] = eval_act(uB2, invClamp);
+                if (cnt > 3u) { sBuf768[3u * 64u + rIn64A] = eval_act(uA3, invClamp); sBuf768[3u * 64u + rIn64B] = eval_act(uB3, invClamp); }
+                if (cnt > 4u) { sBuf768[4u * 64u + rIn64A] = eval_act(uA4, invClamp); sBuf768[4u * 64u + rIn64B] = eval_act(uB4, invClamp); }
+                if (cnt > 5u) { sBuf768[5u * 64u + rIn64A] = eval_act(uA5, invClamp); sBuf768[5u * 64u + rIn64B] = eval_act(uB5, invClamp); }
+                if (cnt > 6u) { sBuf768[6u * 64u + rIn64A] = eval_act(uA6, invClamp); sBuf768[6u * 64u + rIn64B] = eval_act(uB6, invClamp); }
+                if (cnt > 7u) { sBuf768[7u * 64u + rIn64A] = eval_act(uA7, invClamp); sBuf768[7u * 64u + rIn64B] = eval_act(uB7, invClamp); }
+            }
+        }
+        barrier();
+        wht64_emit(t, cnt, rowBlockBase, pair0, pair1, pair2, pair3, pair4, pair5, pair6, pair7, OUTF);
+        return;
+    }
+
+    if (mode == 3u) {
+        // HTQ2 Down: [4096 -> 768] -> moe_partials[B * topK, 768]
+        // Dispatch: gx = 96 (8 rows/WG = 2 rows/subgroup!), gy = num_groups
+        uint grpIdx = gl_WorkGroupID.y;
+        uint rowA = gl_WorkGroupID.x * 8u + sg;
+        uint rowB = rowA + 4u;
+        if (rowA >= D_LAT) return;
+
+        Vec4Buf MID4 = Vec4Buf(pc.b_addr);
+        F32Buf  PAR  = F32Buf(pc.d_addr);
+        uint mid4Stride = H_EXP >> 2u; // 1024
+
+        bool isUp2 = (pc.flags & 4u) != 0u;
+        uint strideBytes = isUp2 ? STRIDE2_BYTES : STRIDE_BYTES;
+        uint dnQ2Off     = isUp2 ? DN_Q2_2_OFF   : DN_Q2_OFF;
+        uint dnScOff     = isUp2 ? DN_SC2_OFF    : DN_SC_OFF;
+
+        if (SPEC_B1 == 1u) {
+            uint eid = U32Buf(pc.c_addr).d[grpIdx];
+            if (eid >= N_EXP) {
+                if (lane == 0u) {
+                    PAR.d[grpIdx * D_LAT + rowA] = 0.0;
+                    PAR.d[grpIdx * D_LAT + rowB] = 0.0;
+                }
+                return;
+            }
+            uint64_t expBase  = pc.a_addr + uint64_t(eid) * uint64_t(strideBytes);
+            Uvec2Buf WA_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowA) * 1024ul);
+            U16Buf   WA_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowA) * 128ul);
+            Uvec2Buf WB_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowB) * 1024ul);
+            U16Buf   WB_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowB) * 128ul);
+            uint midBase = grpIdx * mid4Stride;
+
+            float dA = 0.0, dB = 0.0;
+            [[unroll]] for (uint u = lane; u < 128u; u += 32u) {
+                uvec2 dpA = WA_q2.d[u];
+                uvec2 dpB = WB_q2.d[u];
+                float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
+                float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
+                uint x_off = midBase + u * 8u;
+                float dsA = 0.0, dsB = 0.0;
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vec4 mv = MID4.d[x_off + j];
+                    dsA += dot(lut2_4((dpA.x >> (j * 8u)) & 0xFFu), mv);
+                    dsB += dot(lut2_4((dpB.x >> (j * 8u)) & 0xFFu), mv);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vec4 mv = MID4.d[x_off + 4u + j];
+                    dsA += dot(lut2_4((dpA.y >> (j * 8u)) & 0xFFu), mv);
+                    dsB += dot(lut2_4((dpB.y >> (j * 8u)) & 0xFFu), mv);
+                }
+                dA += scA * dsA;
+                dB += scB * dsB;
+            }
+            float sA = subgroupAdd(dA);
+            float sB = subgroupAdd(dB);
+            if (lane == 0u) {
+                PAR.d[grpIdx * D_LAT + rowA] = sA;
+                PAR.d[grpIdx * D_LAT + rowB] = sB;
+            }
+            return;
+        }
+
+        U32Buf GRP = U32Buf(pc.c_addr);
+        uint off = grpIdx * GRP_STRIDE;
+        uint eid = GRP.d[off + 0u];
+        uint cnt = GRP.d[off + 1u];
+        if (cnt == 0u) return;
+
+        uint p0 = GRP.d[off + 10u], p1 = GRP.d[off + 11u];
+        uint p2 = (SPEC_B1 != 2u && cnt > 2u) ? GRP.d[off + 12u] : 0u;
+        uint p3 = (SPEC_B1 != 2u && cnt > 3u) ? GRP.d[off + 13u] : 0u;
+        uint p4 = (SPEC_B1 != 2u && cnt > 4u) ? GRP.d[off + 14u] : 0u;
+        uint p5 = (SPEC_B1 != 2u && cnt > 5u) ? GRP.d[off + 15u] : 0u;
+        uint p6 = (SPEC_B1 != 2u && cnt > 6u) ? GRP.d[off + 16u] : 0u;
+        uint p7 = (SPEC_B1 != 2u && cnt > 7u) ? GRP.d[off + 17u] : 0u;
+
+        if (eid >= N_EXP) return;
+        uint64_t expBase = pc.a_addr + uint64_t(eid) * uint64_t(strideBytes);
+        Uvec2Buf WA_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowA) * 1024ul);
+        U16Buf   WA_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowA) * 128ul);
+        Uvec2Buf WB_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowB) * 1024ul);
+        U16Buf   WB_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowB) * 128ul);
+
+        if (cnt == 1u) {
+            uint mb0 = p0 * mid4Stride;
+            float dA = 0.0, dB = 0.0;
+            [[unroll]] for (uint u = lane; u < 128u; u += 32u) {
+                uvec2 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
+                float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
+                float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
+                uint x_off = mb0 + u * 8u;
+                float dsA = 0.0, dsB = 0.0;
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vec4 mv = MID4.d[x_off + j];
+                    dsA += dot(lut2_4((dpA.x >> (j * 8u)) & 0xFFu), mv);
+                    dsB += dot(lut2_4((dpB.x >> (j * 8u)) & 0xFFu), mv);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vec4 mv = MID4.d[x_off + 4u + j];
+                    dsA += dot(lut2_4((dpA.y >> (j * 8u)) & 0xFFu), mv);
+                    dsB += dot(lut2_4((dpB.y >> (j * 8u)) & 0xFFu), mv);
+                }
+                dA += scA * dsA;
+                dB += scB * dsB;
+            }
+            float sA = subgroupAdd(dA), sB = subgroupAdd(dB);
+            if (lane == 0u) {
+                PAR.d[p0 * D_LAT + rowA] = sA;
+                PAR.d[p0 * D_LAT + rowB] = sB;
+            }
+            return;
+        }
+
+        if (cnt == 2u) {
+            uint mb0 = p0 * mid4Stride, mb1 = p1 * mid4Stride;
+            float a0 = 0.0, a1 = 0.0, b0v = 0.0, b1v = 0.0;
+            [[unroll]] for (uint u = lane; u < 128u; u += 32u) {
+                uvec2 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
+                float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
+                float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
+                uint xo = u * 8u;
+                float sA0=0,sA1=0,sB0=0,sB1=0;
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wA = lut2_4((dpA.x >> (j * 8u)) & 0xFFu);
+                    vec4 wB = lut2_4((dpB.x >> (j * 8u)) & 0xFFu);
+                    vec4 m0 = MID4.d[mb0 + xo + j];
+                    vec4 m1 = MID4.d[mb1 + xo + j];
+                    sA0 += dot(wA, m0); sA1 += dot(wA, m1);
+                    sB0 += dot(wB, m0); sB1 += dot(wB, m1);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wA = lut2_4((dpA.y >> (j * 8u)) & 0xFFu);
+                    vec4 wB = lut2_4((dpB.y >> (j * 8u)) & 0xFFu);
+                    vec4 m0 = MID4.d[mb0 + xo + 4u + j];
+                    vec4 m1 = MID4.d[mb1 + xo + 4u + j];
+                    sA0 += dot(wA, m0); sA1 += dot(wA, m1);
+                    sB0 += dot(wB, m0); sB1 += dot(wB, m1);
+                }
+                a0 += scA * sA0; a1 += scA * sA1;
+                b0v += scB * sB0; b1v += scB * sB1;
+            }
+            float zA0 = subgroupAdd(a0),  zA1 = subgroupAdd(a1);
+            float zB0 = subgroupAdd(b0v), zB1 = subgroupAdd(b1v);
+            if (lane == 0u) {
+                PAR.d[p0 * D_LAT + rowA] = zA0; PAR.d[p0 * D_LAT + rowB] = zB0;
+                PAR.d[p1 * D_LAT + rowA] = zA1; PAR.d[p1 * D_LAT + rowB] = zB1;
+            }
+            return;
+        }
+
+        // General cnt in 3..8 (SPEC_B1 == 8 / prefill): scalar accumulators, zero local arrays!
+        uint mb0 = p0*mid4Stride, mb1 = p1*mid4Stride, mb2 = p2*mid4Stride, mb3 = p3*mid4Stride;
+        uint mb4 = p4*mid4Stride, mb5 = p5*mid4Stride, mb6 = p6*mid4Stride, mb7 = p7*mid4Stride;
+        float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
+        float b0v=0,b1v=0,b2v=0,b3v=0,b4v=0,b5v=0,b6v=0,b7v=0;
+
+        for (uint u = lane; u < 128u; u += 32u) {
+            uvec2 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
+            float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
+            float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
+            uint xo = u * 8u;
+            float sA0=0,sA1=0,sA2=0,sA3=0,sA4=0,sA5=0,sA6=0,sA7=0;
+            float sB0=0,sB1=0,sB2=0,sB3=0,sB4=0,sB5=0,sB6=0,sB7=0;
+
+            for (uint h = 0u; h < 2u; ++h) {
+                uint wdA = (h == 0u) ? dpA.x : dpA.y;
+                uint wdB = (h == 0u) ? dpB.x : dpB.y;
+                uint hb  = xo + h * 4u;
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wA = lut2_4((wdA >> (j * 8u)) & 0xFFu);
+                    vec4 wB = lut2_4((wdB >> (j * 8u)) & 0xFFu);
+                    uint ko = hb + j;
+                    { vec4 m = MID4.d[mb0 + ko]; sA0 += dot(wA, m); sB0 += dot(wB, m); }
+                    { vec4 m = MID4.d[mb1 + ko]; sA1 += dot(wA, m); sB1 += dot(wB, m); }
+                    { vec4 m = MID4.d[mb2 + ko]; sA2 += dot(wA, m); sB2 += dot(wB, m); }
+                    if (cnt > 3u) { vec4 m = MID4.d[mb3 + ko]; sA3 += dot(wA, m); sB3 += dot(wB, m); }
+                    if (cnt > 4u) { vec4 m = MID4.d[mb4 + ko]; sA4 += dot(wA, m); sB4 += dot(wB, m); }
+                    if (cnt > 5u) { vec4 m = MID4.d[mb5 + ko]; sA5 += dot(wA, m); sB5 += dot(wB, m); }
+                    if (cnt > 6u) { vec4 m = MID4.d[mb6 + ko]; sA6 += dot(wA, m); sB6 += dot(wB, m); }
+                    if (cnt > 7u) { vec4 m = MID4.d[mb7 + ko]; sA7 += dot(wA, m); sB7 += dot(wB, m); }
+                }
+            }
+            a0 += scA*sA0; b0v += scB*sB0;
+            a1 += scA*sA1; b1v += scB*sB1;
+            a2 += scA*sA2; b2v += scB*sB2;
+            if (cnt > 3u) { a3 += scA*sA3; b3v += scB*sB3; }
+            if (cnt > 4u) { a4 += scA*sA4; b4v += scB*sB4; }
+            if (cnt > 5u) { a5 += scA*sA5; b5v += scB*sB5; }
+            if (cnt > 6u) { a6 += scA*sA6; b6v += scB*sB6; }
+            if (cnt > 7u) { a7 += scA*sA7; b7v += scB*sB7; }
+        }
+        float zA0=subgroupAdd(a0),zB0=subgroupAdd(b0v),zA1=subgroupAdd(a1),zB1=subgroupAdd(b1v),zA2=subgroupAdd(a2),zB2=subgroupAdd(b2v);
+        float zA3=(cnt>3u)?subgroupAdd(a3):0.0, zB3=(cnt>3u)?subgroupAdd(b3v):0.0;
+        float zA4=(cnt>4u)?subgroupAdd(a4):0.0, zB4=(cnt>4u)?subgroupAdd(b4v):0.0;
+        float zA5=(cnt>5u)?subgroupAdd(a5):0.0, zB5=(cnt>5u)?subgroupAdd(b5v):0.0;
+        float zA6=(cnt>6u)?subgroupAdd(a6):0.0, zB6=(cnt>6u)?subgroupAdd(b6v):0.0;
+        float zA7=(cnt>7u)?subgroupAdd(a7):0.0, zB7=(cnt>7u)?subgroupAdd(b7v):0.0;
+        if (lane == 0u) {
+            PAR.d[p0*D_LAT+rowA]=zA0; PAR.d[p0*D_LAT+rowB]=zB0;
+            PAR.d[p1*D_LAT+rowA]=zA1; PAR.d[p1*D_LAT+rowB]=zB1;
+            PAR.d[p2*D_LAT+rowA]=zA2; PAR.d[p2*D_LAT+rowB]=zB2;
+            if (cnt>3u) { PAR.d[p3*D_LAT+rowA]=zA3; PAR.d[p3*D_LAT+rowB]=zB3; }
+            if (cnt>4u) { PAR.d[p4*D_LAT+rowA]=zA4; PAR.d[p4*D_LAT+rowB]=zB4; }
+            if (cnt>5u) { PAR.d[p5*D_LAT+rowA]=zA5; PAR.d[p5*D_LAT+rowB]=zB5; }
+            if (cnt>6u) { PAR.d[p6*D_LAT+rowA]=zA6; PAR.d[p6*D_LAT+rowB]=zB6; }
+            if (cnt>7u) { PAR.d[p7*D_LAT+rowA]=zA7; PAR.d[p7*D_LAT+rowB]=zB7; }
+        }
+        return;
+    }
+
+    if (mode == 4u) {
+        uint topK = resolve_topk();
+        uint gid = gl_GlobalInvocationID.x;
+        uint totalVec4 = pc.batch * (D_LAT >> 2u);
+        if (gid >= totalVec4) return;
+        uint b = gid / (D_LAT >> 2u);
+        uint c4 = gid - b * (D_LAT >> 2u);
+
+        Vec4Buf PAR4 = Vec4Buf(pc.a_addr);
+        F32Buf  WTS  = F32Buf(pc.b_addr);
+        Vec4Buf OUT4 = Vec4Buf(pc.c_addr);
+
+        vec4 sum = vec4(0.0);
+        if (topK == TOP_K) {
+            [[unroll]] for (uint k = 0u; k < TOP_K; k++) {
+                float wt = WTS.d[b * TOP_K + k];
+                if (wt != 0.0) {
+                    sum = fma(vec4(wt), PAR4.d[(b * TOP_K + k) * (D_LAT >> 2u) + c4], sum);
+                }
+            }
+        } else {
+            for (uint k = 0u; k < topK; k++) {
+                float wt = WTS.d[b * topK + k];
+                if (wt != 0.0) {
+                    sum = fma(vec4(wt), PAR4.d[(b * topK + k) * (D_LAT >> 2u) + c4], sum);
+                }
+            }
+        }
+        OUT4.d[b * (D_LAT >> 2u) + c4] = sum;
+    }
+}

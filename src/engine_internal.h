@@ -12,8 +12,10 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include "strix/nemochonk_runner.h"
 #include <unordered_map>
 #include <vector>
 
@@ -155,6 +157,15 @@ public:
     // Writes logits into sc.logits (and copies to out_logits if non-null), returns greedy argmax token.
     int32_t forward_single(int32_t token_id, int32_t pos, float* out_logits = nullptr, bool compute_full_lmhead = true);
 
+    // Execute a single continuous latent-thought step from an arbitrary FP32 [d_model]
+    // soft embedding (bypassing discrete token lookup and PLE). If compute_full_lmhead==false,
+    // uses single_nolm_cb_ (skipping the 248K LM head). Writes sc.final_hidden to out_hidden if non-null.
+    int32_t forward_single_latent(const float* soft_embed,
+                                  int32_t pos,
+                                  float* out_logits = nullptr,
+                                  bool compute_full_lmhead = false,
+                                  float* out_hidden = nullptr);
+
     // K-node chain/tree speculative verify (K in 1..8) starting at `start_pos`.
     // `parents[i]` is -1 for root (node 0 at start_pos), else index in [0..i-1].
     // `node_pos[i]` is exact sequence position of node i.
@@ -186,6 +197,9 @@ public:
                         float* out_top2_prob = nullptr);
 
     // Accessors
+    bool is_nemochonk() const { return nemochonk_ != nullptr; }
+    NemochonkRunner* nemochonk() { return nemochonk_.get(); }
+    const NemochonkRunner* nemochonk() const { return nemochonk_.get(); }
     VkRuntime&        vk_rt() { return rt_; }
     VkKernelDispatch& vk_dispatch() { return vk_; }
     const Qwen4Weights& weights() const { return weights_; }
@@ -199,10 +213,10 @@ public:
     DFlash2Drafter&     dflash2() { return dflash2_; }
     VkCommandBuffer     work_cb() const { return work_cb_; }
 
-    int32_t current_pos() const { return cur_pos_; }
-    void    set_current_pos(int32_t p) { cur_pos_ = p; }
-    int32_t mtp_kv_pos() const { return mtp_kv_pos_; }
-    void    set_mtp_kv_pos(int32_t p) { mtp_kv_pos_ = p; }
+    int32_t current_pos() const;
+    void    set_current_pos(int32_t p);
+    int32_t mtp_kv_pos() const;
+    void    set_mtp_kv_pos(int32_t p);
 
     // Optional external GGUF override for blk.40.* MTP weights (e.g. external fine-tuned MTP rollout patch).
     // Call before init(). Replaces matching blk.40.* (or blk.0.*) tensors without touching trunk weights.
@@ -220,7 +234,10 @@ public:
     int32_t try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag = -1);
     void    clear_prefix_cache();
     size_t  prefix_cache_allocated_bytes() const;
-    bool    prefix_cache_ready() const { return initialized_ && prefix_state_pool_.valid() && prefix_max_slots_ > 0; }
+    bool    prefix_cache_ready() const {
+        return nemochonk_ ? nemochonk_->prefix_cache_ready()
+                          : (initialized_ && prefix_state_pool_.valid() && prefix_max_slots_ > 0);
+    }
     int32_t estimate_cached_prefix_len(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag = -1) const;
     bool    align_to_live_frontier(std::vector<int32_t>& prompt_tokens, int32_t steer_tag = -1) const;
     size_t  disk_cache_budget_bytes() const { return disk_budget_bytes_; }
@@ -257,6 +274,7 @@ public:
     void set_steering_clamp(float clamp_frac);
 
 private:
+    std::unique_ptr<NemochonkRunner> nemochonk_;
     RuntimeOptions   opts_{};
     VkRuntime        rt_{};
     Qwen4Weights     weights_{};
@@ -766,6 +784,14 @@ private:
                        int32_t* out_tokens,
                        int32_t max_out,
                        float* out_first_logits);
+
+    int32_t step_nemochonk_gated(int32_t cur_token,
+                                 int32_t pos,
+                                 const strix_gen_params_t& gen,
+                                 uint64_t* rng_state,
+                                 int32_t* out_tokens,
+                                 int32_t max_out,
+                                 float* out_first_logits);
 
     int32_t step_tree5(int32_t cur_token,
                        int32_t pos,

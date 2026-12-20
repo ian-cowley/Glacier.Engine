@@ -1,0 +1,774 @@
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#if defined(__AVX2__) && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
+
+namespace strix {
+
+// ============================================================================
+// HTQ2 (2.25 bpw Hadamard-Rotated Gaussian 2-bit) & StrixPipe Binary Structs
+// ============================================================================
+// Expert matrices are packed per expert as:
+//   [ gate_exps: inter_dim x (dim/64) blocks ]
+//   [ up_exps:   inter_dim x (dim/64) blocks ]
+//   [ down_exps: dim       x (inter_dim/64) blocks ]
+// For DeepSeek-V4.1-Flash-1214 (dim=5120, inter_dim=2304):
+//   gate blocks = 2304 * 80 = 184,320
+//   up   blocks = 2304 * 80 = 184,320
+//   down blocks = 5120 * 36 = 184,320
+//   total = 552,960 blocks * 18 B = 9,953,280 bytes = 2430 * 4096 B (exact 4K alignment!)
+
+#pragma pack(push, 1)
+struct BlockHtq2_64 {
+    uint16_t fp16_scale; // RMS scale after orthonormal WHT-64 rotation
+    uint8_t  q2[16];     // 64 x 2-bit Lloyd-Max Gaussian codes, LSB-first (4 codes/byte)
+};
+static_assert(sizeof(BlockHtq2_64) == 18, "BlockHtq2_64 must be exactly 18 packed bytes");
+
+struct StrixExpertFileHeader {
+    char     magic[8];            // "STRIXE1\0"
+    uint32_t version;             // 1
+    uint32_t layer_id;            // 0..39
+    uint32_t dim;                 // 5120
+    uint32_t inter_dim;           // 2304
+    uint32_t n_total_experts;     // 384
+    uint32_t n_hot_experts;       // 224 (resident in RAM)
+    uint32_t n_cold_experts;      // 160 (NVMe O_DIRECT fallback)
+    uint32_t expert_stride_bytes; // 9953280 (exact 4096-aligned per expert)
+    uint64_t hot_data_offset;     // 4096-aligned byte offset to hot payload
+    uint64_t cold_data_offset;    // 4096-aligned byte offset to cold payload (or 0 if split)
+    uint64_t reserved;            // 0
+};
+static_assert(sizeof(StrixExpertFileHeader) == 64, "StrixExpertFileHeader must be 64 bytes");
+
+inline constexpr uint8_t kPipeOpFwdHop1        = 0x51; // .200 (L0..13)  -> .108 (L14..31)
+inline constexpr uint8_t kPipeOpFwdHop2        = 0x52; // .108 (L14..31) -> .101 (L32..39 + DSpark)
+inline constexpr uint8_t kPipeOpVerifyRet      = 0x53; // .101 -> .200 verified token/logits delta
+inline constexpr uint8_t kPipeOpPrefetchEngram = 0x54; // lead -> downstream best-effort Engram prefetch
+inline constexpr uint8_t kPipeOpFwdSplitA      = 0x55; // pipelined split verify Part A (no VERIFY_RET)
+inline constexpr uint8_t kPipeOpEarlyAbort     = 0x56; // terminal -> relay split early-abort hint (no reply)
+inline constexpr uint8_t kPipeOpAnchorReady    = 0x57; // terminal -> lead fast anchor + emitted prefix before DSpark
+
+inline constexpr uint8_t kPipeFlagHasL20Delta  = 0x01u;
+inline constexpr uint8_t kPipeFlagResidualQ8_64 = 0x02u;
+inline constexpr uint8_t kPipeFlagHasPreMix    = 0x04u;
+inline constexpr uint8_t kPipeFlagSkipLmHead     = 0x08u;
+inline constexpr uint8_t kPipeFlagHasL20State    = 0x10u;
+inline constexpr uint8_t kPipeFlagHasSampleParam = 0x20u;
+inline constexpr uint8_t kPipeFlagHasTokenIds    = 0x40u;
+inline constexpr uint8_t kPipeFlagVerifySpec     = 0x80u;
+
+inline constexpr size_t kPipeQ8BlockElems = 64u;
+inline constexpr size_t kPipeQ8BlockBytes = 66u; // 2 B fp16 scale + 64 B int8
+
+struct Ds41SampleParams {
+    float    temperature = 0.0f;
+    float    top_p = 1.0f;
+    float    min_p = 0.0f;
+    float    repeat_penalty = 1.0f;
+    uint32_t top_k = 0u;
+    uint32_t seed_lo = 0u;
+};
+static_assert(sizeof(Ds41SampleParams) == 24, "Ds41SampleParams must be 24 bytes");
+
+struct StrixPipeFrameHeader {
+    uint8_t  opcode;         // kPipeOp*
+    uint8_t  has_l20_delta;  // bitmask: kPipeFlagHasL20Delta | kPipeFlagResidualQ8_64
+    uint16_t batch_tokens;   // B = 1..5
+    uint16_t l20_slot_count; // 0..B
+    uint32_t seq_id;
+    uint32_t start_pos;
+    uint32_t l20_slot_start;
+};
+static_assert(sizeof(StrixPipeFrameHeader) == 18, "StrixPipeFrameHeader must be 18 bytes");
+#pragma pack(pop)
+
+inline constexpr uint32_t kMaxGroupTokens = 8u;
+struct alignas(16) StrixExpertGroup {
+    uint32_t expert_id;
+    uint32_t count;
+    uint32_t _pad0;
+    uint32_t _pad1;
+    uint32_t pair_idx[kMaxGroupTokens];
+    uint32_t tok_idx[kMaxGroupTokens];
+    float    weight[kMaxGroupTokens];
+};
+static_assert(sizeof(StrixExpertGroup) == 112, "StrixExpertGroup must be 112 bytes");
+
+inline uint32_t build_expert_groups(const uint32_t* exp_ids,
+                                    const float* exp_wts,
+                                    uint32_t B,
+                                    uint32_t topk,
+                                    float routed_scale,
+                                    StrixExpertGroup* out_groups,
+                                    uint32_t max_per_group = 5u) noexcept {
+    const uint32_t cap = (max_per_group == 0u) ? 1u : (max_per_group <= kMaxGroupTokens ? max_per_group : kMaxGroupTokens);
+    const uint32_t total_pairs = B * topk;
+    uint32_t n_groups = 0;
+    for (uint32_t p = 0; p < total_pairs; ++p) {
+        const uint32_t eid = exp_ids[p];
+        const uint32_t tok = p / topk;
+        const float wt = exp_wts[p] * routed_scale;
+        uint32_t found = n_groups;
+        for (uint32_t g = 0; g < n_groups; ++g) {
+            if (out_groups[g].expert_id == eid && out_groups[g].count < cap) {
+                found = g;
+                break;
+            }
+        }
+        if (found == n_groups) {
+            StrixExpertGroup& grp = out_groups[n_groups++];
+            std::memset(&grp, 0, sizeof(grp));
+            grp.expert_id = eid;
+            grp.count = 0u;
+        }
+        StrixExpertGroup& dst = out_groups[found];
+        const uint32_t slot = dst.count++;
+        dst.pair_idx[slot] = p;
+        dst.tok_idx[slot] = tok;
+        dst.weight[slot] = wt;
+    }
+    return n_groups;
+}
+
+// Lloyd-Max optimal 4-level centroids for N(0, 1) and decision midpoint.
+inline constexpr float kHtq2Codebook[4] = {
+    -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f
+};
+inline constexpr float kHtq2Threshold = 0.9815988f;
+
+inline constexpr size_t htq2_expert_stride_bytes(uint32_t dim, uint32_t inter_dim) noexcept {
+    const size_t gate_blks = static_cast<size_t>(inter_dim) * (dim / 64u);
+    const size_t down_blks = static_cast<size_t>(dim) * (inter_dim / 64u);
+    return (2u * gate_blks + down_blks) * sizeof(BlockHtq2_64);
+}
+
+inline constexpr size_t htq2_soa_q2_bytes(uint32_t rows, uint32_t K) noexcept {
+    return static_cast<size_t>(rows) * (K / 4u);
+}
+
+inline constexpr size_t htq2_soa_scale_bytes(uint32_t rows, uint32_t K) noexcept {
+    return static_cast<size_t>(rows) * (K / 64u) * sizeof(uint16_t);
+}
+
+inline constexpr size_t htq2_soa_mat_bytes(uint32_t rows, uint32_t K) noexcept {
+    return htq2_soa_q2_bytes(rows, K) + htq2_soa_scale_bytes(rows, K);
+}
+
+inline constexpr size_t htq2_soa_expert_stride_bytes(uint32_t dim, uint32_t inter_dim) noexcept {
+    return 2u * htq2_soa_mat_bytes(inter_dim, dim) + htq2_soa_mat_bytes(dim, inter_dim);
+}
+
+inline uint16_t f32_to_fp16(float f) noexcept {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+inline float fp16_to_f32(uint16_t h) noexcept {
+#if defined(__F16C__) && !defined(__CUDACC__)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+#else
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFu;
+            out = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+#endif
+}
+
+inline constexpr float kHtq2ScalePer18_60 = 0.025171834f;
+
+// HTQ1 (1.25 bpw: 8 B packed sign bits + 2 B FP16 scale per 64-weight WHT block)
+inline constexpr size_t htq1_soa_q1_bytes(uint32_t rows, uint32_t K) noexcept {
+    return static_cast<size_t>(rows) * (K / 8u);
+}
+
+inline constexpr size_t htq1_soa_scale_bytes(uint32_t rows, uint32_t K) noexcept {
+    return static_cast<size_t>(rows) * (K / 64u) * sizeof(uint16_t);
+}
+
+inline constexpr size_t htq1_soa_mat_bytes(uint32_t rows, uint32_t K) noexcept {
+    return htq1_soa_q1_bytes(rows, K) + htq1_soa_scale_bytes(rows, K);
+}
+
+inline constexpr size_t htq1_soa_expert_stride_bytes(uint32_t dim, uint32_t inter_dim) noexcept {
+    return 2u * htq1_soa_mat_bytes(inter_dim, dim) + htq1_soa_mat_bytes(dim, inter_dim);
+}
+
+inline void convert_htq2_soa_mat_to_htq1_soa(const uint8_t* src_mat,
+                                             uint8_t* dst_mat,
+                                             uint32_t rows,
+                                             uint32_t K) noexcept {
+    const size_t nb = K / 64u;
+    const uint8_t* src_q2 = src_mat;
+    const auto* src_sc = reinterpret_cast<const uint16_t*>(src_mat + htq2_soa_q2_bytes(rows, K));
+    uint8_t* dst_q1 = dst_mat;
+    auto* dst_sc = reinterpret_cast<uint16_t*>(dst_mat + htq1_soa_q1_bytes(rows, K));
+    constexpr float kInnerVal = 0.4527800f;
+    constexpr float kOuterVal = 1.5104176f;
+    constexpr float kScaleDiv = 60.0f * kHtq2ScalePer18_60;
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const size_t r_off = static_cast<size_t>(r) * nb;
+        for (size_t b = 0u; b < nb; ++b) {
+            const uint8_t* q2 = src_q2 + (r_off + b) * 16u;
+            const float s_htq2 = fp16_to_f32(src_sc[r_off + b]);
+            uint64_t mask64 = 0ull;
+            uint32_t n_outer = 0u;
+            for (uint32_t g = 0u; g < 16u; ++g) {
+                const uint8_t pk = q2[g];
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const uint32_t code = (pk >> (2u * p)) & 3u;
+                    const uint64_t sign_bit = static_cast<uint64_t>((code >> 1u) & 1u);
+                    const uint32_t idx = p * 16u + g;
+                    mask64 |= (sign_bit << idx);
+                    n_outer += (code == 0u || code == 3u) ? 1u : 0u;
+                }
+            }
+            std::memcpy(dst_q1 + (r_off + b) * 8u, &mask64, sizeof(mask64));
+            const float mean_abs =
+                (static_cast<float>(n_outer) * kOuterVal + static_cast<float>(64u - n_outer) * kInnerVal) *
+                (1.0f / 64.0f);
+            const float c1 = s_htq2 * mean_abs * 1.07f;
+            dst_sc[r_off + b] = f32_to_fp16(c1 / kScaleDiv);
+        }
+    }
+}
+
+inline void convert_htq2_soa_expert_to_htq1_soa(const uint8_t* src_exp,
+                                                uint8_t* dst_exp,
+                                                uint32_t dim,
+                                                uint32_t inter_dim) noexcept {
+    const size_t src_gate_bytes = htq2_soa_mat_bytes(inter_dim, dim);
+    const size_t dst_gate_bytes = htq1_soa_mat_bytes(inter_dim, dim);
+    convert_htq2_soa_mat_to_htq1_soa(src_exp, dst_exp, inter_dim, dim);
+    convert_htq2_soa_mat_to_htq1_soa(src_exp + src_gate_bytes, dst_exp + dst_gate_bytes, inter_dim, dim);
+    convert_htq2_soa_mat_to_htq1_soa(src_exp + 2u * src_gate_bytes, dst_exp + 2u * dst_gate_bytes, dim, inter_dim);
+}
+
+// Orthonormal 64-point Walsh-Hadamard transform (forward == inverse: y = (1/8) * H_64 * x).
+inline void wht64_inplace(float x[64]) noexcept {
+#if defined(__AVX2__) && !defined(__CUDACC__)
+    __m256 r0 = _mm256_loadu_ps(x + 0);
+    __m256 r1 = _mm256_loadu_ps(x + 8);
+    __m256 r2 = _mm256_loadu_ps(x + 16);
+    __m256 r3 = _mm256_loadu_ps(x + 24);
+    __m256 r4 = _mm256_loadu_ps(x + 32);
+    __m256 r5 = _mm256_loadu_ps(x + 40);
+    __m256 r6 = _mm256_loadu_ps(x + 48);
+    __m256 r7 = _mm256_loadu_ps(x + 56);
+
+    auto bfly = [](__m256& a, __m256& b) noexcept {
+        const __m256 u = a;
+        const __m256 v = b;
+        a = _mm256_add_ps(u, v);
+        b = _mm256_sub_ps(u, v);
+    };
+    bfly(r0, r4); bfly(r1, r5); bfly(r2, r6); bfly(r3, r7);
+    bfly(r0, r2); bfly(r1, r3); bfly(r4, r6); bfly(r5, r7);
+    bfly(r0, r1); bfly(r2, r3); bfly(r4, r5); bfly(r6, r7);
+
+    const __m256 v_inv8 = _mm256_set1_ps(0.125f);
+    const __m256 sign2 = _mm256_setr_ps(1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f);
+    const __m256 sign1 = _mm256_setr_ps(0.125f, -0.125f, 0.125f, -0.125f, 0.125f, -0.125f, 0.125f, -0.125f);
+    auto finish8 = [&](__m256 r) noexcept -> __m256 {
+        const __m128 lo = _mm256_castps256_ps128(r);
+        const __m128 hi = _mm256_extractf128_ps(r, 1);
+        r = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_add_ps(lo, hi)), _mm_sub_ps(lo, hi), 1);
+        const __m256 u2 = _mm256_shuffle_ps(r, r, _MM_SHUFFLE(1, 0, 1, 0));
+        const __m256 v2 = _mm256_shuffle_ps(r, r, _MM_SHUFFLE(3, 2, 3, 2));
+        r = _mm256_fmadd_ps(v2, sign2, u2);
+        const __m256 u1 = _mm256_moveldup_ps(r);
+        const __m256 v1 = _mm256_movehdup_ps(r);
+        return _mm256_fmadd_ps(v1, sign1, _mm256_mul_ps(u1, v_inv8));
+    };
+
+    _mm256_storeu_ps(x + 0, finish8(r0));
+    _mm256_storeu_ps(x + 8, finish8(r1));
+    _mm256_storeu_ps(x + 16, finish8(r2));
+    _mm256_storeu_ps(x + 24, finish8(r3));
+    _mm256_storeu_ps(x + 32, finish8(r4));
+    _mm256_storeu_ps(x + 40, finish8(r5));
+    _mm256_storeu_ps(x + 48, finish8(r6));
+    _mm256_storeu_ps(x + 56, finish8(r7));
+    return;
+#endif
+    for (int len = 1; len < 64; len <<= 1) {
+        for (int i = 0; i < 64; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                const float u = x[i + j];
+                const float v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+    constexpr float kInv8 = 0.125f;
+    for (int i = 0; i < 64; ++i) {
+        x[i] *= kInv8;
+    }
+}
+
+inline void wht64_vector(const float* src, float* dst, size_t len) noexcept {
+    float buf[64];
+    for (size_t off = 0; off < len; off += 64) {
+        std::memcpy(buf, src + off, 64 * sizeof(float));
+        wht64_inplace(buf);
+        std::memcpy(dst + off, buf, 64 * sizeof(float));
+    }
+}
+
+inline void encode_htq2_block64(const float* src64, uint16_t& out_scale, uint8_t out_q2[16]) noexcept {
+    float wrot[64];
+    std::memcpy(wrot, src64, 64 * sizeof(float));
+    wht64_inplace(wrot);
+
+    float sum2 = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        sum2 += wrot[i] * wrot[i];
+    }
+    float sigma = std::sqrt(sum2 / 64.0f);
+    if (sigma > 1e-12f) {
+        float num = 0.0f;
+        float den = 0.0f;
+        const float inv = 1.0f / sigma;
+        for (int i = 0; i < 64; ++i) {
+            const float u = wrot[i] * inv;
+            const uint8_t c = (u < -kHtq2Threshold) ? 0u : (u < 0.0f ? 1u : (u < kHtq2Threshold ? 2u : 3u));
+            const float q = kHtq2Codebook[c];
+            num += wrot[i] * q;
+            den += q * q;
+        }
+        if (den > 1e-12f) {
+            sigma = num / den;
+        }
+    }
+    out_scale = f32_to_fp16(sigma);
+    const float sc_q = fp16_to_f32(out_scale);
+    const float inv_s = (std::fabs(sc_q) > 1e-12f) ? (1.0f / sc_q) : 0.0f;
+    std::memset(out_q2, 0, 16);
+    for (int i = 0; i < 64; ++i) {
+        const float u = wrot[i] * inv_s;
+        const uint8_t c = (u < -kHtq2Threshold) ? 0u : (u < 0.0f ? 1u : (u < kHtq2Threshold ? 2u : 3u));
+        out_q2[i >> 2] |= static_cast<uint8_t>(c << ((i & 3) * 2));
+    }
+}
+
+inline void encode_htq2_row(const float* src, size_t K, BlockHtq2_64* dst) noexcept {
+    const size_t nb = K / 64u;
+    for (size_t b = 0; b < nb; ++b) {
+        encode_htq2_block64(src + b * 64u, dst[b].fp16_scale, dst[b].q2);
+    }
+}
+
+inline void encode_htq2_soa_row(const float* src, size_t K, uint8_t* dst_q2_row, uint16_t* dst_sc_row) noexcept {
+    const size_t nb = K / 64u;
+    for (size_t b = 0; b < nb; ++b) {
+        encode_htq2_block64(src + b * 64u, dst_sc_row[b], dst_q2_row + b * 16u);
+    }
+}
+
+inline float decode_htq2_dot_f32(const BlockHtq2_64* row, const float* x_rot, size_t K) noexcept {
+    const size_t nb = K / 64u;
+    float total = 0.0f;
+    for (size_t b = 0; b < nb; ++b) {
+        const float sc = fp16_to_f32(row[b].fp16_scale);
+        const float* xb = x_rot + b * 64u;
+        float bsum = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            const uint8_t c = (row[b].q2[i >> 2] >> ((i & 3) * 2)) & 0x3u;
+            bsum += kHtq2Codebook[c] * xb[i];
+        }
+        total += sc * bsum;
+    }
+    return total;
+}
+
+#if defined(__AVX2__) && !defined(__CUDACC__)
+inline float hsum256_ps(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    const __m128 s128 = _mm_add_ps(lo, hi);
+    const __m128 shuf = _mm_movehdup_ps(s128);
+    const __m128 sums = _mm_add_ps(s128, shuf);
+    return _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)));
+}
+#endif
+
+inline float decode_htq2_soa_dot_f32(const uint8_t* q2_row, const uint16_t* sc_row, const float* x_rot, size_t K) noexcept {
+    const size_t nb = K / 64u;
+    float total = 0.0f;
+#if defined(__AVX2__) && !defined(__CUDACC__)
+    const __m256 v_lut = _mm256_setr_ps(
+        -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f,
+        -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f);
+    const __m256i v_shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i v_mask = _mm256_set1_epi32(3);
+    for (size_t b = 0; b < nb; ++b) {
+        const float sc = fp16_to_f32(sc_row[b]);
+        const uint8_t* q2 = q2_row + b * 16u;
+        const float* xb = x_rot + b * 64u;
+        __m256 bacc = _mm256_setzero_ps();
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t pk16 = static_cast<uint32_t>(q2[g * 2])
+                                | (static_cast<uint32_t>(q2[g * 2 + 1]) << 8);
+            const __m256i idx8 = _mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk16)), v_shifts),
+                v_mask);
+            const __m256 w8 = _mm256_permutevar8x32_ps(v_lut, idx8);
+            const __m256 x8 = _mm256_loadu_ps(xb + g * 8);
+            bacc = _mm256_fmadd_ps(w8, x8, bacc);
+        }
+        total += sc * hsum256_ps(bacc);
+    }
+    return total;
+#else
+    for (size_t b = 0; b < nb; ++b) {
+        const float sc = fp16_to_f32(sc_row[b]);
+        const uint8_t* q2 = q2_row + b * 16u;
+        const float* xb = x_rot + b * 64u;
+        float bsum = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            const uint8_t c = (q2[i >> 2] >> ((i & 3) * 2)) & 0x3u;
+            bsum += kHtq2Codebook[c] * xb[i];
+        }
+        total += sc * bsum;
+    }
+    return total;
+#endif
+}
+
+inline void decode_htq2_soa_4rows_f32(const uint8_t* q2_base,
+                                      size_t q2_row_stride,
+                                      const uint16_t* sc_base,
+                                      size_t sc_row_stride,
+                                      const float* x_rot,
+                                      size_t K,
+                                      float out4[4]) noexcept {
+#if defined(__AVX2__) && !defined(__CUDACC__)
+    const size_t nb = K / 64u;
+    const uint8_t* q2_0 = q2_base;
+    const uint8_t* q2_1 = q2_base + q2_row_stride;
+    const uint8_t* q2_2 = q2_base + 2u * q2_row_stride;
+    const uint8_t* q2_3 = q2_base + 3u * q2_row_stride;
+    const uint16_t* sc0 = sc_base;
+    const uint16_t* sc1 = sc_base + sc_row_stride;
+    const uint16_t* sc2 = sc_base + 2u * sc_row_stride;
+    const uint16_t* sc3 = sc_base + 3u * sc_row_stride;
+    const __m256 v_lut = _mm256_setr_ps(
+        -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f,
+        -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f);
+    const __m256i v_shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i v_mask = _mm256_set1_epi32(3);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (size_t b = 0; b < nb; ++b) {
+        const size_t b16 = b * 16u;
+        const float* xb = x_rot + b * 64u;
+        __m256 ba0 = _mm256_setzero_ps();
+        __m256 ba1 = _mm256_setzero_ps();
+        __m256 ba2 = _mm256_setzero_ps();
+        __m256 ba3 = _mm256_setzero_ps();
+        for (int g = 0; g < 8; ++g) {
+            const __m256 x8 = _mm256_loadu_ps(xb + g * 8);
+            const size_t g2 = b16 + static_cast<size_t>(g * 2);
+            const uint32_t pk0 = static_cast<uint32_t>(q2_0[g2]) | (static_cast<uint32_t>(q2_0[g2 + 1u]) << 8);
+            const uint32_t pk1 = static_cast<uint32_t>(q2_1[g2]) | (static_cast<uint32_t>(q2_1[g2 + 1u]) << 8);
+            const uint32_t pk2 = static_cast<uint32_t>(q2_2[g2]) | (static_cast<uint32_t>(q2_2[g2 + 1u]) << 8);
+            const uint32_t pk3 = static_cast<uint32_t>(q2_3[g2]) | (static_cast<uint32_t>(q2_3[g2 + 1u]) << 8);
+            ba0 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk0)), v_shifts), v_mask)), x8, ba0);
+            ba1 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk1)), v_shifts), v_mask)), x8, ba1);
+            ba2 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk2)), v_shifts), v_mask)), x8, ba2);
+            ba3 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk3)), v_shifts), v_mask)), x8, ba3);
+        }
+        acc0 += fp16_to_f32(sc0[b]) * hsum256_ps(ba0);
+        acc1 += fp16_to_f32(sc1[b]) * hsum256_ps(ba1);
+        acc2 += fp16_to_f32(sc2[b]) * hsum256_ps(ba2);
+        acc3 += fp16_to_f32(sc3[b]) * hsum256_ps(ba3);
+    }
+    out4[0] = acc0;
+    out4[1] = acc1;
+    out4[2] = acc2;
+    out4[3] = acc3;
+#else
+    for (int i = 0; i < 4; ++i) {
+        out4[i] = decode_htq2_soa_dot_f32(
+            q2_base + static_cast<size_t>(i) * q2_row_stride,
+            sc_base + static_cast<size_t>(i) * sc_row_stride,
+            x_rot,
+            K);
+    }
+#endif
+}
+
+// ============================================================================
+// HTQ3 (3.25 bpw Hadamard-Rotated Gaussian 3-bit, 8-level Lloyd-Max N(0,1))
+// ============================================================================
+inline constexpr float kHtq3Codebook[8] = {
+    -2.1519927f, -1.3439093f, -0.7560053f, -0.2450942f,
+     0.2450942f,  0.7560053f,  1.3439093f,  2.1519927f
+};
+inline constexpr float kHtq3Thresholds[3] = {
+    0.5005498f, 1.0499573f, 1.7479510f
+};
+
+#pragma pack(push, 1)
+struct BlockHtq3_64 {
+    uint16_t fp16_scale; // RMS scale after orthonormal WHT-64 rotation
+    uint8_t  q3[24];     // 8 groups x 3 bytes (8 x 3-bit codes packed LSB-first into 24 bits)
+};
+#pragma pack(pop)
+static_assert(sizeof(BlockHtq3_64) == 26, "BlockHtq3_64 must be exactly 26 packed bytes");
+
+inline constexpr size_t htq3_soa_q3_bytes(uint32_t rows, uint32_t K) noexcept {
+    return static_cast<size_t>(rows) * (K / 64u) * 24u;
+}
+
+inline constexpr size_t htq3_soa_scale_bytes(uint32_t rows, uint32_t K) noexcept {
+    return static_cast<size_t>(rows) * (K / 64u) * sizeof(uint16_t);
+}
+
+inline constexpr size_t htq3_soa_mat_bytes(uint32_t rows, uint32_t K) noexcept {
+    return htq3_soa_q3_bytes(rows, K) + htq3_soa_scale_bytes(rows, K);
+}
+
+inline uint8_t classify_htq3_level(float u) noexcept {
+    if (u >= 0.0f) {
+        if (u < kHtq3Thresholds[0]) return 4u;
+        if (u < kHtq3Thresholds[1]) return 5u;
+        if (u < kHtq3Thresholds[2]) return 6u;
+        return 7u;
+    }
+    const float au = -u;
+    if (au < kHtq3Thresholds[0]) return 3u;
+    if (au < kHtq3Thresholds[1]) return 2u;
+    if (au < kHtq3Thresholds[2]) return 1u;
+    return 0u;
+}
+
+inline void encode_htq3_block64(const float* src64, uint16_t& out_scale, uint8_t out_q3[24]) noexcept {
+    float wrot[64];
+    std::memcpy(wrot, src64, 64 * sizeof(float));
+    wht64_inplace(wrot);
+
+    float sum2 = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        sum2 += wrot[i] * wrot[i];
+    }
+    float sigma = std::sqrt(sum2 / 64.0f);
+    if (sigma > 1e-12f) {
+        float num = 0.0f;
+        float den = 0.0f;
+        const float inv = 1.0f / sigma;
+        for (int i = 0; i < 64; ++i) {
+            const uint8_t c = classify_htq3_level(wrot[i] * inv);
+            const float q = kHtq3Codebook[c];
+            num += wrot[i] * q;
+            den += q * q;
+        }
+        if (den > 1e-12f) {
+            sigma = num / den;
+        }
+    }
+    out_scale = f32_to_fp16(sigma);
+    const float sc_q = fp16_to_f32(out_scale);
+    const float inv_s = (std::fabs(sc_q) > 1e-12f) ? (1.0f / sc_q) : 0.0f;
+    for (int g = 0; g < 8; ++g) {
+        uint32_t packed24 = 0u;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t c = classify_htq3_level(wrot[g * 8 + i] * inv_s);
+            packed24 |= (c << (i * 3));
+        }
+        out_q3[g * 3 + 0] = static_cast<uint8_t>(packed24 & 0xFFu);
+        out_q3[g * 3 + 1] = static_cast<uint8_t>((packed24 >> 8) & 0xFFu);
+        out_q3[g * 3 + 2] = static_cast<uint8_t>((packed24 >> 16) & 0xFFu);
+    }
+}
+
+inline float decode_htq3_soa_dot_f32(const uint8_t* q3_row, const uint16_t* sc_row, const float* x_rot, size_t K) noexcept {
+    const size_t nb = K / 64u;
+    float total = 0.0f;
+#if defined(__AVX2__) && !defined(__CUDACC__)
+    const __m256 v_lut = _mm256_loadu_ps(kHtq3Codebook);
+    const __m256i v_shifts = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+    const __m256i v_mask = _mm256_set1_epi32(7);
+    for (size_t b = 0; b < nb; ++b) {
+        const float sc = fp16_to_f32(sc_row[b]);
+        const uint8_t* q3 = q3_row + b * 24u;
+        const float* xb = x_rot + b * 64u;
+        __m256 bacc = _mm256_setzero_ps();
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t packed24 = static_cast<uint32_t>(q3[g * 3 + 0])
+                                    | (static_cast<uint32_t>(q3[g * 3 + 1]) << 8)
+                                    | (static_cast<uint32_t>(q3[g * 3 + 2]) << 16);
+            const __m256i idx8 = _mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(packed24)), v_shifts),
+                v_mask);
+            const __m256 w8 = _mm256_permutevar8x32_ps(v_lut, idx8);
+            const __m256 x8 = _mm256_loadu_ps(xb + g * 8);
+            bacc = _mm256_fmadd_ps(w8, x8, bacc);
+        }
+        total += sc * hsum256_ps(bacc);
+    }
+    return total;
+#else
+    for (size_t b = 0; b < nb; ++b) {
+        const float sc = fp16_to_f32(sc_row[b]);
+        const uint8_t* q3 = q3_row + b * 24u;
+        const float* xb = x_rot + b * 64u;
+        float bsum = 0.0f;
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t packed24 = static_cast<uint32_t>(q3[g * 3 + 0])
+                                    | (static_cast<uint32_t>(q3[g * 3 + 1]) << 8)
+                                    | (static_cast<uint32_t>(q3[g * 3 + 2]) << 16);
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t c = (packed24 >> (i * 3)) & 0x7u;
+                bsum += kHtq3Codebook[c] * xb[g * 8 + i];
+            }
+        }
+        total += sc * bsum;
+    }
+    return total;
+#endif
+}
+
+inline void decode_htq3_soa_4rows_f32(const uint8_t* q3_base,
+                                      size_t q3_row_stride,
+                                      const uint16_t* sc_base,
+                                      size_t sc_row_stride,
+                                      const float* x_rot,
+                                      size_t K,
+                                      float out4[4]) noexcept {
+#if defined(__AVX2__) && !defined(__CUDACC__)
+    const size_t nb = K / 64u;
+    const uint8_t* q3_0 = q3_base;
+    const uint8_t* q3_1 = q3_base + q3_row_stride;
+    const uint8_t* q3_2 = q3_base + 2u * q3_row_stride;
+    const uint8_t* q3_3 = q3_base + 3u * q3_row_stride;
+    const uint16_t* sc0 = sc_base;
+    const uint16_t* sc1 = sc_base + sc_row_stride;
+    const uint16_t* sc2 = sc_base + 2u * sc_row_stride;
+    const uint16_t* sc3 = sc_base + 3u * sc_row_stride;
+    const __m256 v_lut = _mm256_loadu_ps(kHtq3Codebook);
+    const __m256i v_shifts = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+    const __m256i v_mask = _mm256_set1_epi32(7);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (size_t b = 0; b < nb; ++b) {
+        const size_t b24 = b * 24u;
+        const float* xb = x_rot + b * 64u;
+        __m256 ba0 = _mm256_setzero_ps();
+        __m256 ba1 = _mm256_setzero_ps();
+        __m256 ba2 = _mm256_setzero_ps();
+        __m256 ba3 = _mm256_setzero_ps();
+        for (int g = 0; g < 8; ++g) {
+            const __m256 x8 = _mm256_loadu_ps(xb + g * 8);
+            const size_t g3 = b24 + static_cast<size_t>(g * 3);
+            const uint32_t pk0 = static_cast<uint32_t>(q3_0[g3]) | (static_cast<uint32_t>(q3_0[g3 + 1u]) << 8) | (static_cast<uint32_t>(q3_0[g3 + 2u]) << 16);
+            const uint32_t pk1 = static_cast<uint32_t>(q3_1[g3]) | (static_cast<uint32_t>(q3_1[g3 + 1u]) << 8) | (static_cast<uint32_t>(q3_1[g3 + 2u]) << 16);
+            const uint32_t pk2 = static_cast<uint32_t>(q3_2[g3]) | (static_cast<uint32_t>(q3_2[g3 + 1u]) << 8) | (static_cast<uint32_t>(q3_2[g3 + 2u]) << 16);
+            const uint32_t pk3 = static_cast<uint32_t>(q3_3[g3]) | (static_cast<uint32_t>(q3_3[g3 + 1u]) << 8) | (static_cast<uint32_t>(q3_3[g3 + 2u]) << 16);
+            ba0 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk0)), v_shifts), v_mask)), x8, ba0);
+            ba1 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk1)), v_shifts), v_mask)), x8, ba1);
+            ba2 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk2)), v_shifts), v_mask)), x8, ba2);
+            ba3 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(v_lut, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(pk3)), v_shifts), v_mask)), x8, ba3);
+        }
+        acc0 += fp16_to_f32(sc0[b]) * hsum256_ps(ba0);
+        acc1 += fp16_to_f32(sc1[b]) * hsum256_ps(ba1);
+        acc2 += fp16_to_f32(sc2[b]) * hsum256_ps(ba2);
+        acc3 += fp16_to_f32(sc3[b]) * hsum256_ps(ba3);
+    }
+    out4[0] = acc0;
+    out4[1] = acc1;
+    out4[2] = acc2;
+    out4[3] = acc3;
+#else
+    for (int i = 0; i < 4; ++i) {
+        out4[i] = decode_htq3_soa_dot_f32(
+            q3_base + static_cast<size_t>(i) * q3_row_stride,
+            sc_base + static_cast<size_t>(i) * sc_row_stride,
+            x_rot,
+            K);
+    }
+#endif
+}
+
+inline void encode_q8_64(const float* src, size_t n, uint8_t* dst) noexcept {
+    const size_t nb = n / kPipeQ8BlockElems;
+    for (size_t b = 0; b < nb; ++b) {
+        const float* x = src + b * kPipeQ8BlockElems;
+        float amax = 0.0f;
+        for (size_t i = 0; i < kPipeQ8BlockElems; ++i) {
+            const float v = std::fabs(x[i]);
+            if (v > amax) amax = v;
+        }
+        const float sc = amax / 127.0f;
+        const uint16_t fp16_sc = f32_to_fp16(sc);
+        const float sc_q = fp16_to_f32(fp16_sc);
+        const float inv = (std::fabs(sc_q) > 1e-12f) ? (1.0f / sc_q) : 0.0f;
+        uint8_t* blk = dst + b * kPipeQ8BlockBytes;
+        std::memcpy(blk, &fp16_sc, sizeof(fp16_sc));
+        auto* q = reinterpret_cast<int8_t*>(blk + sizeof(fp16_sc));
+        for (size_t i = 0; i < kPipeQ8BlockElems; ++i) {
+            int v = static_cast<int>(std::lrintf(x[i] * inv));
+            if (v < -127) v = -127;
+            if (v > 127) v = 127;
+            q[i] = static_cast<int8_t>(v);
+        }
+    }
+}
+
+inline void decode_q8_64(const uint8_t* src, size_t n, float* dst) noexcept {
+    const size_t nb = n / kPipeQ8BlockElems;
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + b * kPipeQ8BlockBytes;
+        uint16_t fp16_sc = 0;
+        std::memcpy(&fp16_sc, blk, sizeof(fp16_sc));
+        const float sc = fp16_to_f32(fp16_sc);
+        const auto* q = reinterpret_cast<const int8_t*>(blk + sizeof(fp16_sc));
+        float* y = dst + b * kPipeQ8BlockElems;
+        for (size_t i = 0; i < kPipeQ8BlockElems; ++i) {
+            y[i] = sc * static_cast<float>(q[i]);
+        }
+    }
+}
+
+inline float ds41_clamped_swiglu(float gate, float up, float limit = 10.0f) noexcept {
+    const float g = (gate > limit) ? limit : gate;
+    const float u = (up < -limit) ? -limit : (up > limit ? limit : up);
+    return (g / (1.0f + std::exp(-g))) * u;
+}
+
+} // namespace strix

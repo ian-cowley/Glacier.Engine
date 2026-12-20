@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstring>
 #include <functional>
 #include <queue>
 #include <sstream>
@@ -161,6 +162,7 @@ bool Qwen4Tokenizer::init(const GgufArchive& archive, std::string* err) {
     piece_to_id_.clear();
     piece_to_id_.reserve(id_to_piece_.size() * 2);
     special_tokens_.clear();
+    std::memset(special_first_byte_, 0, sizeof(special_first_byte_));
 
     for (size_t i = 0; i < id_to_piece_.size(); ++i) {
         const auto id = static_cast<int32_t>(i);
@@ -168,16 +170,29 @@ bool Qwen4Tokenizer::init(const GgufArchive& archive, std::string* err) {
         // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED (special tokens)
         if ((token_types_[i] == 3 || token_types_[i] == 4) && !id_to_piece_[i].empty()) {
             special_tokens_.emplace_back(id_to_piece_[i], id);
+            special_first_byte_[static_cast<unsigned char>(id_to_piece_[i][0])] = true;
         }
     }
     // Sort special tokens longest-first for greedy matching
     std::sort(special_tokens_.begin(), special_tokens_.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
-    eos_id_ = archive.get_i32("tokenizer.ggml.eos_token_id", 248046);
-    pad_id_ = archive.get_i32("tokenizer.ggml.padding_token_id", 248044);
-    im_start_id_ = piece_to_id("<|im_start|>");
-    im_end_id_   = piece_to_id("<|im_end|>");
+    const std::string arch_str = archive.get_str("general.architecture", "");
+    const std::string pre_str  = archive.get_str("tokenizer.ggml.pre", "");
+    is_nemochonk_ = (arch_str == "nemochonk");
+    tekken_num3_  = (pre_str == "tekken-num3");
+    tekken_pre_   = tekken_num3_ || (pre_str == "tekken") || (pre_str == "pixtral") || is_nemochonk_;
+
+    bos_id_ = archive.get_i32("tokenizer.ggml.bos_token_id", is_nemochonk_ ? 1 : -1);
+    eos_id_ = archive.get_i32("tokenizer.ggml.eos_token_id", is_nemochonk_ ? 2 : 248046);
+    pad_id_ = archive.get_i32("tokenizer.ggml.padding_token_id", is_nemochonk_ ? 11 : 248044);
+    im_start_id_    = piece_to_id("<|im_start|>");
+    im_end_id_      = piece_to_id("<|im_end|>");
+    think_start_id_ = piece_to_id(is_nemochonk_ ? "[THINK]" : "<think>");
+    think_end_id_   = piece_to_id(is_nemochonk_ ? "[/THINK]" : "</think>");
+    if (think_start_id_ < 0) think_start_id_ = piece_to_id("[THINK]");
+    if (think_end_id_ < 0)   think_end_id_   = piece_to_id("[/THINK]");
+    if (is_nemochonk_ && im_start_id_ < 0) im_start_id_ = piece_to_id("[INST]");
     if (im_end_id_ < 0) im_end_id_ = eos_id_;
 
     // Load BPE merge ranks
@@ -328,6 +343,120 @@ std::vector<std::string> Qwen4Tokenizer::pretokenize_qwen(const std::string& tex
     return out;
 }
 
+// Exact Tekken / Tekken-Num3 pre-tokenizer (`llama-vocab.cpp:464`):
+// [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+ |
+// [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))* |
+// \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2} |
+//  ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+std::vector<std::string> Qwen4Tokenizer::pretokenize_tekken(const std::string& text, bool num3) const {
+    std::vector<uint32_t> cps;
+    std::vector<size_t> byte_off;
+    cps.reserve(text.size());
+    byte_off.reserve(text.size() + 1);
+    size_t p = 0;
+    while (p < text.size()) {
+        byte_off.push_back(p);
+        cps.push_back(utf8_decode(text, p));
+    }
+    byte_off.push_back(text.size());
+
+    std::vector<std::string> out;
+    const size_t n = cps.size();
+    size_t i = 0;
+
+    auto emit = [&](size_t start, size_t end) {
+        if (end > start) {
+            out.emplace_back(text.data() + byte_off[start], byte_off[end] - byte_off[start]);
+        }
+    };
+    auto is_lower_ascii = [](uint32_t cp) { return cp >= 'a' && cp <= 'z'; };
+    auto is_upper_ascii = [](uint32_t cp) { return cp >= 'A' && cp <= 'Z'; };
+
+    while (i < n) {
+        // 1. Optional non-\r\n\p{L}\p{N} prefix + cased letter/mark run
+        size_t l0 = std::string::npos;
+        if (is_cp_letter_or_mark(cps[i])) {
+            l0 = i;
+        } else if (!is_cp_newline(cps[i]) && !is_cp_number(cps[i]) &&
+                   i + 1 < n && is_cp_letter_or_mark(cps[i + 1])) {
+            l0 = i + 1;
+        }
+        if (l0 != std::string::npos) {
+            size_t j = l0;
+            while (j < n && is_cp_letter_or_mark(cps[j]) && !is_lower_ascii(cps[j])) {
+                ++j;
+            }
+            size_t k = j;
+            while (k < n && is_cp_letter_or_mark(cps[k]) && !is_upper_ascii(cps[k])) {
+                ++k;
+            }
+            if (k > l0) {
+                emit(i, k);
+                i = k;
+                continue;
+            }
+        }
+
+        // 2. Numbers: tekken-num3 splits digits right-aligned in groups of 3; plain tekken uses single digit.
+        if (is_cp_number(cps[i])) {
+            if (!num3) {
+                emit(i, i + 1);
+                ++i;
+            } else {
+                size_t d_end = i + 1;
+                while (d_end < n && is_cp_number(cps[d_end])) ++d_end;
+                const size_t rem = d_end - i;
+                const size_t chunk = ((rem - 1) % 3) + 1;
+                emit(i, i + chunk);
+                i += chunk;
+            }
+            continue;
+        }
+
+        // 3.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        {
+            const size_t start = i;
+            size_t cur = i;
+            if (cps[cur] == ' ' && cur + 1 < n) ++cur;
+            if (cur < n && !is_cp_space(cps[cur]) && !is_cp_letter_or_mark(cps[cur]) && !is_cp_number(cps[cur])) {
+                size_t j = cur + 1;
+                while (j < n && !is_cp_space(cps[j]) && !is_cp_letter_or_mark(cps[j]) && !is_cp_number(cps[j])) ++j;
+                while (j < n && (is_cp_newline(cps[j]) || cps[j] == '/')) ++j;
+                emit(start, j);
+                i = j;
+                continue;
+            }
+        }
+
+        // 4. \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_cp_space(cps[i])) {
+            size_t j = i;
+            size_t last_nl = std::string::npos;
+            while (j < n && is_cp_space(cps[j])) {
+                if (is_cp_newline(cps[j])) last_nl = j;
+                ++j;
+            }
+            if (last_nl != std::string::npos) {
+                emit(i, last_nl + 1);
+                i = last_nl + 1;
+                continue;
+            }
+            if (j < n && j - i > 1) {
+                emit(i, j - 1);
+                i = j - 1;
+            } else {
+                emit(i, j);
+                i = j;
+            }
+            continue;
+        }
+
+        emit(i, i + 1);
+        ++i;
+    }
+    return out;
+}
+
 void Qwen4Tokenizer::bpe_encode_chunk(const std::string& byte_encoded, std::vector<int32_t>& out) const {
     if (byte_encoded.empty()) return;
 
@@ -424,7 +553,7 @@ std::vector<int32_t> Qwen4Tokenizer::encode(const std::string& text, bool parse_
     const auto& codec = gpt2_codec();
     auto encode_plain = [&](const std::string& seg) {
         if (seg.empty()) return;
-        auto chunks = pretokenize_qwen(seg);
+        auto chunks = tekken_pre_ ? pretokenize_tekken(seg, tekken_num3_) : pretokenize_qwen(seg);
         for (const auto& c : chunks) {
             bpe_encode_chunk(codec.encode_bytes(c), out);
         }
@@ -439,8 +568,7 @@ std::vector<int32_t> Qwen4Tokenizer::encode(const std::string& text, bool parse_
     size_t plain_start = 0;
     while (pos < text.size()) {
         bool matched = false;
-        // Quick check: Qwen special tokens start with '<'
-        if (text[pos] == '<') {
+        if (special_first_byte_[static_cast<unsigned char>(text[pos])]) {
             for (const auto& [sp, id] : special_tokens_) {
                 if (pos + sp.size() <= text.size() &&
                     text.compare(pos, sp.size(), sp) == 0) {
@@ -487,6 +615,35 @@ std::string Qwen4Tokenizer::apply_chat_template(const std::vector<ChatMessage>& 
                                                 bool add_generation_prompt,
                                                 bool enable_thinking,
                                                 const std::string& tools_json) const {
+    if (is_nemochonk_) {
+        std::ostringstream oss;
+        oss << "<s>";
+        bool first_user = true;
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "system") {
+                oss << "[SYSTEM_PROMPT]" << m.content << "[/SYSTEM_PROMPT]";
+            } else if (m.role == "user") {
+                if (first_user) {
+                    first_user = false;
+                    if (!tools_json.empty()) {
+                        oss << "[AVAILABLE_TOOLS]" << tools_json << "[/AVAILABLE_TOOLS]";
+                    }
+                    oss << "[MODEL_SETTINGS]{\"reasoning_effort\":\"high\"}[/MODEL_SETTINGS]";
+                }
+                oss << "[INST]" << m.content << "[/INST]";
+            } else if (m.role == "assistant") {
+                oss << m.content << "</s>";
+            } else if (m.role == "tool") {
+                oss << "[TOOL_RESULTS]" << m.content << "[/TOOL_RESULTS]";
+            }
+        }
+        if (add_generation_prompt && !enable_thinking) {
+            oss << "[THINK][/THINK]";
+        }
+        return oss.str();
+    }
+
     std::ostringstream oss;
     bool has_system = (!messages.empty() && messages[0].role == "system");
 

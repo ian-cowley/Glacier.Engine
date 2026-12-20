@@ -2181,7 +2181,11 @@ void test_ple_iq4_nl_and_split_shard() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool cpu_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--cpu-only") == 0) cpu_only = true;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     test_ple_q8_0();
     test_ple_fp8_e4m3();
@@ -2191,7 +2195,11 @@ int main() {
     test_samplers();
     test_tmac_2bit();
     test_spin_pool_concurrency();
-    test_vk_round2_parity();
+    if (!cpu_only) {
+        test_vk_round2_parity();
+    } else {
+        std::printf("[skip] 9. Vulkan Round-2 GPU shader parity skipped (--cpu-only).\n");
+    }
     test_ple_iq4_nl_and_split_shard();
 
     if (g_failures == 0) {

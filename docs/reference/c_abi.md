@@ -50,6 +50,7 @@ Initialize with `strix_default_load_params(&params)` before mutating fields so `
 | `top_k` / `top_p` | `int32_t` / `float` | Nucleus/top-k defaults (`20` / `0.95f`). |
 | `seed` | `uint64_t` | PRNG seed for stochastic sampling. |
 | `enable_thinking` | `int32_t` | `0` disables reasoning (`--reasoning off`). |
+| `max_think_tokens` | `int32_t` | Maximum thinking tokens at offset `28` (`0` = unlimited). |
 
 ### `strix_metrics_t`
 

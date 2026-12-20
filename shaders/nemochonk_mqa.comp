@@ -1,0 +1,605 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Exact NemoChonk NoPE Sparse DSA MQA (16 Q heads : 1 KV head, head_dim = 256, kq_scale = 0.0625)
+//   + Top-2048 Lightning Indexer (4 Q/K heads, idx_dim = 128).
+//
+// Specializations:
+//   USE_SHARED_KV == 0 (local_size_x = 128 = 4 Wave32 subgroups):
+//     Mode 0: Write F16 k_cache, F16 v_cache, LayerNorm(eps=1e-6) -> F16 idx_k_cache (gx = batch)
+//     Mode 1: Lightning Indexer Top-K scoring (kv_len > 2048) -> idx_scores[batch, kv_len] (gx = (kv_len + 3)/4, gy = batch)
+//     Mode 2: Select exact Top-2048 indices per token -> aux_addr = sel_cells[batch, 2048], v_cache_addr = sel_count[batch] (gx = batch)
+//     Mode 3: 4-Warp Split-KV NoPE MQA FlashAttention + LDS softmax merge (gx = batch * 16)
+//     Mode 4: Sequential MQA K/V/IdxK slot compaction after tree commit (gx = 1, t < 32)
+//     Mode 5: 16-Head Shared-KV Split-KV Decode (gx = 16 splits, gy = batch, local_size_x = 128)
+//     Mode 6: Split-KV 16-split Reduction -> attn_out[B, 4096] (gx = 16 heads, gy = batch, local_size_x = 128)
+//   USE_SHARED_KV == 1 (local_size_x = 256 = 8 Wave32 subgroups):
+//     Mode 3: 8-Q-Head Shared KV Tile NoPE MQA FlashAttention for prefill (gx = batch * 2)
+layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint USE_SHARED_KV = 0u;
+layout(constant_id = 1) const uint WG_SIZE       = 128u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qkv_idxk_addr;    // Mode 0: [B, 4736] | Mode 3: q_base ([B, 4736] at +0!) | Mode 1: idx_q [B, 512]
+    uint64_t k_cache_addr;     // [max_seq, 256] F16 (Mode 0/3) or idx_k_cache (Mode 1)
+    uint64_t v_cache_addr;     // [max_seq, 256] F16
+    uint64_t idx_k_cache_addr; // Mode 0: [max_seq, 128] F16 | Mode 1: idx_w [B, 4] | Mode 3: sel_cells [B, 2048]
+    uint64_t out_addr;         // Mode 0: k_norm_w[128] | Mode 1: idx_scores[B, stride] | Mode 2: idx_scores | Mode 3: attn_out[B, 4096]
+    uint64_t aux_addr;         // Mode 0: k_norm_b[128] | Mode 2: sel_cells[B, 2048] | Mode 3: sel_count[B]
+    uint64_t ctrl_addr;        // StepControlBlock (optional when flags bit 0 == 1)
+    uint     mode;
+    uint     start_pos;        // token 0's KV slot (or pos)
+    uint     batch;
+    uint     stride_or_topk;   // Mode 1/2: max_seq / top_k (2048) | Mode 3: qkv_stride_floats (4736 or 4096)
+    uint     flags;            // bit 0: use_ctrl, bit 1: is_mtp_ctrl
+    float    eps;              // 1e-6 for LayerNorm, 0.0625 for MQA
+} pc;
+
+// Split-KV LDS (USE_SHARED_KV == 0) + Mode 0 Indexer K LayerNorm scratch
+shared float sBuf0[(USE_SHARED_KV == 0u) ? 1024u : 1u];
+shared float sMax[(USE_SHARED_KV == 0u) ? 4u : 1u];
+shared float sSum[(USE_SHARED_KV == 0u) ? 4u : 1u];
+shared uint  sCandIdx[(USE_SHARED_KV == 0u) ? 4u : 1u];
+shared uvec4 sSplitK[(USE_SHARED_KV == 0u) ? 128u : 1u];
+shared uvec4 sSplitV[(USE_SHARED_KV == 0u) ? 128u : 1u];
+shared float sSpW[(USE_SHARED_KV == 0u) ? 16u : 1u];
+shared float sSpM[(USE_SHARED_KV == 0u) ? 16u : 1u];
+shared float sSpL[(USE_SHARED_KV == 0u) ? 16u : 1u];
+
+// Shared KV tile LDS (USE_SHARED_KV != 0): 8 KV slots * 256 F16 (= 32 uvec4 per slot)
+shared uvec4 sK[(USE_SHARED_KV != 0u) ? 256u : 1u];
+shared uvec4 sV[(USE_SHARED_KV != 0u) ? 256u : 1u];
+
+void unpackF16x8(uvec4 p, out vec4 a, out vec4 b) {
+    vec2 h0 = unpackHalf2x16(p.x);
+    vec2 h1 = unpackHalf2x16(p.y);
+    vec2 h2 = unpackHalf2x16(p.z);
+    vec2 h3 = unpackHalf2x16(p.w);
+    a = vec4(h0, h1);
+    b = vec4(h2, h3);
+}
+
+uvec4 packF16x8(vec4 a, vec4 b) {
+    return uvec4(
+        packHalf2x16(a.xy),
+        packHalf2x16(a.zw),
+        packHalf2x16(b.xy),
+        packHalf2x16(b.zw)
+    );
+}
+
+uint resolve_base_pos() {
+    uint basePos = pc.start_pos;
+    if ((pc.flags & 1u) != 0u && pc.ctrl_addr != 0ul) {
+        U32Buf CTRL = U32Buf(pc.ctrl_addr);
+        basePos = ((pc.flags & 2u) != 0u) ? CTRL.d[6] : CTRL.d[0];
+    }
+    return basePos;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    if (USE_SHARED_KV != 0u) {
+        // Prefill Mode 3: 8 Q heads share 1 KV slot tile in LDS (local_size_x = 256)
+        uint wg = gl_WorkGroupID.x;
+        uint tok = wg >> 1u;
+        uint qHalf = wg & 1u; // 0: heads 0..7, 1: heads 8..15
+        if (tok >= pc.batch) return;
+
+        uint basePos = resolve_base_pos();
+        uint kvLen = basePos + tok + 1u;
+        uint qh = qHalf * 8u + sg;
+        uint qStride4 = pc.stride_or_topk >> 2u;
+
+        U32Buf SCNT  = U32Buf(pc.aux_addr);
+        U32Buf CELLS = U32Buf(pc.idx_k_cache_addr);
+        bool isSparse = (pc.aux_addr != 0ul && SCNT.d[tok] > 0u);
+        uint nSteps = isSparse ? SCNT.d[tok] : kvLen;
+        uint cOff = tok * 2048u;
+
+        Vec4Buf Q4 = Vec4Buf(pc.qkv_idxk_addr);
+        uint qBase4 = tok * qStride4 + qh * 64u + lane * 2u;
+        vec4 q0 = Q4.d[qBase4 + 0u] * pc.eps;
+        vec4 q1 = Q4.d[qBase4 + 1u] * pc.eps;
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        float mVal = -1e30;
+        float lVal = 0.0;
+
+        Uvec4Buf KC4 = Uvec4Buf(pc.k_cache_addr);
+        Uvec4Buf VC4 = Uvec4Buf(pc.v_cache_addr);
+
+        for (uint s0 = 0u; s0 < nSteps; s0 += 8u) {
+            uint tileLen = min(8u, nSteps - s0);
+            if (sg < tileLen) {
+                uint cell = isSparse ? CELLS.d[cOff + s0 + sg] : (s0 + sg);
+                uint kvBase4 = cell * 32u + lane;
+                sK[sg * 32u + lane] = KC4.d[kvBase4];
+                sV[sg * 32u + lane] = VC4.d[kvBase4];
+            }
+            barrier();
+
+            for (uint ts = 0u; ts < tileLen; ts++) {
+                vec4 k0, k1, v0, v1;
+                unpackF16x8(sK[ts * 32u + lane], k0, k1);
+                float score = subgroupAdd(dot(q0, k0) + dot(q1, k1));
+                float mNew = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                unpackF16x8(sV[ts * 32u + lane], v0, v1);
+                acc0 = fma(vec4(w), v0, acc0 * alpha);
+                acc1 = fma(vec4(w), v1, acc1 * alpha);
+                mVal = mNew;
+            }
+            barrier();
+        }
+
+        float invL = (lVal > 0.0) ? (1.0 / lVal) : 0.0;
+        Vec4Buf OUT4 = Vec4Buf(pc.out_addr);
+        uint oBase4 = (tok * 16u + qh) * 64u + lane * 2u;
+        OUT4.d[oBase4 + 0u] = acc0 * invL;
+        OUT4.d[oBase4 + 1u] = acc1 * invL;
+        return;
+    }
+
+    // USE_SHARED_KV == 0 (local_size_x = 128)
+    if (pc.mode == 0u) {
+        // Write FP16 K(256), V(256), and LayerNormed Indexer-K(128)
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.batch) return;
+        uint basePos = resolve_base_pos();
+        uint slot = basePos + b;
+        uint stride4 = pc.stride_or_topk >> 2u; // 4736 / 4 = 1184
+
+        Vec4Buf  IN4  = Vec4Buf(pc.qkv_idxk_addr);
+        Uvec4Buf KC4  = Uvec4Buf(pc.k_cache_addr);
+        Uvec4Buf VC4  = Uvec4Buf(pc.v_cache_addr);
+
+        // First 64 threads copy 256 floats -> 32 uvec4 FP16 (2 uvec4? Wait: 64 threads * 4 floats = 256 -> 32 threads do 8 floats = 1 uvec4!)
+        if (t < 32u) {
+            uint kOff = b * stride4 + (4096u >> 2u) + t * 2u;
+            uint vOff = b * stride4 + (4352u >> 2u) + t * 2u;
+            KC4.d[slot * 32u + t] = packF16x8(IN4.d[kOff], IN4.d[kOff + 1u]);
+            VC4.d[slot * 32u + t] = packF16x8(IN4.d[vOff], IN4.d[vOff + 1u]);
+        }
+
+        // Indexer-K LayerNorm over 128 floats (1 float per thread!)
+        F32Buf INF = F32Buf(pc.qkv_idxk_addr);
+        F32Buf KW  = F32Buf(pc.out_addr);
+        F32Buf KB  = F32Buf(pc.aux_addr);
+        float kv = INF.d[b * pc.stride_or_topk + 4608u + t];
+        sBuf0[t] = kv;
+        float sgSum = subgroupAdd(kv);
+        if (lane == 0u) sSum[sg] = sgSum;
+        barrier();
+        float mean = (sSum[0] + sSum[1] + sSum[2] + sSum[3]) * (1.0 / 128.0);
+        float diff = kv - mean;
+        float sgVar = subgroupAdd(diff * diff);
+        if (lane == 0u) sMax[sg] = sgVar;
+        barrier();
+        float var = (sMax[0] + sMax[1] + sMax[2] + sMax[3]) * (1.0 / 128.0);
+        float normv = diff * inversesqrt(var + pc.eps) * KW.d[t] + KB.d[t];
+        sBuf0[t] = normv;
+        barrier();
+
+        if (t < 16u) {
+            // 16 threads pack 128 floats -> 16 uvec4? Wait: 16 * 8 = 128 floats! 16 uvec4 per token!
+            uint base = t * 8u;
+            vec4 a = vec4(sBuf0[base + 0u], sBuf0[base + 1u], sBuf0[base + 2u], sBuf0[base + 3u]);
+            vec4 bv = vec4(sBuf0[base + 4u], sBuf0[base + 5u], sBuf0[base + 6u], sBuf0[base + 7u]);
+            Uvec4Buf IK4 = Uvec4Buf(pc.idx_k_cache_addr);
+            IK4.d[slot * 16u + t] = packF16x8(a, bv);
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Lightning Indexer scores: 4 subgroups handle 4 consecutive KV positions (1 KV pos per subgroup)
+        uint kv0 = gl_WorkGroupID.x * 4u + sg;
+        uint b = gl_WorkGroupID.y;
+        if (b >= pc.batch) return;
+        uint basePos = resolve_base_pos();
+        bool treeMode = ((pc.flags & 4u) != 0u) && (pc.ctrl_addr != 0ul);
+        uint kvLen = basePos + b + 1u;
+        uint ancMask = treeMode ? U32Buf(pc.ctrl_addr).d[8u + b] : 0xFFFFFFFFu;
+        if (kv0 >= kvLen) return;
+        if (treeMode && kv0 >= basePos) {
+            uint bit = kv0 - basePos;
+            if (bit < 32u && ((ancMask & (1u << bit)) == 0u)) {
+                if (lane == 0u) {
+                    F32Buf(pc.out_addr).d[b * pc.stride_or_topk + kv0] = -1e30;
+                }
+                return;
+            }
+        }
+
+        Uvec2Buf IK2 = Uvec2Buf(pc.k_cache_addr);
+        Vec4Buf  IQ4 = Vec4Buf(pc.qkv_idxk_addr);
+        F32Buf   IW  = F32Buf(pc.idx_k_cache_addr);
+        F32Buf   SCO = F32Buf(pc.out_addr);
+
+        uvec2 kp = IK2.d[kv0 * 32u + lane];
+        vec4 kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+
+        float total = 0.0;
+        uint qBase = b * (512u >> 2u);
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            vec4 qv = IQ4.d[qBase + h * 32u + lane];
+            float qk = subgroupAdd(dot(qv, kv));
+            if (lane == 0u) {
+                total += max(qk, 0.0) * IW.d[b * 4u + h];
+            }
+        }
+        if (lane == 0u) {
+            float sc = (pc.eps != 0.0) ? pc.eps : 1.0;
+            SCO.d[b * pc.stride_or_topk + kv0] = total * sc;
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Select exact Top-2048 indices per token (only when kvLen > 2048, rare long-ctx)
+        // Binary histogram / threshold search + gather in 1 WG of 128 threads!
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.batch) return;
+        uint basePos = resolve_base_pos();
+        uint kvLen = basePos + b + 1u;
+        U32Buf SCNT  = U32Buf(pc.v_cache_addr);
+        U32Buf CELLS = U32Buf(pc.aux_addr);
+        if (kvLen <= 2048u) {
+            if (t == 0u) SCNT.d[b] = 0u;
+            return;
+        }
+
+        F32Buf SCO = F32Buf(pc.out_addr);
+        uint sBase = b * pc.stride_or_topk;
+
+        // Find global min/max score
+        float lmin = 1e30, lmax = -1e30;
+        for (uint i = t; i < kvLen; i += 128u) {
+            float v = SCO.d[sBase + i];
+            lmin = min(lmin, v);
+            lmax = max(lmax, v);
+        }
+        float sgMin = subgroupMin(lmin);
+        float sgMax = subgroupMax(lmax);
+        if (lane == 0u) { sSum[sg] = sgMin; sMax[sg] = sgMax; }
+        barrier();
+        float gmin = min(min(sSum[0], sSum[1]), min(sSum[2], sSum[3]));
+        float gmax = max(max(sMax[0], sMax[1]), max(sMax[2], sMax[3]));
+
+        // 28 iterations of binary search for threshold tau such that count(score > tau) <= 2048 <= count(score >= tau)
+        float lo = gmin - 1.0, hi = gmax + 1.0;
+        for (int it = 0; it < 28; ++it) {
+            float mid = 0.5 * (lo + hi);
+            uint cnt = 0u;
+            for (uint i = t; i < kvLen; i += 128u) {
+                if (SCO.d[sBase + i] >= mid) ++cnt;
+            }
+            uint sgCnt = subgroupAdd(cnt);
+            if (lane == 0u) sCandIdx[sg] = sgCnt;
+            barrier();
+            uint tot = sCandIdx[0] + sCandIdx[1] + sCandIdx[2] + sCandIdx[3];
+            if (tot > 2048u) lo = mid;
+            else hi = mid;
+        }
+
+        float tau = hi;
+        if (t == 0u) sCandIdx[0] = 0u;
+        barrier();
+
+        uint cOff = b * 2048u;
+        // Pass 1: strictly > tau
+        for (uint i = t; i < kvLen; i += 128u) {
+            if (SCO.d[sBase + i] > tau) {
+                uint pos = atomicAdd(sCandIdx[0], 1u);
+                if (pos < 2048u) CELLS.d[cOff + pos] = i;
+            }
+        }
+        barrier();
+        // Pass 2: ties >= tau until 2048 filled
+        for (uint i = t; i < kvLen; i += 128u) {
+            if (sCandIdx[0] >= 2048u) break;
+            if (SCO.d[sBase + i] == tau) {
+                uint pos = atomicAdd(sCandIdx[0], 1u);
+                if (pos < 2048u) CELLS.d[cOff + pos] = i;
+            }
+        }
+        barrier();
+        if (t == 0u) {
+            SCNT.d[b] = min(sCandIdx[0], 2048u);
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // Sequential MQA K/V/IdxK compaction after speculative tree commit (1 warp, n_accept <= 8)
+        if (t < 32u) {
+            U32Buf   META = U32Buf(pc.ctrl_addr);
+            Uvec4Buf KC4  = Uvec4Buf(pc.k_cache_addr);
+            Uvec4Buf VC4  = Uvec4Buf(pc.v_cache_addr);
+            Uvec4Buf IK4  = Uvec4Buf(pc.idx_k_cache_addr);
+            for (uint i = 1u; i < pc.batch; ++i) {
+                uint srcSlot = pc.start_pos + META.d[i];
+                uint dstSlot = pc.start_pos + i;
+                if (srcSlot != dstSlot) {
+                    KC4.d[dstSlot * 32u + t] = KC4.d[srcSlot * 32u + t];
+                    VC4.d[dstSlot * 32u + t] = VC4.d[srcSlot * 32u + t];
+                    if (t < 16u) {
+                        IK4.d[dstSlot * 16u + t] = IK4.d[srcSlot * 16u + t];
+                    }
+                }
+                subgroupMemoryBarrierBuffer();
+                subgroupBarrier();
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        // Mode 5: 16-Head Shared-KV Split-KV Decode (gx = 16 splits, gy = batch, local_size_x = 128 = 4 warps x 4 Q heads)
+        uint splitIdx = gl_WorkGroupID.x;
+        uint tok      = gl_WorkGroupID.y;
+        if (tok >= pc.batch) return;
+
+        uint basePos = resolve_base_pos();
+        uint kvLen = basePos + tok + 1u;
+        uint qStride4 = pc.stride_or_topk >> 2u;
+
+        U32Buf SCNT  = U32Buf(pc.aux_addr);
+        U32Buf CELLS = U32Buf(pc.idx_k_cache_addr);
+        bool isSparse = (pc.aux_addr != 0ul && SCNT.d[tok] > 0u);
+        uint nSteps = isSparse ? SCNT.d[tok] : kvLen;
+        uint cOff = tok * 2048u;
+
+        uint sBegin = (splitIdx * nSteps) >> 4u;
+        uint sEnd   = ((splitIdx + 1u) * nSteps) >> 4u;
+
+        Vec4Buf Q4 = Vec4Buf(pc.qkv_idxk_addr);
+        uint qhBase = sg * 4u;
+        vec4 q0A = Q4.d[tok * qStride4 + (qhBase + 0u) * 64u + lane * 2u + 0u] * pc.eps;
+        vec4 q0B = Q4.d[tok * qStride4 + (qhBase + 0u) * 64u + lane * 2u + 1u] * pc.eps;
+        vec4 q1A = Q4.d[tok * qStride4 + (qhBase + 1u) * 64u + lane * 2u + 0u] * pc.eps;
+        vec4 q1B = Q4.d[tok * qStride4 + (qhBase + 1u) * 64u + lane * 2u + 1u] * pc.eps;
+        vec4 q2A = Q4.d[tok * qStride4 + (qhBase + 2u) * 64u + lane * 2u + 0u] * pc.eps;
+        vec4 q2B = Q4.d[tok * qStride4 + (qhBase + 2u) * 64u + lane * 2u + 1u] * pc.eps;
+        vec4 q3A = Q4.d[tok * qStride4 + (qhBase + 3u) * 64u + lane * 2u + 0u] * pc.eps;
+        vec4 q3B = Q4.d[tok * qStride4 + (qhBase + 3u) * 64u + lane * 2u + 1u] * pc.eps;
+
+        vec4 acc0A = vec4(0.0), acc0B = vec4(0.0);
+        vec4 acc1A = vec4(0.0), acc1B = vec4(0.0);
+        vec4 acc2A = vec4(0.0), acc2B = vec4(0.0);
+        vec4 acc3A = vec4(0.0), acc3B = vec4(0.0);
+        float m0 = -1e30, m1 = -1e30, m2 = -1e30, m3 = -1e30;
+        float l0 = 0.0,   l1 = 0.0,   l2 = 0.0,   l3 = 0.0;
+
+        Uvec4Buf KC4 = Uvec4Buf(pc.k_cache_addr);
+        Uvec4Buf VC4 = Uvec4Buf(pc.v_cache_addr);
+
+        for (uint s0 = sBegin; s0 < sEnd; s0 += 4u) {
+            uint tile = min(4u, sEnd - s0);
+            if (sg < tile) {
+                uint cell = isSparse ? CELLS.d[cOff + s0 + sg] : (s0 + sg);
+                uint kvBase4 = cell * 32u + lane;
+                sSplitK[sg * 32u + lane] = KC4.d[kvBase4];
+                sSplitV[sg * 32u + lane] = VC4.d[kvBase4];
+            }
+            barrier();
+
+            for (uint ts = 0u; ts < tile; ++ts) {
+                vec4 k0, k1, v0, v1;
+                unpackF16x8(sSplitK[ts * 32u + lane], k0, k1);
+                unpackF16x8(sSplitV[ts * 32u + lane], v0, v1);
+
+                {
+                    float sc = subgroupAdd(dot(q0A, k0) + dot(q0B, k1));
+                    float mn = max(m0, sc); float al = exp(m0 - mn); float w = exp(sc - mn);
+                    l0 = l0 * al + w; acc0A = fma(vec4(w), v0, acc0A * al); acc0B = fma(vec4(w), v1, acc0B * al); m0 = mn;
+                }
+                {
+                    float sc = subgroupAdd(dot(q1A, k0) + dot(q1B, k1));
+                    float mn = max(m1, sc); float al = exp(m1 - mn); float w = exp(sc - mn);
+                    l1 = l1 * al + w; acc1A = fma(vec4(w), v0, acc1A * al); acc1B = fma(vec4(w), v1, acc1B * al); m1 = mn;
+                }
+                {
+                    float sc = subgroupAdd(dot(q2A, k0) + dot(q2B, k1));
+                    float mn = max(m2, sc); float al = exp(m2 - mn); float w = exp(sc - mn);
+                    l2 = l2 * al + w; acc2A = fma(vec4(w), v0, acc2A * al); acc2B = fma(vec4(w), v1, acc2B * al); m2 = mn;
+                }
+                {
+                    float sc = subgroupAdd(dot(q3A, k0) + dot(q3B, k1));
+                    float mn = max(m3, sc); float al = exp(m3 - mn); float w = exp(sc - mn);
+                    l3 = l3 * al + w; acc3A = fma(vec4(w), v0, acc3A * al); acc3B = fma(vec4(w), v1, acc3B * al); m3 = mn;
+                }
+            }
+            barrier();
+        }
+
+        Vec4Buf SPL4 = Vec4Buf(pc.out_addr);
+        F32Buf  SPLF = F32Buf(pc.out_addr);
+        uint d4 = lane * 2u;
+        uint b0 = ((tok * 16u + qhBase + 0u) * 16u + splitIdx) * 260u;
+        uint b1 = ((tok * 16u + qhBase + 1u) * 16u + splitIdx) * 260u;
+        uint b2 = ((tok * 16u + qhBase + 2u) * 16u + splitIdx) * 260u;
+        uint b3 = ((tok * 16u + qhBase + 3u) * 16u + splitIdx) * 260u;
+
+        SPL4.d[(b0 >> 2u) + d4 + 0u] = acc0A; SPL4.d[(b0 >> 2u) + d4 + 1u] = acc0B;
+        SPL4.d[(b1 >> 2u) + d4 + 0u] = acc1A; SPL4.d[(b1 >> 2u) + d4 + 1u] = acc1B;
+        SPL4.d[(b2 >> 2u) + d4 + 0u] = acc2A; SPL4.d[(b2 >> 2u) + d4 + 1u] = acc2B;
+        SPL4.d[(b3 >> 2u) + d4 + 0u] = acc3A; SPL4.d[(b3 >> 2u) + d4 + 1u] = acc3B;
+        if (lane == 0u) {
+            SPLF.d[b0 + 256u] = m0; SPLF.d[b0 + 257u] = l0;
+            SPLF.d[b1 + 256u] = m1; SPLF.d[b1 + 257u] = l1;
+            SPLF.d[b2 + 256u] = m2; SPLF.d[b2 + 257u] = l2;
+            SPLF.d[b3 + 256u] = m3; SPLF.d[b3 + 257u] = l3;
+        }
+        return;
+    }
+
+    if (pc.mode == 6u) {
+        // Mode 6: Merge 16 splits -> attn_out[B, 4096] (gx = 16 heads, gy = batch, local_size_x = 128)
+        uint qh  = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        if (tok >= pc.batch) return;
+
+        Vec4Buf SPL4 = Vec4Buf(pc.aux_addr);
+        F32Buf  SPLF = F32Buf(pc.aux_addr);
+        uint headSplitBase = (tok * 16u + qh) * 16u;
+
+        if (t < 16u) {
+            uint sf = (headSplitBase + t) * 260u;
+            sSpM[t] = SPLF.d[sf + 256u];
+            sSpL[t] = SPLF.d[sf + 257u];
+        }
+        barrier();
+
+        if (sg == 0u) {
+            float mv = (lane < 16u && sSpL[lane] > 0.0) ? sSpM[lane] : -1e30;
+            float mg = subgroupMax(mv);
+            float lv = (lane < 16u) ? sSpL[lane] : 0.0;
+            float w  = (lane < 16u && lv > 0.0) ? exp(mv - mg) : 0.0;
+            float ltot = subgroupAdd(w * lv);
+            float invL = (ltot > 0.0) ? (1.0 / ltot) : 0.0;
+            if (lane < 16u) {
+                sSpW[lane] = w * invL;
+            }
+        }
+        barrier();
+
+        vec4 oA = vec4(0.0), oB = vec4(0.0);
+        uint d4 = lane * 2u;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            uint sp = sg + k * 4u;
+            float ws = sSpW[sp];
+            if (ws > 0.0) {
+                uint sb4 = ((headSplitBase + sp) * 260u) >> 2u;
+                oA = fma(vec4(ws), SPL4.d[sb4 + d4 + 0u], oA);
+                oB = fma(vec4(ws), SPL4.d[sb4 + d4 + 1u], oB);
+            }
+        }
+        uint ldsB = sg * 256u + lane * 8u;
+        sBuf0[ldsB + 0u] = oA.x; sBuf0[ldsB + 1u] = oA.y; sBuf0[ldsB + 2u] = oA.z; sBuf0[ldsB + 3u] = oA.w;
+        sBuf0[ldsB + 4u] = oB.x; sBuf0[ldsB + 5u] = oB.y; sBuf0[ldsB + 6u] = oB.z; sBuf0[ldsB + 7u] = oB.w;
+        barrier();
+
+        if (sg == 0u) {
+            vec4 sumA = vec4(0.0), sumB = vec4(0.0);
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                uint lb = w * 256u + lane * 8u;
+                sumA += vec4(sBuf0[lb + 0u], sBuf0[lb + 1u], sBuf0[lb + 2u], sBuf0[lb + 3u]);
+                sumB += vec4(sBuf0[lb + 4u], sBuf0[lb + 5u], sBuf0[lb + 6u], sBuf0[lb + 7u]);
+            }
+            Vec4Buf OUT4 = Vec4Buf(pc.out_addr);
+            uint oBase4 = (tok * 16u + qh) * 64u + d4;
+            OUT4.d[oBase4 + 0u] = sumA;
+            OUT4.d[oBase4 + 1u] = sumB;
+        }
+        return;
+    }
+
+    // Mode 3 (USE_SHARED_KV == 0): 4-Warp Split-KV NoPE MQA FlashAttention (supports tree verify ancMask!)
+    uint wg = gl_WorkGroupID.x;
+    uint tok = wg >> 4u;
+    uint qh  = wg & 15u;
+    if (tok >= pc.batch) return;
+
+    uint basePos = resolve_base_pos();
+    bool treeMode = ((pc.flags & 4u) != 0u) && (pc.ctrl_addr != 0ul);
+    uint kvLen = basePos + tok + 1u;
+    uint ancMask = treeMode ? U32Buf(pc.ctrl_addr).d[8u + tok] : 0xFFFFFFFFu;
+    uint qStride4 = pc.stride_or_topk >> 2u;
+
+    U32Buf SCNT  = U32Buf(pc.aux_addr);
+    U32Buf CELLS = U32Buf(pc.idx_k_cache_addr);
+    bool isSparse = (pc.aux_addr != 0ul && SCNT.d[tok] > 0u);
+    uint nSteps = isSparse ? SCNT.d[tok] : kvLen;
+    uint cOff = tok * 2048u;
+
+    Vec4Buf Q4 = Vec4Buf(pc.qkv_idxk_addr);
+    uint qBase4 = tok * qStride4 + qh * 64u + lane * 2u;
+    vec4 q0 = Q4.d[qBase4 + 0u] * pc.eps;
+    vec4 q1 = Q4.d[qBase4 + 1u] * pc.eps;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    float mVal = -1e30;
+    float lVal = 0.0;
+
+    Uvec4Buf KC4 = Uvec4Buf(pc.k_cache_addr);
+    Uvec4Buf VC4 = Uvec4Buf(pc.v_cache_addr);
+
+    for (uint s = sg; s < nSteps; s += 4u) {
+        uint cell = isSparse ? CELLS.d[cOff + s] : s;
+        if (treeMode && cell >= basePos) {
+            uint bit = cell - basePos;
+            if (bit < 32u && ((ancMask & (1u << bit)) == 0u)) continue;
+        }
+        uint kvBase4 = cell * 32u + lane;
+        vec4 k0, k1, v0, v1;
+        unpackF16x8(KC4.d[kvBase4], k0, k1);
+        float score = subgroupAdd(dot(q0, k0) + dot(q1, k1));
+        float mNew = max(mVal, score);
+        float alpha = exp(mVal - mNew);
+        float w = exp(score - mNew);
+        lVal = lVal * alpha + w;
+        unpackF16x8(VC4.d[kvBase4], v0, v1);
+        acc0 = fma(vec4(w), v0, acc0 * alpha);
+        acc1 = fma(vec4(w), v1, acc1 * alpha);
+        mVal = mNew;
+    }
+
+    if (lane == 0u) {
+        sMax[sg] = mVal;
+        sSum[sg] = lVal;
+    }
+    uint ldsBase = sg * 256u + lane * 8u;
+    sBuf0[ldsBase + 0u] = acc0.x; sBuf0[ldsBase + 1u] = acc0.y;
+    sBuf0[ldsBase + 2u] = acc0.z; sBuf0[ldsBase + 3u] = acc0.w;
+    sBuf0[ldsBase + 4u] = acc1.x; sBuf0[ldsBase + 5u] = acc1.y;
+    sBuf0[ldsBase + 6u] = acc1.z; sBuf0[ldsBase + 7u] = acc1.w;
+    barrier();
+
+    if (sg == 0u) {
+        float mg = max(max(sMax[0], sMax[1]), max(sMax[2], sMax[3]));
+        float w0 = (sSum[0] > 0.0) ? exp(sMax[0] - mg) : 0.0;
+        float w1 = (sSum[1] > 0.0) ? exp(sMax[1] - mg) : 0.0;
+        float w2 = (sSum[2] > 0.0) ? exp(sMax[2] - mg) : 0.0;
+        float w3 = (sSum[3] > 0.0) ? exp(sMax[3] - mg) : 0.0;
+        float lg = w0 * sSum[0] + w1 * sSum[1] + w2 * sSum[2] + w3 * sSum[3];
+        float invL = (lg > 0.0) ? (1.0 / lg) : 0.0;
+
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0);
+        uint o0b = 0u * 256u + lane * 8u;
+        uint o1b = 1u * 256u + lane * 8u;
+        uint o2b = 2u * 256u + lane * 8u;
+        uint o3b = 3u * 256u + lane * 8u;
+        o0 += w0 * vec4(sBuf0[o0b + 0u], sBuf0[o0b + 1u], sBuf0[o0b + 2u], sBuf0[o0b + 3u]);
+        o1 += w0 * vec4(sBuf0[o0b + 4u], sBuf0[o0b + 5u], sBuf0[o0b + 6u], sBuf0[o0b + 7u]);
+        o0 += w1 * vec4(sBuf0[o1b + 0u], sBuf0[o1b + 1u], sBuf0[o1b + 2u], sBuf0[o1b + 3u]);
+        o1 += w1 * vec4(sBuf0[o1b + 4u], sBuf0[o1b + 5u], sBuf0[o1b + 6u], sBuf0[o1b + 7u]);
+        o0 += w2 * vec4(sBuf0[o2b + 0u], sBuf0[o2b + 1u], sBuf0[o2b + 2u], sBuf0[o2b + 3u]);
+        o1 += w2 * vec4(sBuf0[o2b + 4u], sBuf0[o2b + 5u], sBuf0[o2b + 6u], sBuf0[o2b + 7u]);
+        o0 += w3 * vec4(sBuf0[o3b + 0u], sBuf0[o3b + 1u], sBuf0[o3b + 2u], sBuf0[o3b + 3u]);
+        o1 += w3 * vec4(sBuf0[o3b + 4u], sBuf0[o3b + 5u], sBuf0[o3b + 6u], sBuf0[o3b + 7u]);
+
+        Vec4Buf OUT4 = Vec4Buf(pc.out_addr);
+        uint oBase4 = (tok * 16u + qh) * 64u + lane * 2u;
+        OUT4.d[oBase4 + 0u] = o0 * invL;
+        OUT4.d[oBase4 + 1u] = o1 * invL;
+    }
+}
