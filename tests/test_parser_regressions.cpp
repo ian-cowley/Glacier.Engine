@@ -1,5 +1,6 @@
 #include "strix/gguf.h"
 #include "strix/nemochonk_moe.h"
+#include "strix/vk_runtime.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -290,6 +291,73 @@ void test_gguf_regressions(const fs::path& tmp_dir) {
     }
 }
 
+void test_vk_device_filtering() {
+    EXPECT_TRUE(strix::is_software_vulkan_device(static_cast<uint32_t>(VK_PHYSICAL_DEVICE_TYPE_CPU), "CPU"),
+                "CPU deviceType classified as software");
+    EXPECT_TRUE(strix::is_software_vulkan_device(static_cast<uint32_t>(VK_PHYSICAL_DEVICE_TYPE_OTHER), "llvmpipe (LLVM 19)"),
+                "llvmpipe classified as software");
+    EXPECT_TRUE(strix::is_software_vulkan_device(static_cast<uint32_t>(VK_PHYSICAL_DEVICE_TYPE_OTHER), "Microsoft Basic Render Driver"),
+                "Microsoft Basic Render Driver classified as software");
+    EXPECT_TRUE(!strix::is_software_vulkan_device(static_cast<uint32_t>(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), "NVIDIA GeForce RTX 4060 Laptop GPU"),
+                "RTX 4060 not software");
+
+    EXPECT_TRUE(strix::is_layered_d3d12_device(23u, "Generic Adapter", "mesa"),
+                "VK_DRIVER_ID_MESA_DOZEN (23) classified as layered Dozen");
+    EXPECT_TRUE(strix::is_layered_d3d12_device(0u, "Microsoft Direct3D12 (NVIDIA GeForce RTX 4060 Laptop GPU)", ""),
+                "Microsoft Direct3D12 name classified as layered Dozen");
+    EXPECT_TRUE(strix::is_layered_d3d12_device(0u, "Adapter", "Dozen Vulkan-on-D3D12"),
+                "Dozen driver name classified as layered Dozen");
+    EXPECT_TRUE(!strix::is_layered_d3d12_device(1u, "AMD Radeon(TM) 890M Graphics", "AMD proprietary driver"),
+                "Native Radeon 890M not layered Dozen");
+    EXPECT_TRUE(!strix::is_layered_d3d12_device(4u, "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA"),
+                "Native RTX 4060 not layered Dozen");
+    EXPECT_TRUE(!strix::is_layered_d3d12_device(3u, "AMD Radeon 890M Graphics (RADV STRIX1)", "radv"),
+                "Native RADV not layered Dozen");
+    EXPECT_TRUE(!strix::is_software_vulkan_device(0u, nullptr), "null device_name safe for software check");
+    EXPECT_TRUE(!strix::is_layered_d3d12_device(0u, nullptr, nullptr), "null names safe for Dozen check");
+
+    // Deterministic device-selection matrix (runs identically on headless CI runners without GPUs).
+    {
+        std::string sel_err;
+        // Mixed host: [0=Dozen, 1=Native, 2=Software, 3=Dozen]
+        std::vector<bool> sw = {false, false, true, false};
+        std::vector<bool> dz = {true, false, false, true};
+        EXPECT_TRUE(strix::select_vulkan_physical_device(sw, dz, 0, false, &sel_err) == 1,
+                    "Mixed host selects native GPU ahead of Dozen");
+        EXPECT_TRUE(strix::select_vulkan_physical_device(sw, dz, 1, false, &sel_err) == -1 &&
+                        sel_err.find("1 selectable GPU(s) [0..0]: 1 native, 2 layered D3D12/Dozen filtered") != std::string::npos,
+                    "Filtered Dozen host rejects ordinal 1 with clear message");
+        EXPECT_TRUE(strix::select_vulkan_physical_device(sw, dz, -1, false, &sel_err) == -1 &&
+                        sel_err.find("ordinal -1 out of range") != std::string::npos,
+                    "Negative ordinal rejected explicitly");
+        EXPECT_TRUE(strix::select_vulkan_physical_device(sw, dz, 1, true, &sel_err) == 0 &&
+                        strix::select_vulkan_physical_device(sw, dz, 2, true, &sel_err) == 3,
+                    "allow_dozen=true appends Dozen GPUs after native GPUs");
+        EXPECT_TRUE(strix::select_vulkan_physical_device(sw, dz, 5, true, &sel_err) == -1 &&
+                        sel_err.find("3 selectable GPU(s) [0..2]: 1 native, 2 layered D3D12/Dozen enabled") != std::string::npos,
+                    "Out-of-range message with allow_dozen=true reports accurate selectable range");
+
+        // Dozen-only host
+        EXPECT_TRUE(strix::select_vulkan_physical_device({false}, {true}, 0, false, &sel_err) == -1 &&
+                        sel_err.find("STRIX_ALLOW_DOZEN=1") != std::string::npos,
+                    "Dozen-only host rejects by default with override hint");
+        EXPECT_TRUE(strix::select_vulkan_physical_device({false}, {true}, 0, true, &sel_err) == 0,
+                    "Dozen-only host succeeds with allow_dozen=true");
+
+        // Software-only host
+        EXPECT_TRUE(strix::select_vulkan_physical_device({true}, {false}, 0, true, &sel_err) == -1 &&
+                        sel_err.find("No hardware Vulkan GPU") != std::string::npos,
+                    "Software-only host rejected");
+    }
+
+    // Out-of-range & negative ordinals must fail cleanly with a diagnostic message.
+    strix::VkRuntime vk;
+    std::string err;
+    EXPECT_TRUE(!vk.init(99, &err) && !err.empty(), "VkRuntime::init(99) fails cleanly with diagnostic");
+    err.clear();
+    EXPECT_TRUE(!vk.init(-1, &err) && !err.empty(), "VkRuntime::init(-1) fails cleanly with diagnostic");
+}
+
 } // namespace
 
 int main() {
@@ -300,6 +368,7 @@ int main() {
 
     test_strixm5_regressions(tmp_dir);
     test_gguf_regressions(tmp_dir);
+    test_vk_device_filtering();
 
     fs::remove_all(tmp_dir, ec);
     if (g_failures != 0) {

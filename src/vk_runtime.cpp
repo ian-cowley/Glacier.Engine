@@ -48,13 +48,24 @@ size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
 }
 
-bool is_software_device(const VkPhysicalDeviceProperties& props) {
-    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) return true;
-    std::string name(props.deviceName);
-    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return name.find("llvmpipe") != std::string::npos ||
-           name.find("lavapipe") != std::string::npos ||
-           name.find("swiftshader") != std::string::npos;
+#ifdef VK_DRIVER_ID_MESA_DOZEN
+constexpr uint32_t kVkDriverIdMesaDozen = static_cast<uint32_t>(VK_DRIVER_ID_MESA_DOZEN);
+#else
+constexpr uint32_t kVkDriverIdMesaDozen = 23u;
+#endif
+
+std::string bounded_vk_str(const char* s, size_t max_len) {
+    if (!s || max_len == 0) return {};
+    const void* nul = std::memchr(s, '\0', max_len);
+    const size_t len = nul ? static_cast<size_t>(static_cast<const char*>(nul) - s) : max_len;
+    return std::string(s, len);
+}
+
+std::string to_lower_ascii(const char* s) {
+    if (!s) return {};
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
 }
 
 std::string vk_err_str(const char* what, VkResult res) {
@@ -64,6 +75,91 @@ std::string vk_err_str(const char* what, VkResult res) {
 }
 
 } // namespace
+
+bool is_software_vulkan_device(uint32_t device_type, const char* device_name) noexcept {
+    if (device_type == static_cast<uint32_t>(VK_PHYSICAL_DEVICE_TYPE_CPU)) return true;
+    try {
+        const std::string name = to_lower_ascii(device_name);
+        return name.find("llvmpipe") != std::string::npos ||
+               name.find("lavapipe") != std::string::npos ||
+               name.find("swiftshader") != std::string::npos ||
+               name.find("microsoft basic render driver") != std::string::npos;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool is_layered_d3d12_device(uint32_t driver_id, const char* device_name, const char* driver_name) noexcept {
+    if (driver_id == kVkDriverIdMesaDozen) return true;
+    try {
+        const std::string dev = to_lower_ascii(device_name);
+        if (dev.find("microsoft direct3d12") != std::string::npos) return true;
+        const std::string drv = to_lower_ascii(driver_name);
+        if (drv.find("dozen") != std::string::npos) return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+bool allow_dozen_vulkan_env() noexcept {
+    const char* env = std::getenv("STRIX_ALLOW_DOZEN");
+    if (!env || env[0] == '\0') return false;
+    return env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y';
+}
+
+int select_vulkan_physical_device(const std::vector<bool>& is_software,
+                                  const std::vector<bool>& is_dozen,
+                                  int requested_ordinal,
+                                  bool allow_dozen,
+                                  std::string* err) {
+    if (is_software.size() != is_dozen.size()) {
+        if (err) *err = "Internal error: mismatched Vulkan device classification vectors";
+        return -1;
+    }
+
+    std::vector<int> native_indices;
+    std::vector<int> dozen_indices;
+    for (size_t i = 0; i < is_software.size(); ++i) {
+        if (is_software[i]) continue;
+        if (is_dozen[i]) dozen_indices.push_back(static_cast<int>(i));
+        else native_indices.push_back(static_cast<int>(i));
+    }
+
+    std::vector<int> selectable = native_indices;
+    if (allow_dozen) {
+        selectable.insert(selectable.end(), dozen_indices.begin(), dozen_indices.end());
+    }
+
+    if (selectable.empty()) {
+        if (!dozen_indices.empty()) {
+            if (err) {
+                *err = "Only layered Vulkan-on-D3D12 (Mesa Dozen) device(s) found; rejected because Mesa Dozen corrupts 64-bit bufferDeviceAddress suballocations (install a native Vulkan ICD or set STRIX_ALLOW_DOZEN=1 to override)";
+            }
+        } else if (err) {
+            *err = "No hardware Vulkan GPU found (software rasterizers skipped)";
+        }
+        return -1;
+    }
+
+    if (requested_ordinal < 0 || requested_ordinal >= static_cast<int>(selectable.size())) {
+        if (err) {
+            std::ostringstream oss;
+            oss << "Requested Vulkan device ordinal " << requested_ordinal << " out of range ("
+                << selectable.size() << " selectable GPU(s) [0.." << (selectable.size() - 1) << "]: "
+                << native_indices.size() << " native";
+            if (!dozen_indices.empty()) {
+                oss << ", " << dozen_indices.size() << " layered D3D12/Dozen "
+                    << (allow_dozen ? "enabled" : "filtered");
+            }
+            oss << ")";
+            *err = oss.str();
+        }
+        return -1;
+    }
+
+    return selectable[static_cast<size_t>(requested_ordinal)];
+}
 
 // ============================================================================
 // VkMegaArena
@@ -314,7 +410,7 @@ VkRuntime::~VkRuntime() {
     destroy();
 }
 
-bool VkRuntime::init(int device_ordinal, std::string* err) {
+bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_override) {
     destroy();
 
     uint32_t loader_api = VK_API_VERSION_1_1;
@@ -345,36 +441,70 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
     }
 
     uint32_t dev_count = 0;
-    vkEnumeratePhysicalDevices(instance_, &dev_count, nullptr);
+    res = vkEnumeratePhysicalDevices(instance_, &dev_count, nullptr);
+    if (res != VK_SUCCESS) {
+        if (err) *err = vk_err_str("vkEnumeratePhysicalDevices", res);
+        destroy();
+        return false;
+    }
     if (dev_count == 0) {
         if (err) *err = "No Vulkan physical devices found";
         destroy();
         return false;
     }
-    std::vector<VkPhysicalDevice> all_devs(dev_count);
-    vkEnumeratePhysicalDevices(instance_, &dev_count, all_devs.data());
-
-    std::vector<VkPhysicalDevice> hw_devs;
-    for (VkPhysicalDevice pd : all_devs) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(pd, &props);
-        if (!is_software_device(props)) {
-            hw_devs.push_back(pd);
-        }
-    }
-    if (hw_devs.empty()) {
-        if (err) *err = "No hardware Vulkan GPU found (software rasterizers skipped)";
+    std::vector<VkPhysicalDevice> all_devs(dev_count, VK_NULL_HANDLE);
+    res = vkEnumeratePhysicalDevices(instance_, &dev_count, all_devs.data());
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        if (err) *err = vk_err_str("vkEnumeratePhysicalDevices", res);
         destroy();
         return false;
     }
-    if (device_ordinal < 0 || device_ordinal >= static_cast<int>(hw_devs.size())) {
-        device_ordinal = 0;
+    all_devs.resize(dev_count);
+    all_devs.erase(std::remove(all_devs.begin(), all_devs.end(), static_cast<VkPhysicalDevice>(VK_NULL_HANDLE)), all_devs.end());
+    if (all_devs.empty()) {
+        if (err) *err = "No Vulkan physical devices found";
+        destroy();
+        return false;
     }
-    phys_dev_ = hw_devs[device_ordinal];
 
-    // Query device properties + subgroup size control + maintenance3/4 properties
+    std::vector<bool> dev_is_sw(all_devs.size(), false);
+    std::vector<bool> dev_is_dozen(all_devs.size(), false);
+    for (size_t i = 0; i < all_devs.size(); ++i) {
+        VkPhysicalDevice pd = all_devs[i];
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(pd, &props);
+        const std::string dev_name = bounded_vk_str(props.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
+        if (is_software_vulkan_device(static_cast<uint32_t>(props.deviceType), dev_name.c_str())) {
+            dev_is_sw[i] = true;
+            continue;
+        }
+        uint32_t drv_id = 0;
+        std::string drv_name;
+        if (props.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceDriverProperties drv_props{};
+            drv_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &drv_props;
+            vkGetPhysicalDeviceProperties2(pd, &p2);
+            drv_id = static_cast<uint32_t>(drv_props.driverID);
+            drv_name = bounded_vk_str(drv_props.driverName, VK_MAX_DRIVER_NAME_SIZE);
+        }
+        dev_is_dozen[i] = is_layered_d3d12_device(drv_id, dev_name.c_str(), drv_name.c_str());
+    }
+
+    const bool allow_dozen = allow_dozen_override || allow_dozen_vulkan_env();
+    const int selected_idx = select_vulkan_physical_device(dev_is_sw, dev_is_dozen, device_ordinal, allow_dozen, err);
+    if (selected_idx < 0) {
+        destroy();
+        return false;
+    }
+    phys_dev_ = all_devs[static_cast<size_t>(selected_idx)];
+
+    // Query device properties + driver properties + subgroup size control + maintenance3/4 properties
     VkPhysicalDeviceProperties base_props{};
     vkGetPhysicalDeviceProperties(phys_dev_, &base_props);
+    const bool has_vk12 = (base_props.apiVersion >= VK_API_VERSION_1_2);
     const bool has_vk13 = (base_props.apiVersion >= VK_API_VERSION_1_3);
 
     VkPhysicalDeviceShaderIntegerDotProductProperties dot_props{};
@@ -392,16 +522,23 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
     sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
     sg_ctrl_props.pNext = &maint3_props;
 
+    VkPhysicalDeviceDriverProperties drv_props{};
+    drv_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    drv_props.pNext = &sg_ctrl_props;
+
     VkPhysicalDeviceSubgroupProperties sg_props{};
     sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
-    sg_props.pNext = &sg_ctrl_props;
+    sg_props.pNext = has_vk12 ? static_cast<void*>(&drv_props) : static_cast<void*>(&sg_ctrl_props);
 
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &sg_props;
     vkGetPhysicalDeviceProperties2(phys_dev_, &props2);
 
-    caps_.device_name               = props2.properties.deviceName;
+    caps_.device_name               = bounded_vk_str(props2.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
+    caps_.driver_id                 = has_vk12 ? static_cast<uint32_t>(drv_props.driverID) : 0u;
+    caps_.driver_name               = has_vk12 ? bounded_vk_str(drv_props.driverName, VK_MAX_DRIVER_NAME_SIZE) : std::string();
+    caps_.is_layered_dozen          = is_layered_d3d12_device(caps_.driver_id, caps_.device_name.c_str(), caps_.driver_name.c_str());
     caps_.api_version               = props2.properties.apiVersion;
     caps_.subgroup_size             = sg_props.subgroupSize;
     caps_.min_subgroup_size         = sg_ctrl_props.minSubgroupSize ? sg_ctrl_props.minSubgroupSize : sg_props.subgroupSize;
@@ -684,6 +821,7 @@ void VkRuntime::destroy() {
     queue_ = VK_NULL_HANDLE;
     pfn_get_bda_ = nullptr;
     pfn_get_fence_status_ = nullptr;
+    caps_ = {};
 }
 
 uint32_t VkRuntime::find_memory_type(uint32_t type_filter,
