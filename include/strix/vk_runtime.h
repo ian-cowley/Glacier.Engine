@@ -171,7 +171,20 @@ struct VkCapabilities {
     bool        has_coop_matrix_f16       = false;
     bool        has_coop_matrix_i8        = false;
     bool        has_timeline_semaphore    = false;
+    uint32_t    driver_id                 = 0;
+    std::string driver_name;
+    bool        is_layered_dozen          = false;
 };
+
+// Pure helpers for device filtering/ranking (unit-testable without a Vulkan ICD).
+bool is_software_vulkan_device(uint32_t device_type, const char* device_name) noexcept;
+bool is_layered_d3d12_device(uint32_t driver_id, const char* device_name, const char* driver_name = nullptr) noexcept;
+bool allow_dozen_vulkan_env() noexcept;
+int  select_vulkan_physical_device(const std::vector<bool>& is_software,
+                                   const std::vector<bool>& is_dozen,
+                                   int requested_ordinal,
+                                   bool allow_dozen,
+                                   std::string* err = nullptr);
 
 // Bare-metal Vulkan 1.4/1.3 compute runtime targeting AMD Radeon 890M (gfx1150, RADV STRIX1).
 class VkRuntime {
@@ -183,7 +196,7 @@ public:
     VkRuntime& operator=(const VkRuntime&) = delete;
 
     // Initialize Vulkan instance, physical device, compute queue, command pool, and fences.
-    bool init(int device_ordinal = 0, std::string* err = nullptr);
+    bool init(int device_ordinal = 0, std::string* err = nullptr, bool allow_dozen_override = false);
     void destroy();
 
     const VkCapabilities& caps() const { return caps_; }

@@ -3,6 +3,7 @@
 #include "strix/vk_runtime.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -345,7 +347,7 @@ void compute_parity(const std::vector<float>& ref, const std::vector<float>& got
 }
 
 void print_usage(const char* prog) {
-    std::printf("Usage: %s --shader-dir <dir> [--gguf <path> | --strixe <path>] [--experts N] [--layers L] [--iters I] [--device D]\n", prog);
+    std::printf("Usage: %s --shader-dir <dir> [--gguf <path> | --strixe <path>] [--experts N] [--layers L] [--iters I] [--device D] [--allow-dozen]\n", prog);
 }
 
 } // namespace
@@ -358,6 +360,7 @@ int main(int argc, char** argv) {
     uint32_t n_layers = 14;
     uint32_t iters = 20;
     int device_ord = 0;
+    bool allow_dozen = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -371,7 +374,19 @@ int main(int argc, char** argv) {
         else if (a == "--experts") n_experts = static_cast<uint32_t>(std::max(6, std::atoi(next_val().c_str())));
         else if (a == "--layers") n_layers = static_cast<uint32_t>(std::max(1, std::atoi(next_val().c_str())));
         else if (a == "--iters") iters = static_cast<uint32_t>(std::max(1, std::atoi(next_val().c_str())));
-        else if (a == "--device") device_ord = std::atoi(next_val().c_str());
+        else if (a == "--device") {
+            const std::string val = next_val();
+            char* end = nullptr;
+            errno = 0;
+            const long parsed = std::strtol(val.c_str(), &end, 10);
+            if (val.empty() || end == val.c_str() || *end != '\0' || errno == ERANGE ||
+                parsed < std::numeric_limits<int>::min() || parsed > std::numeric_limits<int>::max()) {
+                std::fprintf(stderr, "Invalid --device value: '%s'\n", val.c_str());
+                return 2;
+            }
+            device_ord = static_cast<int>(parsed);
+        }
+        else if (a == "--allow-dozen") allow_dozen = true;
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "Unknown arg: %s\n", a.c_str()); return 2; }
     }
@@ -397,17 +412,24 @@ int main(int argc, char** argv) {
 
     strix::VkRuntime vk;
     std::string vk_err;
-    if (!vk.init(device_ord, &vk_err)) {
+    if (!vk.init(device_ord, &vk_err, allow_dozen)) {
         std::fprintf(stderr, "[vk-bench] Vulkan init failed: %s\n", vk_err.c_str());
         return 1;
     }
     const auto& caps = vk.caps();
-    std::printf("[vk-bench] GPU='%s' is_uma=%d large_rebar=%d sg_ctrl=%d sg=[%u..%u] default_sg=%u\n",
+    std::printf("[vk-bench] GPU='%s' driver='%s' layered_dozen=%d is_uma=%d large_rebar=%d sg_ctrl=%d sg=[%u..%u] default_sg=%u\n",
                 caps.device_name.c_str(),
+                caps.driver_name.c_str(),
+                caps.is_layered_dozen ? 1 : 0,
                 caps.is_unified_memory ? 1 : 0,
                 caps.has_large_rebar_uma ? 1 : 0,
                 caps.has_subgroup_size_ctrl ? 1 : 0,
                 caps.min_subgroup_size, caps.max_subgroup_size, caps.subgroup_size);
+    if (caps.is_layered_dozen) {
+        std::fprintf(stderr,
+                     "[vk-bench] WARNING: Selected layered Vulkan-on-D3D12 (Mesa Dozen) device '%s'; 64-bit bufferDeviceAddress suballocations may produce corrupted results.\n",
+                     caps.device_name.c_str());
+    }
 
     const uint32_t req_sg = (caps.has_subgroup_size_ctrl && caps.min_subgroup_size <= 32 && caps.max_subgroup_size >= 32) ? 32u : 0u;
     const uint32_t eff_sg = (req_sg == 32u) ? 32u : caps.subgroup_size;
