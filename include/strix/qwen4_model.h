@@ -408,6 +408,7 @@ public:
     // Load & compile all SPIR-V pipelines from shader_dir (defaults to STRIX_DEFAULT_SHADER_DIR).
     bool init(VkRuntime* rt, const std::string& shader_dir, std::string* err = nullptr);
     void destroy();
+    void invalidate_q8();
 
     // --- Quantization & Dense Linear Projections ---
     // Quantize FP32 [batch, K] -> Q8_1 (q: [batch, K] int8, ds: [batch, K/32] vec2).

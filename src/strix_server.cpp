@@ -34,6 +34,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -356,11 +358,110 @@ std::atomic<bool>     g_running{true};
 std::atomic<uint64_t> g_req_seq{0};
 void on_sigint(int) { g_running = false; }
 
-const char* kCorsHeaders =
-    "Access-Control-Allow-Origin: *\r\n"
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-    "Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Agent-Id\r\n"
-    "Access-Control-Expose-Headers: X-Strix-Member\r\n";
+static bool constant_time_equals(const std::string& a, const std::string& b) {
+    const size_t max_len = std::max(a.size(), b.size());
+    unsigned char diff = (a.size() != b.size()) ? 1u : 0u;
+    for (size_t i = 0; i < max_len; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff |= static_cast<unsigned char>(ca ^ cb);
+    }
+    return diff == 0u;
+}
+
+static bool is_loopback_origin(const std::string& origin) {
+    std::string rest;
+    if (origin.rfind("http://", 0) == 0) rest = origin.substr(7);
+    else if (origin.rfind("https://", 0) == 0) rest = origin.substr(8);
+    else return false;
+
+    std::string host;
+    if (!rest.empty() && rest.front() == '[') {
+        const size_t close = rest.find(']');
+        if (close == std::string::npos) return false;
+        host = rest.substr(0, close + 1);
+        const std::string tail = rest.substr(close + 1);
+        if (!tail.empty() && tail.front() != ':') return false;
+        if (!tail.empty()) {
+            for (size_t i = 1; i < tail.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(tail[i]))) return false;
+            }
+        }
+        return host == "[::1]";
+    }
+    const size_t colon = rest.find(':');
+    host = (colon == std::string::npos) ? rest : rest.substr(0, colon);
+    if (colon != std::string::npos) {
+        const std::string port_str = rest.substr(colon + 1);
+        if (port_str.empty()) return false;
+        for (char c : port_str) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        }
+    }
+    std::string host_lc = host;
+    std::transform(host_lc.begin(), host_lc.end(), host_lc.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return host_lc == "localhost" || host_lc == "127.0.0.1";
+}
+
+static std::string resolve_allowed_cors_origin(
+    const std::string& origin,
+    const std::vector<std::string>& explicit_origins) {
+    if (origin.empty()) return "";
+    if (!explicit_origins.empty()) {
+        for (const auto& allowed : explicit_origins) {
+            if (allowed == origin) return origin;
+        }
+        return "";
+    }
+    return is_loopback_origin(origin) ? origin : "";
+}
+
+static std::string format_cors_headers_http(const std::string& allowed_origin) {
+    if (allowed_origin.empty()) return "";
+    return "Access-Control-Allow-Origin: " + allowed_origin + "\r\n"
+           "Vary: Origin\r\n"
+           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+           "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, X-Requested-With, X-Agent-Id\r\n"
+           "Access-Control-Expose-Headers: X-Strix-Member\r\n";
+}
+
+static bool is_path_within_dir(const std::string& allowed_dir, const std::string& target_path) {
+    if (allowed_dir.empty() || target_path.empty()) return false;
+    std::error_code ec;
+    const auto base = std::filesystem::weakly_canonical(std::filesystem::path(allowed_dir), ec);
+    if (ec) return false;
+    const auto target = std::filesystem::weakly_canonical(std::filesystem::path(target_path), ec);
+    if (ec) return false;
+
+    auto bi = base.begin();
+    auto ti = target.begin();
+    for (; bi != base.end(); ++bi, ++ti) {
+        if (ti == target.end()) return false;
+#ifdef _WIN32
+        std::string bs = bi->string();
+        std::string ts = ti->string();
+        std::transform(bs.begin(), bs.end(), bs.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::transform(ts.begin(), ts.end(), ts.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (bs != ts) return false;
+#else
+        if (*bi != *ti) return false;
+#endif
+    }
+    return true;
+}
+
+static void set_socket_timeout_sec(SocketHandle fd, int optname, int seconds) {
+#ifdef _WIN32
+    DWORD ms = static_cast<DWORD>(std::max(1, seconds) * 1000);
+    ::setsockopt(fd, SOL_SOCKET, optname, reinterpret_cast<const char*>(&ms), sizeof(ms));
+#else
+    struct timeval tv{};
+    tv.tv_sec = std::max(1, seconds);
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
+#endif
+}
 
 using strix::team::find_matching_delim;
 using strix::team::find_top_level_value;
@@ -896,11 +997,12 @@ const char* http_status_reason(int code) {
 void send_json_response(SocketHandle       fd,
                         int                status_code,
                         const std::string& json_body,
-                        const std::string& member_id_hdr = "",
-                        const std::string& content_type  = "application/json") {
+                        const std::string& member_id_hdr  = "",
+                        const std::string& content_type   = "application/json",
+                        const std::string& allowed_origin = "") {
     std::ostringstream hdr;
     hdr << "HTTP/1.1 " << status_code << " " << http_status_reason(status_code) << "\r\n"
-        << kCorsHeaders;
+        << format_cors_headers_http(allowed_origin);
     if (!member_id_hdr.empty()) {
         hdr << "X-Strix-Member: " << member_id_hdr << "\r\n";
     }
@@ -915,17 +1017,21 @@ void send_json_response(SocketHandle       fd,
 
 // Unified response sink so plaintext HTTP and StrixLink-PQ v1 share the exact same dispatcher & SSE streaming!
 struct ResponseSink {
-    SocketHandle                     http_fd     = kInvalidSocket;
-    strix::link::LinkResponseWriter* link_writer = nullptr;
+    SocketHandle                     http_fd        = kInvalidSocket;
+    strix::link::LinkResponseWriter* link_writer    = nullptr;
+    std::string                      allowed_origin;
 
-    static std::vector<std::pair<std::string, std::string>> build_extra_headers(
+    std::vector<std::pair<std::string, std::string>> build_extra_headers(
         const std::string& member_id_hdr,
-        bool               is_sse) {
+        bool               is_sse) const {
         std::vector<std::pair<std::string, std::string>> hdrs;
-        hdrs.emplace_back("Access-Control-Allow-Origin", "*");
-        hdrs.emplace_back("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        hdrs.emplace_back("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Agent-Id");
-        hdrs.emplace_back("Access-Control-Expose-Headers", "X-Strix-Member");
+        if (!allowed_origin.empty()) {
+            hdrs.emplace_back("Access-Control-Allow-Origin", allowed_origin);
+            hdrs.emplace_back("Vary", "Origin");
+            hdrs.emplace_back("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            hdrs.emplace_back("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With, X-Agent-Id");
+            hdrs.emplace_back("Access-Control-Expose-Headers", "X-Strix-Member");
+        }
         if (!member_id_hdr.empty()) {
             hdrs.emplace_back("X-Strix-Member", member_id_hdr);
         }
@@ -944,7 +1050,7 @@ struct ResponseSink {
         if (link_writer) {
             return link_writer->send_response(status_code, ct, body, build_extra_headers(member_id_hdr, false));
         }
-        send_json_response(http_fd, status_code, body, member_id_hdr, ct);
+        send_json_response(http_fd, status_code, body, member_id_hdr, ct, allowed_origin);
         return true;
     }
 
@@ -953,7 +1059,7 @@ struct ResponseSink {
             return link_writer->send_response(204, "", "", build_extra_headers("", false));
         }
         std::string resp = std::string("HTTP/1.1 204 No Content\r\n")
-                         + kCorsHeaders
+                         + format_cors_headers_http(allowed_origin)
                          + "Content-Length: 0\r\nConnection: close\r\n\r\n";
         send_all(http_fd, resp);
         return true;
@@ -964,7 +1070,7 @@ struct ResponseSink {
             return link_writer->send_response(404, "application/json", "", build_extra_headers("", false));
         }
         const std::string not_found = std::string("HTTP/1.1 404 Not Found\r\n")
-                                    + kCorsHeaders
+                                    + format_cors_headers_http(allowed_origin)
                                     + "Content-Length: 0\r\nConnection: close\r\n\r\n";
         send_all(http_fd, not_found);
         return true;
@@ -980,7 +1086,7 @@ struct ResponseSink {
         }
         std::ostringstream hdr;
         hdr << "HTTP/1.1 " << status_code << " " << http_status_reason(status_code) << "\r\n"
-            << kCorsHeaders;
+            << format_cors_headers_http(allowed_origin);
         if (!member_id_hdr.empty()) {
             hdr << "X-Strix-Member: " << member_id_hdr << "\r\n";
         }
@@ -1237,12 +1343,16 @@ struct PrefillCoordState {
 struct ServerContext {
     strix::StrixEngineImpl& engine;
     std::mutex              local_gpu_mu;
+    std::string             default_effort;
     bool                    steer_thinking_only = false;
     bool                    steer_prev_paused   = false;
     std::atomic<bool>       steer_active{false};
     strix::team::TeamRouter team_router;
     strix::link::Psk        link_psk;
     bool                    require_secure_lan  = false;
+    std::string             api_key;
+    std::string             debug_allowed_dir;
+    std::vector<std::string> allowed_cors_origins;
 
     std::atomic<int>        active_conns{0};
     std::mutex              conn_mu;
@@ -1256,6 +1366,179 @@ inline std::string to_lower_ascii(const std::string& s) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
     return out;
+}
+
+std::string format_nemochonk_chat_prompt(const std::vector<RichMessage>& raw_msgs,
+                                         const ParsedTools&              tools,
+                                         const std::string&              effort,
+                                         bool                            add_generation_prompt = true) {
+    std::ostringstream oss;
+    oss << "<s>";
+
+    std::string sys_combined;
+    for (const auto& m : raw_msgs) {
+        const std::string r = to_lower_ascii(trim_ws(m.role));
+        if (r == "system" || r == "developer") {
+            if (!m.content.empty()) {
+                if (!sys_combined.empty()) sys_combined += "\n\n";
+                sys_combined += m.content;
+            }
+        }
+    }
+    if (!sys_combined.empty()) {
+        oss << "[SYSTEM_PROMPT]" << sys_combined << "[/SYSTEM_PROMPT]";
+    }
+
+    if (!tools.compact_defs.empty()) {
+        oss << "[AVAILABLE_TOOLS][";
+        for (size_t i = 0; i < tools.compact_defs.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << tools.compact_defs[i];
+        }
+        oss << "][/AVAILABLE_TOOLS]";
+    }
+
+    const std::string m_effort =
+        (effort == "low" || effort == "medium") ? "low"
+        : (effort == "max" ? "max" : "high");
+    oss << "[MODEL_SETTINGS]{\"reasoning_effort\":\"" << m_effort << "\"}[/MODEL_SETTINGS]";
+
+    std::vector<RichMessage> ordered;
+    ordered.reserve(raw_msgs.size());
+    std::vector<std::string> last_call_ids;
+    std::vector<std::pair<int, RichMessage>> pending_tools;
+    bool unresolved = false;
+
+    auto flush_pending = [&]() {
+        if (pending_tools.empty()) return;
+        if (!unresolved) {
+            std::stable_sort(pending_tools.begin(), pending_tools.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        for (auto& item : pending_tools) {
+            ordered.push_back(std::move(item.second));
+        }
+        pending_tools.clear();
+        unresolved = false;
+    };
+
+    for (const auto& m : raw_msgs) {
+        const std::string role = to_lower_ascii(trim_ws(m.role));
+        if (role == "system" || role == "developer") continue;
+        if (role != "tool") {
+            flush_pending();
+            if (role == "assistant") {
+                last_call_ids.clear();
+                for (const auto& tc : m.tool_calls) {
+                    if (!tc.id.empty()) last_call_ids.push_back(tc.id);
+                }
+            }
+            ordered.push_back(m);
+        } else {
+            int pos_idx = -1;
+            if (!m.tool_call_id.empty()) {
+                for (size_t k = 0; k < last_call_ids.size(); ++k) {
+                    if (last_call_ids[k] == m.tool_call_id) {
+                        pos_idx = static_cast<int>(k);
+                        break;
+                    }
+                }
+            }
+            if (pos_idx < 0) unresolved = true;
+            pending_tools.emplace_back(pos_idx, m);
+        }
+    }
+    flush_pending();
+
+    for (const auto& m : ordered) {
+        const std::string role = to_lower_ascii(trim_ws(m.role));
+        if (role == "user") {
+            oss << "[INST]" << m.content << "[/INST]";
+        } else if (role == "assistant") {
+            std::string body_txt = trim_ws(m.content);
+            std::string reas_txt = trim_ws(m.reasoning);
+            if (!reas_txt.empty()) {
+                oss << "[THINK]" << reas_txt << "[/THINK]";
+            }
+            oss << body_txt;
+            for (const auto& tc : m.tool_calls) {
+                std::string args = trim_ws(tc.arguments);
+                if (args.empty()) args = "{}";
+                oss << "[TOOL_CALLS]" << tc.name << "[ARGS]" << args;
+            }
+            oss << "</s>";
+        } else if (role == "tool") {
+            oss << "[TOOL_RESULTS]" << m.content << "[/TOOL_RESULTS]";
+        }
+    }
+
+    if (add_generation_prompt && effort == "off") {
+        oss << "[THINK][/THINK]";
+    }
+    return oss.str();
+}
+
+ParsedQwen4Response parse_nemochonk_response(const std::string& raw_text, uint64_t req_seq = 1) {
+    ParsedQwen4Response res;
+    std::string body = raw_text;
+    while (body.size() >= 4 && body.compare(body.size() - 4, 4, "</s>") == 0) {
+        body.erase(body.size() - 4);
+    }
+
+    const size_t close_th = body.find("[/THINK]");
+    if (close_th != std::string::npos) {
+        const size_t open_th = body.find("[THINK]");
+        if (open_th != std::string::npos && open_th < close_th) {
+            res.reasoning_content = trim_ws(body.substr(open_th + 7, close_th - (open_th + 7)));
+        } else {
+            res.reasoning_content = trim_ws(body.substr(0, close_th));
+        }
+        body = body.substr(close_th + 8);
+    } else {
+        const size_t open_th = body.find("[THINK]");
+        if (open_th != std::string::npos) {
+            res.reasoning_content = trim_ws(body.substr(open_th + 7));
+            body = body.substr(0, open_th);
+        }
+    }
+
+    const size_t first_tc = body.find("[TOOL_CALLS]");
+    if (first_tc == std::string::npos) {
+        res.content = trim_ws(body);
+        return res;
+    }
+
+    res.content = trim_ws(body.substr(0, first_tc));
+    size_t pos = first_tc;
+    int idx = 0;
+    const std::string id_prefix = "call_" + std::to_string(req_seq) + "_";
+    while (pos < body.size()) {
+        const size_t tc_tag = body.find("[TOOL_CALLS]", pos);
+        if (tc_tag == std::string::npos) break;
+        const size_t name_start = tc_tag + 12;
+        const size_t args_tag = body.find("[ARGS]", name_start);
+        if (args_tag == std::string::npos) break;
+        const std::string fn_name = trim_ws(body.substr(name_start, args_tag - name_start));
+        const size_t arg_start = args_tag + 6;
+        const size_t next_tc = body.find("[TOOL_CALLS]", arg_start);
+        const size_t slice_end = (next_tc != std::string::npos) ? next_tc : body.size();
+        std::string raw_args = trim_ws(body.substr(arg_start, slice_end - arg_start));
+        if (!raw_args.empty()) {
+            const size_t brace = raw_args.find('{');
+            if (brace != std::string::npos) {
+                const size_t obj_end = find_matching_delim(raw_args, brace, '{', '}');
+                if (obj_end != std::string::npos) {
+                    raw_args = raw_args.substr(brace, obj_end - brace + 1);
+                }
+            }
+        }
+        if (raw_args.empty()) raw_args = "{}";
+        if (!fn_name.empty()) {
+            res.tool_calls.push_back(ParsedToolCall{id_prefix + std::to_string(idx++), fn_name, raw_args});
+        }
+        pos = slice_end;
+    }
+    return res;
 }
 
 inline constexpr const char* kVerifiedDraftDirective =
@@ -1273,7 +1556,7 @@ bool normalize_reasoning_effort(const std::string& raw, std::string& out_effort,
         out_effort = "off";
         return true;
     }
-    if (low == "low" || low == "medium" || low == "high") {
+    if (low == "low" || low == "medium" || low == "high" || low == "max") {
         out_effort = low;
         return true;
     }
@@ -1379,7 +1662,7 @@ struct LocalPreparedReq {
     bool               raw_effort_empty    = false;
 };
 
-LocalPreparedReq prepare_local_chat_req(const std::string& body) {
+LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::string& body) {
     LocalPreparedReq p;
     p.req_seq    = ++g_req_seq;
     p.req_id     = "chatcmpl-strix-" + std::to_string(p.req_seq);
@@ -1414,7 +1697,13 @@ LocalPreparedReq prepare_local_chat_req(const std::string& body) {
     (void)normalize_reasoning_effort(raw_eff, p.effort, draft_mode);
     p.raw_effort_empty = p.effort.empty();
     if (p.effort.empty()) {
-        p.effort = (has_en && p.thinking) ? "high" : "off";
+        if (has_en && !p.thinking) {
+            p.effort = "off";
+        } else if (!ctx.default_effort.empty()) {
+            p.effort = (has_en && p.thinking && ctx.default_effort == "off") ? "high" : ctx.default_effort;
+        } else {
+            p.effort = (has_en && p.thinking) ? "high" : "off";
+        }
     } else if (has_en && !p.thinking) {
         p.effort   = "off";
         draft_mode = false;
@@ -1444,7 +1733,9 @@ LocalPreparedReq prepare_local_chat_req(const std::string& body) {
     if (p.draft_mode && p.enable_thinking_eff) {
         apply_verified_draft_directive(msgs);
     }
-    p.prompt = format_qwen4_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
+    p.prompt = ctx.engine.runner.is_nemochonk()
+        ? format_nemochonk_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true)
+        : format_qwen4_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
     return p;
 }
 
@@ -1734,7 +2025,7 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
                                                      const std::string& body,
                                                      const std::string& member_id_log) {
     strix::team::LocalChatResult out;
-    LocalPreparedReq p = prepare_local_chat_req(body);
+    LocalPreparedReq p = prepare_local_chat_req(ctx, body);
 
     std::vector<int32_t> prompt_ids;
     int32_t max_tok = 0;
@@ -1788,7 +2079,9 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
     const int32_t cache_n  = ctx.engine.last_cache_n;
     const int32_t prompt_n = std::max<int32_t>(0, metrics.prompt_tokens - cache_n);
 
-    auto parsed = parse_qwen4_response(full_text, p.tools.param_types, p.req_seq);
+    auto parsed = ctx.engine.runner.is_nemochonk()
+        ? parse_nemochonk_response(full_text, p.req_seq)
+        : parse_qwen4_response(full_text, p.tools.param_types, p.req_seq);
     if (const size_t rem_c = trailing_incomplete_utf8_len(parsed.content); rem_c > 0 && rem_c <= parsed.content.size()) {
         parsed.content.resize(parsed.content.size() - rem_c);
     }
@@ -1796,9 +2089,10 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         parsed.reasoning_content.resize(parsed.reasoning_content.size() - rem_r);
     }
 
+    const char* model_id = ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b";
     std::ostringstream js;
     js << "{\"id\":\"" << p.req_id << "\",\"object\":\"chat.completion\",\"created\":" << p.created_ts
-       << ",\"model\":\"qwen4-35b-a3b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+       << ",\"model\":\"" << model_id << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
        << json_escape(parsed.content) << "\"";
     if (!parsed.reasoning_content.empty()) {
         js << ",\"reasoning_content\":\"" << json_escape(parsed.reasoning_content) << "\"";
@@ -1859,7 +2153,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
         return lr.ok;
     }
 
-    LocalPreparedReq p = prepare_local_chat_req(body);
+    LocalPreparedReq p = prepare_local_chat_req(ctx, body);
     std::vector<int32_t> prompt_ids;
     int32_t max_tok = 0;
     bool is_short = false;
@@ -1897,15 +2191,18 @@ bool handle_local_chat_http(ServerContext&      ctx,
         return false;
     }
 
+    const bool is_nc = ctx.engine.runner.is_nemochonk();
+    const char* model_id = is_nc ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b";
     const std::string chunk_pfx = "data: {\"id\":\"" + p.req_id
                                 + "\",\"object\":\"chat.completion.chunk\",\"created\":"
                                 + std::to_string(p.created_ts)
-                                + ",\"model\":\"qwen4-35b-a3b\",\"choices\":[{\"index\":0,\"delta\":";
+                                + ",\"model\":\"" + model_id + "\",\"choices\":[{\"index\":0,\"delta\":";
 
     sink.write_stream_chunk(chunk_pfx + "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
 
     struct StreamCtx {
         const ResponseSink* sink;
+        bool                is_nemochonk;
         bool                filter_tool_xml;
         bool                in_tool_call;
         bool                in_thinking;
@@ -1960,13 +2257,71 @@ bool handle_local_chat_http(ServerContext&      ctx,
             flush_utf8_field("content", utf8_pending);
         }
     };
-    StreamCtx sctx{&sink, !p.tools.compact_defs.empty(), false, p.enable_thinking_eff, chunk_pfx, "", "", "", "", ""};
+    StreamCtx sctx{&sink, is_nc, !p.tools.compact_defs.empty(), false,
+                   is_nc ? false : p.enable_thinking_eff, chunk_pfx, "", "", "", "", ""};
     sctx.full_text.reserve(static_cast<size_t>(std::max<int32_t>(64, max_tok)) * 6);
     sctx.pending_sse.reserve(4096);
 
     auto cb = [](int32_t /*tok*/, const char* piece, void* ud) -> int {
         auto* s = static_cast<StreamCtx*>(ud);
         s->full_text.append(piece);
+        if (s->is_nemochonk) {
+            if (s->in_tool_call) return 0;
+            s->hold_buf.append(piece);
+            while (!s->hold_buf.empty()) {
+                if (s->in_thinking) {
+                    const size_t end_th = s->hold_buf.find("[/THINK]");
+                    if (end_th == std::string::npos) {
+                        const size_t keep = partial_tag_suffix_len(s->hold_buf, "[/THINK]", 8);
+                        const size_t emit_len = s->hold_buf.size() - keep;
+                        if (emit_len > 0) {
+                            s->emit_reasoning(s->hold_buf.substr(0, emit_len));
+                            s->hold_buf.erase(0, emit_len);
+                        }
+                        break;
+                    }
+                    if (end_th > 0) s->emit_reasoning(s->hold_buf.substr(0, end_th));
+                    s->flush_utf8_field("reasoning_content", s->utf8_pending_r);
+                    s->hold_buf.erase(0, end_th + 8);
+                    s->in_thinking = false;
+                } else {
+                    const size_t th_pos  = s->hold_buf.find("[THINK]");
+                    const size_t tc_pos  = s->filter_tool_xml ? s->hold_buf.find("[TOOL_CALLS]") : std::string::npos;
+                    const size_t eos_pos = s->hold_buf.find("</s>");
+                    size_t earliest = std::string::npos;
+                    int kind = 0;
+                    if (th_pos < earliest)  { earliest = th_pos;  kind = 1; }
+                    if (tc_pos < earliest)  { earliest = tc_pos;  kind = 2; }
+                    if (eos_pos < earliest) { earliest = eos_pos; kind = 3; }
+                    if (kind != 0) {
+                        if (earliest > 0) s->emit_content(s->hold_buf.substr(0, earliest));
+                        if (kind == 1) {
+                            s->hold_buf.erase(0, earliest + 7);
+                            s->in_thinking = true;
+                        } else if (kind == 2) {
+                            s->hold_buf.clear();
+                            s->in_tool_call = true;
+                            break;
+                        } else {
+                            s->hold_buf.erase(0, earliest + 4);
+                        }
+                    } else {
+                        size_t keep = partial_tag_suffix_len(s->hold_buf, "[THINK]", 7);
+                        if (s->filter_tool_xml) {
+                            keep = std::max(keep, partial_tag_suffix_len(s->hold_buf, "[TOOL_CALLS]", 12));
+                        }
+                        keep = std::max(keep, partial_tag_suffix_len(s->hold_buf, "</s>", 4));
+                        const size_t emit_len = s->hold_buf.size() - keep;
+                        if (emit_len > 0) {
+                            s->emit_content(s->hold_buf.substr(0, emit_len));
+                            s->hold_buf.erase(0, emit_len);
+                        }
+                        break;
+                    }
+                }
+            }
+            return 0;
+        }
         if (s->in_thinking) {
             s->hold_buf.append(piece);
             size_t end_th = s->hold_buf.find("</think>");
@@ -2065,7 +2420,9 @@ bool handle_local_chat_http(ServerContext&      ctx,
                         || (static_cast<int32_t>(prompt_ids.size()) + metrics.generated_tokens >= max_ctx - 8);
     std::string finish_reason = hit_limit ? "length" : "stop";
     if (!p.tools.compact_defs.empty()) {
-        auto parsed = parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq);
+        auto parsed = is_nc
+            ? parse_nemochonk_response(sctx.full_text, p.req_seq)
+            : parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq);
         if (!parsed.tool_calls.empty()) {
             finish_reason = "tool_calls";
             std::ostringstream tcs;
@@ -2081,7 +2438,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
             sink.write_stream_chunk(tcs.str());
         } else if (sctx.in_tool_call && hit_limit) {
             sctx.emit_content("\n\n[Truncated at max_tokens=" + std::to_string(gp.max_tokens)
-                + " before </tool_call> closed -- split large writes or raise output limit.]");
+                + " before tool call completed -- split large writes or raise output limit.]");
             sctx.flush_utf8_tail();
             flush_cb(&sctx);
         }
@@ -2090,7 +2447,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
     std::ostringstream tail;
     tail << chunk_pfx << "{},\"finish_reason\":\"" << finish_reason << "\"}]}\n\n"
          << "data: {\"id\":\"" << p.req_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
-         << p.created_ts << ",\"model\":\"qwen4-35b-a3b\",\"choices\":[],"
+         << p.created_ts << ",\"model\":\"" << model_id << "\",\"choices\":[],"
          << "\"usage\":{\"prompt_tokens\":" << metrics.prompt_tokens
          << ",\"completion_tokens\":" << metrics.generated_tokens
          << ",\"total_tokens\":" << (metrics.prompt_tokens + metrics.generated_tokens)
@@ -2277,10 +2634,18 @@ void handle_routed_chat_http(ServerContext&           ctx,
 
 template <typename Runner>
 void handle_debug_steer_endpoint(ServerContext& ctx, Runner& runner, const ResponseSink& sink, const std::string& body) {
+    if (ctx.debug_allowed_dir.empty()) {
+        sink.send_json(403, "{\"ok\":false,\"error\":\"debug endpoints disabled; pass --enable-debug-endpoints <dir>\"}");
+        return;
+    }
     if constexpr (HasSteering<Runner>) {
-        std::lock_guard<std::mutex> gpu_lock(ctx.local_gpu_mu);
         const bool do_clear = get_json_bool(body, "clear", false);
         const std::string spath = get_json_str(body, "path", "");
+        if (!do_clear && !spath.empty() && !is_path_within_dir(ctx.debug_allowed_dir, spath)) {
+            sink.send_json(403, "{\"ok\":false,\"error\":\"steering path is outside --enable-debug-endpoints directory\"}");
+            return;
+        }
+        std::lock_guard<std::mutex> gpu_lock(ctx.local_gpu_mu);
         std::string json;
         if (do_clear || spath.empty()) {
             runner.clear_steering();
@@ -2310,14 +2675,25 @@ void handle_debug_steer_endpoint(ServerContext& ctx, Runner& runner, const Respo
 
 template <typename Runner>
 void handle_debug_probe_endpoint(ServerContext& ctx, Runner& runner, const ResponseSink& sink, const std::string& body) {
+    if (ctx.debug_allowed_dir.empty()) {
+        sink.send_json(403, "{\"ok\":false,\"error\":\"debug endpoints disabled; pass --enable-debug-endpoints <dir>\"}");
+        return;
+    }
     if constexpr (HasProbe<Runner>) {
+        const std::string default_probe = (std::filesystem::path(ctx.debug_allowed_dir) / "strix_probe.bin").string();
+        const std::string out_path      = get_json_str(body, "out_path", default_probe);
+        if (!is_path_within_dir(ctx.debug_allowed_dir, out_path)) {
+            sink.send_json(403, "{\"ok\":false,\"error\":\"probe out_path is outside --enable-debug-endpoints directory\"}");
+            return;
+        }
         std::lock_guard<std::mutex> gpu_lock(ctx.local_gpu_mu);
-        const std::string out_path   = get_json_str(body, "out_path", "/tmp/strix_probe.bin");
         const std::string raw_prompt = get_json_str(body, "prompt", "");
         std::string formatted = raw_prompt;
         if (formatted.empty()) {
             const auto msgs = parse_messages_rich(body);
-            formatted = format_qwen4_chat_prompt(msgs, {}, "low", /*add_generation_prompt=*/true);
+            formatted = runner.is_nemochonk()
+                ? format_nemochonk_chat_prompt(msgs, {}, "low", /*add_generation_prompt=*/true)
+                : format_qwen4_chat_prompt(msgs, {}, "low", /*add_generation_prompt=*/true);
         }
         std::vector<int32_t> ptoks = runner.tokenizer().encode(formatted, /*add_special=*/true);
         runner.reset();
@@ -2505,8 +2881,19 @@ void handle_neuralese_similarity_endpoint(const ResponseSink& sink, const std::s
 
 void dispatch_http_request(ServerContext&           ctx,
                            const ParsedHttpRequest& req,
-                           const ResponseSink&      sink) {
+                           const ResponseSink&      raw_sink) {
+    std::string req_origin;
+    if (auto it = req.headers.find("origin"); it != req.headers.end()) {
+        req_origin = it->second;
+    }
+    ResponseSink sink = raw_sink;
+    sink.allowed_origin = resolve_allowed_cors_origin(req_origin, ctx.allowed_cors_origins);
+
     if (req.method == "OPTIONS") {
+        if (!req_origin.empty() && sink.allowed_origin.empty()) {
+            sink.send_json(403, "{\"error\":{\"message\":\"CORS origin not allowed\",\"type\":\"forbidden\"}}");
+            return;
+        }
         sink.send_no_content();
         return;
     }
@@ -2518,10 +2905,30 @@ void dispatch_http_request(ServerContext&           ctx,
         return;
     }
 
+    if (!ctx.api_key.empty()) {
+        std::string candidate;
+        if (auto it = req.headers.find("authorization"); it != req.headers.end()) {
+            const std::string val = trim_ws(it->second);
+            if (val.size() >= 7 && to_lower_ascii(val.substr(0, 7)) == "bearer ") {
+                candidate = trim_ws(val.substr(7));
+            }
+        }
+        if (candidate.empty()) {
+            if (auto it = req.headers.find("x-api-key"); it != req.headers.end()) {
+                candidate = trim_ws(it->second);
+            }
+        }
+        if (candidate.empty() || !constant_time_equals(candidate, ctx.api_key)) {
+            sink.send_json(401, "{\"error\":{\"message\":\"Unauthorized\",\"type\":\"authentication_error\"}}");
+            return;
+        }
+    }
+
     if (req.path == "/v1/models" || req.path == "/models") {
+        const std::string mid = ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b";
         std::string json = ctx.team_router.enabled()
-            ? ctx.team_router.build_models_json("qwen4-35b-a3b")
-            : "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":1733356800,\"owned_by\":\"glacier-strix\"}]}";
+            ? ctx.team_router.build_models_json(mid)
+            : ("{\"object\":\"list\",\"data\":[{\"id\":\"" + mid + "\",\"object\":\"model\",\"created\":1733356800,\"owned_by\":\"glacier-strix\"}]}");
         sink.send_json(200, json);
         return;
     }
@@ -2536,13 +2943,18 @@ void dispatch_http_request(ServerContext&           ctx,
 
     if (req.method == "POST" && (req.path == "/v1/team/reload" || req.path == "/v1/swarm/reload")) {
         const std::string override_path = get_json_str(req.body, "path", "");
-        if (!ctx.team_router.enabled() && override_path.empty()) {
+        if (!override_path.empty()) {
+            sink.send_json(403,
+                "{\"ok\":false,\"error\":\"HTTP override of team config path is disabled; reload uses startup --team path only\"}");
+            return;
+        }
+        if (!ctx.team_router.enabled()) {
             sink.send_json(400,
-                "{\"ok\":false,\"error\":\"Team mode is not enabled (pass --team <path> or provide 'path' in JSON body)\"}");
+                "{\"ok\":false,\"error\":\"Team mode is not enabled (start strix-serve with --team <path>)\"}");
             return;
         }
         std::string rerr;
-        if (!ctx.team_router.reload(override_path, &rerr)) {
+        if (!ctx.team_router.reload("", &rerr)) {
             sink.send_json(400, "{\"ok\":false,\"error\":\"" + json_escape(rerr) + "\"}");
             return;
         }
@@ -2718,13 +3130,18 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string mtp_override_path;
     std::string steer_path;
+    std::string default_effort;
     bool        steer_thinking_only = false;
     std::string team_config_path;
     std::string link_psk_file;
     std::string link_psk_env;
     bool        require_secure_lan = false;
-    std::string host = "0.0.0.0";
+    std::string host = "127.0.0.1";
     int         port = 8080;
+    std::string api_key = (std::getenv("STRIX_API_KEY") != nullptr) ? std::getenv("STRIX_API_KEY") : "";
+    bool        allow_unauthenticated_lan = false;
+    std::string debug_allowed_dir;
+    std::vector<std::string> allowed_cors_origins;
     bool        prefix_cache = true;
     bool        mtp_adaptive = false;
     int         prompt_lookup_flag = -1; // -1 = auto (ON by default when use_mtp=true), 0 = OFF, 1 = ON
@@ -2774,11 +3191,23 @@ int main(int argc, char** argv) {
         else if (a == "--no-engram-direct")       try_set_opt_engram_direct(opts, 0);
         else if (a == "--mtp-gguf")               opts.mtp_gguf_path = next_val();
         else if (a == "--steer")                  steer_path = next_val();
+        else if (a == "--default-effort") {
+            std::string raw_de = next_val();
+            bool dummy_draft = false;
+            if (!normalize_reasoning_effort(raw_de, default_effort, dummy_draft) || default_effort.empty()) {
+                std::fprintf(stderr, "Invalid --default-effort '%s' (expected off|low|medium|high|max)\n", raw_de.c_str());
+                return 2;
+            }
+        }
         else if (a == "--steer-thinking-only")    steer_thinking_only = true;
         else if (a == "--team" || a == "--swarm") team_config_path = next_val();
         else if (a == "--link-psk-file")          link_psk_file = next_val();
         else if (a == "--link-psk-env")           link_psk_env = next_val();
         else if (a == "--require-secure-lan")     require_secure_lan = true;
+        else if (a == "--api-key")                api_key = next_val();
+        else if (a == "--allow-unauthenticated-lan") allow_unauthenticated_lan = true;
+        else if (a == "--enable-debug-endpoints") debug_allowed_dir = next_val();
+        else if (a == "--cors-origin")            allowed_cors_origins.push_back(next_val());
         else if (a == "--mtp-override")           mtp_override_path = next_val();
         else if (a == "--dflash2")                opts.dflash2_gguf_path = next_val();
         else if (a == "--dflash2-bf16")           opts.dflash2_quant_mode = 0;
@@ -2830,6 +3259,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (host == "localhost") {
+        host = "127.0.0.1";
+    }
+    in_addr bind_in_addr{};
+    if (::inet_pton(AF_INET, host.c_str(), &bind_in_addr) != 1) {
+        std::fprintf(stderr, "[strix-serve] Invalid IPv4 bind address '%s'\n", host.c_str());
+        return 2;
+    }
+    const bool bind_is_loopback = ((ntohl(bind_in_addr.s_addr) >> 24) == 127u);
+    if (!bind_is_loopback && api_key.empty() && !allow_unauthenticated_lan) {
+        std::fprintf(stderr,
+            "[strix-serve] Refusing to bind non-loopback address '%s' without authentication. "
+            "Pass --api-key <key>, set STRIX_API_KEY, bind to 127.0.0.1, or pass --allow-unauthenticated-lan.\n",
+            host.c_str());
+        return 2;
+    }
+
     if (model_path.empty()) {
         std::fprintf(stderr,
             "Usage: %s -m <trunk.gguf> [--engram <ple.gguf>] [--shortlist <bin>] [--team <team.json>] [--port 8080]\n",
@@ -2837,7 +3283,13 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    strix::StrixEngineImpl engine;
+    struct ServerLifetime {
+        strix::StrixEngineImpl engine;
+        ServerContext          ctx;
+        ServerLifetime() : ctx(engine) {}
+    };
+    auto lifetime = std::make_shared<ServerLifetime>();
+    strix::StrixEngineImpl& engine = lifetime->engine;
     const bool enable_prompt_lookup = (prompt_lookup_flag >= 0) ? (prompt_lookup_flag != 0) : opts.use_mtp;
     engine.enable_prefix_cache = prefix_cache;
     engine.speculator.set_adaptive_depth(mtp_adaptive, 4);
@@ -2860,9 +3312,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    ServerContext srv_ctx{engine};
-    srv_ctx.steer_thinking_only = steer_thinking_only;
-    srv_ctx.require_secure_lan  = require_secure_lan;
+    ServerContext& srv_ctx = lifetime->ctx;
+    srv_ctx.default_effort       = default_effort;
+    srv_ctx.steer_thinking_only  = steer_thinking_only;
+    srv_ctx.require_secure_lan   = require_secure_lan;
+    srv_ctx.api_key              = api_key;
+    srv_ctx.debug_allowed_dir    = debug_allowed_dir;
+    srv_ctx.allowed_cors_origins = allowed_cors_origins;
     srv_ctx.steer_active.store(try_steering_enabled(engine.runner));
 
     if (!link_psk_file.empty()) {
@@ -2916,7 +3372,7 @@ int main(int argc, char** argv) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port   = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+    addr.sin_addr   = bind_in_addr;
     if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(srv, 64) != 0) {
         std::fprintf(stderr, "[strix-serve] Failed to bind/listen on %s:%d\n", host.c_str(), port);
         close_socket(srv);
@@ -2927,8 +3383,10 @@ int main(int argc, char** argv) {
     const std::string disk_banner = opts.cache_disk_dir.empty()
         ? std::string("OFF")
         : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
-    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+    const char* arch_label = engine.runner.is_nemochonk() ? "NemoChonk-95B-A7B" : "Qwen4-35B-A3B";
+    std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                 host.c_str(), port,
+                arch_label,
                 opts.use_int8_kv ? "INT8" : "FP16",
                 engine.runner.config().max_batch,
                 engine.runner.config().moe_cpu_layers,
@@ -2942,6 +3400,7 @@ int main(int argc, char** argv) {
                 disk_banner.c_str(),
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
                 try_steering_enabled(engine.runner) ? (steer_thinking_only ? "ON(thinking-only)" : "ON") : "OFF",
+                default_effort.empty() ? "auto" : default_effort.c_str(),
                 srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
                 srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
 
@@ -2968,6 +3427,23 @@ int main(int argc, char** argv) {
 
     constexpr int kMaxConcurrentConnections = 64;
 
+    struct TrackedWorker {
+        std::shared_ptr<std::atomic<bool>> done;
+        std::thread thread;
+    };
+    std::vector<TrackedWorker> worker_threads;
+    auto reap_finished_workers = [&]() {
+        worker_threads.erase(
+            std::remove_if(worker_threads.begin(), worker_threads.end(), [](TrackedWorker& w) {
+                if (w.done->load(std::memory_order_acquire)) {
+                    if (w.thread.joinable()) w.thread.join();
+                    return true;
+                }
+                return false;
+            }),
+            worker_threads.end());
+    };
+
     while (g_running) {
 #ifdef _WIN32
         WSAPOLLFD pfd{};
@@ -2987,6 +3463,8 @@ int main(int argc, char** argv) {
         if (cfd == kInvalidSocket) continue;
         int nodelay = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        set_socket_timeout_sec(cfd, SO_RCVTIMEO, 30);
+        set_socket_timeout_sec(cfd, SO_SNDTIMEO, 300);
         const uint32_t peer_ip_h = ntohl(peer_addr.sin_addr.s_addr);
         const bool peer_is_loopback = ((peer_ip_h >> 24) == 127u);
 
@@ -2997,29 +3475,33 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        reap_finished_workers();
         srv_ctx.active_conns.fetch_add(1);
-        std::thread([&srv_ctx, cfd, peer_is_loopback]() {
-            struct ConnGuard {
-                ServerContext& ctx;
-                ~ConnGuard() {
-                    if (ctx.active_conns.fetch_sub(1) == 1) {
-                        std::lock_guard<std::mutex> lk(ctx.conn_mu);
-                        ctx.conn_cv.notify_all();
+        auto done_flag = std::make_shared<std::atomic<bool>>(false);
+        worker_threads.push_back(TrackedWorker{
+            done_flag,
+            std::thread([lifetime, cfd, peer_is_loopback, done_flag]() {
+                struct ConnGuard {
+                    std::shared_ptr<ServerLifetime> life;
+                    std::shared_ptr<std::atomic<bool>> done;
+                    ~ConnGuard() {
+                        done->store(true, std::memory_order_release);
+                        if (life->ctx.active_conns.fetch_sub(1) == 1) {
+                            std::lock_guard<std::mutex> lk(life->ctx.conn_mu);
+                            life->ctx.conn_cv.notify_all();
+                        }
                     }
-                }
-            } guard{srv_ctx};
-            handle_client_connection(srv_ctx, cfd, peer_is_loopback);
-        }).detach();
+                } guard{lifetime, done_flag};
+                handle_client_connection(lifetime->ctx, cfd, peer_is_loopback);
+            })
+        });
     }
 
     close_socket(srv);
 
-    // Wait cleanly for any in-flight worker threads before destroying engine/router
-    {
-        std::unique_lock<std::mutex> lk(srv_ctx.conn_mu);
-        srv_ctx.conn_cv.wait_for(lk, std::chrono::seconds(10), [&]() {
-            return srv_ctx.active_conns.load() == 0;
-        });
+    // Join all in-flight worker threads cleanly before destroying engine/router
+    for (auto& w : worker_threads) {
+        if (w.thread.joinable()) w.thread.join();
     }
     return 0;
 }

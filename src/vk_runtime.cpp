@@ -252,7 +252,7 @@ VkBufferRef VkMegaArena::alloc_zeroed(size_t bytes, size_t align) {
 }
 
 VkBufferRef VkMegaArena::alloc_host(size_t bytes, size_t align) {
-    if (!device_only_) {
+    if (host_cached_) {
         return alloc(bytes, align);
     }
     if (!rt_) return {};
@@ -297,7 +297,7 @@ VkBufferRef VkMegaArena::alloc_host(size_t bytes, size_t align) {
 }
 
 VkBufferRef VkMegaArena::alloc_host_zeroed(size_t bytes, size_t align) {
-    if (!device_only_) {
+    if (host_cached_) {
         return alloc_zeroed(bytes, align);
     }
     VkBufferRef ref = alloc_host(bytes, align);
@@ -787,7 +787,15 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached, bool device_
                                    0u));
     } else if (caps_.has_large_rebar_uma) {
         // Large-ReBAR UMA (e.g. Linux RADV .200): exact zero-copy HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL path.
+        // Host-readback buffers (host_cached == true, e.g. sc_.logits) MUST require HOST_CACHED_BIT first
+        // so CPU sampling (--temp > 0) avoids slow uncached USWC ReBAR reads (~14 MB/s -> >40 GB/s).
         const VkMemoryPropertyFlags base_req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (host_cached) {
+            push_cand(find_memory_type(req.memoryTypeBits,
+                                       base_req | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                       0u));
+        }
         const VkMemoryPropertyFlags pref = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                            (host_cached ? static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : 0u);
         const VkMemoryPropertyFlags avoid = host_cached ? 0u : static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD);

@@ -29,7 +29,19 @@ Makefile
 *.jsonl
 .env
 .env.*
+!.env.example
 appsettings*.json
+!appsettings.template.json
+*.key
+*.pem
+*.vault
+.vault_pass
+secrets*.json
+artifacts/
+fuzz-out/
+fuzz-artifacts/
+*.tmp
+!fuzz/seeds/**
 
 # Editors and OS artifacts
 .vscode/

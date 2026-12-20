@@ -1,0 +1,185 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Wave-agnostic (Wave32 & Wave64) BDA STRIXE2 SoA HTQ2 (2.25 bpw) Grouped Down-Projection.
+// Zero local arrays: workgroup-uniform specialization for cnt == 1, cnt == 2, cnt == 3..5 in pure VGPRs.
+// Dispatch: gx = ceil(K / gl_NumSubgroups), gy = num_groups, gz = 1 (local_size_x = 128).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_experts_addr;
+    uint64_t mid_rot_addr;      // float [B * topk, N] rotated by WHT-64
+    uint64_t groups_addr;       // StrixExpertGroup [num_groups]
+    uint64_t out_partial_addr;  // float [B * topk, K]
+    uint64_t expert_stride;
+    uint K;                     // 5120
+    uint N;                     // 2304 (multiple of 64)
+    uint num_groups;
+    uint _pad;
+} pc;
+
+const float HTQ2_LUT[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+
+vec4 lut4(uint bval) {
+    return vec4(
+        HTQ2_LUT[bval & 3u],
+        HTQ2_LUT[(bval >> 2u) & 3u],
+        HTQ2_LUT[(bval >> 4u) & 3u],
+        HTQ2_LUT[(bval >> 6u) & 3u]
+    );
+}
+
+void main() {
+    uint grp_idx = gl_WorkGroupID.y;
+    if (grp_idx >= pc.num_groups) return;
+
+    uint k = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    bool active_row = (k < pc.K);
+
+    U32Buf Grp = U32Buf(pc.groups_addr);
+    uint gbase = grp_idx * 28u;
+    uint exp_id = Grp.d[gbase + 0u];
+    uint cnt = min(Grp.d[gbase + 1u], 5u);
+    if (cnt == 0u) return;
+
+    uint mid_v4_stride = pc.N >> 2u;
+    uint gate_nb = pc.K >> 6u;
+    uint64_t gate_mat_bytes = uint64_t(pc.N) * (uint64_t(pc.K >> 2u) + uint64_t(gate_nb) * 2ul);
+    uint64_t down_off = 2ul * gate_mat_bytes;
+
+    uint nb = pc.N >> 6u;       // N / 64 = 36
+    uint n_uvec2 = pc.N >> 5u;  // N / 32 = 72
+    uint64_t down_q2_bytes = uint64_t(pc.K) * uint64_t(mid_v4_stride);
+    uint lo = Grp.d[gbase + 2u];
+    uint hi = Grp.d[gbase + 3u];
+    uint64_t exp_base = ((lo | hi) != 0u)
+        ? (uint64_t(lo) | (uint64_t(hi) << 32))
+        : (pc.w_experts_addr + uint64_t(exp_id) * pc.expert_stride);
+    uint64_t exp_down_base = exp_base + down_off;
+
+    uint64_t row_q2_off = active_row ? (uint64_t(k) * uint64_t(n_uvec2) * 8ul) : 0ul;
+    uint64_t row_sc_off = active_row ? (uint64_t(k) * uint64_t(nb) * 2ul) : 0ul;
+
+    Uvec2Buf  WD_q2 = Uvec2Buf(exp_down_base + row_q2_off);
+    U16Buf    WD_sc = U16Buf(exp_down_base + down_q2_bytes + row_sc_off);
+    Vec4Buf   Mid   = Vec4Buf(pc.mid_rot_addr);
+    F32OutBuf Out   = F32OutBuf(pc.out_partial_addr);
+
+    if (cnt == 1u) {
+        uint p0 = Grp.d[gbase + 4u];
+        uint mv0 = p0 * mid_v4_stride;
+        float w0 = uintBitsToFloat(Grp.d[gbase + 20u]);
+        float d0 = 0.0;
+        if (active_row) {
+            for (uint u = lane; u < n_uvec2; u += sg_size) {
+                uvec2 dp = WD_q2.d[u];
+                float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
+                uint x_off = mv0 + u * 8u;
+                float ds = 0.0;
+                for (uint j = 0u; j < 4u; ++j) ds += dot(lut4((dp.x >> (j * 8u)) & 0xFFu), Mid.d[x_off + j]);
+                for (uint j = 0u; j < 4u; ++j) ds += dot(lut4((dp.y >> (j * 8u)) & 0xFFu), Mid.d[x_off + 4u + j]);
+                d0 += d_sc * ds;
+            }
+        }
+        float dt0 = subgroupAdd(d0);
+        if (active_row && lane == 0u) {
+            Out.d[p0 * pc.K + k] = w0 * dt0;
+        }
+        return;
+    }
+
+    if (cnt == 2u) {
+        uint p0 = Grp.d[gbase + 4u], p1 = Grp.d[gbase + 5u];
+        uint mv0 = p0 * mid_v4_stride, mv1 = p1 * mid_v4_stride;
+        float w0 = uintBitsToFloat(Grp.d[gbase + 20u]);
+        float w1 = uintBitsToFloat(Grp.d[gbase + 21u]);
+        float d0 = 0.0, d1 = 0.0;
+        if (active_row) {
+            for (uint u = lane; u < n_uvec2; u += sg_size) {
+                uvec2 dp = WD_q2.d[u];
+                float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
+                uint x_off = u * 8u;
+                float ds0 = 0.0, ds1 = 0.0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wd = lut4((dp.x >> (j * 8u)) & 0xFFu);
+                    ds0 += dot(wd, Mid.d[mv0 + x_off + j]);
+                    ds1 += dot(wd, Mid.d[mv1 + x_off + j]);
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wd = lut4((dp.y >> (j * 8u)) & 0xFFu);
+                    ds0 += dot(wd, Mid.d[mv0 + x_off + 4u + j]);
+                    ds1 += dot(wd, Mid.d[mv1 + x_off + 4u + j]);
+                }
+                d0 += d_sc * ds0;
+                d1 += d_sc * ds1;
+            }
+        }
+        float dt0 = subgroupAdd(d0), dt1 = subgroupAdd(d1);
+        if (active_row && lane == 0u) {
+            Out.d[p0 * pc.K + k] = w0 * dt0;
+            Out.d[p1 * pc.K + k] = w1 * dt1;
+        }
+        return;
+    }
+
+    // cnt in 3..5
+    uint p0 = Grp.d[gbase + 4u], p1 = Grp.d[gbase + 5u], p2 = Grp.d[gbase + 6u];
+    uint p3 = (cnt >= 4u) ? Grp.d[gbase + 7u] : 0u;
+    uint p4 = (cnt >= 5u) ? Grp.d[gbase + 8u] : 0u;
+    uint mv0 = p0 * mid_v4_stride, mv1 = p1 * mid_v4_stride, mv2 = p2 * mid_v4_stride;
+    uint mv3 = p3 * mid_v4_stride, mv4 = p4 * mid_v4_stride;
+    float w0 = uintBitsToFloat(Grp.d[gbase + 20u]);
+    float w1 = uintBitsToFloat(Grp.d[gbase + 21u]);
+    float w2 = uintBitsToFloat(Grp.d[gbase + 22u]);
+    float w3 = (cnt >= 4u) ? uintBitsToFloat(Grp.d[gbase + 23u]) : 0.0;
+    float w4 = (cnt >= 5u) ? uintBitsToFloat(Grp.d[gbase + 24u]) : 0.0;
+
+    float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0;
+    if (active_row) {
+        for (uint u = lane; u < n_uvec2; u += sg_size) {
+            uvec2 dp = WD_q2.d[u];
+            float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
+            uint x_off = u * 8u;
+            float ds0 = 0.0, ds1 = 0.0, ds2 = 0.0, ds3 = 0.0, ds4 = 0.0;
+            for (uint j = 0u; j < 4u; ++j) {
+                vec4 wd = lut4((dp.x >> (j * 8u)) & 0xFFu);
+                ds0 += dot(wd, Mid.d[mv0 + x_off + j]);
+                ds1 += dot(wd, Mid.d[mv1 + x_off + j]);
+                ds2 += dot(wd, Mid.d[mv2 + x_off + j]);
+                if (cnt >= 4u) ds3 += dot(wd, Mid.d[mv3 + x_off + j]);
+                if (cnt >= 5u) ds4 += dot(wd, Mid.d[mv4 + x_off + j]);
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+                vec4 wd = lut4((dp.y >> (j * 8u)) & 0xFFu);
+                ds0 += dot(wd, Mid.d[mv0 + x_off + 4u + j]);
+                ds1 += dot(wd, Mid.d[mv1 + x_off + 4u + j]);
+                ds2 += dot(wd, Mid.d[mv2 + x_off + 4u + j]);
+                if (cnt >= 4u) ds3 += dot(wd, Mid.d[mv3 + x_off + 4u + j]);
+                if (cnt >= 5u) ds4 += dot(wd, Mid.d[mv4 + x_off + 4u + j]);
+            }
+            d0 += d_sc * ds0; d1 += d_sc * ds1; d2 += d_sc * ds2;
+            if (cnt >= 4u) d3 += d_sc * ds3;
+            if (cnt >= 5u) d4 += d_sc * ds4;
+        }
+    }
+    float dt0 = subgroupAdd(d0), dt1 = subgroupAdd(d1), dt2 = subgroupAdd(d2);
+    float dt3 = subgroupAdd(d3), dt4 = subgroupAdd(d4);
+    if (active_row && lane == 0u) {
+        Out.d[p0 * pc.K + k] = w0 * dt0;
+        Out.d[p1 * pc.K + k] = w1 * dt1;
+        Out.d[p2 * pc.K + k] = w2 * dt2;
+        if (cnt >= 4u) Out.d[p3 * pc.K + k] = w3 * dt3;
+        if (cnt >= 5u) Out.d[p4 * pc.K + k] = w4 * dt4;
+    }
+}

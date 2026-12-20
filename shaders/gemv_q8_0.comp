@@ -61,6 +61,7 @@ void main() {
 
     uint nb32 = pc.K >> 5;
     uint k4 = pc.K >> 2;
+    if (pc.N == 0u || pc.B == 0u) return;
 
     // Fast path for K=256 (nb32==8) DP4A (hc_up 8192x256): 8 lanes/row -> 4 rows/wave -> 16 rows/WG!
     if (USE_DP4A != 0u && (pc.flags & 4u) != 0u) {
@@ -122,6 +123,7 @@ void main() {
         U32Buf XQ = U32Buf(pc.x_addr);
         Vec2Buf XDS = Vec2Buf(pc.xds_addr);
         if (nb32 >= 32u) {
+            if (!splitK || warp == 0u) {
             for (uint blk = lane; blk < nb32; blk += 32u) {
                 uint bo = blk * 17u;
                 float wd = unpackHalf2x16(uint(W.d[bo])).x;
@@ -146,7 +148,9 @@ void main() {
                     }
                 }
             }
+            }
         } else {
+            if (!splitK || warp == 0u) {
             uint blk0 = lane >> 1;
             uint halfB = lane & 1u;
             uint qOff = halfB * 4u;
@@ -169,10 +173,12 @@ void main() {
                     }
                 }
             }
+            }
         }
     } else {
         Vec4Buf X4 = Vec4Buf(pc.x_addr);
         if (MAX_B == 1u && nb32 >= 32u) {
+            if (!splitK || warp == 0u) {
             float sum = 0.0;
             for (uint blk = lane; blk < nb32; blk += 32u) {
                 uint bo = blk * 17u;
@@ -186,6 +192,7 @@ void main() {
                 sum = fma(wd, s, sum);
             }
             acc[0] = sum;
+            }
         } else if (nb32 >= 32u) {
             uint blk0 = splitK ? (warp * 32u + lane) : lane;
             uint blkStep = splitK ? 128u : 32u;
@@ -213,6 +220,7 @@ void main() {
                 }
             }
         } else if (nb32 >= 16u) {
+            if (!splitK || warp == 0u) {
             uint blk0 = lane >> 1;
             uint halfB = lane & 1u;
             uint qOff = halfB * 4u;
@@ -233,7 +241,9 @@ void main() {
                     }
                 }
             }
+            }
         } else {
+            if (!splitK || warp == 0u) {
             uint blk0 = lane >> 2;
             uint qOff = (lane & 3u) * 2u;
             uint wOff = 1u + (lane & 3u) * 4u;
@@ -249,6 +259,7 @@ void main() {
                         acc[bi] += dot(wf0, X4.d[xb]) + dot(wf1, X4.d[xb + 1u]);
                     }
                 }
+            }
             }
         }
     }

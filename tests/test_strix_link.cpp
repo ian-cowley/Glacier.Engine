@@ -220,6 +220,46 @@ void test_rfc8439_chacha20_poly1305() {
         for (uint8_t b : dec) if (b != 0) all_zero = false;
         CHECK(all_zero);
     }
+
+    // Multi-block AVX2 vs 64-byte scalar consistency & AEAD throughput (4096 B and 204,822 B)
+    {
+        std::array<uint8_t, 32> key{};
+        std::array<uint8_t, 12> nonce{};
+        for (size_t i = 0; i < key.size(); ++i) key[i] = static_cast<uint8_t>(0xA5u ^ (i * 17u));
+        for (size_t i = 0; i < nonce.size(); ++i) nonce[i] = static_cast<uint8_t>(0x3Cu + i);
+        const std::array<uint8_t, 16> aad{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+
+        for (size_t sz : {size_t(4096), size_t(204822)}) {
+            std::vector<uint8_t> pt(sz), ct_fast(sz), ct_scalar(sz), dec(sz);
+            for (size_t i = 0; i < sz; ++i) pt[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+
+            // Call in 64-byte chunks so each call takes scalar path (<512 B) as oracle
+            uint32_t ctr = 7u;
+            for (size_t off = 0; off < sz; off += 64u) {
+                const size_t chunk = std::min<size_t>(64u, sz - off);
+                chacha20_xor(key.data(), ctr++, nonce.data(), pt.data() + off, ct_scalar.data() + off, chunk);
+            }
+            // One-shot call takes AVX2 8-wide path when __AVX2__ is enabled
+            chacha20_xor(key.data(), 7u, nonce.data(), pt.data(), ct_fast.data(), sz);
+            CHECK(std::memcmp(ct_fast.data(), ct_scalar.data(), sz) == 0);
+
+            uint8_t tag[16]{};
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < 20; ++r) {
+                chacha20_poly1305_encrypt(key.data(), nonce.data(), aad.data(), aad.size(),
+                                          pt.data(), sz, ct_fast.data(), tag);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            CHECK(chacha20_poly1305_decrypt(key.data(), nonce.data(), aad.data(), aad.size(),
+                                            ct_fast.data(), sz, tag, dec.data()));
+            CHECK(std::memcmp(dec.data(), pt.data(), sz) == 0);
+            if (sz == 204822u) {
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 20.0;
+                const double mbps = (static_cast<double>(sz) / (1024.0 * 1024.0)) / (ms / 1000.0);
+                std::printf("[test_strix_link] ChaCha20-Poly1305 AEAD 204,822 B: %.3f ms (%.1f MB/s)\n", ms, mbps);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

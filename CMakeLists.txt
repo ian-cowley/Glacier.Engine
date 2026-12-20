@@ -202,6 +202,8 @@ endif()
 set(STRIX_ENGINE_SOURCES "")
 foreach(ENG_SRC
     src/qwen4_runner.cpp
+    src/nemochonk_runner.cpp
+    src/nemochonk_moe.cpp
     src/mtp_speculator.cpp
     src/csv_svd_lmhead.cpp
     src/dflash2_drafter.cpp)
@@ -218,11 +220,16 @@ if(STRIX_ENGINE_SOURCES AND STRIX_HAS_VK_KERNELS AND STRIX_HAS_AVX512)
 
     # Shared library C ABI (libglacier_strix.so / glacier_strix.dll) for Glacier.Inference P/Invoke
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_c_api.cpp")
-        add_library(glacier_strix SHARED src/strix_c_api.cpp)
+        add_library(glacier_strix SHARED
+            src/strix_c_api.cpp
+        )
+        if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk_moe.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glacier_strix.def")
+            target_sources(glacier_strix PRIVATE src/glacier_strix.def)
+        endif()
         target_include_directories(glacier_strix PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(glacier_strix PRIVATE ${STRIX_CXX_FLAGS})
+        target_compile_options(glacier_strix PRIVATE ${STRIX_CXX_FLAGS} ${STRIX_SIMD_EXTRA_FLAGS})
         target_compile_definitions(glacier_strix PRIVATE STRIX_BUILD_SHARED)
-        target_link_libraries(glacier_strix PRIVATE strix_engine)
+        target_link_libraries(glacier_strix PRIVATE strix_engine Threads::Threads)
         set_target_properties(glacier_strix PROPERTIES
             OUTPUT_NAME "glacier_strix"
             CXX_VISIBILITY_PRESET default
@@ -248,6 +255,13 @@ if(STRIX_ENGINE_SOURCES AND STRIX_HAS_VK_KERNELS AND STRIX_HAS_AVX512)
         add_executable(strix-bench src/strix_main.cpp)
         target_compile_options(strix-bench PRIVATE ${STRIX_CXX_FLAGS})
         target_link_libraries(strix-bench PRIVATE strix_engine)
+    endif()
+
+    # Nemochonk Variable-Quant sensitivity profiler & Core GGUF repacker
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_nemochonk_varquant.cpp")
+        add_executable(strix-nemochonk-varquant src/strix_nemochonk_varquant.cpp)
+        target_compile_options(strix-nemochonk-varquant PRIVATE ${STRIX_CXX_FLAGS})
+        target_link_libraries(strix-nemochonk-varquant PRIVATE strix_engine Threads::Threads)
     endif()
 
     # OpenAI-compatible HTTP + StrixLink-PQ v1 server for eval_bench + multi-agent --team/--swarm router
@@ -329,10 +343,158 @@ if(STRIX_HAS_AVX512 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hybrid_ro
     add_test(NAME strix_hybrid_router_tests COMMAND strix-hybrid-router-tests)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_moe.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk_moe.cpp")
+    enable_testing()
+    add_executable(test_nemochonk_moe tests/test_nemochonk_moe.cpp src/nemochonk_moe.cpp)
+    target_include_directories(test_nemochonk_moe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_nemochonk_moe PRIVATE ${STRIX_CXX_FLAGS} ${STRIX_SIMD_EXTRA_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_nemochonk_moe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_nemochonk_moe PRIVATE Threads::Threads)
+    add_test(NAME test_nemochonk_moe COMMAND test_nemochonk_moe)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parser_regressions.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk_moe.cpp")
+    enable_testing()
+    add_executable(test_parser_regressions tests/test_parser_regressions.cpp src/nemochonk_moe.cpp)
+    target_include_directories(test_parser_regressions PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_parser_regressions PRIVATE ${STRIX_CXX_FLAGS})
+    target_link_libraries(test_parser_regressions PRIVATE strix_core Threads::Threads)
+    add_test(NAME test_parser_regressions COMMAND test_parser_regressions)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_runner.cpp")
+    enable_testing()
+    add_executable(test_nemochonk_runner tests/test_nemochonk_runner.cpp)
+    target_include_directories(test_nemochonk_runner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_nemochonk_runner PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_nemochonk_runner PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_nemochonk_runner PRIVATE strix_engine Threads::Threads)
+    add_dependencies(test_nemochonk_runner strix_shaders)
+    add_test(NAME test_nemochonk_runner COMMAND test_nemochonk_runner)
+endif()
+
 if(STRIX_HAS_AVX512 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simd_parity.cpp")
     enable_testing()
     add_executable(test_simd_parity tests/test_simd_parity.cpp)
     target_compile_options(test_simd_parity PRIVATE ${STRIX_CXX_FLAGS})
     target_link_libraries(test_simd_parity PRIVATE strix_avx512)
     add_test(NAME test_simd_parity COMMAND test_simd_parity)
+endif()
+
+# Stage 2A HTQ2 Vulkan benchmark & 3-node StrixLink-PQ pipeline ring benchmark
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_htq2_vk_bench.cpp")
+    add_executable(strix-htq2-vk-bench src/strix_htq2_vk_bench.cpp)
+    target_compile_options(strix-htq2-vk-bench PRIVATE ${STRIX_CXX_FLAGS})
+    target_link_libraries(strix-htq2-vk-bench PRIVATE strix_core)
+    add_dependencies(strix-htq2-vk-bench strix_shaders)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_pipe_bench.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link.cpp")
+    add_executable(strix-pipe-bench src/strix_pipe_bench.cpp src/strix_link.cpp)
+    target_include_directories(strix-pipe-bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(strix-pipe-bench PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(strix-pipe-bench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+        target_link_libraries(strix-pipe-bench PRIVATE ws2_32 bcrypt)
+    endif()
+    target_link_libraries(strix-pipe-bench PRIVATE Threads::Threads)
+endif()
+
+# Stage 2C DeepSeek-V4.1-Flash-1214 runtime foundation library & tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ds41_loader.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ds41_ops.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ds41_pipeline.cpp")
+    add_library(strix_ds41 STATIC
+        src/ds41_loader.cpp
+        src/ds41_ops.cpp
+        src/ds41_ops_avx512.cpp
+        src/ds41_pipeline.cpp
+        src/ds41_runner.cpp
+        src/ds41_dspark.cpp
+        src/ds41_tokenizer.cpp
+        src/ds41_engram.cpp
+        src/ds41_gpu_moe.cpp
+        src/ds41_vk_moe.cpp
+        src/strix_link.cpp
+    )
+    if(MSVC)
+        set_source_files_properties(src/ds41_ops_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    elseif(NOT STRIX_NATIVE_ZNVER5 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
+        set_source_files_properties(src/ds41_ops_avx512.cpp PROPERTIES
+            COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512bf16;-mf16c")
+    endif()
+    target_include_directories(strix_ds41 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(strix_ds41 PRIVATE ${STRIX_CXX_FLAGS} ${STRIX_SIMD_EXTRA_FLAGS})
+    target_link_libraries(strix_ds41 PUBLIC strix_core Threads::Threads)
+    add_dependencies(strix_ds41 strix_shaders)
+    if(OpenMP_CXX_FOUND)
+        if(MSVC)
+            target_compile_options(strix_ds41 PRIVATE /openmp:llvm)
+            target_link_libraries(strix_ds41 PUBLIC libomp)
+        else()
+            target_link_libraries(strix_ds41 PUBLIC OpenMP::OpenMP_CXX)
+        endif()
+    endif()
+    if(UNIX)
+        target_link_libraries(strix_ds41 PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+    if(WIN32)
+        target_compile_definitions(strix_ds41 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+        target_link_libraries(strix_ds41 PUBLIC ws2_32 bcrypt)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_ds41_verify.cpp")
+        add_executable(strix-ds41-verify src/strix_ds41_verify.cpp)
+        target_compile_options(strix-ds41-verify PRIVATE ${STRIX_CXX_FLAGS})
+        if(MSVC AND OpenMP_CXX_FOUND)
+            target_compile_options(strix-ds41-verify PRIVATE /openmp:llvm)
+        endif()
+        target_link_libraries(strix-ds41-verify PRIVATE strix_ds41)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_ds41_repack.cpp")
+        add_executable(strix-ds41-repack src/strix_ds41_repack.cpp)
+        target_compile_options(strix-ds41-repack PRIVATE ${STRIX_CXX_FLAGS})
+        if(MSVC AND OpenMP_CXX_FOUND)
+            target_compile_options(strix-ds41-repack PRIVATE /openmp:llvm)
+        endif()
+        target_link_libraries(strix-ds41-repack PRIVATE strix_ds41)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_ds41_worker.cpp")
+        add_executable(strix-ds41-worker src/strix_ds41_worker.cpp)
+        target_compile_options(strix-ds41-worker PRIVATE ${STRIX_CXX_FLAGS})
+        if(MSVC AND OpenMP_CXX_FOUND)
+            target_compile_options(strix-ds41-worker PRIVATE /openmp:llvm)
+        endif()
+        target_link_libraries(strix-ds41-worker PRIVATE strix_ds41)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_ds41_server.cpp")
+        add_executable(strix-ds41-server src/strix_ds41_server.cpp)
+        target_compile_options(strix-ds41-server PRIVATE ${STRIX_CXX_FLAGS})
+        if(UNIX)
+            target_compile_options(strix-ds41-server PRIVATE -g)
+            target_link_options(strix-ds41-server PRIVATE -rdynamic)
+        endif()
+        if(MSVC AND OpenMP_CXX_FOUND)
+            target_compile_options(strix-ds41-server PRIVATE /openmp:llvm)
+        endif()
+        target_link_libraries(strix-ds41-server PRIVATE strix_ds41)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ds41_runtime.cpp")
+        enable_testing()
+        add_executable(test_ds41_runtime tests/test_ds41_runtime.cpp)
+        target_compile_options(test_ds41_runtime PRIVATE ${STRIX_CXX_FLAGS})
+        if(MSVC AND OpenMP_CXX_FOUND)
+            target_compile_options(test_ds41_runtime PRIVATE /openmp:llvm)
+        endif()
+        target_link_libraries(test_ds41_runtime PRIVATE strix_ds41)
+        add_test(NAME test_ds41_runtime COMMAND test_ds41_runtime)
+    endif()
 endif()

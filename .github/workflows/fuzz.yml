@@ -1,0 +1,61 @@
+name: Fuzz Parsers
+
+on:
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "LibFuzzer time budget in seconds"
+        required: false
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-strix-parsers:
+    name: LibFuzzer ASan+UBSan (GGUF + STRIXM5)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Clang, libFuzzer runtime, and Vulkan headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libvulkan-dev
+
+      - name: Build LibFuzzer harness (ASan + UBSan)
+        run: |
+          mkdir -p fuzz-out fuzz-artifacts
+          clang++ -std=c++20 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=fuzzer,address,undefined \
+            -fno-sanitize-recover=undefined \
+            -Iinclude \
+            fuzz/fuzz_strix_parsers.cpp \
+            src/gguf_loader.cpp \
+            src/vk_runtime.cpp \
+            src/nemochonk_moe.cpp \
+            -pthread -lvulkan \
+            -o fuzz-out/fuzz_strix_parsers
+
+      - name: Run bounded parser fuzzing
+        env:
+          MAX_TIME: ${{ inputs.max_total_time || '30' }}
+        run: |
+          ./fuzz-out/fuzz_strix_parsers \
+            fuzz/seeds \
+            -artifact_prefix=fuzz-artifacts/ \
+            -max_total_time="${MAX_TIME}" \
+            -max_len=65536 \
+            -print_final_stats=1
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-artifacts
+          path: fuzz-artifacts/
+          if-no-files-found: ignore

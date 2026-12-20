@@ -26,9 +26,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -142,6 +144,14 @@ int main(int argc, char** argv) {
         psk_env = "STRIX_CLUSTER_KEY";
     }
 
+    if (listen_host == "localhost") listen_host = "127.0.0.1";
+    if (upstream_host == "localhost") upstream_host = "127.0.0.1";
+    in_addr upstream_check{};
+    if (::inet_pton(AF_INET, upstream_host.c_str(), &upstream_check) != 1) {
+        std::fprintf(stderr, "[strix-link-proxy] Invalid IPv4 upstream address '%s'\n", upstream_host.c_str());
+        return 2;
+    }
+
     if (!strix::link::ensure_sockets_initialized()) {
         std::fprintf(stderr, "[strix-link-proxy] Socket subsystem initialization failed\n");
         return 1;
@@ -199,10 +209,42 @@ int main(int argc, char** argv) {
                 !psk_file.empty() ? "file" : ("env:" + psk_env).c_str());
     std::fflush(stdout);
 
-    std::atomic<int> active_conns{0};
-    std::mutex conn_mu;
-    std::condition_variable conn_cv;
+    struct ProxyState {
+        strix::link::Psk        psk;
+        std::string             upstream_host;
+        int                     upstream_port = 0;
+        int                     upstream_timeout_sec = 0;
+        int                     idle_timeout_sec = 0;
+        bool                    compress = true;
+        std::atomic<int>        active_conns{0};
+        std::mutex              conn_mu;
+        std::condition_variable conn_cv;
+    };
 
+    auto state = std::make_shared<ProxyState>();
+    state->psk = psk;
+    state->upstream_host = upstream_host;
+    state->upstream_port = upstream_port;
+    state->upstream_timeout_sec = upstream_timeout_sec;
+    state->idle_timeout_sec = idle_timeout_sec;
+    state->compress = compress;
+
+    struct TrackedWorker {
+        std::shared_ptr<std::atomic<bool>> done;
+        std::thread thread;
+    };
+    std::vector<TrackedWorker> worker_threads;
+    auto reap_finished_workers = [&]() {
+        worker_threads.erase(
+            std::remove_if(worker_threads.begin(), worker_threads.end(), [](TrackedWorker& w) {
+                if (w.done->load(std::memory_order_acquire)) {
+                    if (w.thread.joinable()) w.thread.join();
+                    return true;
+                }
+                return false;
+            }),
+            worker_threads.end());
+    };
     while (g_running.load()) {
 #ifdef _WIN32
         WSAPOLLFD pfd{};
@@ -228,7 +270,7 @@ int main(int argc, char** argv) {
         if (cfd < 0) continue;
 #endif
 
-        if (active_conns.load() >= max_conns) {
+        if (state->active_conns.load() >= max_conns) {
             strix::link::close_native_socket(cfd);
             continue;
         }
@@ -237,63 +279,67 @@ int main(int argc, char** argv) {
         ::inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
         const std::string peer_str(peer_ip);
 
-        active_conns.fetch_add(1);
-        std::thread([&, cfd, peer_str]() {
-            struct Guard {
-                std::atomic<int>& cnt;
-                std::mutex& mu;
-                std::condition_variable& cv;
-                ~Guard() {
-                    if (cnt.fetch_sub(1) == 1) {
-                        std::lock_guard<std::mutex> lk(mu);
-                        cv.notify_all();
+        reap_finished_workers();
+        state->active_conns.fetch_add(1);
+        auto done_flag = std::make_shared<std::atomic<bool>>(false);
+        worker_threads.push_back(TrackedWorker{
+            done_flag,
+            std::thread([state, cfd, peer_str, done_flag]() {
+                struct Guard {
+                    std::shared_ptr<ProxyState> st;
+                    std::shared_ptr<std::atomic<bool>> done;
+                    ~Guard() {
+                        done->store(true, std::memory_order_release);
+                        if (st->active_conns.fetch_sub(1) == 1) {
+                            std::lock_guard<std::mutex> lk(st->conn_mu);
+                            st->conn_cv.notify_all();
+                        }
                     }
+                } guard{state, done_flag};
+
+                // Fast-reject non-StrixLink plaintext probes immediately
+                if (!strix::link::peek_is_strix_link(cfd, 3000)) {
+                    std::printf("[strix-link-proxy] Rejected non-StrixLink/plaintext connection from %s\n", peer_str.c_str());
+                    std::fflush(stdout);
+                    strix::link::close_native_socket(cfd);
+                    return;
                 }
-            } guard{active_conns, conn_mu, conn_cv};
 
-            // Fast-reject non-StrixLink plaintext probes immediately
-            if (!strix::link::peek_is_strix_link(cfd, 3000)) {
-                std::printf("[strix-link-proxy] Rejected non-StrixLink/plaintext connection from %s\n", peer_str.c_str());
-                std::fflush(stdout);
-                strix::link::close_native_socket(cfd);
-                return;
-            }
+                std::string sess_err;
+                const bool ok = strix::link::strix_link_accept_and_serve_http(
+                    cfd, state->psk,
+                    [state, peer_str](const strix::link::LinkServerRequest& req, strix::link::LinkResponseWriter& writer) -> bool {
+                        std::string fwd_err;
+                        const bool fwd_ok = strix::link::forward_http_to_local_upstream(
+                            state->upstream_host, state->upstream_port, req, writer,
+                            /*connect_timeout_ms=*/2000,
+                            /*read_timeout_ms=*/state->upstream_timeout_sec * 1000,
+                            &fwd_err);
+                        if (!fwd_ok) {
+                            std::printf("[strix-link-proxy] upstream error (%s %s from %s): %s\n",
+                                        req.method.c_str(), req.path.c_str(), peer_str.c_str(), fwd_err.c_str());
+                            std::fflush(stdout);
+                        }
+                        // Keep persistent StrixLink-PQ session alive as long as transport isn't broken
+                        return !writer.broken();
+                    },
+                    state->compress,
+                    /*handshake_timeout_ms=*/5000,
+                    /*idle_timeout_ms=*/state->idle_timeout_sec * 1000,
+                    &sess_err);
 
-            std::string sess_err;
-            const bool ok = strix::link::strix_link_accept_and_serve_http(
-                cfd, psk,
-                [&](const strix::link::LinkServerRequest& req, strix::link::LinkResponseWriter& writer) -> bool {
-                    std::string fwd_err;
-                    const bool fwd_ok = strix::link::forward_http_to_local_upstream(
-                        upstream_host, upstream_port, req, writer,
-                        /*connect_timeout_ms=*/2000,
-                        /*read_timeout_ms=*/upstream_timeout_sec * 1000,
-                        &fwd_err);
-                    if (!fwd_ok) {
-                        std::printf("[strix-link-proxy] upstream error (%s %s from %s): %s\n",
-                                    req.method.c_str(), req.path.c_str(), peer_str.c_str(), fwd_err.c_str());
-                        std::fflush(stdout);
-                    }
-                    // Keep persistent StrixLink-PQ session alive as long as transport isn't broken
-                    return !writer.broken();
-                },
-                compress,
-                /*handshake_timeout_ms=*/5000,
-                /*idle_timeout_ms=*/idle_timeout_sec * 1000,
-                &sess_err);
-
-            if (!ok && !sess_err.empty()) {
-                std::printf("[strix-link-proxy] Rejected/closed session from %s: %s\n",
-                            peer_str.c_str(), sess_err.c_str());
-                std::fflush(stdout);
-            }
-        }).detach();
+                if (!ok && !sess_err.empty()) {
+                    std::printf("[strix-link-proxy] Rejected/closed session from %s: %s\n",
+                                peer_str.c_str(), sess_err.c_str());
+                    std::fflush(stdout);
+                }
+            })
+        });
     }
 
     strix::link::close_native_socket(srv);
-    {
-        std::unique_lock<std::mutex> lk(conn_mu);
-        conn_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return active_conns.load() == 0; });
+    for (auto& w : worker_threads) {
+        if (w.thread.joinable()) w.thread.join();
     }
     return 0;
 }

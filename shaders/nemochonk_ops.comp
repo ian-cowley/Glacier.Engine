@@ -1,0 +1,332 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Nemochonk Core Elementwise, 3-Stream Hyper-Connection, Norm & Activation Ops
+// Modes:
+//   0: HC Broadcast: streams[b, 0..2, d] = emb_in[b, d]            (gx = (B*D + 127)/128)
+//   1: 3-Stream HC Read + RMSNorm (fused 1 or 2 reads on streams!): (gx = B)
+//        a_addr = streams[B, 3, D], b_addr = hc_read_a[3], c_addr = norm_a[D], d_addr = out_a[B, D]
+//        optional dual: e_addr = hc_read_b[3], f_addr = norm_b[D], g_addr = out_b[B, D]
+//   2: 3-Stream HC Write:                                           (gx = (B*(D/4) + 127)/128)
+//        streams[s_out] = sum_k mix[s_out*3 + k]*streams[k] + write[s_out]*update
+//        a_addr = streams, b_addr = mix[9], c_addr = write[3], d_addr = update[B, D]
+//   3: Clamped ReLU^2: x[i] = (x[i] <= 0) ? 0 : sqr(clamp * tanh(x[i]/clamp))  (gx = (N+127)/128)
+//        a_addr = data, p0 = total_elems, eps = clamp (16.0)
+//   4: Residual Add / Copy / Accumulate:                            (gx = (N+127)/128)
+//        p1 == 0: c = a + b (or c = a if b_addr == 0)
+//        p1 == 1: a += b (optional scale eps on b if eps != 0)
+//   5: Plain RMSNorm: out = RMSNorm(x, w, eps)                      (gx = B, p0 = dim)
+//   6: MTP e+h RMSNorm & Concat: concat(RMSNorm(emb, enorm), RMSNorm(h, hnorm)) -> [B, 2*D] (gx = B)
+//   7: Standard Mean+Var LayerNorm (with weight & bias):            (gx = B, p0 = dim)
+//        a_addr = x, b_addr = w, c_addr = bias, d_addr = out
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint64_t f_addr;
+    uint64_t g_addr;
+    uint     mode;
+    uint     p0;    // dim or count
+    uint     p1;    // batch or flags
+    float    eps;
+    uint     _pad;
+} pc;
+
+shared float sRed0[4];
+shared float sRed1[4];
+
+float warp_reduce_sum(float v, uint slot) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        if (slot == 0u) sRed0[gl_SubgroupID] = sg;
+        else            sRed1[gl_SubgroupID] = sg;
+    }
+    barrier();
+    return (slot == 0u)
+        ? (sRed0[0] + sRed0[1] + sRed0[2] + sRed0[3])
+        : (sRed1[0] + sRed1[1] + sRed1[2] + sRed1[3]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        uint D = pc.p0;
+        uint B = pc.p1;
+        if (gid >= B * D) return;
+        uint b = gid / D;
+        uint c = gid - b * D;
+        F32Buf EMB = F32Buf(pc.a_addr);
+        F32Buf STR = F32Buf(pc.b_addr);
+        float v = EMB.d[gid];
+        uint base = b * 3u * D + c;
+        STR.d[base + 0u * D] = v;
+        STR.d[base + 1u * D] = v;
+        STR.d[base + 2u * D] = v;
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint b = gl_WorkGroupID.x;
+        uint D = pc.p0;
+        uint d4 = D >> 2u;
+        Vec4Buf STR4 = Vec4Buf(pc.a_addr);
+        F32Buf  RA   = F32Buf(pc.b_addr);
+        Vec4Buf NA4  = Vec4Buf(pc.c_addr);
+        Vec4Buf OA4  = Vec4Buf(pc.d_addr);
+        float ra0 = RA.d[0], ra1 = RA.d[1], ra2 = RA.d[2];
+
+        bool has_b = (pc.e_addr != 0ul);
+        float rb0 = 0.0, rb1 = 0.0, rb2 = 0.0;
+        if (has_b) {
+            F32Buf RB = F32Buf(pc.e_addr);
+            rb0 = RB.d[0]; rb1 = RB.d[1]; rb2 = RB.d[2];
+        }
+
+        uint s0_off = (b * 3u + 0u) * d4;
+        uint s1_off = (b * 3u + 1u) * d4;
+        uint s2_off = (b * 3u + 2u) * d4;
+        uint out_off = b * d4;
+
+        vec4 va[8];
+        vec4 vb[8];
+        float ss_a = 0.0;
+        float ss_b = 0.0;
+        uint chunk_idx = 0u;
+        for (uint j = t; j < d4; j += 128u, ++chunk_idx) {
+            vec4 x0 = STR4.d[s0_off + j];
+            vec4 x1 = STR4.d[s1_off + j];
+            vec4 x2 = STR4.d[s2_off + j];
+            vec4 a = ra0 * x0 + ra1 * x1 + ra2 * x2;
+            va[chunk_idx] = a;
+            ss_a += dot(a, a);
+            if (has_b) {
+                vec4 bv = rb0 * x0 + rb1 * x1 + rb2 * x2;
+                vb[chunk_idx] = bv;
+                ss_b += dot(bv, bv);
+            }
+        }
+
+        float sg_a = subgroupAdd(ss_a);
+        float sg_b = has_b ? subgroupAdd(ss_b) : 0.0;
+        if (gl_SubgroupInvocationID == 0u) {
+            sRed0[gl_SubgroupID] = sg_a;
+            if (has_b) sRed1[gl_SubgroupID] = sg_b;
+        }
+        barrier();
+
+        float tot_a = sRed0[0] + sRed0[1] + sRed0[2] + sRed0[3];
+        float inv_a = inversesqrt(tot_a / float(D) + pc.eps);
+        float inv_b = 0.0;
+        if (has_b) {
+            float tot_b = sRed1[0] + sRed1[1] + sRed1[2] + sRed1[3];
+            inv_b = inversesqrt(tot_b / float(D) + pc.eps);
+        }
+
+        bool mirror_a = (!has_b && pc.g_addr != 0ul);
+        Vec4Buf NB4 = has_b ? Vec4Buf(pc.f_addr) : NA4;
+        Vec4Buf OB4 = (has_b || mirror_a) ? Vec4Buf(pc.g_addr) : OA4;
+        chunk_idx = 0u;
+        for (uint j = t; j < d4; j += 128u, ++chunk_idx) {
+            vec4 resA = (va[chunk_idx] * inv_a) * NA4.d[j];
+            OA4.d[out_off + j] = resA;
+            if (has_b) {
+                OB4.d[out_off + j] = (vb[chunk_idx] * inv_b) * NB4.d[j];
+            } else if (mirror_a) {
+                OB4.d[out_off + j] = resA;
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint D = pc.p0;
+        uint B = pc.p1;
+        uint d4 = D >> 2u;
+        if (gid >= B * d4) return;
+        uint b = gid / d4;
+        uint c4 = gid - b * d4;
+        Vec4Buf STR4 = Vec4Buf(pc.a_addr);
+        F32Buf  MIX  = F32Buf(pc.b_addr);
+        F32Buf  WRT  = F32Buf(pc.c_addr);
+        Vec4Buf UPD4 = Vec4Buf(pc.d_addr);
+
+        vec4 s0 = STR4.d[(b * 3u + 0u) * d4 + c4];
+        vec4 s1 = STR4.d[(b * 3u + 1u) * d4 + c4];
+        vec4 s2 = STR4.d[(b * 3u + 2u) * d4 + c4];
+        vec4 u  = UPD4.d[b * d4 + c4];
+
+        float m00 = MIX.d[0], m01 = MIX.d[1], m02 = MIX.d[2];
+        float m10 = MIX.d[3], m11 = MIX.d[4], m12 = MIX.d[5];
+        float m20 = MIX.d[6], m21 = MIX.d[7], m22 = MIX.d[8];
+        float w0  = WRT.d[0], w1  = WRT.d[1], w2  = WRT.d[2];
+
+        STR4.d[(b * 3u + 0u) * d4 + c4] = m00 * s0 + m01 * s1 + m02 * s2 + w0 * u;
+        STR4.d[(b * 3u + 1u) * d4 + c4] = m10 * s0 + m11 * s1 + m12 * s2 + w1 * u;
+        STR4.d[(b * 3u + 2u) * d4 + c4] = m20 * s0 + m21 * s1 + m22 * s2 + w2 * u;
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        if (gid >= pc.p0) return;
+        F32Buf D = F32Buf(pc.a_addr);
+        float u = D.d[gid];
+        if (u <= 0.0) {
+            D.d[gid] = 0.0;
+        } else {
+            float clampv = pc.eps;
+            float c = clampv * tanh(u / clampv);
+            D.d[gid] = c * c;
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        if (gid >= pc.p0) return;
+        F32Buf A = F32Buf(pc.a_addr);
+        if (pc.p1 == 2u) {
+            F32Buf B = F32Buf(pc.b_addr);
+            F32Buf C = F32Buf(pc.c_addr);
+            A.d[gid] += B.d[gid] + C.d[gid];
+        } else if (pc.p1 == 1u) {
+            F32Buf B = F32Buf(pc.b_addr);
+            float sc = (pc.eps != 0.0) ? pc.eps : 1.0;
+            A.d[gid] += sc * B.d[gid];
+        } else {
+            F32Buf C = F32Buf(pc.c_addr);
+            if (pc.b_addr != 0ul) {
+                F32Buf B = F32Buf(pc.b_addr);
+                C.d[gid] = A.d[gid] + B.d[gid];
+            } else {
+                C.d[gid] = A.d[gid];
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        uint b = gl_WorkGroupID.x;
+        uint D = pc.p0;
+        uint d4 = D >> 2u;
+        Vec4Buf X4 = Vec4Buf(pc.a_addr);
+        Vec4Buf W4 = Vec4Buf(pc.b_addr);
+        Vec4Buf O4 = Vec4Buf(pc.c_addr);
+        uint base = b * d4;
+
+        float ss = 0.0;
+        for (uint j = t; j < d4; j += 128u) {
+            vec4 xv = X4.d[base + j];
+            ss += dot(xv, xv);
+        }
+        float tot = warp_reduce_sum(ss, 0u);
+        float inv = inversesqrt(tot / float(D) + pc.eps);
+        for (uint j = t; j < d4; j += 128u) {
+            O4.d[base + j] = (X4.d[base + j] * inv) * W4.d[j];
+        }
+        return;
+    }
+
+    if (pc.mode == 6u) {
+        // Concat(RMSNorm(emb, enorm), RMSNorm(h, hnorm)) -> out[b, 2*D]
+        uint b = gl_WorkGroupID.x;
+        uint D = pc.p0;
+        uint d4 = D >> 2u;
+        Vec4Buf E4   = Vec4Buf(pc.a_addr);
+        Vec4Buf H4   = Vec4Buf(pc.b_addr);
+        Vec4Buf ENW4 = Vec4Buf(pc.c_addr);
+        Vec4Buf HNW4 = Vec4Buf(pc.d_addr);
+        Vec4Buf OUT4 = Vec4Buf(pc.e_addr);
+        uint e_base = b * d4;
+        uint h_base = b * d4;
+        uint o_base = b * (2u * d4);
+
+        float ss_e = 0.0, ss_h = 0.0;
+        for (uint j = t; j < d4; j += 128u) {
+            vec4 ev = E4.d[e_base + j];
+            vec4 hv = H4.d[h_base + j];
+            ss_e += dot(ev, ev);
+            ss_h += dot(hv, hv);
+        }
+        float sg_e = subgroupAdd(ss_e);
+        float sg_h = subgroupAdd(ss_h);
+        if (gl_SubgroupInvocationID == 0u) {
+            sRed0[gl_SubgroupID] = sg_e;
+            sRed1[gl_SubgroupID] = sg_h;
+        }
+        barrier();
+        float inv_e = inversesqrt((sRed0[0] + sRed0[1] + sRed0[2] + sRed0[3]) / float(D) + pc.eps);
+        float inv_h = inversesqrt((sRed1[0] + sRed1[1] + sRed1[2] + sRed1[3]) / float(D) + pc.eps);
+        for (uint j = t; j < d4; j += 128u) {
+            OUT4.d[o_base + j]      = (E4.d[e_base + j] * inv_e) * ENW4.d[j];
+            OUT4.d[o_base + d4 + j] = (H4.d[h_base + j] * inv_h) * HNW4.d[j];
+        }
+        return;
+    }
+
+    if (pc.mode == 7u) {
+        // Standard LayerNorm(x, w, b, eps=1e-6)
+        uint b = gl_WorkGroupID.x;
+        uint D = pc.p0;
+        uint d4 = D >> 2u;
+        Vec4Buf X4 = Vec4Buf(pc.a_addr);
+        Vec4Buf W4 = Vec4Buf(pc.b_addr);
+        Vec4Buf B4 = Vec4Buf(pc.c_addr);
+        Vec4Buf O4 = Vec4Buf(pc.d_addr);
+        uint base = b * d4;
+
+        float sx = 0.0;
+        for (uint j = t; j < d4; j += 128u) {
+            vec4 v = X4.d[base + j];
+            sx += v.x + v.y + v.z + v.w;
+        }
+        float mean = warp_reduce_sum(sx, 0u) / float(D);
+
+        float sv = 0.0;
+        for (uint j = t; j < d4; j += 128u) {
+            vec4 d = X4.d[base + j] - vec4(mean);
+            sv += dot(d, d);
+        }
+        float inv = inversesqrt(warp_reduce_sum(sv, 1u) / float(D) + pc.eps);
+        for (uint j = t; j < d4; j += 128u) {
+            O4.d[base + j] = (X4.d[base + j] - vec4(mean)) * inv * W4.d[j] + B4.d[j];
+        }
+        return;
+    }
+
+    // Mode 8: strided 2D copy src[b * cols + c] -> dst[b * dstStride + colOff + c]
+    if (pc.mode == 8u) {
+        uint cols = pc.p0;
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p1) return;
+        uint colOff = uint(pc.c_addr);
+        uint dstStride = uint(pc.d_addr);
+        if (((cols | colOff | dstStride) & 3u) == 0u) {
+            Vec4Buf S4 = Vec4Buf(pc.a_addr);
+            Vec4Buf D4 = Vec4Buf(pc.b_addr);
+            uint cols4 = cols >> 2u;
+            uint sBase = b * cols4;
+            uint dBase = b * (dstStride >> 2u) + (colOff >> 2u);
+            for (uint j = t; j < cols4; j += 128u) {
+                D4.d[dBase + j] = S4.d[sBase + j];
+            }
+        } else {
+            F32Buf S = F32Buf(pc.a_addr);
+            F32Buf D = F32Buf(pc.b_addr);
+            uint sBase = b * cols;
+            uint dBase = b * dstStride + colOff;
+            for (uint j = t; j < cols; j += 128u) {
+                D.d[dBase + j] = S.d[sBase + j];
+            }
+        }
+    }
+}

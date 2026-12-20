@@ -153,7 +153,11 @@ void print_usage(const char* prog) {
         "  --prefix-bench         Benchmark prefix save/restore & near-tail turn-edit cache hit\n"
         "  --prompt <text>        Run interactive generation on prompt\n"
         "  --prompt-file <path>   Read interactive prompt text from file\n"
-        "  --max-tokens <N>       Max tokens to generate (default: 128)\n",
+        "  --max-tokens <N>       Max tokens to generate (default: 128)\n"
+        "  --latent-steps <K>     Run K silent continuous latent-thought steps before decoding (default: 0)\n"
+        "  --no-latent-rms-match  Do not rescale fed-back hidden states to prompt embedding RMS\n"
+        "  --dump-logits <path>   Dump top-1024 softmax reference calibration distributions (binary)\n"
+        "  --eval-kl <path>       Evaluate 262K KL divergence against reference distributions from --dump-logits\n",
         prog);
 }
 
@@ -166,6 +170,9 @@ int main(int argc, char** argv) {
     std::string golden_dir;
     std::string prompt_text;
     std::string prompt_file;
+    std::string dump_nemochonk_lab_path;
+    std::string dump_logits_path;
+    std::string eval_kl_path;
     bool run_bench = false;
     bool run_needle_bench = false;
     bool run_prefix_bench = false;
@@ -174,13 +181,19 @@ int main(int argc, char** argv) {
     int  prompt_lookup_flag = -1; // -1 = auto (ON when use_mtp=true), 0 = force OFF, 1 = force ON
     int  hybrid_router_flag = -1; // -1 = auto (ON when both DFlash2 and MTP loaded), 0 = OFF, 1 = ON
     int32_t lookup_max = 6;
+    bool    lookup_max_set = false;
     int32_t max_tokens = 128;
+    int32_t latent_steps = 0;
+    bool    latent_rms_match = true;
+    bool    enable_thinking  = false;
+    bool    raw_prompt       = false;
+    float   temperature      = 0.0f;
 
     strix::RuntimeOptions opts{};
     opts.max_seq_len = 8192;
     opts.max_batch   = 512;
     opts.use_mtp     = true;
-    opts.mtp_depth   = 2;
+    opts.mtp_depth   = 2; // unified default depth 2 across Qwen4 and Nemochonk
     if (const char* e = std::getenv("STRIX_ENGRAM_DIRECT")) {
         opts.engram_direct = (std::atoi(e) != 0) ? 1 : 0;
     }
@@ -239,7 +252,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-adaptive")            { opts.use_mtp = true; mtp_adaptive = true; }
         else if (a == "--prompt-lookup")           prompt_lookup_flag = 1;
         else if (a == "--no-prompt-lookup")        prompt_lookup_flag = 0;
-        else if (a == "--lookup-max")              lookup_max = std::atoi(next_val().c_str());
+        else if (a == "--lookup-max")              { lookup_max = std::atoi(next_val().c_str()); lookup_max_set = true; }
         else if (a == "--tree")                    { opts.use_mtp = true; opts.use_tree_mtp = true; }
         else if (a == "--cpu-shortlist")           opts.use_cpu_shortlist = true;
         else if (a == "--no-shortlist")            opts.use_shortlist_lmhead = false;
@@ -253,6 +266,9 @@ int main(int argc, char** argv) {
         else if (a == "--moe-cpu-layers")          opts.moe_cpu_layers = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--vram-budget-gb")          opts.vram_budget_gb = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
         else if (a == "--verify-golden")           golden_dir = next_val();
+        else if (a == "--dump-nemochonk-lab")      dump_nemochonk_lab_path = next_val();
+        else if (a == "--dump-logits")             dump_logits_path = next_val();
+        else if (a == "--eval-kl")                 eval_kl_path = next_val();
         else if (a == "--bench")                   run_bench = true;
         else if (a == "--needle-bench")            run_needle_bench = true;
         else if (a == "--prefix-bench")            run_prefix_bench = true;
@@ -268,6 +284,11 @@ int main(int argc, char** argv) {
         else if (a == "--prompt" || a == "-p")     prompt_text = next_val();
         else if (a == "--prompt-file")             prompt_file = next_val();
         else if (a == "--max-tokens" || a == "-n") max_tokens = std::atoi(next_val().c_str());
+        else if (a == "--thinking")                enable_thinking = (std::atoi(next_val().c_str()) != 0);
+        else if (a == "--temp")                    temperature = static_cast<float>(std::atof(next_val().c_str()));
+        else if (a == "--raw")                     raw_prompt = true;
+        else if (a == "--latent-steps")            latent_steps = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--no-latent-rms-match")     latent_rms_match = false;
         else if (a == "-h" || a == "--help")       { print_usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "Unknown arg: %s\n", a.c_str()); print_usage(argv[0]); return 2; }
     }
@@ -301,6 +322,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[strix-bench] INIT FAILED: %s\n", err.c_str());
         return 1;
     }
+    if (!lookup_max_set && engine.runner.is_nemochonk()) {
+        lookup_max = 4;
+        engine.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
+    }
     if (!steer_path.empty()) {
         int n_steer = engine.runner.load_steering_file(steer_path);
         if (n_steer <= 0) {
@@ -311,8 +336,17 @@ int main(int argc, char** argv) {
     opts.hybrid_router = (hybrid_router_flag >= 0) ? (hybrid_router_flag != 0) : both_drafters;
     engine.speculator.set_hybrid_router(opts.hybrid_router, opts.drafter_long_ctx);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-    const double weight_gib = static_cast<double>(engine.runner.weights().weight_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
-    const double state_gib  = static_cast<double>(engine.runner.scratch().state_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    const double weight_gib = static_cast<double>(
+        engine.runner.is_nemochonk()
+            ? engine.runner.nemochonk()->weight_bytes()
+            : engine.runner.weights().weight_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    const double state_gib  = static_cast<double>(
+        engine.runner.is_nemochonk()
+            ? engine.runner.nemochonk()->state_bytes()
+            : engine.runner.scratch().state_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    const bool shortlist_on = engine.runner.is_nemochonk()
+        ? engine.runner.nemochonk()->shortlist_valid()
+        : engine.runner.shortlist().valid();
     std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | KV=%s | Batch=%d | Ctx=%d | UMA=%.2f GiB (W=%.2f + S=%.2f) | MoE-CPU=%d | PLE=%s | Shortlist=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d) | HybridRouter=%s(long_ctx=%d)\n",
                 model_path.c_str(), load_s,
                 engine.runner.vk_rt().caps().device_name.c_str(),
@@ -322,11 +356,358 @@ int main(int argc, char** argv) {
                 weight_gib + state_gib, weight_gib, state_gib,
                 engine.runner.config().moe_cpu_layers,
                 engine.runner.ple().is_enabled() ? (engine.runner.ple().is_direct() ? "DIRECT" : "ON") : "OFF",
-                engine.runner.shortlist().valid() ? "ON" : "OFF",
+                shortlist_on ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
-                opts.use_mtp ? "ON" : "OFF", opts.mtp_depth, opts.use_tree_mtp ? 1 : 0, mtp_adaptive ? 1 : 0,
+                engine.runner.options().use_mtp ? "ON" : "OFF",
+                engine.runner.options().mtp_depth,
+                engine.runner.options().use_tree_mtp ? 1 : 0, mtp_adaptive ? 1 : 0,
                 engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF", engine.speculator.lookup_max(),
                 engine.speculator.hybrid_router_enabled() ? "ON" : "OFF", engine.speculator.drafter_long_ctx());
+
+    // ── Mode 0A: 262K Sparse-Head Calibration KL Reference Dumper & Evaluator ──
+    if (!dump_logits_path.empty() || !eval_kl_path.empty()) {
+        struct KlFileHeader {
+            char     magic[8]; // "STXKL01\0"
+            uint32_t vocab_size;
+            uint32_t n_seqs;
+            uint32_t top_k;
+            uint32_t reserved;
+        };
+        constexpr uint32_t kKlTopK = 1024u;
+        const int32_t vocab = engine.runner.config().vocab_size;
+
+        if (!dump_logits_path.empty()) {
+            std::vector<std::string> texts = {
+                "<s>[SYSTEM_PROMPT]You are a precise technical assistant.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"high\"}[/MODEL_SETTINGS][INST]Explain how Mixture-of-Experts routers balance expert load using auxiliary-loss-free bias terms, and derive the gradient with respect to the gating logits.[/INST][THINK]Let's break down auxiliary-loss-free load balancing carefully. Instead of adding a differentiable penalty term to the cross-entropy loss, DeepSeek-V3 and Mistral-5 introduce a per-expert bias b_i added only during Top-K selection.[/THINK]In auxiliary-loss-free routing, the selection score uses s_i + b_i while the combination weights depend only on s_i.",
+                "<s>[SYSTEM_PROMPT]Solve math problems step by step.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"high\"}[/MODEL_SETTINGS][INST]Prove that for any prime p > 3, p^2 - 1 is divisible by 24, and find all integers n such that n^3 - n + 6 is a multiple of 12.[/INST][THINK]Write p^2 - 1 = (p - 1)(p + 1). Since p > 3 is prime, p is odd, so p-1 and p+1 are two consecutive even integers; one is divisible by 4 and the other by 2, giving divisibility by 8.[/THINK]Because p is prime and p > 3, p is coprime to 6, so 8 divides (p-1)(p+1) and 3 divides (p-1)(p+1).",
+                "<s>[SYSTEM_PROMPT]Write idiomatic high-performance C# 13.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"low\"}[/MODEL_SETTINGS][INST]Implement a zero-allocation dot product over ReadOnlySpan<float> using Vector<float> with scalar tail cleanup.[/INST][THINK]Use System.Numerics.Vector<float>.Count to process aligned SIMD chunks in a loop, then finish remaining elements with a scalar sum.[/THINK]```csharp\npublic static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b) {\n    int i = 0;\n    var acc = Vector<float>.Zero;\n    int step = Vector<float>.Count;\n    for (; i + step <= a.Length; i += step) acc += new Vector<float>(a.Slice(i, step)) * new Vector<float>(b.Slice(i, step));\n    float sum = Vector.Sum(acc);\n    for (; i < a.Length; i++) sum += a[i] * b[i];\n    return sum;\n}\n```",
+                "<s>[AVAILABLE_TOOLS][{\"type\":\"function\",\"function\":{\"name\":\"run_query\",\"parameters\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\":\"low\"}[/MODEL_SETTINGS][INST]Query total sales grouped by region from the orders table.[/INST][THINK]Call run_query with SELECT region, SUM(amount) FROM orders GROUP BY region.[/THINK][TOOL_CALLS]run_query[ARGS]{\"sql\": \"SELECT region, SUM(amount) AS total_sales FROM orders GROUP BY region ORDER BY total_sales DESC\"}</s>"
+            };
+
+            std::vector<std::vector<int32_t>> seqs;
+            std::vector<uint32_t> eval_counts;
+            for (const auto& t : texts) {
+                auto ids = engine.runner.tokenizer().encode(t, true);
+                if (ids.size() < 28) continue;
+                const uint32_t ev = static_cast<uint32_t>(std::min<size_t>(28, ids.size() - 8));
+                seqs.push_back(std::move(ids));
+                eval_counts.push_back(ev);
+            }
+
+            FILE* f = std::fopen(dump_logits_path.c_str(), "wb");
+            if (!f) {
+                std::fprintf(stderr, "[dump-logits] Failed to open %s\n", dump_logits_path.c_str());
+                return 1;
+            }
+            KlFileHeader hdr{};
+            std::memcpy(hdr.magic, "STXKL01\0", 8);
+            hdr.vocab_size = static_cast<uint32_t>(vocab);
+            hdr.n_seqs     = static_cast<uint32_t>(seqs.size());
+            hdr.top_k      = kKlTopK;
+            std::fwrite(&hdr, sizeof(hdr), 1, f);
+
+            for (size_t si = 0; si < seqs.size(); ++si) {
+                const uint32_t n = static_cast<uint32_t>(seqs[si].size());
+                const uint32_t ev = eval_counts[si];
+                std::fwrite(&n, sizeof(uint32_t), 1, f);
+                std::fwrite(&ev, sizeof(uint32_t), 1, f);
+                std::fwrite(seqs[si].data(), sizeof(int32_t), n, f);
+            }
+
+            std::vector<float> logits(static_cast<size_t>(vocab));
+            std::vector<std::pair<float, uint32_t>> sorted_logits(static_cast<size_t>(vocab));
+            uint32_t pos_done = 0;
+
+            for (size_t si = 0; si < seqs.size(); ++si) {
+                const auto& ids = seqs[si];
+                const int32_t n = static_cast<int32_t>(ids.size());
+                const int32_t ev = static_cast<int32_t>(eval_counts[si]);
+                const int32_t pfx = n - ev;
+                engine.runner.reset();
+                if (!engine.runner.prefill(ids.data(), pfx, 0, nullptr, /*compute_logits=*/false)) {
+                    std::fclose(f);
+                    return 1;
+                }
+                for (int32_t p = pfx; p < n; ++p) {
+                    const int32_t top1 = engine.runner.forward_single(ids[p], p, logits.data(), /*compute_full_lmhead=*/true);
+                    if (top1 < 0) {
+                        std::fclose(f);
+                        return 1;
+                    }
+                    double mx = logits[0];
+                    for (int32_t v = 1; v < vocab; ++v) {
+                        if (logits[v] > mx) mx = logits[v];
+                    }
+                    double sum_e = 0.0;
+                    for (int32_t v = 0; v < vocab; ++v) {
+                        sum_e += std::exp(static_cast<double>(logits[v]) - mx);
+                        sorted_logits[static_cast<size_t>(v)] = {logits[v], static_cast<uint32_t>(v)};
+                    }
+                    std::partial_sort(sorted_logits.begin(), sorted_logits.begin() + kKlTopK, sorted_logits.end(),
+                                      [](const auto& a, const auto& b) { return a.first > b.first; });
+                    uint32_t top1_id = static_cast<uint32_t>(top1);
+                    double head_sum = 0.0;
+                    std::vector<uint32_t> top_ids(kKlTopK);
+                    std::vector<float> top_probs(kKlTopK);
+                    for (uint32_t k = 0; k < kKlTopK; ++k) {
+                        top_ids[k] = sorted_logits[k].second;
+                        const double pr = std::exp(static_cast<double>(sorted_logits[k].first) - mx) / sum_e;
+                        top_probs[k] = static_cast<float>(pr);
+                        head_sum += pr;
+                    }
+                    const float tail_p = static_cast<float>(std::max(1e-12, 1.0 - head_sum));
+                    std::fwrite(&top1_id, sizeof(uint32_t), 1, f);
+                    std::fwrite(&tail_p, sizeof(float), 1, f);
+                    std::fwrite(top_ids.data(), sizeof(uint32_t), kKlTopK, f);
+                    std::fwrite(top_probs.data(), sizeof(float), kKlTopK, f);
+                    ++pos_done;
+                }
+            }
+            std::fclose(f);
+            std::printf("[dump-logits] Saved %u calibration positions (%u seqs, top-%u) -> %s\n",
+                        pos_done, static_cast<uint32_t>(seqs.size()), kKlTopK, dump_logits_path.c_str());
+            if (eval_kl_path.empty()) return 0;
+        }
+
+        if (!eval_kl_path.empty()) {
+            FILE* f = std::fopen(eval_kl_path.c_str(), "rb");
+            if (!f) {
+                std::fprintf(stderr, "[eval-kl] Cannot open reference %s\n", eval_kl_path.c_str());
+                return 1;
+            }
+            KlFileHeader hdr{};
+            if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 || std::memcmp(hdr.magic, "STXKL01\0", 8) != 0 ||
+                hdr.vocab_size != static_cast<uint32_t>(vocab)) {
+                std::fclose(f);
+                std::fprintf(stderr, "[eval-kl] Header/vocab mismatch in %s\n", eval_kl_path.c_str());
+                return 1;
+            }
+            std::vector<std::vector<int32_t>> seqs(hdr.n_seqs);
+            std::vector<uint32_t> eval_counts(hdr.n_seqs);
+            for (uint32_t si = 0; si < hdr.n_seqs; ++si) {
+                uint32_t n = 0, ev = 0;
+                if (std::fread(&n, 4, 1, f) != 1 || std::fread(&ev, 4, 1, f) != 1) { std::fclose(f); return 1; }
+                seqs[si].resize(n);
+                eval_counts[si] = ev;
+                if (std::fread(seqs[si].data(), sizeof(int32_t), n, f) != n) { std::fclose(f); return 1; }
+            }
+
+            std::vector<float> logits(static_cast<size_t>(vocab));
+            std::vector<uint32_t> top_ids(hdr.top_k);
+            std::vector<float> top_probs(hdr.top_k);
+            std::vector<double> kls;
+            uint32_t top1_hits = 0;
+
+            for (uint32_t si = 0; si < hdr.n_seqs; ++si) {
+                const auto& ids = seqs[si];
+                const int32_t n = static_cast<int32_t>(ids.size());
+                const int32_t ev = static_cast<int32_t>(eval_counts[si]);
+                const int32_t pfx = n - ev;
+                engine.runner.reset();
+                if (!engine.runner.prefill(ids.data(), pfx, 0, nullptr, /*compute_logits=*/false)) {
+                    std::fclose(f);
+                    return 1;
+                }
+                for (int32_t p = pfx; p < n; ++p) {
+                    uint32_t ref_top1 = 0;
+                    float tail_p = 0.0f;
+                    if (std::fread(&ref_top1, 4, 1, f) != 1 || std::fread(&tail_p, 4, 1, f) != 1 ||
+                        std::fread(top_ids.data(), 4, hdr.top_k, f) != hdr.top_k ||
+                        std::fread(top_probs.data(), 4, hdr.top_k, f) != hdr.top_k) {
+                        std::fclose(f);
+                        return 1;
+                    }
+                    const int32_t cand_top1 = engine.runner.forward_single(ids[p], p, logits.data(), /*compute_full_lmhead=*/true);
+                    if (cand_top1 < 0) { std::fclose(f); return 1; }
+                    if (static_cast<uint32_t>(cand_top1) == ref_top1) ++top1_hits;
+
+                    double mx = logits[0];
+                    for (int32_t v = 1; v < vocab; ++v) {
+                        if (logits[v] > mx) mx = logits[v];
+                    }
+                    double sum_e = 0.0;
+                    for (int32_t v = 0; v < vocab; ++v) {
+                        sum_e += std::exp(static_cast<double>(logits[v]) - mx);
+                    }
+                    const double log_z = mx + std::log(sum_e);
+                    double kl = 0.0;
+                    double q_head_sum = 0.0;
+                    for (uint32_t k = 0; k < hdr.top_k; ++k) {
+                        const double p_ref = std::max(1e-12, static_cast<double>(top_probs[k]));
+                        const double log_q = static_cast<double>(logits[top_ids[k]]) - log_z;
+                        const double q_k   = std::exp(log_q);
+                        q_head_sum += q_k;
+                        kl += p_ref * (std::log(p_ref) - log_q);
+                    }
+                    const double q_tail = std::max(1e-12, 1.0 - q_head_sum);
+                    const double p_tail = std::max(1e-12, static_cast<double>(tail_p));
+                    kl += p_tail * std::log(p_tail / q_tail);
+                    kls.push_back(std::max(0.0, kl));
+                }
+            }
+            std::fclose(f);
+            std::sort(kls.begin(), kls.end());
+            double mean_kl = 0.0;
+            for (double v : kls) mean_kl += v;
+            mean_kl /= std::max<size_t>(1, kls.size());
+            const double p50 = kls.empty() ? 0.0 : kls[kls.size() / 2];
+            const double p99 = kls.empty() ? 0.0 : kls[std::min(kls.size() - 1, (kls.size() * 99) / 100)];
+            const double mx  = kls.empty() ? 0.0 : kls.back();
+            const double acc = kls.empty() ? 0.0 : (100.0 * top1_hits / kls.size());
+            std::printf("[eval-kl] positions=%zu top1_match=%.2f%% (%u/%zu) mean_kl=%.6f p50=%.6f p99=%.6f max_kl=%.6f\n",
+                        kls.size(), acc, top1_hits, kls.size(), mean_kl, p50, p99, mx);
+            return 0;
+        }
+    }
+
+    // ── Mode 0: Nemochonk 7-Node Lab Calibration Trace Dumper ───────────────
+    if (!dump_nemochonk_lab_path.empty()) {
+        auto* nc = engine.runner.nemochonk();
+        if (!nc) {
+            std::fprintf(stderr, "[lab-dump] Model is not Nemochonk.\n");
+            return 2;
+        }
+        struct LabWorkload {
+            const char* name;
+            std::string prompt;
+            bool thinking;
+        };
+        std::string long_log;
+        long_log.reserve(24576);
+        for (int li = 0; li < 128; ++li) {
+            char lbuf[160];
+            uint32_t h = static_cast<uint32_t>(li) * 2654435761u;
+            std::snprintf(lbuf, sizeof(lbuf),
+                          "Log #%04d [node=%u]: status=OK lat=%.1fms csum=%06x qd=%u.\n",
+                          li, (h >> 8) & 15u, 1.2 + static_cast<double>((h >> 4) & 63u) * 0.1,
+                          h & 0xFFFFFFu, (h >> 16) & 7u);
+            long_log += lbuf;
+        }
+        long_log += "Summarize what the log lines report in two concise sentences.";
+
+        std::vector<LabWorkload> workloads = {
+            {"prose", "Explain in three concise bullet points why hybrid Mamba-attention Mixture-of-Experts models are efficient on unified-memory APUs.", false},
+            {"math_thinking", "Find all positive integers n such that n^2 + 3n + 2 is divisible by 6. Explain concisely.", true},
+            {"csharp_code", "Write a concise zero-allocation C# Span<float> cosine similarity function.", false},
+            {"long_ctx", long_log, false}
+        };
+
+        std::string sample_mix = workloads[0].prompt + "\n" + workloads[1].prompt + "\n" + workloads[2].prompt + "\n" + long_log;
+        auto sample_ids = engine.runner.tokenizer().encode(sample_mix, false);
+        if (static_cast<int32_t>(sample_ids.size()) > 256) sample_ids.resize(256);
+
+        std::vector<strix::NemochonkLabBatchProfile> batch_profiles;
+        std::vector<double> router_top10_norm;
+        double single_cb_ms = 0.0, mtp_draft_ms = 0.0, mqa_256_ms = 0.0, mqa_1536_ms = 0.0, mqa_3072_ms = 0.0;
+        std::printf("[lab-dump] Profiling Radeon 890M batch stages B=1..%d...\n", engine.runner.config().max_batch);
+        std::fflush(stdout);
+        nc->profile_lab_stages(sample_ids.data(), static_cast<int32_t>(sample_ids.size()),
+                               batch_profiles, router_top10_norm,
+                               single_cb_ms, mtp_draft_ms, mqa_256_ms, mqa_1536_ms, mqa_3072_ms);
+
+        FILE* jf = std::fopen(dump_nemochonk_lab_path.c_str(), "wb");
+        if (!jf) {
+            std::fprintf(stderr, "[lab-dump] Cannot open output JSON: %s\n", dump_nemochonk_lab_path.c_str());
+            return 1;
+        }
+        std::fprintf(jf, "{\n");
+        std::fprintf(jf, "  \"device_name\": \"%s\",\n", engine.runner.vk_rt().caps().device_name.c_str());
+        std::fprintf(jf, "  \"n_layers\": %d,\n", nc->config().n_layers);
+        std::fprintf(jf, "  \"n_moe_layers\": 28,\n");
+        std::fprintf(jf, "  \"n_experts\": %d,\n", nc->config().n_experts);
+        std::fprintf(jf, "  \"top_k\": %d,\n", nc->config().n_experts_used);
+        std::fprintf(jf, "  \"single_cb_ms\": %.4f,\n", single_cb_ms);
+        std::fprintf(jf, "  \"mtp_draft_k10_ms\": %.4f,\n", mtp_draft_ms);
+        std::fprintf(jf, "  \"mqa_ctx256_ms\": %.4f,\n", mqa_256_ms);
+        std::fprintf(jf, "  \"mqa_ctx1536_ms\": %.4f,\n", mqa_1536_ms);
+        std::fprintf(jf, "  \"mqa_ctx3072_ms\": %.4f,\n", mqa_3072_ms);
+        std::fprintf(jf, "  \"router_top10_norm\": [");
+        for (size_t k = 0; k < router_top10_norm.size(); ++k) {
+            std::fprintf(jf, "%s%.6f", (k > 0 ? ", " : ""), router_top10_norm[k]);
+        }
+        std::fprintf(jf, "],\n");
+        std::fprintf(jf, "  \"batch_profiles\": [\n");
+        for (size_t bi = 0; bi < batch_profiles.size(); ++bi) {
+            const auto& bp = batch_profiles[bi];
+            std::fprintf(jf,
+                         "    {\"batch\": %d, \"trunk_total_ms\": %.4f, \"moe_only_ms\": %.4f, \"non_moe_ms\": %.4f, "
+                         "\"lm_head_ms\": %.4f, \"max_submit_ms_10l\": %.4f, \"avg_unique_experts\": %.3f, \"avg_max_group_dup\": %.3f}%s\n",
+                         bp.batch, bp.trunk_total_ms, bp.moe_only_ms, bp.non_moe_ms,
+                         bp.lm_head_ms, bp.max_submit_ms_10l, bp.avg_unique_experts, bp.avg_max_group_dup,
+                         (bi + 1 < batch_profiles.size()) ? "," : "");
+        }
+        std::fprintf(jf, "  ],\n");
+
+        std::fprintf(jf, "  \"workloads\": [\n");
+        for (size_t wi = 0; wi < workloads.size(); ++wi) {
+            const auto& wl = workloads[wi];
+            std::vector<strix::ChatMessage> msgs = {{"user", wl.prompt}};
+            std::string formatted = engine.runner.tokenizer().apply_chat_template(msgs, true, wl.thinking, "");
+            auto prompt_ids = engine.runner.tokenizer().encode(formatted, true);
+            const int32_t max_usable = engine.runner.config().max_seq_len - 160;
+            if (static_cast<int32_t>(prompt_ids.size()) > max_usable) {
+                prompt_ids.resize(static_cast<size_t>(max_usable));
+            }
+
+            engine.runner.reset();
+            engine.speculator.reset_stats();
+            const double tp0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::vector<float> logits(static_cast<size_t>(engine.runner.config().vocab_size));
+            engine.runner.prefill(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), 0, logits.data(), true);
+            const double tp1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+
+            engine.speculator.set_prompt_lookup(true, 6, 3);
+            engine.speculator.reset_context(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()));
+
+            int32_t cur_tok = static_cast<int32_t>(*static_cast<const uint32_t*>(nc->scratch().argmax_out.host_ptr));
+            engine.speculator.push_context_token(cur_tok);
+            int32_t pos = static_cast<int32_t>(prompt_ids.size());
+            const int32_t n_steps = std::min<int32_t>(96, engine.runner.config().max_seq_len - pos - 4);
+
+            std::printf("[lab-dump] Capturing workload '%s' (n_prompt=%zu, steps=%d)...\n", wl.name, prompt_ids.size(), n_steps);
+            std::fflush(stdout);
+
+            std::fprintf(jf, "    {\n      \"name\": \"%s\",\n      \"prompt_tokens\": %zu,\n      \"baseline_prefill_ms\": %.3f,\n      \"steps\": [\n",
+                         wl.name, prompt_ids.size(), tp1 - tp0);
+
+            int32_t emitted_steps = 0;
+            for (int32_t si = 0; si < n_steps; ++si) {
+                int32_t d1_t1 = 0, d1_t2 = 0, d2_t1 = 0;
+                float d1_p1 = 0.0f, d1_p2 = 0.0f, d2_p1 = 0.0f;
+                nc->mtp_draft_step(cur_tok, pos, 0, 1, &d1_t1, &d1_t2, &d1_p1, &d1_p2);
+                nc->mtp_draft_step(d1_t1, pos + 1, 1, 2, &d2_t1, nullptr, &d2_p1, nullptr);
+
+                int32_t lk_buf[8] = {};
+                int32_t lk_ngram = 0;
+                int32_t n_lk = engine.speculator.lookup_index().lookup(engine.runner.tokenizer(), 3, 6, false, lk_buf, &lk_ngram);
+
+                int32_t trunk_tok = nc->forward_single(cur_tok, pos, nullptr, true);
+                if (trunk_tok < 0 || engine.runner.tokenizer().is_stop_token(trunk_tok)) {
+                    break;
+                }
+
+                if (emitted_steps > 0) std::fprintf(jf, ",\n");
+                std::fprintf(jf,
+                             "        {\"pos\": %d, \"cur\": %d, \"trunk\": %d, \"d1_t1\": %d, \"d1_t2\": %d, "
+                             "\"d1_p1\": %.5f, \"d1_p2\": %.5f, \"d2_t1\": %d, \"d2_p1\": %.5f, \"lk_ngram\": %d, \"lk_toks\": [",
+                             pos, cur_tok, trunk_tok, d1_t1, d1_t2, d1_p1, d1_p2, d2_t1, d2_p1, lk_ngram);
+                for (int32_t li = 0; li < n_lk && li < 6; ++li) {
+                    std::fprintf(jf, "%s%d", (li > 0 ? "," : ""), lk_buf[li]);
+                }
+                std::fprintf(jf, "]}");
+                ++emitted_steps;
+
+                cur_tok = trunk_tok;
+                engine.speculator.push_context_token(cur_tok);
+                ++pos;
+            }
+            std::fprintf(jf, "\n      ]\n    }%s\n", (wi + 1 < workloads.size()) ? "," : "");
+        }
+        std::fprintf(jf, "  ]\n}\n");
+        std::fclose(jf);
+        std::printf("[lab-dump] Wrote Nemochonk lab telemetry to %s\n", dump_nemochonk_lab_path.c_str());
+        return 0;
+    }
 
     // ── Mode 1: Stage 0 Golden Parity Verification ──────────────────────────
     if (!golden_dir.empty()) {
@@ -663,12 +1044,15 @@ int main(int argc, char** argv) {
         prompt_text = "Write a concise Python function to check if a number is prime.";
     }
     std::vector<strix::ChatMessage> msgs = {{"user", prompt_text}};
-    const std::string formatted = engine.runner.tokenizer().apply_chat_template(msgs, true, false, "");
+    const std::string formatted = raw_prompt
+        ? prompt_text
+        : engine.runner.tokenizer().apply_chat_template(msgs, true, enable_thinking, "");
     const auto ids = engine.runner.tokenizer().encode(formatted, true);
 
     strix_gen_params_t gp{};
-    gp.max_tokens  = max_tokens;
-    gp.temperature = 0.0f;
+    gp.max_tokens      = max_tokens;
+    gp.temperature     = temperature;
+    gp.enable_thinking = enable_thinking ? 1 : 0;
     strix_metrics_t m{};
 
     auto cb = [](int32_t /*id*/, const char* piece, void* /*ud*/) -> int {
@@ -676,6 +1060,94 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         return 0;
     };
+    if (latent_steps > 0) {
+        const auto& cfg = engine.runner.config();
+        const int32_t d = cfg.d_model;
+        auto vec_rms = [](const float* v, int32_t n) -> float {
+            double s = 0.0;
+            for (int32_t i = 0; i < n; ++i) s += static_cast<double>(v[i]) * static_cast<double>(v[i]);
+            return static_cast<float>(std::sqrt(s / std::max(1, n)));
+        };
+        auto vec_cos = [](const float* a, const float* b, int32_t n) -> double {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int32_t i = 0; i < n; ++i) {
+                const double x = a[i], y = b[i];
+                dot += x * y; na += x * x; nb += y * y;
+            }
+            return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+        };
+        auto vec_l2 = [](const float* v, int32_t n) -> double {
+            double s = 0.0;
+            for (int32_t i = 0; i < n; ++i) s += static_cast<double>(v[i]) * static_cast<double>(v[i]);
+            return std::sqrt(s);
+        };
+
+        engine.runner.reset();
+        engine.speculator.reset_stats();
+        const auto tp0 = std::chrono::steady_clock::now();
+        std::vector<float> logits(static_cast<size_t>(cfg.vocab_size), 0.0f);
+        if (!engine.runner.prefill(ids.data(), static_cast<int32_t>(ids.size()), 0, nullptr, /*compute_logits=*/false)) {
+            std::fprintf(stderr, "[strix-bench] prefill failed before latent steps\n");
+            return 1;
+        }
+        const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        const float target_rms = vec_rms(static_cast<const float*>(engine.runner.scratch().emb_in.host_ptr), d);
+
+        std::vector<float> h_cur(static_cast<size_t>(d), 0.0f);
+        std::vector<float> h_in(static_cast<size_t>(d), 0.0f);
+        std::vector<float> h_next(static_cast<size_t>(d), 0.0f);
+        if (engine.runner.scratch().final_hidden.host_ptr) {
+            std::memcpy(h_cur.data(), engine.runner.scratch().final_hidden.host_ptr, static_cast<size_t>(d) * sizeof(float));
+        }
+
+        int32_t pos = static_cast<int32_t>(ids.size());
+        double latent_ms_total = 0.0;
+        int32_t first_tok = -1;
+        for (int32_t s = 0; s < latent_steps; ++s) {
+            const float h_rms = vec_rms(h_cur.data(), d);
+            const float scale = (latent_rms_match && h_rms > 1e-8f && target_rms > 1e-8f) ? (target_rms / h_rms) : 1.0f;
+            for (int32_t j = 0; j < d; ++j) h_in[j] = h_cur[j] * scale;
+
+            const bool want_lm = (s == latent_steps - 1);
+            const auto ts0 = std::chrono::steady_clock::now();
+            first_tok = engine.runner.forward_single_latent(
+                h_in.data(), pos++, want_lm ? logits.data() : nullptr, want_lm, h_next.data());
+            const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+            latent_ms_total += dt_ms;
+
+            const double csim = vec_cos(h_cur.data(), h_next.data(), d);
+            const double l2n  = vec_l2(h_next.data(), d);
+            std::printf("[latent] step=%d/%d | %.2f ms (%.1f thoughts/s) | cos=%.5f | l2=%.3f | rms_scale=%.4f | lm_head=%s\n",
+                        s + 1, latent_steps, dt_ms, 1000.0 / std::max(dt_ms, 1e-3),
+                        csim, l2n, scale, want_lm ? "ON" : "OFF");
+            h_cur.swap(h_next);
+        }
+
+        if (first_tok < 0) {
+            first_tok = strix::avx512::sample_greedy(logits.data(), cfg.vocab_size);
+        }
+        const auto td0 = std::chrono::steady_clock::now();
+        int32_t generated = 0;
+        int32_t cur_tok = first_tok;
+        const int32_t eos = cfg.eos_token_id;
+        while (generated < max_tokens && pos < cfg.max_seq_len - 4) {
+            if (cur_tok == eos || engine.runner.tokenizer().is_stop_token(cur_tok)) break;
+            std::string piece = engine.runner.tokenizer().decode_token(cur_tok, true);
+            std::fputs(piece.c_str(), stdout);
+            std::fflush(stdout);
+            ++generated;
+            if (generated >= max_tokens) break;
+            cur_tok = engine.runner.forward_single(cur_tok, pos++, nullptr, true);
+            if (cur_tok < 0) break;
+        }
+        const double tg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        std::printf("\n\n[latent-stats] prompt=%zu (%.1f tok/s) | latent=%d (%.2f ms, %.1f thoughts/s) | gen=%d (%.2f tok/s)\n",
+                    ids.size(), 1000.0 * ids.size() / std::max(pp_ms, 1e-3),
+                    latent_steps, latent_ms_total, 1000.0 * latent_steps / std::max(latent_ms_total, 1e-3),
+                    generated, 1000.0 * std::max(1, generated) / std::max(tg_ms, 1e-3));
+        return 0;
+    }
+
     engine.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, nullptr, &m);
     const auto& st = engine.speculator.stats();
     std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) df=%lld(%lld/%lld) blk40=%lld(%lld/%lld) router=%s | draft=%.2fms verify=%.2fms commit=%.2fms\n",

@@ -35,6 +35,9 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace strix::link {
 
@@ -1819,19 +1822,162 @@ void mlkem768_decaps(const uint8_t dk[kMlKem768DkSize],
     secure_zero(ct_prime, sizeof(ct_prime));
 }
 
+#if defined(__AVX2__)
+inline void chacha20_xor_avx2(const uint8_t key[32],
+                              uint32_t& ctr,
+                              const uint8_t nonce[12],
+                              const uint8_t*& in,
+                              uint8_t*& out,
+                              size_t& remaining) noexcept {
+    const __m256i rot16_mask = _mm256_setr_epi8(
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m256i rot8_mask = _mm256_setr_epi8(
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14,
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+
+    __m256i init[16];
+    init[0]  = _mm256_set1_epi32(static_cast<int>(0x61707865u));
+    init[1]  = _mm256_set1_epi32(static_cast<int>(0x3320646eu));
+    init[2]  = _mm256_set1_epi32(static_cast<int>(0x79622d32u));
+    init[3]  = _mm256_set1_epi32(static_cast<int>(0x6b206574u));
+    for (int i = 0; i < 8; ++i) {
+        init[4 + i] = _mm256_set1_epi32(static_cast<int>(load_le32(key + 4 * i)));
+    }
+    init[12] = _mm256_add_epi32(_mm256_set1_epi32(static_cast<int>(ctr)),
+                                _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    init[13] = _mm256_set1_epi32(static_cast<int>(load_le32(nonce + 0)));
+    init[14] = _mm256_set1_epi32(static_cast<int>(load_le32(nonce + 4)));
+    init[15] = _mm256_set1_epi32(static_cast<int>(load_le32(nonce + 8)));
+
+    const __m256i ctr_step = _mm256_set1_epi32(8);
+
+    auto qr_vec = [&](__m256i& a, __m256i& b, __m256i& c, __m256i& d) noexcept {
+        a = _mm256_add_epi32(a, b);
+        d = _mm256_shuffle_epi8(_mm256_xor_si256(d, a), rot16_mask);
+        c = _mm256_add_epi32(c, d);
+        __m256i t = _mm256_xor_si256(b, c);
+        b = _mm256_or_si256(_mm256_slli_epi32(t, 12), _mm256_srli_epi32(t, 20));
+        a = _mm256_add_epi32(a, b);
+        d = _mm256_shuffle_epi8(_mm256_xor_si256(d, a), rot8_mask);
+        c = _mm256_add_epi32(c, d);
+        t = _mm256_xor_si256(b, c);
+        b = _mm256_or_si256(_mm256_slli_epi32(t, 7), _mm256_srli_epi32(t, 25));
+    };
+
+    while (remaining >= 512) {
+        __m256i x[16];
+        for (int i = 0; i < 16; ++i) x[i] = init[i];
+
+        for (int r = 0; r < 10; ++r) {
+            qr_vec(x[0], x[4], x[8],  x[12]);
+            qr_vec(x[1], x[5], x[9],  x[13]);
+            qr_vec(x[2], x[6], x[10], x[14]);
+            qr_vec(x[3], x[7], x[11], x[15]);
+            qr_vec(x[0], x[5], x[10], x[15]);
+            qr_vec(x[1], x[6], x[11], x[12]);
+            qr_vec(x[2], x[7], x[8],  x[13]);
+            qr_vec(x[3], x[4], x[9],  x[14]);
+        }
+
+        for (int i = 0; i < 16; ++i) x[i] = _mm256_add_epi32(x[i], init[i]);
+
+        __m256i s0[4], s1[4], s2[4], s3[4];
+        for (int q = 0; q < 4; ++q) {
+            const __m256i r0 = x[4 * q + 0];
+            const __m256i r1 = x[4 * q + 1];
+            const __m256i r2 = x[4 * q + 2];
+            const __m256i r3 = x[4 * q + 3];
+            const __m256i t0 = _mm256_unpacklo_epi32(r0, r1);
+            const __m256i t1 = _mm256_unpackhi_epi32(r0, r1);
+            const __m256i t2 = _mm256_unpacklo_epi32(r2, r3);
+            const __m256i t3 = _mm256_unpackhi_epi32(r2, r3);
+            s0[q] = _mm256_unpacklo_epi64(t0, t2);
+            s1[q] = _mm256_unpackhi_epi64(t0, t2);
+            s2[q] = _mm256_unpacklo_epi64(t1, t3);
+            s3[q] = _mm256_unpackhi_epi64(t1, t3);
+        }
+
+        auto xor_store_pair = [&](int blk_idx, const __m256i col[4]) noexcept {
+            const __m256i ks0_lo = _mm256_permute2x128_si256(col[0], col[1], 0x20);
+            const __m256i ks1_lo = _mm256_permute2x128_si256(col[2], col[3], 0x20);
+            const __m256i ks0_hi = _mm256_permute2x128_si256(col[0], col[1], 0x31);
+            const __m256i ks1_hi = _mm256_permute2x128_si256(col[2], col[3], 0x31);
+
+            const size_t o_lo = static_cast<size_t>(blk_idx) * 64u;
+            const size_t o_hi = static_cast<size_t>(blk_idx + 4) * 64u;
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + o_lo + 0),
+                                _mm256_xor_si256(ks0_lo, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + o_lo + 0))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + o_lo + 32),
+                                _mm256_xor_si256(ks1_lo, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + o_lo + 32))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + o_hi + 0),
+                                _mm256_xor_si256(ks0_hi, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + o_hi + 0))));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + o_hi + 32),
+                                _mm256_xor_si256(ks1_hi, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + o_hi + 32))));
+        };
+
+        xor_store_pair(0, s0);
+        xor_store_pair(1, s1);
+        xor_store_pair(2, s2);
+        xor_store_pair(3, s3);
+
+        init[12] = _mm256_add_epi32(init[12], ctr_step);
+        ctr += 8u;
+        in += 512;
+        out += 512;
+        remaining -= 512;
+    }
+
+    crypto::secure_zero(init, sizeof(init));
+}
+#endif
+
 void chacha20_xor(const uint8_t key[32], uint32_t counter, const uint8_t nonce[12],
                   const uint8_t* in, uint8_t* out, size_t len) {
-    uint8_t block[64];
-    size_t off = 0;
+    size_t remaining = len;
     uint32_t ctr = counter;
-    while (off < len) {
-        chacha20_block(key, ctr++, nonce, block);
-        const size_t take = std::min<size_t>(64, len - off);
-        for (size_t i = 0; i < take; ++i) {
-            out[off + i] = static_cast<uint8_t>(in[off + i] ^ block[i]);
-        }
-        off += take;
+#if defined(__AVX2__)
+    if (remaining >= 512) {
+        chacha20_xor_avx2(key, ctr, nonce, in, out, remaining);
     }
+#endif
+    if (remaining == 0) return;
+
+    uint32_t state[16] = {
+        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        load_le32(key + 0),  load_le32(key + 4),  load_le32(key + 8),  load_le32(key + 12),
+        load_le32(key + 16), load_le32(key + 20), load_le32(key + 24), load_le32(key + 28),
+        ctr,
+        load_le32(nonce + 0), load_le32(nonce + 4), load_le32(nonce + 8)
+    };
+    uint32_t x[16];
+    uint8_t block[64];
+    while (remaining > 0) {
+        state[12] = ctr++;
+        std::memcpy(x, state, sizeof(state));
+        for (int i = 0; i < 10; ++i) {
+            chacha_qr(x[0], x[4], x[8],  x[12]);
+            chacha_qr(x[1], x[5], x[9],  x[13]);
+            chacha_qr(x[2], x[6], x[10], x[14]);
+            chacha_qr(x[3], x[7], x[11], x[15]);
+            chacha_qr(x[0], x[5], x[10], x[15]);
+            chacha_qr(x[1], x[6], x[11], x[12]);
+            chacha_qr(x[2], x[7], x[8],  x[13]);
+            chacha_qr(x[3], x[4], x[9],  x[14]);
+        }
+        for (int i = 0; i < 16; ++i) {
+            store_le32(block + 4 * i, x[i] + state[i]);
+        }
+        const size_t take = std::min<size_t>(64, remaining);
+        for (size_t i = 0; i < take; ++i) {
+            out[i] = static_cast<uint8_t>(in[i] ^ block[i]);
+        }
+        in += take;
+        out += take;
+        remaining -= take;
+    }
+    secure_zero(state, sizeof(state));
+    secure_zero(x, sizeof(x));
     secure_zero(block, sizeof(block));
 }
 
@@ -2672,6 +2818,18 @@ bool StrixLinkSession::recv_frame(uint8_t& out_flags, std::vector<uint8_t>& out_
             continue; // Transparently skip keepalive pings
         }
         return true;
+    }
+}
+
+int StrixLinkSession::wait_readable(int timeout_ms) const noexcept {
+    if (!established_ || fd_ == kInvalidSocket) return -1;
+    while (true) {
+        const int pr = poll_socket(fd_, /*for_write=*/false, std::max(0, timeout_ms));
+        if (pr < 0) {
+            if (sock_err_eintr(last_sock_err())) continue;
+            return -1;
+        }
+        return (pr > 0) ? 1 : 0;
     }
 }
 

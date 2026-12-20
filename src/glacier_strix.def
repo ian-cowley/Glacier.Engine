@@ -1,0 +1,19 @@
+EXPORTS
+    strix_default_load_params
+    strix_default_gen_params
+    strix_load
+    strix_free
+    strix_reset
+    strix_prefill
+    strix_step
+    strix_generate
+    strix_vocab_size
+    strix_eos_token
+    strix_encode
+    strix_decode
+    strix_version
+    strix_abi_version
+    strix_m5_open_dir
+    strix_m5_has_layer
+    strix_m5_close_all
+    strix_m5_forward_moe_task

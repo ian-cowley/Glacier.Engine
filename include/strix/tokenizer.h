@@ -23,10 +23,14 @@ public:
     bool init(const GgufArchive& archive, std::string* err = nullptr);
 
     int32_t vocab_size() const { return static_cast<int32_t>(id_to_piece_.size()); }
+    int32_t bos_id() const { return bos_id_; }
     int32_t eos_id() const { return eos_id_; }
     int32_t pad_id() const { return pad_id_; }
     int32_t im_start_id() const { return im_start_id_; }
     int32_t im_end_id() const { return im_end_id_; }
+    int32_t think_start_id() const { return think_start_id_; }
+    int32_t think_end_id() const { return think_end_id_; }
+    bool    is_nemochonk() const { return is_nemochonk_; }
 
     bool is_special_token(int32_t id) const;
     bool is_stop_token(int32_t id) const;
@@ -55,17 +59,25 @@ public:
 private:
     void bpe_encode_chunk(const std::string& byte_encoded, std::vector<int32_t>& out) const;
     std::vector<std::string> pretokenize_qwen(const std::string& text) const;
+    std::vector<std::string> pretokenize_tekken(const std::string& text, bool num3) const;
 
     std::vector<std::string>             id_to_piece_;
     std::vector<int32_t>                 token_types_;
     std::unordered_map<std::string, int32_t> piece_to_id_;
     std::unordered_map<uint64_t, int32_t>    merge_ranks_; // key = ((uint64_t)id_a << 32) | id_b
     std::vector<std::pair<std::string, int32_t>> special_tokens_; // sorted longest-first
+    bool                                 special_first_byte_[256]{};
 
-    int32_t eos_id_      = 248046;
-    int32_t pad_id_      = 248044;
-    int32_t im_start_id_ = -1;
-    int32_t im_end_id_   = 248046;
+    bool    is_nemochonk_   = false;
+    bool    tekken_pre_     = false;
+    bool    tekken_num3_    = false;
+    int32_t bos_id_         = -1;
+    int32_t eos_id_         = 248046;
+    int32_t pad_id_         = 248044;
+    int32_t im_start_id_    = -1;
+    int32_t im_end_id_      = 248046;
+    int32_t think_start_id_ = -1;
+    int32_t think_end_id_   = -1;
 };
 
 } // namespace strix

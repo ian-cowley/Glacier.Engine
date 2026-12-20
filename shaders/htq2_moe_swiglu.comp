@@ -1,0 +1,239 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Wave-agnostic (Wave32 & Wave64) BDA STRIXE2 SoA HTQ2 (2.25 bpw) Fused MoE Gate + Up + Clamped SwiGLU.
+// Zero local arrays: workgroup-uniform specialization for cnt == 1, cnt == 2, cnt == 3..5 in pure VGPRs.
+// Dispatch: gx = ceil(N / gl_NumSubgroups), gy = num_groups, gz = 1 (local_size_x = 128).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_experts_addr;
+    uint64_t x_rot_addr;      // float [B, K] already rotated by WHT-64
+    uint64_t groups_addr;     // StrixExpertGroup [num_groups] (112 B = 28 uint each)
+    uint64_t out_addr;        // float [B * topk, N]
+    uint64_t expert_stride;   // bytes per expert (9,953,280 for 5120x2304 STRIXE2)
+    uint K;                   // 5120 (multiple of 64)
+    uint N;                   // 2304
+    uint num_groups;          // number of deduplicated expert groups
+    uint _pad0;
+    float swiglu_limit;       // 10.0
+    uint _pad1;
+} pc;
+
+const float HTQ2_LUT[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+
+vec4 lut4(uint bval) {
+    return vec4(
+        HTQ2_LUT[bval & 3u],
+        HTQ2_LUT[(bval >> 2u) & 3u],
+        HTQ2_LUT[(bval >> 4u) & 3u],
+        HTQ2_LUT[(bval >> 6u) & 3u]
+    );
+}
+
+float swiglu(float g_tot, float u_tot, float limit) {
+    float gc = min(g_tot, limit);
+    float uc = clamp(u_tot, -limit, limit);
+    return (gc / (1.0 + exp(-gc))) * uc;
+}
+
+void main() {
+    uint grp_idx = gl_WorkGroupID.y;
+    if (grp_idx >= pc.num_groups) return;
+
+    uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    bool active_row = (n < pc.N);
+
+    U32Buf Grp = U32Buf(pc.groups_addr);
+    uint gbase = grp_idx * 28u;
+    uint exp_id = Grp.d[gbase + 0u];
+    uint cnt = min(Grp.d[gbase + 1u], 5u);
+    if (cnt == 0u) return;
+
+    uint tok_v4_stride = pc.K >> 2u;
+    uint nb = pc.K >> 6u;       // K / 64 = 80
+    uint n_uvec2 = pc.K >> 5u;  // K / 32 = 160
+    uint64_t q2_mat_bytes = uint64_t(pc.N) * uint64_t(tok_v4_stride);
+    uint64_t sc_mat_bytes = uint64_t(pc.N) * uint64_t(nb) * 2ul;
+    uint lo = Grp.d[gbase + 2u];
+    uint hi = Grp.d[gbase + 3u];
+    uint64_t exp_base = ((lo | hi) != 0u)
+        ? (uint64_t(lo) | (uint64_t(hi) << 32))
+        : (pc.w_experts_addr + uint64_t(exp_id) * pc.expert_stride);
+    uint64_t up_base = exp_base + q2_mat_bytes + sc_mat_bytes;
+
+    uint64_t row_q2_off = active_row ? (uint64_t(n) * uint64_t(n_uvec2) * 8ul) : 0ul;
+    uint64_t row_sc_off = active_row ? (uint64_t(n) * uint64_t(nb) * 2ul) : 0ul;
+
+    Uvec2Buf WG_q2 = Uvec2Buf(exp_base + row_q2_off);
+    U16Buf   WG_sc = U16Buf(exp_base + q2_mat_bytes + row_sc_off);
+    Uvec2Buf WU_q2 = Uvec2Buf(up_base + row_q2_off);
+    U16Buf   WU_sc = U16Buf(up_base + q2_mat_bytes + row_sc_off);
+    Vec4Buf  X     = Vec4Buf(pc.x_rot_addr);
+    F32Buf   Out   = F32Buf(pc.out_addr);
+
+    if (cnt == 1u) {
+        uint p0 = Grp.d[gbase + 4u];
+        uint tv0 = Grp.d[gbase + 12u] * tok_v4_stride;
+        float g0 = 0.0;
+        float u0 = 0.0;
+        if (active_row) {
+            for (uint u = lane; u < n_uvec2; u += sg_size) {
+                uvec2 gp = WG_q2.d[u];
+                uvec2 up = WU_q2.d[u];
+                uint b = u >> 1u;
+                float g_sc = unpackHalf2x16(uint(WG_sc.d[b])).x;
+                float u_sc = unpackHalf2x16(uint(WU_sc.d[b])).x;
+                uint x_off = tv0 + u * 8u;
+
+                float gs = 0.0;
+                float us = 0.0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 xv = X.d[x_off + j];
+                    gs += dot(lut4((gp.x >> (j * 8u)) & 0xFFu), xv);
+                    us += dot(lut4((up.x >> (j * 8u)) & 0xFFu), xv);
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 xv = X.d[x_off + 4u + j];
+                    gs += dot(lut4((gp.y >> (j * 8u)) & 0xFFu), xv);
+                    us += dot(lut4((up.y >> (j * 8u)) & 0xFFu), xv);
+                }
+                g0 += g_sc * gs;
+                u0 += u_sc * us;
+            }
+        }
+        float gt0 = subgroupAdd(g0);
+        float ut0 = subgroupAdd(u0);
+        if (active_row && lane == 0u) {
+            Out.d[p0 * pc.N + n] = swiglu(gt0, ut0, pc.swiglu_limit);
+        }
+        return;
+    }
+
+    if (cnt == 2u) {
+        uint p0 = Grp.d[gbase + 4u];
+        uint p1 = Grp.d[gbase + 5u];
+        uint tv0 = Grp.d[gbase + 12u] * tok_v4_stride;
+        uint tv1 = Grp.d[gbase + 13u] * tok_v4_stride;
+        float g0 = 0.0, g1 = 0.0;
+        float u0 = 0.0, u1 = 0.0;
+        if (active_row) {
+            for (uint u = lane; u < n_uvec2; u += sg_size) {
+                uvec2 gp = WG_q2.d[u];
+                uvec2 up = WU_q2.d[u];
+                uint b = u >> 1u;
+                float g_sc = unpackHalf2x16(uint(WG_sc.d[b])).x;
+                float u_sc = unpackHalf2x16(uint(WU_sc.d[b])).x;
+                uint x_off = u * 8u;
+
+                float gs0 = 0.0, gs1 = 0.0;
+                float us0 = 0.0, us1 = 0.0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wg = lut4((gp.x >> (j * 8u)) & 0xFFu);
+                    vec4 wu = lut4((up.x >> (j * 8u)) & 0xFFu);
+                    vec4 xv0 = X.d[tv0 + x_off + j];
+                    vec4 xv1 = X.d[tv1 + x_off + j];
+                    gs0 += dot(wg, xv0); us0 += dot(wu, xv0);
+                    gs1 += dot(wg, xv1); us1 += dot(wu, xv1);
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wg = lut4((gp.y >> (j * 8u)) & 0xFFu);
+                    vec4 wu = lut4((up.y >> (j * 8u)) & 0xFFu);
+                    vec4 xv0 = X.d[tv0 + x_off + 4u + j];
+                    vec4 xv1 = X.d[tv1 + x_off + 4u + j];
+                    gs0 += dot(wg, xv0); us0 += dot(wu, xv0);
+                    gs1 += dot(wg, xv1); us1 += dot(wu, xv1);
+                }
+                g0 += g_sc * gs0; u0 += u_sc * us0;
+                g1 += g_sc * gs1; u1 += u_sc * us1;
+            }
+        }
+        float gt0 = subgroupAdd(g0), ut0 = subgroupAdd(u0);
+        float gt1 = subgroupAdd(g1), ut1 = subgroupAdd(u1);
+        if (active_row && lane == 0u) {
+            Out.d[p0 * pc.N + n] = swiglu(gt0, ut0, pc.swiglu_limit);
+            Out.d[p1 * pc.N + n] = swiglu(gt1, ut1, pc.swiglu_limit);
+        }
+        return;
+    }
+
+    // cnt in 3..5: pure scalar registers (zero local arrays)
+    uint p0 = Grp.d[gbase + 4u], p1 = Grp.d[gbase + 5u], p2 = Grp.d[gbase + 6u];
+    uint p3 = (cnt >= 4u) ? Grp.d[gbase + 7u] : 0u;
+    uint p4 = (cnt >= 5u) ? Grp.d[gbase + 8u] : 0u;
+    uint tv0 = Grp.d[gbase + 12u] * tok_v4_stride;
+    uint tv1 = Grp.d[gbase + 13u] * tok_v4_stride;
+    uint tv2 = Grp.d[gbase + 14u] * tok_v4_stride;
+    uint tv3 = (cnt >= 4u) ? Grp.d[gbase + 15u] * tok_v4_stride : 0u;
+    uint tv4 = (cnt >= 5u) ? Grp.d[gbase + 16u] * tok_v4_stride : 0u;
+
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0, g4 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0, u4 = 0.0;
+
+    if (active_row) {
+        for (uint u = lane; u < n_uvec2; u += sg_size) {
+            uvec2 gp = WG_q2.d[u];
+            uvec2 up = WU_q2.d[u];
+            uint b = u >> 1u;
+            float g_sc = unpackHalf2x16(uint(WG_sc.d[b])).x;
+            float u_sc = unpackHalf2x16(uint(WU_sc.d[b])).x;
+            uint x_off = u * 8u;
+
+            float gs0 = 0.0, gs1 = 0.0, gs2 = 0.0, gs3 = 0.0, gs4 = 0.0;
+            float us0 = 0.0, us1 = 0.0, us2 = 0.0, us3 = 0.0, us4 = 0.0;
+            for (uint j = 0u; j < 4u; ++j) {
+                vec4 wg = lut4((gp.x >> (j * 8u)) & 0xFFu);
+                vec4 wu = lut4((up.x >> (j * 8u)) & 0xFFu);
+                vec4 xv0 = X.d[tv0 + x_off + j];
+                vec4 xv1 = X.d[tv1 + x_off + j];
+                vec4 xv2 = X.d[tv2 + x_off + j];
+                gs0 += dot(wg, xv0); us0 += dot(wu, xv0);
+                gs1 += dot(wg, xv1); us1 += dot(wu, xv1);
+                gs2 += dot(wg, xv2); us2 += dot(wu, xv2);
+                if (cnt >= 4u) { vec4 xv3 = X.d[tv3 + x_off + j]; gs3 += dot(wg, xv3); us3 += dot(wu, xv3); }
+                if (cnt >= 5u) { vec4 xv4 = X.d[tv4 + x_off + j]; gs4 += dot(wg, xv4); us4 += dot(wu, xv4); }
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+                vec4 wg = lut4((gp.y >> (j * 8u)) & 0xFFu);
+                vec4 wu = lut4((up.y >> (j * 8u)) & 0xFFu);
+                vec4 xv0 = X.d[tv0 + x_off + 4u + j];
+                vec4 xv1 = X.d[tv1 + x_off + 4u + j];
+                vec4 xv2 = X.d[tv2 + x_off + 4u + j];
+                gs0 += dot(wg, xv0); us0 += dot(wu, xv0);
+                gs1 += dot(wg, xv1); us1 += dot(wu, xv1);
+                gs2 += dot(wg, xv2); us2 += dot(wu, xv2);
+                if (cnt >= 4u) { vec4 xv3 = X.d[tv3 + x_off + 4u + j]; gs3 += dot(wg, xv3); us3 += dot(wu, xv3); }
+                if (cnt >= 5u) { vec4 xv4 = X.d[tv4 + x_off + 4u + j]; gs4 += dot(wg, xv4); us4 += dot(wu, xv4); }
+            }
+            g0 += g_sc * gs0; u0 += u_sc * us0;
+            g1 += g_sc * gs1; u1 += u_sc * us1;
+            g2 += g_sc * gs2; u2 += u_sc * us2;
+            if (cnt >= 4u) { g3 += g_sc * gs3; u3 += u_sc * us3; }
+            if (cnt >= 5u) { g4 += g_sc * gs4; u4 += u_sc * us4; }
+        }
+    }
+
+    float gt0 = subgroupAdd(g0), ut0 = subgroupAdd(u0);
+    float gt1 = subgroupAdd(g1), ut1 = subgroupAdd(u1);
+    float gt2 = subgroupAdd(g2), ut2 = subgroupAdd(u2);
+    float gt3 = subgroupAdd(g3), ut3 = subgroupAdd(u3);
+    float gt4 = subgroupAdd(g4), ut4 = subgroupAdd(u4);
+    if (active_row && lane == 0u) {
+        Out.d[p0 * pc.N + n] = swiglu(gt0, ut0, pc.swiglu_limit);
+        Out.d[p1 * pc.N + n] = swiglu(gt1, ut1, pc.swiglu_limit);
+        Out.d[p2 * pc.N + n] = swiglu(gt2, ut2, pc.swiglu_limit);
+        if (cnt >= 4u) Out.d[p3 * pc.N + n] = swiglu(gt3, ut3, pc.swiglu_limit);
+        if (cnt >= 5u) Out.d[p4 * pc.N + n] = swiglu(gt4, ut4, pc.swiglu_limit);
+    }
+}

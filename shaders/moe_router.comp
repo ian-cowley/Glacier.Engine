@@ -92,11 +92,11 @@ void main() {
             barrier();
             uint gwin = (t < 8u) ? sRedU[t] : 999u;
             gwin = subgroupMin(gwin);
-            if (t == 0u) sRedU[0] = gwin;
+            if (t == 0u) sRedU[0] = (gwin < 256u) ? gwin : 0u;
             barrier();
             uint chosen = sRedU[0];
             topId[k] = chosen;
-            topP[k] = best;
+            topP[k] = isnan(best) ? 0.0 : best;
             if (t == chosen) curP = -1.0;
         }
 
@@ -161,7 +161,9 @@ void main() {
                 uint k = p & 7u;
                 if (k < TACT.d[b]) {
                     uint e = TIDS.d[p];
-                    atomicAdd(sCounts[e], 1u);
+                    if (e < 256u) {
+                        atomicAdd(sCounts[e], 1u);
+                    }
                 }
             }
             barrier();
@@ -268,9 +270,11 @@ void main() {
             uint k = p & 7u;
             if (k < TACT.d[b] && TWTS.d[p] > 0.0) {
                 uint e = TIDS.d[p];
-                uint pos = atomicAdd(sStarts[e], 1u);
-                SPAIR.d[pos] = p;
-                STOK.d[pos]  = b;
+                if (e < 256u) {
+                    uint pos = atomicAdd(sStarts[e], 1u);
+                    SPAIR.d[pos] = p;
+                    STOK.d[pos]  = b;
+                }
             }
         }
     }

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -19,12 +20,14 @@ inline uint32_t ggml_to_qtype(GgmlType t) {
         case GgmlType::Q6_K: return 2u;
         case GgmlType::Q8_0: return 3u;
         case GgmlType::Q3_K: return 4u;
+        case GgmlType::Q2_K: return 5u;
         default: return 0xFFFFFFFFu;
     }
 }
 
 inline size_t tensor_row_bytes(GgmlType t, uint32_t k) {
     switch (t) {
+        case GgmlType::Q2_K: return (size_t(k) >> 8) * 84u;
         case GgmlType::Q3_K: return (size_t(k) >> 8) * 110u;
         case GgmlType::Q4_K: return (size_t(k) >> 8) * 144u;
         case GgmlType::Q5_K: return (size_t(k) >> 8) * 176u;
@@ -395,6 +398,7 @@ struct VkKernelDispatch::Impl {
     VkComputePipeline gemv_q_dp4a_b8[5];
     VkComputePipeline gemm_dp4a_q[5];
     VkComputePipeline gemm_wmma_q[5];
+    VkComputePipeline gemv_q2_k[4]; // MAX_B = 1, 3, 5, 8 (DP4A Q2_K x Q8_1)
 
     // Recording-time Q8_1 cache to avoid redundant quantize_q8_1 & barriers across concurrent projections
     VkCommandBuffer q8_cb    = VK_NULL_HANDLE;
@@ -478,26 +482,38 @@ struct VkKernelDispatch::Impl {
         return rt->caps().has_coop_matrix_f16 ? "moe_fused_down_combine" : "moe_fused_down_combine_nocoop";
     }
 
+    std::mutex pipe_cache_mu;
+
     const VkComputePipeline& get_moe_gate_up(uint32_t qg, uint32_t qu, uint32_t mode, uint32_t max_chunk, uint32_t use_dp4a = 0u) {
+        std::lock_guard<std::mutex> lk(pipe_cache_mu);
         uint32_t key = (use_dp4a << 16) | (max_chunk << 12) | (mode << 8) | (qg << 4) | qu;
         auto it = moe_gate_up.find(key);
         if (it != moe_gate_up.end()) return it->second;
         VkComputePipeline p;
         std::string err;
-        load_pipe(p, moe_gate_up_shader(), sizeof(PcMoeGateUp), sg32,
-                  {{0, qg}, {1, qu}, {2, mode}, {3, max_chunk}, {4, use_dp4a}}, &err);
+        if (!load_pipe(p, moe_gate_up_shader(), sizeof(PcMoeGateUp), sg32,
+                       {{0, qg}, {1, qu}, {2, mode}, {3, max_chunk}, {4, use_dp4a}}, &err) ||
+            p.pipeline == VK_NULL_HANDLE) {
+            static const VkComputePipeline kNull{};
+            return kNull;
+        }
         auto [ins, _] = moe_gate_up.emplace(key, std::move(p));
         return ins->second;
     }
 
     const VkComputePipeline& get_moe_down_single(uint32_t qd, uint32_t qsh, uint32_t use_dp4a = 1u) {
+        std::lock_guard<std::mutex> lk(pipe_cache_mu);
         uint32_t key = (use_dp4a << 8) | (qsh << 4) | qd;
         auto it = moe_down_single.find(key);
         if (it != moe_down_single.end()) return it->second;
         VkComputePipeline p;
         std::string err;
-        load_pipe(p, moe_down_shader(), sizeof(PcMoeDown), sg32,
-                  {{0, qd}, {1, 0u}, {2, 1u}, {3, qsh}, {4, use_dp4a}}, &err);
+        if (!load_pipe(p, moe_down_shader(), sizeof(PcMoeDown), sg32,
+                       {{0, qd}, {1, 0u}, {2, 1u}, {3, qsh}, {4, use_dp4a}}, &err) ||
+            p.pipeline == VK_NULL_HANDLE) {
+            static const VkComputePipeline kNull{};
+            return kNull;
+        }
         auto [ins, _] = moe_down_single.emplace(key, std::move(p));
         return ins->second;
     }
@@ -523,6 +539,7 @@ struct VkKernelDispatch::Impl {
             d(lm_head_indexed[i]);
         }
         for (int b = 0; b < 4; ++b) {
+            d(gemv_q2_k[b]);
             d(lm_head_extrema_s1[0][b]);
             d(lm_head_extrema_s1[1][b]);
         }
@@ -602,6 +619,9 @@ bool VkKernelDispatch::init(VkRuntime* rt, const std::string& shader_dir, std::s
     }
 
     for (uint32_t bi = 0; bi < 4u; ++bi) {
+        if (rt->caps().has_dp4a) {
+            if (!I.load_pipe(I.gemv_q2_k[bi], "gemv_q2_k", sizeof(PcGemvQ), sg, {{0, chunks[bi]}}, err)) return false;
+        }
         if (!I.load_pipe(I.lm_head_extrema_s1[0][bi], "lm_head_extrema", sizeof(PcLmExtrema), sg, {{0, chunks[bi]}, {1, 2u}, {2, 0u}}, err)) return false;
         if (!I.load_pipe(I.lm_head_extrema_s1[1][bi], "lm_head_extrema", sizeof(PcLmExtrema), sg, {{0, chunks[bi]}, {1, 3u}, {2, 0u}}, err)) return false;
     }
@@ -699,6 +719,10 @@ bool VkKernelDispatch::init(VkRuntime* rt, const std::string& shader_dir, std::s
     return true;
 }
 
+void VkKernelDispatch::invalidate_q8() {
+    if (impl_) impl_->invalidate_q8();
+}
+
 void VkKernelDispatch::cmd_quantize_q8_1(VkCommandBuffer cb, uint64_t x_f32_bda, uint64_t q_bda,
                                          uint64_t ds_bda, uint32_t k, uint32_t batch) {
     impl_->invalidate_q8();
@@ -731,10 +755,10 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
             return;
         }
 
-        // Phase 5A Hybrid Precision: Wave32 INT8 DP4A for Q3_K/Q4_K/Q5_K/Q6_K (and K>1 or K==256 Q8_0) when Q8_1 scratch is provided!
+        // Phase 5A Hybrid Precision: Wave32 INT8 DP4A for Q3_K/Q4_K/Q5_K/Q6_K (and B>5 or K==256 Q8_0), Direct FP32 for B<=5 Q8_0!
         // Outlier-sensitive hc_down_inject, ffn_gate_inp (router), and output.weight pass x_q8_q_bda == 0ul -> strictly Direct FP32!
         const bool use_dp4a = rt->caps().has_dp4a && (x_q8_q_bda != 0ul) && (x_q8_ds_bda != 0ul) && ((K & 31u) == 0u)
-                              && ((qt != 3u) || (batch > 1u && K >= 256u) || (K == 256u));
+                              && ((qt != 3u) || (batch > 5u && K >= 256u) || (K == 256u));
         if (use_dp4a && x_f32_bda != 0ul) {
             impl_->ensure_q8(cb, x_f32_bda, x_q8_q_bda, x_q8_ds_bda, K, batch);
         }
@@ -748,7 +772,7 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
         }
 
         const bool split_k = !use_dp4a && (N <= 512u) && (K >= 4096u)
-                             && ((qt == 1u) || (qt == 3u && batch > 1u));
+                             && ((qt == 1u) || (qt == 3u && batch > 5u));
         const bool fast_k256 = use_dp4a && (qt == 1u || qt == 3u) && (K == 256u);
         const uint32_t flags = split_k ? 2u : (fast_k256 ? 4u : 0u);
         const uint32_t wg_total = split_k ? N : (fast_k256 ? ((N + 15u) >> 4) : ((N + 3u) >> 2));
@@ -782,6 +806,40 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
                 };
                 const auto& pipe = (nb <= 3u) ? p3 : ((nb <= 5u) ? p5 : p8);
                 rt->cmd_dispatch(cb, pipe, &pc, sizeof(pc), gx, gy, 1u);
+            }
+        }
+        return;
+    }
+
+    if (qt == 5u && rt->caps().has_dp4a && impl_->gemv_q2_k[0].valid() &&
+        (x_q8_q_bda != 0ul) && (x_q8_ds_bda != 0ul) && ((K & 255u) == 0u)) {
+        if (x_f32_bda != 0ul) {
+            impl_->ensure_q8(cb, x_f32_bda, x_q8_q_bda, x_q8_ds_bda, K, batch);
+        }
+        const uint32_t wg_total = (N + 3u) >> 2;
+        const uint32_t gx = std::min(wg_total, 32768u);
+        const uint32_t gy = (wg_total + 32767u) / 32768u;
+        if (batch == 1u) {
+            PcGemvQ pc{w.bda, x_q8_q_bda, x_q8_ds_bda, y_f32_bda, K, N, 1u, 0u};
+            rt->cmd_dispatch(cb, impl_->gemv_q2_k[0], &pc, sizeof(pc), gx, gy, 1u);
+        } else if (batch <= 3u) {
+            PcGemvQ pc{w.bda, x_q8_q_bda, x_q8_ds_bda, y_f32_bda, K, N, batch, 0u};
+            rt->cmd_dispatch(cb, impl_->gemv_q2_k[1], &pc, sizeof(pc), gx, gy, 1u);
+        } else if (batch <= 5u) {
+            PcGemvQ pc{w.bda, x_q8_q_bda, x_q8_ds_bda, y_f32_bda, K, N, batch, 0u};
+            rt->cmd_dispatch(cb, impl_->gemv_q2_k[2], &pc, sizeof(pc), gx, gy, 1u);
+        } else {
+            for (uint32_t b0 = 0; b0 < batch; b0 += 8u) {
+                uint32_t nb = std::min(8u, batch - b0);
+                PcGemvQ pc{
+                    w.bda,
+                    x_q8_q_bda + uint64_t(b0) * uint64_t(K),
+                    x_q8_ds_bda + uint64_t(b0) * uint64_t(K >> 5) * 8ul,
+                    y_f32_bda + uint64_t(b0) * uint64_t(N) * 4ul,
+                    K, N, nb, 0u
+                };
+                const uint32_t pi = (nb <= 3u) ? 1u : ((nb <= 5u) ? 2u : 3u);
+                rt->cmd_dispatch(cb, impl_->gemv_q2_k[pi], &pc, sizeof(pc), gx, gy, 1u);
             }
         }
         return;
@@ -1353,13 +1411,15 @@ void VkKernelDispatch::cmd_moe_router(VkCommandBuffer cb, const Qwen4LayerWeight
     const uint32_t D = uint32_t(cfg.d_model);
     const uint32_t F = uint32_t(cfg.moe_ffn);
     const uint32_t SF = uint32_t(cfg.shared_ffn);
+    const uint32_t qg = ggml_to_qtype(lw.ffn_gate_exps.type);
+    const uint32_t qu = ggml_to_qtype(lw.ffn_up_exps.type);
     const uint32_t qsg = ggml_to_qtype(lw.ffn_gate_shexp.type);
     const uint32_t qsu = ggml_to_qtype(lw.ffn_up_shexp.type);
     const bool use_wmma_moe = (batch >= 32u) && rt->caps().has_coop_matrix_f16;
     const bool use_dp4a_prefill_moe = can_use_dp4a_prefill_moe(rt, lw, cfg, batch);
     const bool has_had_down = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
     const bool b1_dp4a_ok = (batch == 1u) && impl_->use_moe_b1_fused && rt->caps().has_dp4a &&
-        (qsg < 5u && qsu < 5u) && ((D & 255u) == 0u);
+        (qg < 5u && qu < 5u && qsg < 5u && qsu < 5u) && ((D & 255u) == 0u);
     const bool use_fused_q8_gate_up = !use_wmma_moe && !has_had_down && ((F & 31u) == 0u) && ((SF & 31u) == 0u) &&
         ((batch > 1u) || b1_dp4a_ok);
     const bool b1_parallel_sh_q8 = (batch == 1u) && impl_->use_shared_overlap && use_fused_q8_gate_up;
@@ -1705,8 +1765,11 @@ void VkKernelDispatch::cmd_mtp_eh_prep(VkCommandBuffer cb, const Qwen4LayerWeigh
 
 void VkKernelDispatch::cmd_lm_head_full(VkCommandBuffer cb, const TensorRef& output_w, Qwen4Scratch& sc,
                                         const Qwen4Config& cfg, uint32_t batch) {
-    // STRICTLY Direct FP32 on output.weight (0ul q8) -> 100.5 GB/s + zero logit error!
-    cmd_linear(cb, output_w, sc.final_hidden.bda, 0ul, 0ul,
+    // Direct FP32 for Q4_K/Q5_K/Q6_K/Q8_0/Q3_K; Q2_K uses DP4A Q8_1 (gemv_q2_k.comp)
+    const bool use_q8 = (output_w.type == GgmlType::Q2_K);
+    cmd_linear(cb, output_w, sc.final_hidden.bda,
+               use_q8 ? sc.q8_act_q.bda : 0ul,
+               use_q8 ? sc.q8_act_ds.bda : 0ul,
                sc.logits.bda, batch, false);
 }
 

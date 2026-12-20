@@ -58,6 +58,7 @@ void main() {
     uint nb = pc.K >> 8;
     uint nb32 = pc.K >> 5;
     uint k4 = pc.K >> 2;
+    if (pc.N == 0u || pc.B == 0u) return;
 
     // Fast path for K=256 (nb==1) DP4A (e.g. hc_up 8192x256): 8 lanes/row -> 4 rows/wave -> 16 rows/WG!
     if (USE_DP4A != 0u && (pc.flags & 4u) != 0u) {
@@ -122,6 +123,7 @@ void main() {
         Vec2Buf XDS = Vec2Buf(pc.xds_addr);
 
         if (nb >= 8u) {
+            if (!splitK || warp == 0u) {
             // 4 lanes/superblock (8 superblocks/wave!): 1 lane owns 64 elems (2 full 32-elem sub-blocks!)
             uint blk0 = lane >> 2;
             uint g = lane & 3u;
@@ -164,7 +166,9 @@ void main() {
                     }
                 }
             }
+            }
         } else if (nb >= 2u) {
+            if (!splitK || warp == 0u) {
             // 16 lanes/superblock (2 superblocks/wave, e.g. K=512!): 1 lane owns 16 elems
             uint q16 = lane & 15u;
             uint sub = q16 >> 1;
@@ -199,7 +203,9 @@ void main() {
                     }
                 }
             }
+            }
         } else {
+            if (!splitK || warp == 0u) {
             // nb == 1 (K=256): 32 lanes/superblock
             uint g = lane >> 3, lb4 = lane & 7u, sl = 2u * g, sh = 2u * g + 1u;
             vec2 dm = unpackHalf2x16(W.d[0]);
@@ -225,6 +231,7 @@ void main() {
                              + dsc1 * ds1.x * float(dotPacked4x8EXT(qh, int(XQ.d[xb + 8u])))
                              - (dmn0 * ds0.y + dmn1 * ds1.y);
                 }
+            }
             }
         }
     } else {
@@ -304,6 +311,7 @@ void main() {
                 }
             }
         } else {
+            if (!splitK || warp == 0u) {
             uint g = lane >> 3, lb4 = lane & 7u, sl = 2u * g, sh = 2u * g + 1u;
             for (uint blk = 0u; blk < nb; blk++) {
                 uint wi = blk * 44u;
@@ -325,6 +333,7 @@ void main() {
                         acc[bi] += dot(wfl, X4.d[xb]) + dot(wfh, X4.d[xb + 8u]);
                     }
                 }
+            }
             }
         }
     }
