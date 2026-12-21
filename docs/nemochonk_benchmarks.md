@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B-A7B Native Vulkan Inference Benchmarks
 
-`Glacier.Strix` runs `NemoChonk-Nano-95B-A7B-Preview` (`nemochonk` architecture: Mistral 5 Nano 95B-A7B) directly on AMD Radeon 890M (`gfx1150`, RADV STRIX1) over Vulkan BDA Wave32 compute shaders, keeping all 40 trunk layers, 29 `STRIXM5` (`HTQ3`+`WHT64`+`HTQ2`) expert shards, and the `blk.40` MTP layer resident in unified memory without `llama.cpp`.
+`Glacier.Engine` *(formerly `Glacier.Strix`)* runs `NemoChonk-Nano-95B-A7B-Preview` (`nemochonk` architecture: Mistral 5 Nano 95B-A7B) directly on AMD Radeon 890M (`gfx1150`, RADV STRIX1) over Vulkan BDA Wave32 compute shaders, keeping all 40 trunk layers, 29 `STRIXM5` (`HTQ3`+`WHT64`+`HTQ2`) expert shards, and the `blk.40` MTP layer resident in unified memory without `llama.cpp`.
 
 ## Hardware & Checkpoint Setup
 
@@ -21,7 +21,7 @@ To tune prefill slicing and speculative control policies empirically rather than
 
 ## Verification & Greedy Parity
 
-- **`ctest` (`Glacier.Strix/build` on `.200`)**: `9/9` passing (`test_c_api`, `test_strix_link`, `test_neuralese`, `test_team_router`, `strix_hybrid_router_tests`, `test_nemochonk_moe`, `test_nemochonk_runner`, `test_simd_parity`, `test_ds41_runtime`). `test_nemochonk_runner` covers `SPEC_B1=1/2/8` (`B=1, 3, 10`) vs `strix_m5_forward_moe_task`, `GDP Tree-3`, and `MQA Mode 5/6 + Tree-3 + Mode 4` compaction.
+- **`ctest` (`Glacier.Engine/build` on `.200`)**: `9/9` passing (`test_c_api`, `test_strix_link`, `test_neuralese`, `test_team_router`, `strix_hybrid_router_tests`, `test_nemochonk_moe`, `test_nemochonk_runner`, `test_simd_parity`, `test_ds41_runtime`). `test_nemochonk_runner` covers `SPEC_B1=1/2/8` (`B=1, 3, 10`) vs `strix_m5_forward_moe_task`, `GDP Tree-3`, and `MQA Mode 5/6 + Tree-3 + Mode 4` compaction.
 - **`.NET 10` tests (Windows dev host)**: `Glacier.Eigenswarm.Tests` `15/15` passing; `StrixNativeBridgeTests` `6/6` passing (verifies `STRIX_ABI_VERSION == 2`, `168`-byte `NativeLoadParams`, `32`-byte `NativeGenParams`, `Mistral5StrixNativeModel.DefaultMtpDepth == 2`, `MaxBatch == 256`, `LookupMax == 4`).
 - **Determinism & lossless MTP parity (`temp=0`, 128 tokens on `.200`)**:
   - Back-to-back `--mtp 0` runs on binary search (`prompt=34`) produced 100% character-identical output (`DET_P1_A == DET_P1_B`).

@@ -12,8 +12,8 @@ Do not report security vulnerabilities through public GitHub issues.
 
 Report vulnerabilities privately through GitHub Security Advisories:
 
-1. Open the **Security** tab on `https://github.com/ian-cowley/Glacier.Strix`.
-2. Select **Report a vulnerability** (`https://github.com/ian-cowley/Glacier.Strix/security/advisories/new`).
+1. Open the **Security** tab on `https://github.com/ian-cowley/Glacier.Engine`.
+2. Select **Report a vulnerability** (`https://github.com/ian-cowley/Glacier.Engine/security/advisories/new`).
 3. Include reproduction steps, affected versions, and impact details.
 
 We acknowledge vulnerability reports within 48 hours and coordinate a fix before public disclosure.

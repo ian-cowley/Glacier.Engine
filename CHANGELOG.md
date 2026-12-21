@@ -1,6 +1,12 @@
 # Changelog
 
-All notable changes to `Glacier.Strix` are documented here chronologically.
+All notable changes to `Glacier.Engine` *(formerly `Glacier.Strix`)* are documented here chronologically.
+
+## [Unreleased]
+
+### Changed
+- Renamed repository from `Glacier.Strix` to **`Glacier.Engine`** (`GlacierEngine` CMake project with `Glacier::Engine` alias target) and added `backends/{amd,nvidia,apple}/README.md` documenting `Glacier.Engine.Amd`, `Glacier.Engine.Nvidia`, and `Glacier.Engine.Apple`.
+- Preserved all existing binary names (`strix-serve`, `strix-bench`, `libglacier_strix`), CMake targets, and C ABI symbols (`strix_api.h`) for backward compatibility.
 
 ## v0.1.0 (2026-12-10)
 

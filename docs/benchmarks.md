@@ -1,4 +1,4 @@
-# Glacier.Strix Benchmarks
+# Glacier.Engine Benchmarks
 
 All hardware measurements below were recorded on a single 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370 12C/24T Zen 5, Radeon 890M 16 CU RDNA 3.5 `gfx1150`, XDNA 2 NPU, 64 GiB LPDDR5X-7500 UMA, Fedora 45), paired against `llama.cpp` (Vulkan RADV) on the same hardware and model family.
 
@@ -20,9 +20,9 @@ All hardware measurements below were recorded on a single 64 GiB **[GMKtec NucBo
 | Engine & Quant Profile | Model Size | Cold Load | Plain Decode (`tg128`) | Hybrid MTP + Lookup | Prefill (`pp`) | V2 Coding Suite | V3 Gauntlet | Turn-2 Cached TTFT |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `llama.cpp` (`UD-Q4_K_XL`, stock) | 22.9 GiB | ~12.0 s | 18.6 tok/s | 25.9 tok/s *(MTP)* | 363–429 tok/s | 150 / 200 | 105 / 180 | 0.56 s |
-| `Glacier.Strix` (`UD-Q4_K_XL`, Tier 1) | 22.9 GiB | 3.00 s | 25.8–26.5 tok/s | 35.2–40.0 *(MTP)* / **71.9** *(lookup)* | 429–514 tok/s | **163 / 200 (+13)** | **135 / 180 (+30)** | **0.27 s** |
-| **`Glacier.Strix` (`Strix-Q4K-Hadamard`)** *(daily driver)* | **19.27 GiB** | **2.75 s** | **32.66 tok/s (+76%)** | **34.4–51.3** *(V2)* / **48.5–60.6** *(C# edit)* / **77.7–82.9** *(lookup)* | **458–474 tok/s** | **164 / 200 (+14)** | **105 / 180** *(255.9s, -18.2% wall)* | **0.19–0.25 s** |
-| `Glacier.Strix` (`Strix-Q3K-Hadamard`) | 15.29 GiB | 1.76 s | **33.10 tok/s (+78%)** | **38.0–43.8 tok/s** *(MTP)* | 432 tok/s | 149 / 200 | 120 / 180 | 0.22 s |
+| `Glacier.Engine` (`UD-Q4_K_XL`, Tier 1) | 22.9 GiB | 3.00 s | 25.8–26.5 tok/s | 35.2–40.0 *(MTP)* / **71.9** *(lookup)* | 429–514 tok/s | **163 / 200 (+13)** | **135 / 180 (+30)** | **0.27 s** |
+| **`Glacier.Engine` (`Strix-Q4K-Hadamard`)** *(daily driver)* | **19.27 GiB** | **2.75 s** | **32.66 tok/s (+76%)** | **34.4–51.3** *(V2)* / **48.5–60.6** *(C# edit)* / **77.7–82.9** *(lookup)* | **458–474 tok/s** | **164 / 200 (+14)** | **105 / 180** *(255.9s, -18.2% wall)* | **0.19–0.25 s** |
+| `Glacier.Engine` (`Strix-Q3K-Hadamard`) | 15.29 GiB | 1.76 s | **33.10 tok/s (+78%)** | **38.0–43.8 tok/s** *(MTP)* | 432 tok/s | 149 / 200 | 120 / 180 | 0.22 s |
 
 Profile composition:
 - **`Strix-Q4K-Hadamard` (`19.27 GiB`, recommended):** 256-slice `imatrix` `Q4_K` routed MoE experts, `Q5_K` on edge layers (`blk.0`, `blk.39`), QSA projections, Hyper-Connections, shared experts, and `blk.40` MTP, `Q6_K` `lm_head`, `F16` `ple_conv1d`, zero `Q3_K` tensors, and `H_2048` Walsh-Hadamard rotation on Attn/GDN inputs (`strix.hadamard_attn=true`). Companion GGUF pack: [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF).

@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug in Glacier.Strix
+about: Report a bug in Glacier.Engine
 title: "[BUG] "
 labels: bug
 assignees: ''
@@ -24,7 +24,7 @@ A concise description of what you expected to happen.
 
 - OS / GPU / Driver:
 - CMake / Compiler Version:
-- `Glacier.Strix` commit or version:
+- `Glacier.Engine` commit or version:
 
 ## Additional context
 
