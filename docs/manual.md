@@ -1,6 +1,6 @@
-# Glacier.Strix User Manual
+# Glacier.Engine User Manual
 
-`Glacier.Strix` ships two CLI binaries (`strix-serve` and `strix-bench`) and a C ABI shared library (`libglacier_strix.so`) built for `Qwen4-35B-A3B` on Linux Mesa RADV and Zen 5 AVX-512.
+`Glacier.Engine` *(formerly `Glacier.Strix`)* ships two CLI binaries (`strix-serve` and `strix-bench`) and a C ABI shared library (`libglacier_strix.so`) built for `Qwen4-35B-A3B` on Linux Mesa RADV and Zen 5 AVX-512.
 
 ---
 

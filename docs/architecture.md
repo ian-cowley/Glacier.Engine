@@ -1,6 +1,6 @@
-# Glacier.Strix Architecture
+# Glacier.Engine Architecture
 
-`Glacier.Strix` is a dedicated C++20, Vulkan 1.4 RADV, and Zen 5 AVX-512 runtime for `Qwen4-35B-A3B` on AMD Strix Point unified memory.
+`Glacier.Engine` *(formerly `Glacier.Strix`)* is a dedicated C++20, Vulkan 1.4 RADV, and Zen 5 AVX-512 runtime for `Qwen4-35B-A3B` on AMD Strix Point unified memory.
 
 `Qwen4-35B-A3B` is a 40-layer hybrid Mixture-of-Experts architecture (`35B` total parameters, `~3B` active per token): 30 Gated DeltaNet recurrent layers interleaved with 10 QSA sparse-attention layers (Lightning Indexer block pooling), 4-stream Hyper-Connections, a `blk.1` PLE 3-gram Engram table, and a native `blk.40` Multi-Token Prediction (MTP) draft layer.
 
@@ -31,7 +31,7 @@ flowchart LR
 
 ## 1. Shared-Bus Silicon Strategy
 
-On the GMKtec NucBox EVO-X1 (`64 GiB LPDDR5X-7500` UMA), CPU, Radeon 890M iGPU, and XDNA 2 NPU share one `~112 GB/s` memory controller. Running CPU or NPU dense GEMMs concurrently with the 890M splits that bandwidth rather than adding to it. `Glacier.Strix` keeps all dense trunk matrix traffic on the Radeon 890M via Vulkan 1.4 RADV (`111.4 GB/s` UMA read bandwidth, `344 us` 400-dispatch latency vs `690 us` on ROCm HIP) while pinning Zen 5 strictly to non-contending work (tokenization, embedding extraction, PLE 3-gram hashing/prefetch, shortlist evaluation, and sampling).
+On the GMKtec NucBox EVO-X1 (`64 GiB LPDDR5X-7500` UMA), CPU, Radeon 890M iGPU, and XDNA 2 NPU share one `~112 GB/s` memory controller. Running CPU or NPU dense GEMMs concurrently with the 890M splits that bandwidth rather than adding to it. `Glacier.Engine` keeps all dense trunk matrix traffic on the Radeon 890M via Vulkan 1.4 RADV (`111.4 GB/s` UMA read bandwidth, `344 us` 400-dispatch latency vs `690 us` on ROCm HIP) while pinning Zen 5 strictly to non-contending work (tokenization, embedding extraction, PLE 3-gram hashing/prefetch, shortlist evaluation, and sampling).
 
 ---
 
@@ -49,7 +49,7 @@ On the GMKtec NucBox EVO-X1 (`64 GiB LPDDR5X-7500` UMA), CPU, Radeon 890M iGPU, 
 
 ## 3. Speculative Decoding & `HybridDrafterRouter`
 
-`Glacier.Strix` layers three lossless speculative stages:
+`Glacier.Engine` layers three lossless speculative stages:
 
 1. **O(1) Prompt-Lookup Suffix Matcher:** An `8,192`-token cross-turn LZ77 hash-chain suffix matcher (`< 1 us` on Zen 5, `0.0 ms` GPU draft cost, `-1` turn-boundary sentinels, strict 4-gram cold-probe guard, `K=4..8` pre-recorded verify CBs).
 2. **`DFlash2` Block-Diffusion Drafter:** 5-layer GQA drafter (`B=8` parallel block drafting, `2048` sliding-window attention, taps unrotated pre-attention `sc.mixed` at layers `[20, 24, 28, 32, 36]`, supports on-the-fly `Q8_0` / `Q4_K+Q8_0` / BF16 weights).
@@ -79,5 +79,5 @@ On the GMKtec NucBox EVO-X1 (`64 GiB LPDDR5X-7500` UMA), CPU, Radeon 890M iGPU, 
 ## 6. Known Limits & Trade-Offs
 
 - **Hardware target:** Tuned for Linux Mesa RADV on AMD RDNA 3.5 (`gfx1150`) with 64 GiB unified memory and Zen 5 AVX-512. Other Vulkan 1.3+ GPUs that support `VK_KHR_buffer_device_address`, `VK_KHR_shader_float16_int8`, and `VK_KHR_cooperative_matrix` can compile with `-DSTRIX_NATIVE_ZNVER5=OFF`, though they have not been benchmarked.
-- **Hadamard checkpoint compatibility:** `Strix-Q4K-Hadamard` and `Strix-Q3K-Hadamard` rotate Attn/GDN input weights with `H_2048` and require `Glacier.Strix` rather than vanilla `llama.cpp`. Standard unrotated `Qwen4-35B-A3B` GGUFs (`UD-Q4_K_XL`) run out of the box without rotation.
+- **Hadamard checkpoint compatibility:** `Strix-Q4K-Hadamard` and `Strix-Q3K-Hadamard` rotate Attn/GDN input weights with `H_2048` and require `Glacier.Engine` rather than vanilla `llama.cpp`. Standard unrotated `Qwen4-35B-A3B` GGUFs (`UD-Q4_K_XL`) run out of the box without rotation.
 - **Server concurrency & memory:** `strix-serve` processes requests serially against a single model instance; multi-slot prefix backup lazily allocates `1.59 GiB` per active slot at `--ctx 65536` (`3.18 GiB/slot` at `--ctx 131072` in FP16, capping at 3 slots on systems under 48 GiB UMA).

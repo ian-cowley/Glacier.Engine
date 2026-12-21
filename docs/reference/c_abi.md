@@ -1,4 +1,4 @@
-# Glacier.Strix C ABI Reference (`strix_api.h`)
+# Glacier.Engine C ABI Reference (`strix_api.h`)
 
 `libglacier_strix.so` (and `glacier_strix.dll` on Windows) exposes a pure C ABI defined in [`include/strix/strix_api.h`](../../include/strix/strix_api.h) for native host bindings such as [`Qwen4StrixNativeModel`](https://github.com/ian-cowley/Glacier.Inference/blob/main/src/Glacier.Inference/Gpu/Strix/Qwen4StrixNativeModel.cs) in `Glacier.Inference`.
 

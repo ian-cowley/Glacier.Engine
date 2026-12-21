@@ -1,18 +1,26 @@
-![Glacier.Strix Banner](assets/banner.jpg)
+![Glacier.Engine Banner](assets/banner.jpg)
 
-# Glacier.Strix
+# Glacier.Engine
 
-[![CI](https://github.com/ian-cowley/Glacier.Strix/actions/workflows/ci.yml/badge.svg)](https://github.com/ian-cowley/Glacier.Strix/actions/workflows/ci.yml)
+[![CI](https://github.com/ian-cowley/Glacier.Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/ian-cowley/Glacier.Engine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
 [![Engine](https://img.shields.io/badge/Engine-C%2B%2B20%20%7C%20Vulkan%201.4-512bd4.svg)](docs/architecture.md)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 [![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-06b6d4.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Strix` is a bare-metal C++20, Vulkan 1.4 RADV, and Zen 5 AVX-512 inference engine built specifically for `Qwen4-35B-A3B` on AMD Strix Point unified memory (Ryzen AI 9 HX 370 / Radeon 890M `gfx1150`).
+`Glacier.Engine` *(formerly `Glacier.Strix`)* is a bare-metal C++20 multi-vendor inference engine (`Glacier.Engine.Amd`, `Glacier.Engine.Nvidia`, `Glacier.Engine.Apple`) originally built for `Qwen4-35B-A3B` on AMD Strix Point unified memory (Ryzen AI 9 HX 370 / Radeon 890M `gfx1150`).
 
-Because 64 GiB LPDDR5X-7500 APUs share a single `~112 GB/s` memory controller across CPU, iGPU, and NPU, `Glacier.Strix` routes all dense trunk matrix traffic through `VkMegaArena` Vulkan Buffer Device Address shaders on the Radeon 890M while pinning Zen 5 (`StrixSpinPool`) to tokenization, PLE 3-gram hashing, O(1) Prompt-Lookup, and sampling. It serves an OpenAI-compatible HTTP/SSE API (`strix-serve`), a benchmark harness (`strix-bench`), and a C ABI (`libglacier_strix.so`) consumed by `Glacier.Inference`.
+Because 64 GiB LPDDR5X-7500 APUs share a single `~112 GB/s` memory controller across CPU, iGPU, and NPU, `Glacier.Engine` routes all dense trunk matrix traffic through `VkMegaArena` Vulkan Buffer Device Address shaders on the Radeon 890M while pinning Zen 5 (`StrixSpinPool`) to tokenization, PLE 3-gram hashing, O(1) Prompt-Lookup, and sampling. It serves an OpenAI-compatible HTTP/SSE API (`strix-serve`), a benchmark harness (`strix-bench`), and a C ABI (`libglacier_strix.so`) consumed by `Glacier.Inference`.
 
-![Glacier.Strix Overview](assets/overview.jpg)
+## Vendor Backends
+
+| Backend | Directory | Status |
+| :--- | :--- | :--- |
+| **`Glacier.Engine.Amd`** | [`backends/amd/`](backends/amd/README.md) | Active — Vulkan 1.3/1.4 RADV (`shaders/*.comp`) + Zen 5 AVX-512 (Strix Point / Radeon 890M `gfx1150`) |
+| **`Glacier.Engine.Nvidia`** | [`backends/nvidia/`](backends/nvidia/README.md) | Partial — CUDA DS4.1 HTQ2 MoE bridge (`cuda/*.cu`) + Windows/Linux Vulkan |
+| **`Glacier.Engine.Apple`** | [`backends/apple/`](backends/apple/README.md) | Planned — C++/Obj-C++ Metal 4 UMA + ARM64 NEON (C# Metal 4 already live in `Glacier.Gpu`, `Glacier.Tensor`, `Glacier.Inference`) |
+
+![Glacier.Engine Overview](assets/overview.jpg)
 
 ## Quick Start
 
@@ -61,7 +69,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the hardware bus shootout, `202
 
 ## Part of the Glacier Ecosystem
 
-`Glacier.Strix` focuses purely on AMD Strix Point Vulkan/AVX-512 execution and connects directly into the rest of the [Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem):
+`Glacier.Engine` keeps existing `strix-*` binaries and the `libglacier_strix.so` C ABI backward-compatible and connects directly into the rest of the [Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem):
 
 | Repository | Role |
 | :--- | :--- |

@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an enhancement for Glacier.Strix
+about: Suggest an enhancement for Glacier.Engine
 title: "[FEAT] "
 labels: enhancement
 assignees: ''
@@ -8,7 +8,7 @@ assignees: ''
 
 ## Problem statement
 
-Describe the limitation or use case you want solved in Glacier.Strix.
+Describe the limitation or use case you want solved in Glacier.Engine.
 
 ## Proposed solution
 

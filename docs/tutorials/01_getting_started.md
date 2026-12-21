@@ -1,6 +1,6 @@
-# Getting Started with Glacier.Strix
+# Getting Started with Glacier.Engine
 
-This guide walks through building `Glacier.Strix` from source on Linux, launching `strix-serve` with `Qwen4-35B-A3B`, and verifying your setup with `strix-bench`.
+This guide walks through building `Glacier.Engine` *(formerly `Glacier.Strix`)* from source on Linux, launching `strix-serve` with `Qwen4-35B-A3B`, and verifying your setup with `strix-bench`.
 
 ## Prerequisites
 
@@ -13,8 +13,8 @@ This guide walks through building `Glacier.Strix` from source on Linux, launchin
 Clone the repository and compile `strix-serve`, `strix-bench`, `libglacier_strix.so`, and the SPIR-V 1.6 compute shaders:
 
 ```bash
-git clone https://github.com/ian-cowley/Glacier.Strix.git
-cd Glacier.Strix
+git clone https://github.com/ian-cowley/Glacier.Engine.git
+cd Glacier.Engine
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```

@@ -1,6 +1,6 @@
-# Contributing to Glacier.Strix
+# Contributing to Glacier.Engine
 
-Thank you for contributing to Glacier.Strix.
+Thank you for contributing to Glacier.Engine.
 
 ## Getting Started
 
