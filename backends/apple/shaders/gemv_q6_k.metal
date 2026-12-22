@@ -1,7 +1,7 @@
 // Apple Silicon Metal Compute Kernel: Q6_K GEMV (210 B / 256 weights, simdgroup width 32)
 // Supports FP32 activations (default) and Q8_1 INT8 activations (flags bit 1).
 // Threadgroup memory audit: 0 bytes (<= 32,768 bytes Apple Silicon cap).
-// Dispatch: threadgroups = ((N + 3) / 4, 1, 1), threadsPerThreadgroup = (128, 1, 1).
+// Dispatch: n_wg = (N + 3) / 4, threadgroups = (min(n_wg, 32768), (n_wg + 32767) / 32768, 1), threadsPerThreadgroup = (128, 1, 1).
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -47,7 +47,7 @@ kernel void gemv_q6_k(
     uint  sg                    [[simdgroup_index_in_threadgroup]],
     uint  lane                  [[thread_index_in_simdgroup]])
 {
-    uint row = tgid.x * 4u + sg;
+    uint row = (tgid.x + tgid.y * 32768u) * 4u + sg;
     if (row >= pc.N || pc.B == 0u) return;
 
     uint B    = min(pc.B, 8u);

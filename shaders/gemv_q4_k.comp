@@ -381,11 +381,10 @@ void main() {
             }
         } else {
             U32Buf W = U32Buf(pc.w_addr + uint64_t(row) * uint64_t(nb) * 144ul);
-            if (nb >= 8u && MAX_B == 1u) {
+            if (nb >= 8u) {
                 // 4 lanes/superblock Direct FP32 fast path (8x fewer iterations, factored dsc*sum(q*x) - dmn*sum(x)!)
                 uint blk0 = lane >> 2;
                 uint g = lane & 3u;
-                float sum = 0.0;
                 for (uint blk = blk0; blk < nb; blk += 8u) {
                     uint wi = blk * 36u;
                     vec2 dm = unpackHalf2x16(W.d[wi]);
@@ -393,21 +392,29 @@ void main() {
                     float sc0, m0, sc1, m1;
                     scaleMin(2u * g, s0, s1, s2, sc0, m0);
                     scaleMin(2u * g + 1u, s0, s1, s2, sc1, m1);
+                    float dsc0 = dm.x * sc0, dsc1 = dm.x * sc1;
+                    float dmn0 = dm.y * m0,  dmn1 = dm.y * m1;
                     uint qOff = wi + 4u + g * 8u;
-                    uint xb0 = (blk * 8u + g * 2u) * 8u;
-                    float sl = 0.0, sh = 0.0, sx0 = 0.0, sx1 = 0.0;
-                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
-                        uint q = W.d[qOff + j];
-                        vec4 x0 = X4.d[xb0 + j];
-                        vec4 x1 = X4.d[xb0 + 8u + j];
-                        sl += dot(unpackU8x4(q & 0x0F0F0F0Fu), x0);
-                        sh += dot(unpackU8x4((q >> 4) & 0x0F0F0F0Fu), x1);
-                        sx0 += (x0.x + x0.y) + (x0.z + x0.w);
-                        sx1 += (x1.x + x1.y) + (x1.z + x1.w);
+                    uint xoff = (blk * 8u + g * 2u) * 8u;
+                    uint qw[8];
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) qw[j] = W.d[qOff + j];
+                    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                        if (bi < pc.B) {
+                            uint xb0 = bi * k4 + xoff;
+                            float sl = 0.0, sh = 0.0, sx0 = 0.0, sx1 = 0.0;
+                            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                                uint q = qw[j];
+                                vec4 x0 = X4.d[xb0 + j];
+                                vec4 x1 = X4.d[xb0 + 8u + j];
+                                sl += dot(unpackU8x4(q & 0x0F0F0F0Fu), x0);
+                                sh += dot(unpackU8x4((q >> 4) & 0x0F0F0F0Fu), x1);
+                                sx0 += (x0.x + x0.y) + (x0.z + x0.w);
+                                sx1 += (x1.x + x1.y) + (x1.z + x1.w);
+                            }
+                            acc[bi] += (dsc0 * sl + dsc1 * sh) - (dmn0 * sx0 + dmn1 * sx1);
+                        }
                     }
-                    sum += dm.x * (sc0 * sl + sc1 * sh) - dm.y * (m0 * sx0 + m1 * sx1);
                 }
-                acc[0] = sum;
             } else {
                 uint g = lane >> 3, lb4 = lane & 7u;
                 for (uint blk = 0u; blk < nb; blk++) {

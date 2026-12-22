@@ -126,7 +126,7 @@ int main() {
         }
     }
     std::printf("[METAL] Runtime-compiled %d .metal shader files from %s\n", metal_files, shader_dir.c_str());
-    EXPECT_TRUE(metal_files >= 11, "compiled all .metal shaders (>= 11)");
+    EXPECT_TRUE(metal_files >= 15, "compiled all .metal shaders (>= 15)");
 
     // Build compute pipeline for every compiled shader and verify static threadgroup memory <= 32 KiB
     for (const auto& [lib, fn] : lib_kernels) {

@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 
@@ -63,6 +64,35 @@ inline double read_le_f64(const uint8_t* p) noexcept {
     double v = 0.0;
     std::memcpy(&v, &u, sizeof(v));
     return v;
+}
+
+inline void write_le_u32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+inline void write_le_i32(uint8_t* p, int32_t v) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    write_le_u32(p, u);
+}
+
+inline void write_le_i64(uint8_t* p, int64_t v) noexcept {
+    uint64_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    for (int i = 0; i < 8; ++i) {
+        p[i] = static_cast<uint8_t>((u >> (8 * i)) & 0xFFu);
+    }
+}
+
+inline void write_le_f64(uint8_t* p, double v) noexcept {
+    uint64_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    for (int i = 0; i < 8; ++i) {
+        p[i] = static_cast<uint8_t>((u >> (8 * i)) & 0xFFu);
+    }
 }
 
 inline size_t align_up_size(size_t v, size_t align) noexcept {
@@ -306,6 +336,63 @@ bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::s
     }
 
     out_profile = std::move(prof);
+    return true;
+}
+
+bool save_gmoe_profile(const std::string& path, const GmoeProfile& profile, std::string* err) {
+    if (path.empty()) {
+        if (err) *err = "Empty .gmoe.profile output path";
+        return false;
+    }
+    if (!profile.valid()) {
+        if (err) *err = "Invalid GmoeProfile state";
+        return false;
+    }
+    const size_t n = static_cast<size_t>(profile.num_layers) * static_cast<size_t>(profile.num_experts);
+    const size_t total_bytes = kGmoeProfileHeaderSize + n * (sizeof(double) + sizeof(int64_t));
+    std::vector<uint8_t> buf(total_bytes, 0u);
+
+    write_le_u32(buf.data() + 0, kGmoeProfileMagic);
+    write_le_u32(buf.data() + 4, kGmoeProfileVersion);
+    write_le_i32(buf.data() + 8, profile.num_layers);
+    write_le_i32(buf.data() + 12, profile.num_experts);
+    write_le_f64(buf.data() + 16, profile.decay_factor);
+    write_le_i64(buf.data() + 24, profile.step_count);
+
+    uint8_t* scores_dst = buf.data() + kGmoeProfileHeaderSize;
+    uint8_t* acts_dst   = scores_dst + n * sizeof(double);
+    for (size_t i = 0; i < n; ++i) {
+        const double sc = std::isfinite(profile.scores[i]) ? std::max(0.0, profile.scores[i]) : 0.0;
+        const int64_t act = std::max<int64_t>(0, profile.total_activations[i]);
+        write_le_f64(scores_dst + i * sizeof(double), sc);
+        write_le_i64(acts_dst + i * sizeof(int64_t), act);
+    }
+
+    const std::string tmp_path = path + ".tmp";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (err) *err = "Failed to open temp .gmoe.profile for writing: " + tmp_path;
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        if (!ofs) {
+            if (err) *err = "Failed writing temp .gmoe.profile: " + tmp_path;
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_path, path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            if (err) *err = "Failed renaming temp .gmoe.profile into place: " + path;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -626,31 +713,53 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
         bounce_pool_[i].capacity = bounce_pool_[i].ptr ? init_bounce_cap : 0;
     }
 
-    // 5. Optional .gmoe.profile seeding (up to 0.75 * tier0_capacity).
-    if (!cfg_.gmoe_profile_path.empty() && budgets_.tier0_slots > 0) {
+    // 5. Optional .gmoe.profile tracking & seeding (up to 0.75 * tier0_capacity).
+    profile_decay_ = 0.995;
+    profile_step_count_ = 0;
+    profile_scores_.clear();
+    profile_activations_.clear();
+    if (cfg_.total_layers > 0 && cfg_.experts_per_layer > 0) {
+        const size_t n_entries = static_cast<size_t>(cfg_.total_layers) * static_cast<size_t>(cfg_.experts_per_layer);
+        if (n_entries <= (1ULL << 22)) {
+            profile_scores_.assign(n_entries, 0.0);
+            profile_activations_.assign(n_entries, 0);
+        }
+    }
+
+    if (!cfg_.gmoe_profile_path.empty()) {
         GmoeProfile prof;
         std::string prof_err;
         if (load_gmoe_profile(cfg_.gmoe_profile_path, prof, &prof_err)) {
-            const uint32_t seed_cap = static_cast<uint32_t>(
-                std::floor(static_cast<double>(budgets_.tier0_slots) * 0.75));
-            const auto hot = prof.top_pairs(static_cast<size_t>(prof.num_layers) * prof.num_experts, false);
-            uint32_t seeded = 0;
-            for (const auto& entry : hot) {
-                if (seeded >= seed_cap) break;
-                if (cfg_.total_layers > 0 && entry.layer_idx >= static_cast<uint32_t>(cfg_.total_layers)) continue;
-                if (cfg_.experts_per_layer > 0 && entry.expert_idx >= static_cast<uint32_t>(cfg_.experts_per_layer)) continue;
-                if (is_layer_forced_cpu(entry.layer_idx)) continue;
-
-                const ExpertKey key = ExpertKey::make(entry.layer_idx, entry.expert_idx);
-                if (key_to_tier0_.find(key) != key_to_tier0_.end()) continue;
-
-                const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, std::max(1.0, entry.score));
-                if (slot_idx == UINT32_MAX) break;
-                tier0_slots_[slot_idx].seeded_pending_load = true;
-                tier0_slots_[slot_idx].tier = ExpertResidencyTier::Tier0Device;
-                ++seeded;
+            if (!profile_scores_.empty() &&
+                prof.num_layers == cfg_.total_layers &&
+                prof.num_experts == cfg_.experts_per_layer) {
+                profile_decay_       = prof.decay_factor;
+                profile_step_count_  = prof.step_count;
+                profile_scores_      = prof.scores;
+                profile_activations_ = prof.total_activations;
             }
-            telemetry_.profile_seeded.store(seeded, std::memory_order_relaxed);
+            if (budgets_.tier0_slots > 0) {
+                const uint32_t seed_cap = static_cast<uint32_t>(
+                    std::floor(static_cast<double>(budgets_.tier0_slots) * 0.75));
+                const auto hot = prof.top_pairs(static_cast<size_t>(prof.num_layers) * prof.num_experts, false);
+                uint32_t seeded = 0;
+                for (const auto& entry : hot) {
+                    if (seeded >= seed_cap) break;
+                    if (cfg_.total_layers > 0 && entry.layer_idx >= static_cast<uint32_t>(cfg_.total_layers)) continue;
+                    if (cfg_.experts_per_layer > 0 && entry.expert_idx >= static_cast<uint32_t>(cfg_.experts_per_layer)) continue;
+                    if (is_layer_forced_cpu(entry.layer_idx)) continue;
+
+                    const ExpertKey key = ExpertKey::make(entry.layer_idx, entry.expert_idx);
+                    if (key_to_tier0_.find(key) != key_to_tier0_.end()) continue;
+
+                    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, std::max(1.0, entry.score));
+                    if (slot_idx == UINT32_MAX) break;
+                    tier0_slots_[slot_idx].seeded_pending_load = true;
+                    tier0_slots_[slot_idx].tier = ExpertResidencyTier::Tier0Device;
+                    ++seeded;
+                }
+                telemetry_.profile_seeded.store(seeded, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1374,7 +1483,30 @@ uint8_t* ExpertMemoryManager::ensure_tier1_cached_locked(ExpertKey key, const Ex
 // ============================================================================
 
 void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t k) {
-    if (!initialized_ || !expert_ids || k == 0 || tier0_slots_.empty()) return;
+    if (!initialized_ || !expert_ids || k == 0) return;
+
+    {
+        std::lock_guard<std::mutex> plk(mu_);
+        if (!profile_scores_.empty() &&
+            layer < static_cast<uint32_t>(cfg_.total_layers) &&
+            cfg_.experts_per_layer > 0) {
+            const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(cfg_.experts_per_layer);
+            for (int32_t e = 0; e < cfg_.experts_per_layer; ++e) {
+                profile_scores_[base + static_cast<size_t>(e)] *= profile_decay_;
+            }
+            for (uint32_t i = 0; i < k; ++i) {
+                const uint32_t eid = expert_ids[i];
+                if (eid < static_cast<uint32_t>(cfg_.experts_per_layer)) {
+                    const size_t idx = base + static_cast<size_t>(eid);
+                    profile_scores_[idx] += 1.0;
+                    profile_activations_[idx] += 1;
+                }
+            }
+            ++profile_step_count_;
+        }
+    }
+
+    if (tier0_slots_.empty()) return;
     if (is_layer_forced_cpu(layer)) return;
 
     struct PendingCopy {
@@ -1926,6 +2058,28 @@ void ExpertMemoryManager::reset_telemetry() noexcept {
     telemetry_.evictions.store(0, std::memory_order_relaxed);
     telemetry_.dma_promotions.store(0, std::memory_order_relaxed);
     telemetry_.profile_seeded.store(0, std::memory_order_relaxed);
+}
+
+bool ExpertMemoryManager::save_profile(const std::string& path, std::string* err) const {
+    if (!initialized_) {
+        if (err) *err = "ExpertMemoryManager is not initialized";
+        return false;
+    }
+    GmoeProfile prof;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (profile_scores_.empty() || cfg_.total_layers <= 0 || cfg_.experts_per_layer <= 0) {
+            if (err) *err = "No expert routing profile dimensions configured";
+            return false;
+        }
+        prof.num_layers        = cfg_.total_layers;
+        prof.num_experts       = cfg_.experts_per_layer;
+        prof.decay_factor      = profile_decay_;
+        prof.step_count        = profile_step_count_;
+        prof.scores            = profile_scores_;
+        prof.total_activations = profile_activations_;
+    }
+    return save_gmoe_profile(path, prof, err);
 }
 
 } // namespace strix

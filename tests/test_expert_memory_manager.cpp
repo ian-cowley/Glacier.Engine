@@ -801,6 +801,47 @@ void test_vk_async_dma_concurrent_prefetch_no_corruption() {
 #endif
 }
 
+void test_gmoe_profile_save_round_trip() {
+    std::printf("[test] 7. GPRF v1 .gmoe.profile save -> load -> re-seed round-trip...\n");
+    const fs::path prof_path = fs::temp_directory_path() / "strix_test_autosave.gmoe.profile";
+    std::error_code ec;
+    fs::remove(prof_path, ec);
+
+    strix::ExpertMemoryConfig cfg{};
+    cfg.total_layers             = 2;
+    cfg.experts_per_layer        = 8;
+    cfg.slot_size_bytes          = 4096;
+    cfg.vram_expert_budget_mb    = 1;
+    cfg.arena_budget_mb          = 1;
+    cfg.avail_ram_override_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    strix::ExpertMemoryManager m1;
+    std::string err;
+    EXPECT_TRUE(m1.init(cfg, nullptr, &err), "init m1 for profile save");
+    const uint32_t e0[2] = {3u, 5u};
+    const uint32_t e1[2] = {1u, 3u};
+    m1.prefetch_experts(0u, e0, 2);
+    m1.prefetch_experts(0u, e0, 2);
+    m1.prefetch_experts(1u, e1, 2);
+    EXPECT_TRUE(m1.save_profile(prof_path.string(), &err), "save_profile writes GPRF v1");
+    m1.shutdown();
+
+    strix::GmoeProfile loaded;
+    EXPECT_TRUE(strix::load_gmoe_profile(prof_path.string(), loaded, &err), "load_gmoe_profile reads saved file");
+    EXPECT_TRUE(loaded.num_layers == 2 && loaded.num_experts == 8 && loaded.step_count == 3,
+                "saved profile header matches");
+    EXPECT_TRUE(loaded.total_activations[3] == 2 && loaded.total_activations[5] == 2 &&
+                loaded.total_activations[8 + 1] == 1 && loaded.total_activations[8 + 3] == 1,
+                "saved profile activation counts match");
+
+    cfg.gmoe_profile_path = prof_path.string();
+    strix::ExpertMemoryManager m2;
+    EXPECT_TRUE(m2.init(cfg, nullptr, &err), "init m2 seeded from saved profile");
+    EXPECT_TRUE(m2.telemetry().profile_seeded >= 4u, "m2 seeded >= 4 hot experts from saved profile");
+    m2.shutdown();
+    fs::remove(prof_path, ec);
+}
+
 } // namespace
 
 int main() {
@@ -811,6 +852,7 @@ int main() {
     test_cpu_miss_split_parity_and_concurrency();
     test_corrupt_gmoe_profile_fail_safe();
     test_vk_async_dma_concurrent_prefetch_no_corruption();
+    test_gmoe_profile_save_round_trip();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_expert_memory_manager all checks passed!\n");
