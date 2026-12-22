@@ -30,10 +30,20 @@ struct PcMqa {
     uint32_t mode, start_pos, batch, stride_or_topk, flags;
     float    eps;
 };
+struct PcGemvQ {
+    uint64_t w_addr, x_addr, xds_addr, y_addr;
+    uint32_t K, N, B, flags;
+};
+struct PcLmExtrema {
+    uint64_t w_addr, x_addr, logits_addr, chunk_vals_addr, chunk_ids_addr, out_ids_addr, out_vals_addr;
+    uint32_t K, N, B, n_chunks;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(PcMoe) == 88, "PcMoe must match GLSL std430 PC (88 bytes)");
 static_assert(sizeof(PcMqa) == 80, "PcMqa must match GLSL std430 PC (80 bytes)");
+static_assert(sizeof(PcGemvQ) == 48, "PcGemvQ must match GLSL std430 PC (48 bytes)");
+static_assert(sizeof(PcLmExtrema) == 72, "PcLmExtrema must match GLSL std430 PC (72 bytes)");
 
 constexpr uint32_t kDLat = 768u;
 constexpr uint32_t kHExp = 4096u;
@@ -1332,6 +1342,590 @@ int run_mqa_benchmark(const std::string& base_spv, const std::string& cand_spv, 
     return 0;
 }
 
+// ============================================================================
+// gemv_q8_0.comp & lm_head_extrema.comp (Non-MoE trunk Q8_0 + LM Head probes)
+// ============================================================================
+
+void fill_random_q8_0(uint8_t* dst, uint32_t rows, uint32_t K, std::mt19937& rng) {
+    const uint32_t nb32 = K >> 5;
+    std::uniform_real_distribution<float> sc_dist(0.005f, 0.03f);
+    std::uniform_int_distribution<int> q_dist(-127, 127);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t b = 0; b < nb32; ++b) {
+            uint8_t* blk = dst + (static_cast<size_t>(r) * nb32 + b) * 34u;
+            uint16_t d = strix::f32_to_fp16(sc_dist(rng));
+            std::memcpy(blk, &d, 2);
+            auto* qs = reinterpret_cast<int8_t*>(blk + 2);
+            for (uint32_t i = 0; i < 32u; ++i) qs[i] = static_cast<int8_t>(q_dist(rng));
+        }
+    }
+}
+
+void fill_random_q6_k(uint8_t* dst, uint32_t rows, uint32_t K, std::mt19937& rng) {
+    const uint32_t nb = K >> 8;
+    std::uniform_real_distribution<float> d_dist(0.002f, 0.01f);
+    std::uniform_int_distribution<int> sc_dist(-15, 15);
+    std::uniform_int_distribution<uint32_t> u8(0u, 255u);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t b = 0; b < nb; ++b) {
+            uint8_t* blk = dst + (static_cast<size_t>(r) * nb + b) * 210u;
+            for (uint32_t i = 0; i < 128u; ++i) blk[i] = static_cast<uint8_t>(u8(rng));       // ql
+            for (uint32_t i = 0; i < 64u; ++i)  blk[128u + i] = static_cast<uint8_t>(u8(rng)); // qh
+            auto* sc = reinterpret_cast<int8_t*>(blk + 192u);
+            for (uint32_t i = 0; i < 16u; ++i) sc[i] = static_cast<int8_t>(sc_dist(rng));
+            uint16_t d = strix::f32_to_fp16(d_dist(rng));
+            std::memcpy(blk + 208u, &d, 2);
+        }
+    }
+}
+
+void cpu_gemv_q8_0_ref(
+    const uint8_t* w, const float* x, float* y,
+    uint32_t K, uint32_t N, uint32_t B, bool accumulate) {
+    const uint32_t nb32 = K >> 5;
+    for (uint32_t bi = 0; bi < B; ++bi) {
+        const float* xb = x + static_cast<size_t>(bi) * K;
+        float* yb = y + static_cast<size_t>(bi) * N;
+        for (uint32_t row = 0; row < N; ++row) {
+            double acc = accumulate ? static_cast<double>(yb[row]) : 0.0;
+            for (uint32_t b = 0; b < nb32; ++b) {
+                const uint8_t* blk = w + (static_cast<size_t>(row) * nb32 + b) * 34u;
+                uint16_t dh = 0;
+                std::memcpy(&dh, blk, 2);
+                const double d = static_cast<double>(strix::fp16_to_f32(dh));
+                const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                double s = 0.0;
+                for (uint32_t i = 0; i < 32u; ++i) {
+                    s += static_cast<double>(qs[i]) * static_cast<double>(xb[b * 32u + i]);
+                }
+                acc += d * s;
+            }
+            yb[row] = static_cast<float>(acc);
+        }
+    }
+}
+
+void cpu_gemv_q6_k_ref(
+    const uint8_t* w, const float* x, float* y,
+    uint32_t K, uint32_t N, uint32_t B) {
+    const uint32_t nb = K >> 8;
+    for (uint32_t bi = 0; bi < B; ++bi) {
+        const float* xb = x + static_cast<size_t>(bi) * K;
+        float* yb = y + static_cast<size_t>(bi) * N;
+        for (uint32_t row = 0; row < N; ++row) {
+            double acc = 0.0;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = w + (static_cast<size_t>(row) * nb + b) * 210u;
+                const uint8_t* ql = blk;
+                const uint8_t* qh = blk + 128u;
+                const auto* sc = reinterpret_cast<const int8_t*>(blk + 192u);
+                uint16_t dh = 0;
+                std::memcpy(&dh, blk + 208u, 2);
+                const double d = static_cast<double>(strix::fp16_to_f32(dh));
+                const float* xblk = xb + b * 256u;
+                for (uint32_t n = 0; n < 2u; ++n) {
+                    const uint8_t* qln = ql + n * 64u;
+                    const uint8_t* qhn = qh + n * 32u;
+                    const int8_t* scn = sc + n * 8u;
+                    const float* xn = xblk + n * 128u;
+                    for (uint32_t l = 0; l < 32u; ++l) {
+                        const int is = static_cast<int>(l >> 4);
+                        const int q1 = static_cast<int>((qln[l +  0u] & 0x0Fu) | (((qhn[l] >> 0) & 3u) << 4)) - 32;
+                        const int q2 = static_cast<int>((qln[l + 32u] & 0x0Fu) | (((qhn[l] >> 2) & 3u) << 4)) - 32;
+                        const int q3 = static_cast<int>((qln[l +  0u] >> 4)    | (((qhn[l] >> 4) & 3u) << 4)) - 32;
+                        const int q4 = static_cast<int>((qln[l + 32u] >> 4)    | (((qhn[l] >> 6) & 3u) << 4)) - 32;
+                        acc += d * static_cast<double>(scn[is + 0]) * static_cast<double>(q1) * static_cast<double>(xn[l +  0u]);
+                        acc += d * static_cast<double>(scn[is + 2]) * static_cast<double>(q2) * static_cast<double>(xn[l + 32u]);
+                        acc += d * static_cast<double>(scn[is + 4]) * static_cast<double>(q3) * static_cast<double>(xn[l + 64u]);
+                        acc += d * static_cast<double>(scn[is + 6]) * static_cast<double>(q4) * static_cast<double>(xn[l + 96u]);
+                    }
+                }
+            }
+            yb[row] = static_cast<float>(acc);
+        }
+    }
+}
+
+int run_gemv_q8_0_parity(const std::string& cand_spv, int seed) {
+    strix::VkRuntime rt;
+    std::string err;
+    if (!rt.init(0, &err)) { print_parity_json({}, err); return 2; }
+    strix::VkComputePipeline p_b1 = rt.create_pipeline_from_file(cand_spv, sizeof(PcGemvQ), 32u, {{0, 1u}, {1, 0u}}, &err);
+    strix::VkComputePipeline p_b3 = rt.create_pipeline_from_file(cand_spv, sizeof(PcGemvQ), 32u, {{0, 3u}, {1, 0u}}, &err);
+    if (!p_b1.valid() || !p_b3.valid()) {
+        rt.destroy_pipeline(p_b1); rt.destroy_pipeline(p_b3); rt.destroy();
+        print_parity_json({}, err.empty() ? "Failed to create gemv_q8_0 pipeline" : err);
+        return 2;
+    }
+
+    struct Case { const char* name; bool hidden; uint32_t N; uint32_t K; uint32_t B; bool acc; };
+    const Case cases[] = {
+        {"gemv_q80_b1_256x1024",         false, 256u, 1024u, 1u, false},
+        {"gemv_q80_b3_256x1024",         false, 256u, 1024u, 3u, false},
+        {"hidden_gemv_q80_b1_197x1024",  true,  197u, 1024u, 1u, false},
+        {"hidden_gemv_q80_b3_389x2048",  true,  389u, 2048u, 3u, false},
+        {"hidden_gemv_q80_b2_389x2048",  true,  389u, 2048u, 2u, false},
+        {"hidden_gemv_q80_b1_acc_512",   true,  512u,  512u, 1u, true},
+    };
+
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    strix::VkMegaArena arena;
+    arena.init(&rt, 64ull * 1024ull * 1024ull, false, false);
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    std::vector<ShapeMetric> results;
+
+    for (const auto& cs : cases) {
+        const size_t w_bytes = static_cast<size_t>(cs.N) * (cs.K >> 5) * 34u;
+        std::vector<uint8_t> w_host(w_bytes);
+        fill_random_q8_0(w_host.data(), cs.N, cs.K, rng);
+        std::vector<float> x_host(static_cast<size_t>(cs.B) * cs.K);
+        for (auto& v : x_host) v = nd(rng);
+        std::vector<float> y_init(static_cast<size_t>(cs.B) * cs.N, 0.0f);
+        if (cs.acc) {
+            for (auto& v : y_init) v = nd(rng);
+        }
+        std::vector<float> y_ref = y_init;
+        cpu_gemv_q8_0_ref(w_host.data(), x_host.data(), y_ref.data(), cs.K, cs.N, cs.B, cs.acc);
+
+        auto bw = arena.alloc_copy(w_host.data(), w_host.size(), 256);
+        auto bx = arena.alloc_copy(x_host.data(), x_host.size() * sizeof(float), 256);
+        auto by = arena.alloc_copy(y_init.data(), y_init.size() * sizeof(float), 256);
+
+        PcGemvQ pc{bw.bda, bx.bda, 0ul, by.bda, cs.K, cs.N, cs.B, cs.acc ? 1u : 0u};
+        const auto& pipe = (cs.B == 1u) ? p_b1 : p_b3;
+        rt.begin_cmd(cb, true);
+        rt.cmd_dispatch(cb, pipe, &pc, sizeof(pc), (cs.N + 3u) >> 2, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        std::vector<float> y_got(y_ref.size(), 0.0f);
+        std::memcpy(y_got.data(), by.host_ptr, y_got.size() * sizeof(float));
+        results.push_back(compare_vectors(cs.name, cs.hidden, y_ref.data(), y_got.data(), y_got.size(), 1e-4, 0.999999));
+    }
+
+    rt.free_command_buffer(cb);
+    arena.destroy();
+    rt.destroy_pipeline(p_b1); rt.destroy_pipeline(p_b3);
+    rt.destroy();
+    print_parity_json(results);
+    for (const auto& s : results) if (!s.passed) return 1;
+    return 0;
+}
+
+int run_gemv_q8_0_benchmark(const std::string& base_spv, const std::string& cand_spv, int warmups, int pair_count) {
+    strix::VkRuntime rt;
+    std::string err;
+    if (!rt.init(0, &err)) { print_bench_error_json(err); return 2; }
+    auto bp1 = rt.create_pipeline_from_file(base_spv, sizeof(PcGemvQ), 32u, {{0, 1u}, {1, 0u}}, &err);
+    auto bp3 = rt.create_pipeline_from_file(base_spv, sizeof(PcGemvQ), 32u, {{0, 3u}, {1, 0u}}, &err);
+    auto cp1 = rt.create_pipeline_from_file(cand_spv, sizeof(PcGemvQ), 32u, {{0, 1u}, {1, 0u}}, &err);
+    auto cp3 = rt.create_pipeline_from_file(cand_spv, sizeof(PcGemvQ), 32u, {{0, 3u}, {1, 0u}}, &err);
+    if (!bp1.valid() || !bp3.valid() || !cp1.valid() || !cp3.valid()) {
+        rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3);
+        rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3);
+        rt.destroy();
+        print_bench_error_json(err.empty() ? "Failed to create gemv_q8_0 benchmark pipelines" : err);
+        return 2;
+    }
+
+    // 4 rotating Q8_0 slabs of N=4096, K=3072 -> 51.0 MiB (> 16 MiB LLC)
+    constexpr uint32_t kN = 4096u, kK = 3072u, kSlabs = 4u;
+    const size_t one_w_bytes = static_cast<size_t>(kN) * (kK >> 5) * 34u;
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint8_t> w_all(kSlabs * one_w_bytes);
+    for (uint32_t s = 0; s < kSlabs; ++s) fill_random_q8_0(w_all.data() + s * one_w_bytes, kN, kK, rng);
+    std::vector<float> x_host(3u * kK);
+    for (auto& v : x_host) v = nd(rng);
+
+    strix::VkMegaArena arena;
+    arena.init(&rt, w_all.size() + 8ull * 1024ull * 1024ull, false, false);
+    auto bw = arena.alloc_copy(w_all.data(), w_all.size(), 256);
+    auto bx = arena.alloc_copy(x_host.data(), x_host.size() * sizeof(float), 256);
+    auto by = arena.alloc(3u * kN * sizeof(float), 256);
+
+    auto append_pass = [&](VkCommandBuffer cb, const strix::VkComputePipeline& p, uint32_t B) {
+        for (uint32_t s = 0; s < kSlabs; ++s) {
+            PcGemvQ pc{bw.bda + static_cast<uint64_t>(s) * one_w_bytes, bx.bda, 0ul, by.bda, kK, kN, B, 0u};
+            rt.cmd_dispatch(cb, p, &pc, sizeof(pc), (kN + 3u) >> 2, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+        }
+    };
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(rt.physical_device(), &props);
+    if (props.limits.timestampPeriod <= 0.0f) {
+        arena.destroy();
+        rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3);
+        rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3);
+        rt.destroy();
+        print_bench_error_json("Device does not expose valid Vulkan timestampPeriod");
+        return 2;
+    }
+    const double ns_to_us = static_cast<double>(props.limits.timestampPeriod) * 1e-3;
+    constexpr int kChunkPairs = 7;
+    VkQueryPoolCreateInfo qpi{};
+    qpi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = static_cast<uint32_t>(3 * kChunkPairs);
+    VkQueryPool qp = VK_NULL_HANDLE;
+    if (vkCreateQueryPool(rt.device(), &qpi, nullptr, &qp) != VK_SUCCESS) {
+        arena.destroy();
+        rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3);
+        rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3);
+        rt.destroy();
+        print_bench_error_json("vkCreateQueryPool failed");
+        return 2;
+    }
+
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    auto run_paired = [&](int total_pairs, auto&& emit_base, auto&& emit_cand, int warm_passes)
+        -> std::vector<std::pair<double, double>> {
+        const int w_iters = std::max(warm_passes, 30);
+        rt.begin_cmd(cb, true);
+        for (int w = 0; w < w_iters; ++w) emit_base(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        std::vector<std::pair<double, double>> out_pairs;
+        out_pairs.reserve(static_cast<size_t>(total_pairs));
+        std::vector<uint64_t> ts(static_cast<size_t>(3 * kChunkPairs), 0u);
+        for (int off = 0; off < total_pairs; off += kChunkPairs) {
+            const int c = std::min(kChunkPairs, total_pairs - off);
+            rt.begin_cmd(cb, true);
+            vkCmdResetQueryPool(cb, qp, 0u, static_cast<uint32_t>(c * 3));
+            for (int j = 0; j < c; ++j) {
+                const int gi = off + j;
+                const uint32_t q = static_cast<uint32_t>(j * 3);
+                rt.cmd_barrier_compute(cb);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q + 0u);
+                if ((gi & 1) == 0) emit_base(cb); else emit_cand(cb);
+                rt.cmd_barrier_compute(cb);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q + 1u);
+                if ((gi & 1) == 0) emit_cand(cb); else emit_base(cb);
+                rt.cmd_barrier_compute(cb);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q + 2u);
+            }
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+            vkGetQueryPoolResults(
+                rt.device(), qp, 0u, static_cast<uint32_t>(c * 3),
+                static_cast<size_t>(c * 3) * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            for (int j = 0; j < c; ++j) {
+                const int gi = off + j;
+                const uint32_t q = static_cast<uint32_t>(j * 3);
+                const double d0 = static_cast<double>(ts[q + 1u] - ts[q + 0u]) * ns_to_us;
+                const double d1 = static_cast<double>(ts[q + 2u] - ts[q + 1u]) * ns_to_us;
+                if ((gi & 1) == 0) out_pairs.emplace_back(d0, d1);
+                else out_pairs.emplace_back(d1, d0);
+            }
+        }
+        return out_pairs;
+    };
+
+    auto pairs = run_paired(
+        pair_count,
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, bp1, 1u); },
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, cp1, 1u); },
+        warmups);
+    auto sec_pairs = run_paired(
+        11,
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, bp3, 3u); },
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, cp3, 3u); },
+        10);
+    std::vector<double> sb, sc;
+    for (const auto& sp : sec_pairs) { sb.push_back(sp.first); sc.push_back(sp.second); }
+
+    rt.free_command_buffer(cb);
+    vkDestroyQueryPool(rt.device(), qp, nullptr);
+    arena.destroy();
+    rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3);
+    rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3);
+    rt.destroy();
+
+    const int64_t declared_bytes = static_cast<int64_t>(kSlabs) * static_cast<int64_t>(one_w_bytes) +
+                                   static_cast<int64_t>(kSlabs) * static_cast<int64_t>(kK + kN) * 4LL;
+    const int64_t declared_flops = static_cast<int64_t>(kSlabs) * 2LL * static_cast<int64_t>(kN) * static_cast<int64_t>(kK);
+    print_bench_json(pairs, declared_bytes, declared_flops, compute_median(sb), compute_median(sc));
+    return 0;
+}
+
+int run_lm_head_extrema_parity(const std::string& cand_spv, int seed) {
+    strix::VkRuntime rt;
+    std::string err;
+    if (!rt.init(0, &err)) { print_parity_json({}, err); return 2; }
+    auto p_q6_b1 = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 1u}, {1, 2u}, {2, 0u}}, &err);
+    auto p_q6_b3 = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 3u}, {1, 2u}, {2, 0u}}, &err);
+    auto p_q8_b1 = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 1u}, {1, 3u}, {2, 0u}}, &err);
+    auto p_q8_b3 = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 3u}, {1, 3u}, {2, 0u}}, &err);
+    auto p_s2    = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 1u}, {1, 2u}, {2, 1u}}, &err);
+    if (!p_q6_b1.valid() || !p_q6_b3.valid() || !p_q8_b1.valid() || !p_q8_b3.valid() || !p_s2.valid()) {
+        rt.destroy_pipeline(p_q6_b1); rt.destroy_pipeline(p_q6_b3);
+        rt.destroy_pipeline(p_q8_b1); rt.destroy_pipeline(p_q8_b3);
+        rt.destroy_pipeline(p_s2);
+        rt.destroy();
+        print_parity_json({}, err.empty() ? "Failed to create lm_head_extrema pipeline" : err);
+        return 2;
+    }
+
+    struct Case { const char* name; bool hidden; uint32_t qtype; uint32_t V; uint32_t K; uint32_t B; bool tie; };
+    const Case cases[] = {
+        {"lm_q80_b1_256x1024",           false, 3u,  256u, 1024u, 1u, false},
+        {"lm_q80_b3_256x1024",           false, 3u,  256u, 1024u, 3u, false},
+        {"lm_q6k_b1_256x1024",           false, 2u,  256u, 1024u, 1u, false},
+        {"hidden_lm_q80_b1_317x1024",    true,  3u,  317u, 1024u, 1u, false},
+        {"hidden_lm_q80_b3_1021x2048",   true,  3u, 1021u, 2048u, 3u, false},
+        {"hidden_lm_q6k_b3_317x1024",    true,  2u,  317u, 1024u, 3u, false},
+        {"hidden_lm_q80_tiebreak_193",   true,  3u,  193u, 1024u, 1u, true},
+    };
+
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    strix::VkMegaArena arena;
+    arena.init(&rt, 64ull * 1024ull * 1024ull, false, false);
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    std::vector<ShapeMetric> results;
+
+    for (const auto& cs : cases) {
+        const size_t row_bytes = (cs.qtype == 2u) ? (static_cast<size_t>(cs.K >> 8) * 210u)
+                                                  : (static_cast<size_t>(cs.K >> 5) * 34u);
+        std::vector<uint8_t> w_host(static_cast<size_t>(cs.V) * row_bytes);
+        if (cs.qtype == 2u) fill_random_q6_k(w_host.data(), cs.V, cs.K, rng);
+        else fill_random_q8_0(w_host.data(), cs.V, cs.K, rng);
+        if (cs.tie && cs.V > 130u) {
+            // Copy row 17 to row 129 to verify smallest-index tie-breaking across chunks.
+            std::memcpy(w_host.data() + 129u * row_bytes, w_host.data() + 17u * row_bytes, row_bytes);
+        }
+
+        std::vector<float> x_host(static_cast<size_t>(cs.B) * cs.K);
+        for (auto& v : x_host) v = nd(rng);
+        std::vector<float> logits_ref(static_cast<size_t>(cs.B) * cs.V, 0.0f);
+        if (cs.qtype == 2u) cpu_gemv_q6_k_ref(w_host.data(), x_host.data(), logits_ref.data(), cs.K, cs.V, cs.B);
+        else cpu_gemv_q8_0_ref(w_host.data(), x_host.data(), logits_ref.data(), cs.K, cs.V, cs.B, false);
+
+        if (cs.tie && cs.V > 130u) {
+            // Scale rows 17 and 129? Instead make row 17 match the CPU argmax row so tie is strictly the global max.
+            uint32_t best_r = 0u;
+            for (uint32_t r = 1u; r < cs.V; ++r) {
+                if (logits_ref[r] > logits_ref[best_r]) best_r = r;
+            }
+            const uint32_t target_hi = (best_r < 129u) ? 129u : 17u;
+            if (target_hi != best_r) {
+                std::memcpy(w_host.data() + target_hi * row_bytes, w_host.data() + best_r * row_bytes, row_bytes);
+                logits_ref[target_hi] = logits_ref[best_r];
+            }
+        }
+
+        const uint32_t n_chunks = (cs.V + 63u) >> 6;
+        auto bw = arena.alloc_copy(w_host.data(), w_host.size(), 256);
+        auto bx = arena.alloc_copy(x_host.data(), x_host.size() * sizeof(float), 256);
+        auto bl = arena.alloc(logits_ref.size() * sizeof(float), 256);
+        auto bcv = arena.alloc(static_cast<size_t>(cs.B) * n_chunks * sizeof(float), 256);
+        auto bci = arena.alloc(static_cast<size_t>(cs.B) * n_chunks * sizeof(uint32_t), 256);
+        auto boi = arena.alloc(static_cast<size_t>(cs.B) * sizeof(uint32_t), 256);
+        auto bov = arena.alloc(static_cast<size_t>(cs.B) * sizeof(float), 256);
+
+        PcLmExtrema pc{bw.bda, bx.bda, bl.bda, bcv.bda, bci.bda, boi.bda, bov.bda, cs.K, cs.V, cs.B, n_chunks};
+        const auto& s1 = (cs.qtype == 2u) ? ((cs.B == 1u) ? p_q6_b1 : p_q6_b3)
+                                          : ((cs.B == 1u) ? p_q8_b1 : p_q8_b3);
+        rt.begin_cmd(cb, true);
+        rt.cmd_dispatch(cb, s1, &pc, sizeof(pc), n_chunks, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        rt.cmd_dispatch(cb, p_s2, &pc, sizeof(pc), cs.B, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        std::vector<float> logits_got(logits_ref.size(), 0.0f);
+        std::memcpy(logits_got.data(), bl.host_ptr, logits_got.size() * sizeof(float));
+        ShapeMetric m = compare_vectors(cs.name, cs.hidden, logits_ref.data(), logits_got.data(), logits_got.size(), 1e-4, 0.999999);
+
+        // Verify exact argmax token ID (smallest-index tie-break) on GPU matches logits_got argmax AND CPU argmax.
+        std::vector<uint32_t> out_ids(cs.B, 0xFFFFFFFFu);
+        std::vector<float> out_vals(cs.B, 0.0f);
+        std::memcpy(out_ids.data(), boi.host_ptr, cs.B * sizeof(uint32_t));
+        std::memcpy(out_vals.data(), bov.host_ptr, cs.B * sizeof(float));
+        for (uint32_t bi = 0; bi < cs.B && m.passed; ++bi) {
+            float ref_v = -3.402823466e+38f;
+            uint32_t ref_i = 0xFFFFFFFFu;
+            for (uint32_t r = 0; r < cs.V; ++r) {
+                float gv = logits_got[static_cast<size_t>(bi) * cs.V + r];
+                if (gv > ref_v || (gv == ref_v && r < ref_i)) {
+                    ref_v = gv;
+                    ref_i = r;
+                }
+            }
+            if (out_ids[bi] != ref_i || out_vals[bi] != ref_v) {
+                m.passed = false;
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "shape %s argmax mismatch b=%u: got=(id=%u, val=%.6g) expected=(id=%u, val=%.6g)",
+                              cs.name, bi, out_ids[bi], out_vals[bi], ref_i, ref_v);
+                m.error_msg = buf;
+            }
+        }
+        results.push_back(m);
+    }
+
+    rt.free_command_buffer(cb);
+    arena.destroy();
+    rt.destroy_pipeline(p_q6_b1); rt.destroy_pipeline(p_q6_b3);
+    rt.destroy_pipeline(p_q8_b1); rt.destroy_pipeline(p_q8_b3);
+    rt.destroy_pipeline(p_s2);
+    rt.destroy();
+    print_parity_json(results);
+    for (const auto& s : results) if (!s.passed) return 1;
+    return 0;
+}
+
+int run_lm_head_extrema_benchmark(const std::string& base_spv, const std::string& cand_spv, int warmups, int pair_count) {
+    strix::VkRuntime rt;
+    std::string err;
+    if (!rt.init(0, &err)) { print_bench_error_json(err); return 2; }
+    auto bp1 = rt.create_pipeline_from_file(base_spv, sizeof(PcLmExtrema), 32u, {{0, 1u}, {1, 3u}, {2, 0u}}, &err);
+    auto bp3 = rt.create_pipeline_from_file(base_spv, sizeof(PcLmExtrema), 32u, {{0, 3u}, {1, 3u}, {2, 0u}}, &err);
+    auto bs2 = rt.create_pipeline_from_file(base_spv, sizeof(PcLmExtrema), 32u, {{0, 1u}, {1, 2u}, {2, 1u}}, &err);
+    auto cp1 = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 1u}, {1, 3u}, {2, 0u}}, &err);
+    auto cp3 = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 3u}, {1, 3u}, {2, 0u}}, &err);
+    auto cs2 = rt.create_pipeline_from_file(cand_spv, sizeof(PcLmExtrema), 32u, {{0, 1u}, {1, 2u}, {2, 1u}}, &err);
+    if (!bp1.valid() || !bp3.valid() || !bs2.valid() || !cp1.valid() || !cp3.valid() || !cs2.valid()) {
+        rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3); rt.destroy_pipeline(bs2);
+        rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3); rt.destroy_pipeline(cs2);
+        rt.destroy();
+        print_bench_error_json(err.empty() ? "Failed to create lm_head_extrema benchmark pipelines" : err);
+        return 2;
+    }
+
+    // V=65536, K=3072 Q8_0 -> 204.0 MiB DRAM streaming (> 12x LLC)
+    constexpr uint32_t kV = 65536u, kK = 3072u;
+    constexpr uint32_t kChunks = (kV + 63u) >> 6;
+    const size_t w_bytes = static_cast<size_t>(kV) * (kK >> 5) * 34u;
+    std::mt19937 rng(9001u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint8_t> w_host(w_bytes);
+    fill_random_q8_0(w_host.data(), kV, kK, rng);
+    std::vector<float> x_host(3u * kK);
+    for (auto& v : x_host) v = nd(rng);
+
+    strix::VkMegaArena arena;
+    arena.init(&rt, w_bytes + 8ull * 1024ull * 1024ull, false, false);
+    auto bw  = arena.alloc_copy(w_host.data(), w_host.size(), 256);
+    auto bx  = arena.alloc_copy(x_host.data(), x_host.size() * sizeof(float), 256);
+    auto bl  = arena.alloc(3u * kV * sizeof(float), 256);
+    auto bcv = arena.alloc(3u * kChunks * sizeof(float), 256);
+    auto bci = arena.alloc(3u * kChunks * sizeof(uint32_t), 256);
+    auto boi = arena.alloc(3u * sizeof(uint32_t), 256);
+    auto bov = arena.alloc(3u * sizeof(float), 256);
+
+    auto append_pass = [&](VkCommandBuffer cb, const strix::VkComputePipeline& s1, const strix::VkComputePipeline& s2, uint32_t B) {
+        PcLmExtrema pc{bw.bda, bx.bda, bl.bda, bcv.bda, bci.bda, boi.bda, bov.bda, kK, kV, B, kChunks};
+        rt.cmd_dispatch(cb, s1, &pc, sizeof(pc), kChunks, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        rt.cmd_dispatch(cb, s2, &pc, sizeof(pc), B, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+    };
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(rt.physical_device(), &props);
+    if (props.limits.timestampPeriod <= 0.0f) {
+        arena.destroy();
+        rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3); rt.destroy_pipeline(bs2);
+        rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3); rt.destroy_pipeline(cs2);
+        rt.destroy();
+        print_bench_error_json("Device does not expose valid Vulkan timestampPeriod");
+        return 2;
+    }
+    const double ns_to_us = static_cast<double>(props.limits.timestampPeriod) * 1e-3;
+    constexpr int kChunkPairs = 7;
+    VkQueryPoolCreateInfo qpi{};
+    qpi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = static_cast<uint32_t>(3 * kChunkPairs);
+    VkQueryPool qp = VK_NULL_HANDLE;
+    if (vkCreateQueryPool(rt.device(), &qpi, nullptr, &qp) != VK_SUCCESS) {
+        arena.destroy();
+        rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3); rt.destroy_pipeline(bs2);
+        rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3); rt.destroy_pipeline(cs2);
+        rt.destroy();
+        print_bench_error_json("vkCreateQueryPool failed");
+        return 2;
+    }
+
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    auto run_paired = [&](int total_pairs, auto&& emit_base, auto&& emit_cand, int warm_passes)
+        -> std::vector<std::pair<double, double>> {
+        const int w_iters = std::max(warm_passes, 30);
+        rt.begin_cmd(cb, true);
+        for (int w = 0; w < w_iters; ++w) emit_base(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        std::vector<std::pair<double, double>> out_pairs;
+        out_pairs.reserve(static_cast<size_t>(total_pairs));
+        std::vector<uint64_t> ts(static_cast<size_t>(3 * kChunkPairs), 0u);
+        for (int off = 0; off < total_pairs; off += kChunkPairs) {
+            const int c = std::min(kChunkPairs, total_pairs - off);
+            rt.begin_cmd(cb, true);
+            vkCmdResetQueryPool(cb, qp, 0u, static_cast<uint32_t>(c * 3));
+            for (int j = 0; j < c; ++j) {
+                const int gi = off + j;
+                const uint32_t q = static_cast<uint32_t>(j * 3);
+                rt.cmd_barrier_compute(cb);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q + 0u);
+                if ((gi & 1) == 0) emit_base(cb); else emit_cand(cb);
+                rt.cmd_barrier_compute(cb);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q + 1u);
+                if ((gi & 1) == 0) emit_cand(cb); else emit_base(cb);
+                rt.cmd_barrier_compute(cb);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q + 2u);
+            }
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+            vkGetQueryPoolResults(
+                rt.device(), qp, 0u, static_cast<uint32_t>(c * 3),
+                static_cast<size_t>(c * 3) * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            for (int j = 0; j < c; ++j) {
+                const int gi = off + j;
+                const uint32_t q = static_cast<uint32_t>(j * 3);
+                const double d0 = static_cast<double>(ts[q + 1u] - ts[q + 0u]) * ns_to_us;
+                const double d1 = static_cast<double>(ts[q + 2u] - ts[q + 1u]) * ns_to_us;
+                if ((gi & 1) == 0) out_pairs.emplace_back(d0, d1);
+                else out_pairs.emplace_back(d1, d0);
+            }
+        }
+        return out_pairs;
+    };
+
+    auto pairs = run_paired(
+        pair_count,
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, bp1, bs2, 1u); },
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, cp1, cs2, 1u); },
+        warmups);
+    auto sec_pairs = run_paired(
+        11,
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, bp3, bs2, 3u); },
+        [&](VkCommandBuffer cbuf) { append_pass(cbuf, cp3, cs2, 3u); },
+        10);
+    std::vector<double> sb, sc;
+    for (const auto& sp : sec_pairs) { sb.push_back(sp.first); sc.push_back(sp.second); }
+
+    rt.free_command_buffer(cb);
+    vkDestroyQueryPool(rt.device(), qp, nullptr);
+    arena.destroy();
+    rt.destroy_pipeline(bp1); rt.destroy_pipeline(bp3); rt.destroy_pipeline(bs2);
+    rt.destroy_pipeline(cp1); rt.destroy_pipeline(cp3); rt.destroy_pipeline(cs2);
+    rt.destroy();
+
+    const int64_t declared_bytes = static_cast<int64_t>(w_bytes) + static_cast<int64_t>(kK + kV) * 4LL;
+    const int64_t declared_flops = 2LL * static_cast<int64_t>(kV) * static_cast<int64_t>(kK);
+    print_bench_json(pairs, declared_bytes, declared_flops, compute_median(sb), compute_median(sc));
+    return 0;
+}
+
 std::string get_arg(int argc, char** argv, const char* flag) {
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], flag) == 0) return std::string(argv[i + 1]);
@@ -1361,7 +1955,9 @@ int main(int argc, char** argv) {
         }
         if (kernel == "moe") return run_moe_parity(cand_spv, seed);
         if (kernel == "mqa") return run_mqa_parity(cand_spv, seed);
-        print_parity_json({}, "Unknown --kernel (use moe or mqa)");
+        if (kernel == "gemv_q8_0") return run_gemv_q8_0_parity(cand_spv, seed);
+        if (kernel == "lm_head_extrema") return run_lm_head_extrema_parity(cand_spv, seed);
+        print_parity_json({}, "Unknown --kernel (use moe, mqa, gemv_q8_0, or lm_head_extrema)");
         return 1;
     }
 
@@ -1372,11 +1968,14 @@ int main(int argc, char** argv) {
         }
         if (kernel == "moe") return run_moe_benchmark(base_spv, cand_spv, warmups, pairs);
         if (kernel == "mqa") return run_mqa_benchmark(base_spv, cand_spv, warmups, pairs);
-        print_bench_error_json("Unknown --kernel (use moe or mqa)");
+        if (kernel == "gemv_q8_0") return run_gemv_q8_0_benchmark(base_spv, cand_spv, warmups, pairs);
+        if (kernel == "lm_head_extrema") return run_lm_head_extrema_benchmark(base_spv, cand_spv, warmups, pairs);
+        print_bench_error_json("Unknown --kernel (use moe, mqa, gemv_q8_0, or lm_head_extrema)");
         return 1;
     }
 
-    std::fprintf(stderr, "Usage: strix-nemochonk-shader-probe --mode parity|benchmark --kernel moe|mqa "
+    std::fprintf(stderr, "Usage: strix-nemochonk-shader-probe --mode parity|benchmark "
+                         "--kernel moe|mqa|gemv_q8_0|lm_head_extrema "
                          "[--baseline-spv <path>] --candidate-spv <path> [--seed N] [--warmups N] [--pairs N]\n");
     return 1;
 }
