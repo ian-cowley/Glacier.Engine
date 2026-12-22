@@ -748,6 +748,15 @@ void test_moe_dual_ffn_and_eviction_parity() {
 void test_vulkan_vs_cpu_parity() {
     std::printf("[test] 3. Gemma4Runner Vulkan GPU vs CPU Parity (Dense+PLE & Dual Dense+MoE)...\n");
 
+    {
+        strix::VkRuntime probe;
+        std::string vk_err;
+        if (!probe.init(0, &vk_err)) {
+            std::printf("[skip] 3. Vulkan device unavailable (%s).\n", vk_err.c_str());
+            return;
+        }
+    }
+
     const Gemma4VocabFixture vf = make_gemma4_vocab();
     auto check_case = [&](const char* label, const std::vector<uint8_t>& gguf_bytes, bool test_tree) {
         strix::Gemma4LoadOptions opts_cpu{};
