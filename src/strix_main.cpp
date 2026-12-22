@@ -1,5 +1,6 @@
 #include "engine_internal.h"
 #include "strix/gemma4_model.h"
+#include "strix/gemma4_multimodal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -150,6 +151,7 @@ void print_usage(const char* prog) {
         "  --arena-mb <N>         Tier 1/2 pinned host expert arena budget in MiB (0 = auto / env STRIX_ARENA_BUDGET_MB)\n"
         "  --vram-expert-mb <N>   Tier 0 resident expert pool budget in MiB (0 = auto)\n"
         "  --gmoe-profile <path>  Optional .gmoe.profile hot-expert warmup profile path\n"
+        "  --mmproj <path>        Optional Gemma 4 multimodal projector (vision/audio) GGUF\n"
         "  --no-async-prefetch    Disable async Tier 1 -> Tier 0 DMA expert prefetch\n"
         "  --thinking <0|1>       Enable reasoning/thinking output (default: 0)\n"
         "  --max-think-tokens <N> Max reasoning tokens inside think block (0 = unlimited, <0 = auto)\n"
@@ -180,6 +182,7 @@ int main(int argc, char** argv) {
     std::string dump_nemochonk_lab_path;
     std::string dump_logits_path;
     std::string eval_kl_path;
+    std::string mmproj_path;
     bool run_bench = false;
     bool run_needle_bench = false;
     bool run_prefix_bench = false;
@@ -280,6 +283,7 @@ int main(int argc, char** argv) {
         else if (a == "--arena-mb")                opts.arena_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--vram-expert-mb")          opts.vram_expert_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--gmoe-profile")            opts.gmoe_profile_path = next_val();
+        else if (a == "--mmproj")                  mmproj_path = next_val();
         else if (a == "--no-async-prefetch")       opts.enable_async_prefetch = false;
         else if (a == "--verify-golden")           golden_dir = next_val();
         else if (a == "--dump-nemochonk-lab")      dump_nemochonk_lab_path = next_val();
@@ -348,6 +352,10 @@ int main(int argc, char** argv) {
         gopts.max_seq_len           = opts.max_seq_len;
         gopts.max_batch             = opts.max_batch;
         gopts.shader_dir            = opts.shader_dir;
+        if (opts.use_mtp && !opts.mtp_gguf_path.empty()) {
+            gopts.mtp_gguf_path = opts.mtp_gguf_path;
+            gopts.mtp_depth     = opts.mtp_depth > 0 ? opts.mtp_depth : 3;
+        }
         gopts.arena_budget_mb       = opts.arena_budget_mb;
         gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
         gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
@@ -369,7 +377,35 @@ int main(int argc, char** argv) {
             gemma4.set_drafter(&lookup_drafter);
         }
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-        std::printf("[strix-bench] Loaded %s in %.2fs | Arch=Gemma4 | Backend=%s | Batch=%d | Ctx=%d | Experts=%d(top_k=%d) | ArenaMB=%u | VramExpMB=%u | AsyncPrefetch=%s | PLE=%s | Lookup=%s(max=%d)\n",
+        if (!mmproj_path.empty()) {
+            strix::GgufArchive mm_ar;
+            std::string mm_err;
+            if (!mm_ar.open(mmproj_path, &mm_err)) {
+                std::fprintf(stderr, "[strix-bench] WARNING: failed to open --mmproj %s: %s\n",
+                             mmproj_path.c_str(), mm_err.c_str());
+            } else {
+                if (strix::Gemma4VisionTower::is_vision_mmproj(mm_ar)) {
+                    strix::Gemma4VisionTower vt;
+                    if (vt.init_from_archive(mm_ar, &mm_err)) {
+                        std::printf("[strix-bench] Loaded Vision mmproj %s | layers=%d hidden=%d out=%d\n",
+                                    mmproj_path.c_str(), vt.num_layers(), vt.hidden_dim(), vt.out_dim());
+                    } else {
+                        std::fprintf(stderr, "[strix-bench] WARNING: vision mmproj init failed: %s\n", mm_err.c_str());
+                    }
+                }
+                if (strix::Gemma4AudioTower::is_audio_mmproj(mm_ar)) {
+                    strix::Gemma4AudioTower at;
+                    if (at.init_from_archive(mm_ar, &mm_err)) {
+                        std::printf("[strix-bench] Loaded Audio mmproj %s | layers=%d hidden=%d out=%d\n",
+                                    mmproj_path.c_str(), at.num_layers(), at.hidden_dim(), at.out_dim());
+                    } else {
+                        std::fprintf(stderr, "[strix-bench] WARNING: audio mmproj init failed: %s\n", mm_err.c_str());
+                    }
+                }
+                mm_ar.close();
+            }
+        }
+        std::printf("[strix-bench] Loaded %s in %.2fs | Arch=Gemma4 | Backend=%s | Batch=%d | Ctx=%d | Experts=%d(top_k=%d) | ArenaMB=%u | VramExpMB=%u | AsyncPrefetch=%s | PLE=%s | Lookup=%s(max=%d) | MTP=%s(depth=%d)\n",
                     model_path.c_str(), load_s,
                     gemma4.execution_backend(),
                     gemma4.config().max_batch,
@@ -381,7 +417,9 @@ int main(int argc, char** argv) {
                     gopts.enable_async_prefetch ? "ON" : "OFF",
                     gemma4.ple().is_direct_token_mode() ? "DIRECT" : "OFF",
                     enable_prompt_lookup ? "ON" : "OFF",
-                    lookup_max);
+                    lookup_max,
+                    gemma4.has_mtp() ? "ON" : "OFF",
+                    gemma4.has_mtp() ? gemma4.mtp_depth() : 0);
 
         if (run_bench) {
             auto run_g4_case = [&](int32_t n_prompt, int32_t n_gen) {
@@ -446,6 +484,13 @@ int main(int argc, char** argv) {
         std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s)\n",
                     m.prompt_tokens, m.prefill_tok_per_sec,
                     m.generated_tokens, m.decode_tok_per_sec);
+        if (m.mtp_rounds > 0) {
+            std::printf("[mtp] rounds=%lld | accepted=%lld | accept_rate=%.1f%% | mean_accept=%.2f\n",
+                        static_cast<long long>(m.mtp_rounds),
+                        static_cast<long long>(m.mtp_accepted_tokens),
+                        m.mtp_accept_rate * 100.0,
+                        m.mtp_mean_accept_len);
+        }
         if (!opts.gmoe_profile_path.empty() && gemma4.config().n_experts > 0) {
             std::string perr;
             if (gemma4.save_gmoe_profile(opts.gmoe_profile_path, &perr)) {

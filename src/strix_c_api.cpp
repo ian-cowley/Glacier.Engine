@@ -212,6 +212,8 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
             gopts.max_seq_len           = opts.max_seq_len;
             gopts.max_batch             = opts.max_batch;
             gopts.shader_dir            = opts.shader_dir;
+            gopts.mtp_gguf_path         = opts.mtp_gguf_path;
+            gopts.mtp_depth             = opts.mtp_depth > 0 ? opts.mtp_depth : 3;
             gopts.arena_budget_mb       = opts.arena_budget_mb;
             gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
             gopts.enable_async_prefetch = params->enable_async_prefetch;
@@ -405,6 +407,54 @@ STRIX_API int32_t strix_generate(strix_engine_t* engine,
         (void)callback; (void)user_data; (void)out_metrics;
         return -2;
 #endif
+    } catch (...) {
+        return -3;
+    }
+}
+
+STRIX_API int32_t strix_prefill_embeddings(strix_engine_t* engine,
+                                           const float* embeddings,
+                                           int32_t n_tokens,
+                                           int32_t start_pos,
+                                           float* out_logits) {
+    if (!engine || (!embeddings && n_tokens > 0) || n_tokens < 0 || start_pos < 0) return -1;
+    if (n_tokens == 0) return 0;
+    try {
+        if (engine->is_gemma4 && engine->gemma4) {
+            return engine->gemma4->prefill_embeddings(embeddings, n_tokens, start_pos, out_logits,
+                                                      /*compute_logits=*/(out_logits != nullptr)) ? 0 : -2;
+        }
+        return -2;
+    } catch (...) {
+        return -3;
+    }
+}
+
+STRIX_API int32_t strix_encode_image_tokens(strix_engine_t* engine,
+                                            const float* soft_tokens,
+                                            int32_t n_tokens,
+                                            int32_t start_pos) {
+    if (!engine || !soft_tokens || n_tokens <= 0 || start_pos < 0) return -1;
+    try {
+        if (engine->is_gemma4 && engine->gemma4) {
+            return engine->gemma4->encode_image_tokens(soft_tokens, n_tokens, start_pos, nullptr) ? 0 : -2;
+        }
+        return -2;
+    } catch (...) {
+        return -3;
+    }
+}
+
+STRIX_API int32_t strix_encode_audio_tokens(strix_engine_t* engine,
+                                            const float* soft_tokens,
+                                            int32_t n_tokens,
+                                            int32_t start_pos) {
+    if (!engine || !soft_tokens || n_tokens <= 0 || start_pos < 0) return -1;
+    try {
+        if (engine->is_gemma4 && engine->gemma4) {
+            return engine->gemma4->encode_audio_tokens(soft_tokens, n_tokens, start_pos, nullptr) ? 0 : -2;
+        }
+        return -2;
     } catch (...) {
         return -3;
     }

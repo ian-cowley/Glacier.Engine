@@ -179,12 +179,139 @@ struct Gemma4LoadOptions {
     int32_t     max_seq_len           = 8192;
     int32_t     max_batch             = 512;
     std::string shader_dir;
+    std::string mtp_gguf_path;              // Optional standalone Gemma 4 MTP sidecar GGUF
+    int32_t     mtp_depth             = 3;  // Draft depth when MTP sidecar is loaded
     uint32_t    arena_budget_mb       = 0;
     uint32_t    vram_expert_budget_mb = 0;
     uint32_t    enable_async_prefetch = 1;
     int32_t     moe_cpu_layers        = 0;
     std::string gmoe_profile_path;
     bool        force_cpu             = false;
+};
+
+// Lightweight standalone Gemma 4 NextN MTP sidecar weights & runtime state.
+struct Gemma4MtpState {
+    bool        loaded               = false;
+    int32_t     block_idx            = -1;
+    int32_t     n_heads              = 0;
+    int32_t     n_kv_heads           = 0;
+    int32_t     head_dim             = 0;
+    int32_t     ffn_dim              = 0;
+    int32_t     kv_dim               = 0;
+    int32_t     depth                = 3;
+    float       rope_freq_base       = 10000.0f;
+    float       rms_eps              = 1e-6f;
+    float       attn_scale           = 1.0f;
+    bool        v_norm               = true;
+    bool        use_post_norm_hidden = true;
+    bool        use_swiglu           = false;
+
+    std::vector<float>    enorm;
+    std::vector<float>    hnorm;
+    std::vector<float>    shared_head_norm;
+    std::vector<float>    attn_norm;
+    std::vector<float>    attn_q_norm;
+    std::vector<float>    attn_k_norm;
+    std::vector<float>    ffn_norm;
+
+    // Host BF16-converted copies for any F16 matmul tensors (zero new GPU shaders required)
+    std::vector<uint16_t> bf16_eh_proj;
+    std::vector<uint16_t> bf16_attn_q;
+    std::vector<uint16_t> bf16_attn_k;
+    std::vector<uint16_t> bf16_attn_v;
+    std::vector<uint16_t> bf16_attn_output;
+    std::vector<uint16_t> bf16_ffn_gate;
+    std::vector<uint16_t> bf16_ffn_up;
+    std::vector<uint16_t> bf16_ffn_down;
+
+    Gemma4TensorView eh_proj;
+    Gemma4TensorView attn_q;
+    Gemma4TensorView attn_k;
+    Gemma4TensorView attn_v;
+    Gemma4TensorView attn_output;
+    Gemma4TensorView ffn_gate;
+    Gemma4TensorView ffn_up;
+    Gemma4TensorView ffn_down;
+    GgufArchive      archive;
+
+    // Per-session state
+    int32_t              kv_pos = 0; // number of (pos, tok[pos+1], trunk_h[pos]) pairs in MTP KV cache
+    std::vector<int32_t> committed_toks;
+    std::vector<float>   trunk_h_hist;       // [max_seq_len, d_model]
+    std::vector<float>   last_verify_hidden; // [DraftTree::kMaxNodes, d_model]
+    std::vector<float>   k_cache;            // [max_seq_len, kv_dim]
+    std::vector<float>   v_cache;            // [max_seq_len, kv_dim]
+
+    // Optional Vulkan GPU residency
+    VkMegaArena vk_weight_arena{};
+    VkBufferRef vk_k_cache{};
+    VkBufferRef vk_v_cache{};
+    VkBufferRef vk_eh_in{};
+    VkBufferRef vk_emb_in{};
+    VkBufferRef vk_h_in{};
+    uint64_t    vk_enorm_bda            = 0;
+    uint64_t    vk_hnorm_bda            = 0;
+    uint64_t    vk_shared_head_norm_bda = 0;
+    uint64_t    vk_attn_norm_bda        = 0;
+    uint64_t    vk_attn_q_norm_bda      = 0;
+    uint64_t    vk_attn_k_norm_bda      = 0;
+    uint64_t    vk_ffn_norm_bda         = 0;
+    bool        vk_ready                = false;
+
+#if STRIX_HAS_METAL
+    MetalMegaArena mtl_weight_arena{};
+    MetalBufferRef mtl_enorm{};
+    MetalBufferRef mtl_hnorm{};
+    MetalBufferRef mtl_shared_head_norm{};
+    MetalBufferRef mtl_attn_norm{};
+    MetalBufferRef mtl_attn_q_norm{};
+    MetalBufferRef mtl_attn_k_norm{};
+    MetalBufferRef mtl_ffn_norm{};
+    MetalBufferRef mtl_eh_proj{};
+    MetalBufferRef mtl_attn_q{};
+    MetalBufferRef mtl_attn_k{};
+    MetalBufferRef mtl_attn_v{};
+    MetalBufferRef mtl_attn_output{};
+    MetalBufferRef mtl_ffn_gate{};
+    MetalBufferRef mtl_ffn_up{};
+    MetalBufferRef mtl_ffn_down{};
+    MetalBufferRef mtl_k_cache{};
+    MetalBufferRef mtl_v_cache{};
+    MetalBufferRef mtl_eh_in{};
+    MetalBufferRef mtl_emb_in{};
+    MetalBufferRef mtl_h_in{};
+    bool           mtl_ready = false;
+#endif
+
+    // Rolling speculative telemetry (reset on runner reset())
+    int64_t rounds          = 0;
+    int64_t accepted_tokens = 0;
+};
+
+class Gemma4Runner;
+
+// Sidecar MTP drafter implementing ISpeculativeDrafter (delegates to Gemma4Runner::mtp_draft_chain).
+class Gemma4MtpDrafter : public ISpeculativeDrafter {
+public:
+    explicit Gemma4MtpDrafter(Gemma4Runner* runner, int32_t max_depth = 3) noexcept
+        : runner_(runner), max_depth_(max_depth) {}
+
+    const char* name() const noexcept override { return "gemma4-mtp"; }
+    bool supports_tree() const noexcept override { return false; }
+    void reset() override {}
+    void set_max_depth(int32_t d) noexcept { max_depth_ = d > 0 ? d : 1; }
+    int32_t max_depth() const noexcept { return max_depth_; }
+
+    bool draft_tree(void* cmd_buf,
+                    const SpeculativeTargetView& view,
+                    int32_t anchor_tok,
+                    int32_t start_pos,
+                    int32_t max_nodes,
+                    DraftTree* out_tree) override;
+
+private:
+    Gemma4Runner* runner_    = nullptr;
+    int32_t       max_depth_ = 3;
 };
 
 // ============================================================================
@@ -257,10 +384,23 @@ public:
                             int32_t n_accept,
                             int32_t start_pos);
 
-    // Speculative Drafter Integration (`PromptLookupDrafter` / `DFlash2Drafter` via `SpeculativeTargetView`)
+    // Speculative Drafter Integration (`PromptLookupDrafter` / `Gemma4MtpDrafter` / `DFlash2Drafter`)
     void set_drafter(ISpeculativeDrafter* drafter) noexcept { drafter_ = drafter; }
     ISpeculativeDrafter* drafter() const noexcept { return drafter_; }
     SpeculativeTargetView target_view() const noexcept;
+
+    // Gemma 4 Sidecar MTP (NextN) loader & draft helper
+    bool load_mtp_sidecar(const std::string& mtp_path, std::string* err = nullptr);
+    bool load_mtp_sidecar_buffer(const uint8_t* data, size_t size, std::string* err = nullptr);
+    bool has_mtp() const noexcept { return mtp_.loaded; }
+    void set_mtp_depth(int32_t depth) noexcept {
+        mtp_.depth = depth > 0 ? depth : 1;
+        if (mtp_drafter_) mtp_drafter_->set_max_depth(mtp_.depth);
+    }
+    int32_t mtp_depth() const noexcept { return mtp_.depth; }
+    bool mtp_draft_chain(int32_t anchor_tok, int32_t start_pos, int32_t max_nodes, DraftTree* out_tree);
+    int64_t mtp_rounds() const noexcept { return mtp_.rounds; }
+    int64_t mtp_accepted_tokens() const noexcept { return mtp_.accepted_tokens; }
 
     // Single step (uses attached ISpeculativeDrafter when max_out > 1, else single-token decode).
     // Returns number of emitted tokens (>=1) or <0 on error.
@@ -355,9 +495,19 @@ private:
                                    int32_t n_accept,
                                    int32_t start_pos);
     void reset_vulkan_kv();
+    bool init_mtp_from_archive(std::string* err);
+    void destroy_mtp();
+    bool init_mtp_gpu_resources();
+    void reset_mtp_state();
+    bool mtp_step_cpu(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
+    bool mtp_step_vulkan(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
+    bool mtp_step_metal(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
+    bool mtp_step_dispatch(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
 
     Gemma4LoadOptions            opts_{};
     Gemma4Weights                weights_{};
+    Gemma4MtpState               mtp_{};
+    std::unique_ptr<Gemma4MtpDrafter> mtp_drafter_;
     Qwen4Tokenizer               tokenizer_{};
     PleEngramEngine              ple_{};
     ExpertMemoryManager          expert_mem_{};
@@ -439,7 +589,9 @@ private:
     VkMegaArena       vk_weight_arena_{};
     VkMegaArena       vk_scratch_arena_{};
     VkMegaArena       vk_host_arena_{};
+#if STRIX_HAS_VULKAN
     VkCommandBuffer   vk_cb_            = VK_NULL_HANDLE;
+#endif
     VkComputePipeline p_geglu_{};
     VkComputePipeline p_ple_direct_{};
     VkComputePipeline p_gemma4_attn_{};
@@ -558,7 +710,30 @@ private:
                            int32_t k,
                            int32_t n,
                            uint32_t flags = 0u,
-                           int32_t batch = 1);
+                           int32_t batch = 1,
+                           size_t w_off = 0);
+
+    struct MtlExpertSlot {
+        uint64_t       key        = UINT64_MAX;
+        uint64_t       last_used  = 0;
+        MetalBufferRef buf{};
+    };
+    struct MtlExpertSlab {
+        MetalBufferRef buf{};
+        size_t         used = 0;
+    };
+    bool init_metal_expert_pool(const Gemma4LoadOptions& opts);
+    void destroy_metal_expert_pool();
+    const MetalBufferRef* acquire_metal_expert_slot(uint32_t layer_idx, uint32_t slice_id,
+                                                    const uint8_t* src_ptr, size_t byte_size,
+                                                    size_t* out_offset);
+
+    std::vector<MtlExpertSlab> mtl_exp_slabs_;
+    std::vector<MtlExpertSlot> mtl_exp_slots_;
+    std::vector<uint32_t>      mtl_exp_free_;
+    size_t                     mtl_exp_slot_bytes_ = 0;
+    uint64_t                   mtl_exp_clock_      = 0;
+    MetalBufferRef             mtl_moe_batch_in_{};
 
     MetalRuntime         mtl_{};
     MetalMegaArena       mtl_weight_arena_{};

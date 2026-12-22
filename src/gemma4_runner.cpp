@@ -11,6 +11,7 @@
 #include <numeric>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -169,6 +170,21 @@ inline float bf16_to_fp32(uint16_t b) noexcept {
     float f = 0.0f;
     std::memcpy(&f, &bits, sizeof(f));
     return f;
+}
+
+inline uint16_t f32_to_bf16_rn(float f) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0x7F800000u) {
+        return static_cast<uint16_t>((bits >> 16) | ((bits & 0x007FFFFFu) ? 0x0040u : 0u));
+    }
+    const uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+inline float silu_f32(float x) noexcept {
+    return x / (1.0f + std::exp(-x));
 }
 
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
@@ -1215,6 +1231,7 @@ void Gemma4Runner::destroy_metal_resources() {
         mtl_.destroy_pipeline(mp_gemv_q5_k_);
         mtl_.destroy_pipeline(mp_gemv_q6_k_);
         mtl_.destroy_pipeline(mp_gemv_q8_0_);
+        destroy_metal_expert_pool();
         mtl_scratch_arena_.destroy();
         mtl_weight_arena_.destroy();
         mtl_.destroy();
@@ -1227,7 +1244,7 @@ void Gemma4Runner::destroy_metal_resources() {
     mtl_x_ = mtl_attn_in_ = mtl_q_ = mtl_k_ = mtl_v_ = mtl_attn_out_ = mtl_attn_proj_ = mtl_attn_res_ = {};
     mtl_ffn_in_ = mtl_ffn_gate_ = mtl_ffn_up_ = mtl_ffn_act_ = mtl_ffn_out_ = {};
     mtl_moe_in_ = mtl_router_in_ = mtl_router_logits_ = mtl_router_probs_ = {};
-    mtl_topk_ids_ = mtl_topk_wts_ = mtl_moe_sg_ = mtl_moe_su_ = mtl_moe_act_ = mtl_moe_exp_out_ = mtl_moe_out_ = {};
+    mtl_topk_ids_ = mtl_topk_wts_ = mtl_moe_sg_ = mtl_moe_su_ = mtl_moe_act_ = mtl_moe_exp_out_ = mtl_moe_out_ = mtl_moe_batch_in_ = {};
     mtl_ffn_combined_ = mtl_ple_gate_ = mtl_ple_proj_ = mtl_out_norm_ = mtl_logits_ = {};
     mtl_node_pos_ = mtl_tree_mask_ = mtl_causal_mask_ = mtl_accept_nodes_ = {};
 #endif
@@ -1425,6 +1442,7 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
         mtl_moe_act_       = mtl_scratch_arena_.alloc_zeroed(moe_bytes, 256);
         mtl_moe_exp_out_   = mtl_scratch_arena_.alloc_zeroed(d_bytes, 256);
         mtl_moe_out_       = mtl_scratch_arena_.alloc_zeroed(d_bytes, 256);
+        mtl_moe_batch_in_  = mtl_scratch_arena_.alloc_zeroed(d_bytes, 256);
         mtl_ffn_combined_  = mtl_scratch_arena_.alloc_zeroed(d_bytes, 256);
         mtl_ple_gate_      = mtl_scratch_arena_.alloc_zeroed(ple_bytes, 256);
         mtl_ple_proj_      = mtl_scratch_arena_.alloc_zeroed(d_bytes, 256);
@@ -1471,7 +1489,8 @@ bool Gemma4Runner::dispatch_gemv_mtl(void* enc,
                                      int32_t k,
                                      int32_t n,
                                      uint32_t flags,
-                                     int32_t batch) {
+                                     int32_t batch,
+                                     size_t w_off) {
 #if defined(__APPLE__)
     if (!mtl_active_ || !enc || !w_buf.valid() || !x_buf.valid() || !y_buf.valid() || k <= 0 || n <= 0 || batch <= 0) {
         return false;
@@ -1505,7 +1524,7 @@ bool Gemma4Runner::dispatch_gemv_mtl(void* enc,
         MtlGemvPc pc{uk, un, static_cast<uint32_t>(cur), flags};
         mtl_.encoder_set_pipeline(enc, *pipe);
         mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
-        mtl_.encoder_set_buffer(enc, &w_buf, 0, 1);
+        mtl_.encoder_set_buffer(enc, &w_buf, w_off, 1);
         mtl_.encoder_set_buffer(enc, &x_buf, xo, 2);
         if (has_xds) {
             mtl_.encoder_set_buffer(enc, nullptr, 0, 3);
@@ -1527,8 +1546,139 @@ bool Gemma4Runner::dispatch_gemv_mtl(void* enc,
     return true;
 #else
     (void)enc; (void)cmd_buf; (void)type; (void)w_buf; (void)x_buf; (void)x_off;
-    (void)y_buf; (void)y_off; (void)k; (void)n; (void)flags; (void)batch;
+    (void)y_buf; (void)y_off; (void)k; (void)n; (void)flags; (void)batch; (void)w_off;
     return false;
+#endif
+}
+
+void Gemma4Runner::destroy_metal_expert_pool() {
+#if defined(__APPLE__)
+    for (auto& slab : mtl_exp_slabs_) {
+        mtl_.free_buffer(slab.buf);
+    }
+#endif
+    mtl_exp_slabs_.clear();
+    mtl_exp_slots_.clear();
+    mtl_exp_free_.clear();
+    mtl_exp_slot_bytes_ = 0;
+    mtl_exp_clock_      = 0;
+}
+
+bool Gemma4Runner::init_metal_expert_pool(const Gemma4LoadOptions& opts) {
+#if defined(__APPLE__)
+    destroy_metal_expert_pool();
+    if (!mtl_active_) return false;
+    const Gemma4Config& cfg = weights_.cfg;
+    if (cfg.n_experts <= 0) return false;
+
+    size_t max_slot_bytes = 0;
+    size_t total_moe_bytes = 0;
+    for (const auto& lw : weights_.layers) {
+        if (!lw.has_moe) continue;
+        if (lw.ffn_gate_up_exps.valid()) {
+            max_slot_bytes = std::max<size_t>({max_slot_bytes, lw.gate_up_exp_stride, lw.down_exp_stride});
+            total_moe_bytes += static_cast<size_t>(cfg.n_experts) * (lw.gate_up_exp_stride + lw.down_exp_stride);
+        } else {
+            max_slot_bytes = std::max<size_t>({max_slot_bytes, lw.gate_exp_stride, lw.up_exp_stride, lw.down_exp_stride});
+            total_moe_bytes += static_cast<size_t>(cfg.n_experts) * (lw.gate_exp_stride + lw.up_exp_stride + lw.down_exp_stride);
+        }
+    }
+    if (max_slot_bytes == 0) return false;
+    const size_t aligned_slot = (max_slot_bytes + 255u) & ~size_t(255u);
+
+    size_t budget_bytes = 0;
+    if (opts.vram_expert_budget_mb > 0) {
+        budget_bytes = static_cast<size_t>(opts.vram_expert_budget_mb) * (1ULL << 20);
+    } else {
+        const uint64_t rec = mtl_.caps().recommended_max_working_set_size;
+        const uint64_t reserve = 4ULL << 30;
+        const uint64_t used = mtl_weight_arena_.total_slab_bytes() + mtl_scratch_arena_.total_slab_bytes();
+        if (rec > reserve + used) {
+            budget_bytes = static_cast<size_t>(std::min<uint64_t>(total_moe_bytes, rec - reserve - used));
+        } else {
+            budget_bytes = std::min<size_t>(total_moe_bytes, 256ULL << 20);
+        }
+    }
+    if (budget_bytes < aligned_slot) return false;
+
+    const size_t max_slab_bytes = 512ULL << 20;
+    const size_t target_slots = budget_bytes / aligned_slot;
+    size_t created = 0;
+    while (created < target_slots) {
+        const size_t rem_slots = target_slots - created;
+        const size_t slots_per_slab = std::max<size_t>(1, max_slab_bytes / aligned_slot);
+        const size_t n_in_slab = std::min(rem_slots, slots_per_slab);
+        const size_t slab_bytes = n_in_slab * aligned_slot;
+        MetalBufferRef slab = mtl_.alloc_buffer(slab_bytes, kDarwinPageSize);
+        if (!slab.valid()) break;
+        MtlExpertSlab sl{};
+        sl.buf  = slab;
+        sl.used = slab_bytes;
+        mtl_exp_slabs_.push_back(sl);
+        for (size_t i = 0; i < n_in_slab; ++i) {
+            MtlExpertSlot slot{};
+            slot.key = UINT64_MAX;
+            slot.last_used = 0;
+            slot.buf.mtl_buffer  = slab.mtl_buffer;
+            slot.buf.gpu_address = slab.gpu_address + i * aligned_slot;
+            slot.buf.host_ptr    = static_cast<uint8_t*>(slab.host_ptr) + i * aligned_slot;
+            slot.buf.size        = aligned_slot;
+            slot.buf.offset      = slab.offset + i * aligned_slot;
+            slot.buf.is_suballoc = true;
+            const uint32_t idx = static_cast<uint32_t>(mtl_exp_slots_.size());
+            mtl_exp_slots_.push_back(slot);
+            mtl_exp_free_.push_back(idx);
+        }
+        created += n_in_slab;
+    }
+    mtl_exp_slot_bytes_ = aligned_slot;
+    return !mtl_exp_slots_.empty();
+#else
+    (void)opts;
+    return false;
+#endif
+}
+
+const MetalBufferRef* Gemma4Runner::acquire_metal_expert_slot(uint32_t layer_idx,
+                                                              uint32_t slice_id,
+                                                              const uint8_t* src_ptr,
+                                                              size_t byte_size,
+                                                              size_t* out_offset) {
+#if defined(__APPLE__)
+    if (mtl_exp_slots_.empty() || !src_ptr || byte_size == 0 || byte_size > mtl_exp_slot_bytes_) {
+        return nullptr;
+    }
+    const uint64_t key = (static_cast<uint64_t>(layer_idx) << 32) | slice_id;
+    const uint64_t now = ++mtl_exp_clock_;
+    for (auto& slot : mtl_exp_slots_) {
+        if (slot.key == key) {
+            slot.last_used = now;
+            if (out_offset) *out_offset = slot.buf.offset;
+            return &slot.buf;
+        }
+    }
+    uint32_t idx = 0;
+    if (!mtl_exp_free_.empty()) {
+        idx = mtl_exp_free_.back();
+        mtl_exp_free_.pop_back();
+    } else {
+        uint64_t best_ts = UINT64_MAX;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(mtl_exp_slots_.size()); ++i) {
+            if (mtl_exp_slots_[i].last_used < best_ts) {
+                best_ts = mtl_exp_slots_[i].last_used;
+                idx = i;
+            }
+        }
+    }
+    MtlExpertSlot& target = mtl_exp_slots_[idx];
+    target.key = key;
+    target.last_used = now;
+    std::memcpy(target.buf.host_ptr, src_ptr, byte_size);
+    if (out_offset) *out_offset = target.buf.offset;
+    return &target.buf;
+#else
+    (void)layer_idx; (void)slice_id; (void)src_ptr; (void)byte_size; (void)out_offset;
+    return nullptr;
 #endif
 }
 #endif
@@ -1827,69 +1977,176 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
             mtl_.end_encoder(enc);
             mtl_.commit_and_wait(cb);
 
-            // Zero-copy UMA expert execution via NEON/CPU fallback using ExpertMemoryManager
+            // Deduplicated Metal 4 GPU MoE expert dispatch via bounded MTLResourceStorageModeShared pool
             const uint32_t* tk_ids = static_cast<const uint32_t*>(mtl_topk_ids_.host_ptr);
             const float*    tk_wts = static_cast<const float*>(mtl_topk_wts_.host_ptr);
             const float*    min_p  = static_cast<const float*>(mtl_moe_in_.host_ptr);
             float*          mout_p = static_cast<float*>(mtl_moe_out_.host_ptr);
             std::fill_n(mout_p, static_cast<size_t>(u_bd), 0.0f);
-
             const uint32_t u_layer = static_cast<uint32_t>(l);
             const uint32_t u_k     = static_cast<uint32_t>(cfg.top_k);
             const uint32_t u_n_exp = static_cast<uint32_t>(cfg.n_experts);
             const bool fused_gu    = lw.ffn_gate_up_exps.valid();
             const uint32_t n_parts = fused_gu ? 2u : 3u;
-            const uint32_t total_slices = u_batch * u_k * n_parts;
+
+            struct ExpAssign { int32_t tok; float wt; };
+            struct UniqueExp { uint32_t eid; std::vector<ExpAssign> assigns; };
+            std::vector<UniqueExp> unique_exps;
+            unique_exps.reserve(static_cast<size_t>(batch) * static_cast<size_t>(u_k));
+            for (int32_t b = 0; b < batch; ++b) {
+                for (uint32_t k = 0; k < u_k; ++k) {
+                    const size_t flat = static_cast<size_t>(b) * u_k + k;
+                    const uint32_t eid = tk_ids[flat];
+                    const float    ewt = tk_wts[flat];
+                    if (ewt <= 0.0f) continue;
+                    size_t idx = unique_exps.size();
+                    for (size_t u = 0; u < unique_exps.size(); ++u) {
+                        if (unique_exps[u].eid == eid) { idx = u; break; }
+                    }
+                    if (idx == unique_exps.size()) unique_exps.push_back(UniqueExp{eid, {}});
+                    unique_exps[idx].assigns.push_back(ExpAssign{b, ewt});
+                }
+            }
+
+            const uint32_t total_slices = static_cast<uint32_t>(unique_exps.size()) * n_parts;
             if (moe_slice_ids_.size() < total_slices) {
                 moe_slice_ids_.resize(total_slices);
                 moe_resolved_slots_.resize(total_slices);
                 moe_miss_indices_.resize(total_slices);
             }
-            for (uint32_t i = 0; i < u_batch * u_k; ++i) {
-                const uint32_t eid = tk_ids[i];
-                moe_slice_ids_[i * n_parts + 0u] = eid;
-                if (fused_gu) moe_slice_ids_[i * 2u + 1u] = u_n_exp + eid;
-                else {
-                    moe_slice_ids_[i * 3u + 1u] = u_n_exp + eid;
-                    moe_slice_ids_[i * 3u + 2u] = 2u * u_n_exp + eid;
+            for (size_t u = 0; u < unique_exps.size(); ++u) {
+                const uint32_t eid = unique_exps[u].eid;
+                moe_slice_ids_[u * n_parts + 0u] = eid;
+                if (fused_gu) {
+                    moe_slice_ids_[u * 2u + 1u] = u_n_exp + eid;
+                } else {
+                    moe_slice_ids_[u * 3u + 1u] = u_n_exp + eid;
+                    moe_slice_ids_[u * 3u + 2u] = 2u * u_n_exp + eid;
                 }
             }
-            expert_mem_.prefetch_experts(u_layer, moe_slice_ids_.data(), total_slices);
-            std::fill_n(moe_resolved_slots_.data(), total_slices, UINT32_MAX);
             uint32_t miss_count = 0;
-            expert_mem_.wait_and_resolve(u_layer, moe_slice_ids_.data(), total_slices,
-                                         moe_resolved_slots_.data(), moe_miss_indices_.data(), &miss_count);
-            for (int32_t b = 0; b < batch; ++b) {
-                for (uint32_t k = 0; k < u_k; ++k) {
-                    const uint32_t flat = static_cast<uint32_t>(b) * u_k + k;
-                    const uint32_t eid = tk_ids[flat];
-                    const float    ewt = tk_wts[flat];
-                    if (ewt <= 0.0f) continue;
-                    const uint32_t s0 = moe_resolved_slots_[flat * n_parts + 0u];
-                    const uint32_t s1 = moe_resolved_slots_[flat * n_parts + 1u];
-                    const uint32_t s2 = fused_gu ? UINT32_MAX : moe_resolved_slots_[flat * 3u + 2u];
-                    const uint8_t* gu_p = (s0 != UINT32_MAX && expert_mem_.slot_host_ptr(s0))
-                        ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s0))
-                        : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[flat * n_parts + 0u]), moe_scr_g_);
-                    const uint8_t* up_p = fused_gu ? nullptr
-                        : ((s1 != UINT32_MAX && expert_mem_.slot_host_ptr(s1))
-                            ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s1))
-                            : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[flat * 3u + 1u]), moe_scr_u_));
-                    const uint32_t d_slot = fused_gu ? s1 : s2;
-                    const uint8_t* dn_p = (d_slot != UINT32_MAX && expert_mem_.slot_host_ptr(d_slot))
-                        ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(d_slot))
-                        : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[flat * n_parts + (fused_gu ? 1u : 2u)]), moe_scr_d_);
-                    execute_single_gemma4_expert_cpu(lw, d_model, cfg.moe_ffn, eid, ewt,
-                                                     min_p + static_cast<size_t>(b) * static_cast<size_t>(d_model),
-                                                     gu_p, up_p, dn_p,
-                                                     mout_p + static_cast<size_t>(b) * static_cast<size_t>(d_model),
-                                                     moe_sg_, moe_su_, dequant_tmp_);
+            if (total_slices > 0) {
+                expert_mem_.prefetch_experts(u_layer, moe_slice_ids_.data(), total_slices);
+                std::fill_n(moe_resolved_slots_.data(), total_slices, UINT32_MAX);
+                expert_mem_.wait_and_resolve(u_layer, moe_slice_ids_.data(), total_slices,
+                                             moe_resolved_slots_.data(), moe_miss_indices_.data(), &miss_count);
+            }
+
+            const size_t gu_half_bytes = fused_gu
+                ? static_cast<size_t>(cfg.moe_ffn) * ggml_row_bytes(lw.ffn_gate_up_exps.type, static_cast<uint64_t>(d_model))
+                : 0u;
+            const uint32_t u_mffn = static_cast<uint32_t>(cfg.moe_ffn);
+            const size_t d_row_bytes = static_cast<size_t>(d_model) * sizeof(float);
+            const GgmlType g_type = fused_gu ? lw.ffn_gate_up_exps.type : lw.ffn_gate_exps.type;
+            const GgmlType u_type = fused_gu ? lw.ffn_gate_up_exps.type : lw.ffn_up_exps.type;
+            const bool mtl_types_ok = gpu_gemv_supported(g_type, d_model) &&
+                                      gpu_gemv_supported(u_type, d_model) &&
+                                      gpu_gemv_supported(lw.ffn_down_exps.type, cfg.moe_ffn) &&
+                                      !mtl_exp_slots_.empty();
+
+            struct MtlGpuExpPlan {
+                uint32_t eid = 0;
+                float    exp_scale = 1.0f;
+                const MetalBufferRef* g_buf = nullptr;
+                const MetalBufferRef* u_buf = nullptr;
+                const MetalBufferRef* d_buf = nullptr;
+                size_t   u_off = 0;
+                std::vector<ExpAssign> assigns;
+            };
+            std::vector<MtlGpuExpPlan> gpu_plans;
+            gpu_plans.reserve(unique_exps.size());
+
+            for (size_t u = 0; u < unique_exps.size(); ++u) {
+                const uint32_t eid = unique_exps[u].eid;
+                const auto& assigns = unique_exps[u].assigns;
+                const uint32_t s0 = moe_resolved_slots_[u * n_parts + 0u];
+                const uint32_t s1 = moe_resolved_slots_[u * n_parts + 1u];
+                const uint32_t s2 = fused_gu ? UINT32_MAX : moe_resolved_slots_[u * 3u + 2u];
+                const uint8_t* gu_p = (s0 != UINT32_MAX && expert_mem_.slot_host_ptr(s0))
+                    ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s0))
+                    : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * n_parts + 0u]), moe_scr_g_);
+                const uint8_t* up_p = fused_gu ? nullptr
+                    : ((s1 != UINT32_MAX && expert_mem_.slot_host_ptr(s1))
+                        ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s1))
+                        : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * 3u + 1u]), moe_scr_u_));
+                const uint32_t d_slot = fused_gu ? s1 : s2;
+                const uint8_t* dn_p = (d_slot != UINT32_MAX && expert_mem_.slot_host_ptr(d_slot))
+                    ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(d_slot))
+                    : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * n_parts + (fused_gu ? 1u : 2u)]), moe_scr_d_);
+
+                const size_t gu_bytes = fused_gu ? static_cast<size_t>(lw.gate_up_exp_stride) : static_cast<size_t>(lw.gate_exp_stride);
+                const size_t up_bytes = fused_gu ? 0u : static_cast<size_t>(lw.up_exp_stride);
+                const size_t dn_bytes = static_cast<size_t>(lw.down_exp_stride);
+
+                const MetalBufferRef* gb = mtl_types_ok ? acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * n_parts + 0u], gu_p, gu_bytes, nullptr) : nullptr;
+                const MetalBufferRef* ub = (!mtl_types_ok) ? nullptr : (fused_gu ? gb : acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * 3u + 1u], up_p, up_bytes, nullptr));
+                const MetalBufferRef* db = mtl_types_ok ? acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * n_parts + (fused_gu ? 1u : 2u)], dn_p, dn_bytes, nullptr) : nullptr;
+
+                if (gb && ub && db) {
+                    MtlGpuExpPlan pl{};
+                    pl.eid = eid;
+                    pl.exp_scale = (!lw.ffn_down_exps_scale.empty() && eid < lw.ffn_down_exps_scale.size()) ? lw.ffn_down_exps_scale[eid] : 1.0f;
+                    pl.g_buf = gb;
+                    pl.u_buf = ub;
+                    pl.d_buf = db;
+                    pl.u_off = fused_gu ? gu_half_bytes : 0u;
+                    pl.assigns = assigns;
+                    gpu_plans.push_back(std::move(pl));
+                } else {
+                    for (const ExpAssign& a : assigns) {
+                        execute_single_gemma4_expert_cpu(lw, d_model, cfg.moe_ffn, eid, a.wt,
+                                                         min_p + static_cast<size_t>(a.tok) * static_cast<size_t>(d_model),
+                                                         gu_p, up_p, dn_p,
+                                                         mout_p + static_cast<size_t>(a.tok) * static_cast<size_t>(d_model),
+                                                         moe_sg_, moe_su_, dequant_tmp_);
+                    }
                 }
             }
-            expert_mem_.release_pins(u_layer, moe_slice_ids_.data(), total_slices);
+            if (total_slices > 0) {
+                expert_mem_.release_pins(u_layer, moe_slice_ids_.data(), total_slices);
+            }
 
             cb  = mtl_.begin_step_command_buffer();
             enc = mtl_.begin_compute_encoder(cb);
+            for (const auto& pl : gpu_plans) {
+                const int32_t cnt = static_cast<int32_t>(pl.assigns.size());
+                const MetalBufferRef* in_buf = &mtl_moe_in_;
+                size_t in_off = static_cast<size_t>(pl.assigns[0].tok) * d_row_bytes;
+                if (cnt > 1 && mtl_moe_batch_in_.valid()) {
+                    // Flush prior GPU writes to mtl_moe_batch_in_ before CPU gather on UMA
+                    mtl_.end_encoder(enc);
+                    mtl_.commit_and_wait(cb);
+                    for (int32_t j = 0; j < cnt; ++j) {
+                        std::memcpy(static_cast<uint8_t*>(mtl_moe_batch_in_.host_ptr) + static_cast<size_t>(j) * d_row_bytes,
+                                    static_cast<const uint8_t*>(mtl_moe_in_.host_ptr) + static_cast<size_t>(pl.assigns[j].tok) * d_row_bytes,
+                                    d_row_bytes);
+                    }
+                    cb  = mtl_.begin_step_command_buffer();
+                    enc = mtl_.begin_compute_encoder(cb);
+                    in_buf = &mtl_moe_batch_in_;
+                    in_off = 0;
+                }
+                dispatch_gemv_mtl(enc, cb, g_type, *pl.g_buf, *in_buf, in_off, mtl_moe_sg_, 0, d_model, cfg.moe_ffn, 0u, cnt, 0);
+                dispatch_gemv_mtl(enc, cb, u_type, *pl.u_buf, *in_buf, in_off, mtl_moe_su_, 0, d_model, cfg.moe_ffn, 0u, cnt, pl.u_off);
+                mtl_.encoder_memory_barrier(enc);
+                MtlGegluPc pcge{u_mffn, static_cast<uint32_t>(cnt), 0u, 0u};
+                mtl_.encoder_set_pipeline(enc, mp_geglu_);
+                mtl_.encoder_set_bytes(enc, &pcge, sizeof(pcge), 0, cb);
+                mtl_.encoder_set_buffer(enc, &mtl_moe_sg_, 0, 1);
+                mtl_.encoder_set_buffer(enc, &mtl_moe_su_, 0, 2);
+                mtl_.encoder_set_buffer(enc, &mtl_moe_act_, 0, 3);
+                mtl_.encoder_dispatch_threads(enc, static_cast<uint32_t>(cnt) * u_mffn, 1u, 1u, 256u, 1u, 1u);
+                mtl_.encoder_memory_barrier(enc);
+                dispatch_gemv_mtl(enc, cb, lw.ffn_down_exps.type, *pl.d_buf, mtl_moe_act_, 0, mtl_moe_exp_out_, 0, cfg.moe_ffn, d_model, 0u, cnt, 0);
+                mtl_.encoder_memory_barrier(enc);
+                for (int32_t j = 0; j < cnt; ++j) {
+                    MtlOpsPc pcacc{3u, 3u, u_d, 0u, 0u, 0u, 0u, 0u, pl.assigns[j].wt * pl.exp_scale, 0.0f};
+                    ops_dispatch(pcacc, &mtl_moe_exp_out_, static_cast<size_t>(j) * d_row_bytes,
+                                 nullptr, 0, &mtl_moe_out_, static_cast<size_t>(pl.assigns[j].tok) * d_row_bytes,
+                                 nullptr, 0, nullptr, 0, (u_d + 255u) / 256u, 256u);
+                }
+                mtl_.encoder_memory_barrier(enc);
+            }
             if (mb.ffn_post_norm_2.valid()) {
                 m_rmsnorm(mtl_moe_out_, 0, mb.ffn_post_norm_2, mtl_moe_out_, MetalBufferRef{}, u_d, u_batch);
                 mtl_.encoder_memory_barrier(enc);
@@ -1897,12 +2154,8 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
             m_add(mtl_ffn_out_, mtl_moe_out_, mtl_ffn_combined_, u_bd);
             mtl_.encoder_memory_barrier(enc);
         } else {
-            m_add(mtl_ffn_out_, mtl_ffn_out_, mtl_ffn_combined_, 0); // unused
-            mtl_.end_encoder(enc);
-            mtl_.commit_and_wait(cb);
-            std::memcpy(mtl_ffn_combined_.host_ptr, mtl_ffn_out_.host_ptr, static_cast<size_t>(u_bd) * sizeof(float));
-            cb  = mtl_.begin_step_command_buffer();
-            enc = mtl_.begin_compute_encoder(cb);
+            m_scale(mtl_ffn_out_, mtl_ffn_combined_, u_bd, 1.0f);
+            mtl_.encoder_memory_barrier(enc);
         }
 
         if (mb.ffn_post_norm.valid()) {
@@ -1969,15 +2222,24 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
     }
 
     const int32_t logit_rows = logits_all_tokens ? batch : 1;
+    const bool capture_mtp = mtp_.loaded;
+    const bool mtp_norm_all = capture_mtp && mtp_.use_post_norm_hidden;
+    if (mtp_norm_all) {
+        m_rmsnorm(mtl_x_, 0, mtl_output_norm_, mtl_out_norm_, MetalBufferRef{}, u_d, u_batch);
+        mtl_.encoder_memory_barrier(enc);
+    }
     if (compute_logits) {
         const size_t x_last_off = logits_all_tokens
             ? 0ULL
             : (static_cast<size_t>(batch - 1) * static_cast<size_t>(d_model) * sizeof(float));
         const uint32_t u_lr = static_cast<uint32_t>(logit_rows);
         const uint32_t u_lv = u_lr * static_cast<uint32_t>(cfg.vocab_size);
-        m_rmsnorm(mtl_x_, x_last_off, mtl_output_norm_, mtl_out_norm_, MetalBufferRef{}, u_d, u_lr);
-        mtl_.encoder_memory_barrier(enc);
-        dispatch_gemv_mtl(enc, cb, weights_.output.type, mtl_output_weight_, mtl_out_norm_, 0, mtl_logits_, 0,
+        if (!mtp_norm_all) {
+            m_rmsnorm(mtl_x_, x_last_off, mtl_output_norm_, mtl_out_norm_, MetalBufferRef{}, u_d, u_lr);
+            mtl_.encoder_memory_barrier(enc);
+        }
+        const size_t lm_x_off = mtp_norm_all ? x_last_off : 0ULL;
+        dispatch_gemv_mtl(enc, cb, weights_.output.type, mtl_output_weight_, mtl_out_norm_, lm_x_off, mtl_logits_, 0,
                           d_model, cfg.vocab_size, 0u, logit_rows);
         mtl_.encoder_memory_barrier(enc);
         if (cfg.final_logit_softcapping > 0.0f) {
@@ -1988,6 +2250,23 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
 
     mtl_.end_encoder(enc);
     mtl_.commit_and_wait(cb);
+
+    if (capture_mtp) {
+        const float* h_src = static_cast<const float*>(mtp_.use_post_norm_hidden ? mtl_out_norm_.host_ptr : mtl_x_.host_ptr);
+        if (is_tree_verify) {
+            std::memcpy(mtp_.last_verify_hidden.data(), h_src, static_cast<size_t>(u_bd) * sizeof(float));
+        } else if (token_ids) {
+            for (int32_t b = 0; b < batch; ++b) {
+                const int32_t p = base_pos + b;
+                if (p >= 0 && p < cfg.max_seq_len) {
+                    mtp_.committed_toks[static_cast<size_t>(p)] = token_ids[b];
+                    std::memcpy(mtp_.trunk_h_hist.data() + static_cast<size_t>(p) * d_model,
+                                h_src + static_cast<size_t>(b) * d_model,
+                                static_cast<size_t>(d_model) * sizeof(float));
+                }
+            }
+        }
+    }
 
     if (compute_logits) {
         const size_t copy_bytes = static_cast<size_t>(logit_rows) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
@@ -2011,6 +2290,7 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
 }
 
 void Gemma4Runner::destroy() {
+    destroy_mtp();
     expert_mem_.shutdown();
     destroy_vulkan_resources();
     destroy_metal_resources();
@@ -2042,12 +2322,16 @@ void Gemma4Runner::reset() {
     if (mtl_active_) {
         reset_metal_kv();
     }
+    reset_mtp_state();
     if (drafter_) drafter_->reset();
 }
 
 void Gemma4Runner::rollback_to(int32_t new_pos) {
     cur_pos_ = std::max(0, new_pos);
     has_last_verify_ = false;
+    if (mtp_.loaded && mtp_.kv_pos > std::max(0, cur_pos_ - 1)) {
+        mtp_.kv_pos = std::max(0, cur_pos_ - 1);
+    }
     if (drafter_) {
         drafter_->rollback_state(static_cast<uint32_t>(cur_pos_));
     }
@@ -2499,8 +2783,22 @@ bool Gemma4Runner::init_loaded_archive(const Gemma4LoadOptions& opts, std::strin
     rope_cos_.assign(static_cast<size_t>(std::max(1, max_head_dim / 2)), 0.0f);
     rope_sin_.assign(static_cast<size_t>(std::max(1, max_head_dim / 2)), 0.0f);
 
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_ && moe_layer_cnt > 0) {
+        (void)init_metal_expert_pool(opts);
+    }
+#endif
     cur_pos_     = 0;
     initialized_ = true;
+    if (!opts.mtp_gguf_path.empty()) {
+        std::string merr;
+        if (!load_mtp_sidecar(opts.mtp_gguf_path, &merr)) {
+            if (err) *err = merr;
+            destroy();
+            return false;
+        }
+        set_mtp_depth(opts.mtp_depth);
+    }
     return true;
 }
 
@@ -3499,15 +3797,24 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
 
     // 8. Final norm + LM head + optional final_logit_softcapping
     const int32_t logit_rows = logits_all_tokens ? batch : 1;
+    const bool capture_mtp   = mtp_.loaded;
+    const bool mtp_norm_all  = capture_mtp && mtp_.use_post_norm_hidden;
+    if (mtp_norm_all) {
+        cmd_rmsnorm(vk_x_.bda, vk_output_norm_bda_, vk_out_norm_.bda, 0, u_d, u_batch);
+        rt_.cmd_barrier_compute(vk_cb_);
+    }
     if (compute_logits) {
         const uint64_t x_last_off = logits_all_tokens
             ? 0ULL
             : (static_cast<uint64_t>(batch - 1) * static_cast<uint64_t>(d_model) * sizeof(float));
         const uint32_t u_lr = static_cast<uint32_t>(logit_rows);
         const uint32_t u_lv = u_lr * static_cast<uint32_t>(cfg.vocab_size);
-        cmd_rmsnorm(vk_x_.bda + x_last_off, vk_output_norm_bda_, vk_out_norm_.bda, 0, u_d, u_lr);
-        rt_.cmd_barrier_compute(vk_cb_);
-        dispatch_gemv_vk(vk_cb_, weights_.output.type, weights_.output.bda, vk_out_norm_.bda, vk_logits_.bda,
+        if (!mtp_norm_all) {
+            cmd_rmsnorm(vk_x_.bda + x_last_off, vk_output_norm_bda_, vk_out_norm_.bda, 0, u_d, u_lr);
+            rt_.cmd_barrier_compute(vk_cb_);
+        }
+        const uint64_t lm_in_bda = mtp_norm_all ? (vk_out_norm_.bda + x_last_off) : vk_out_norm_.bda;
+        dispatch_gemv_vk(vk_cb_, weights_.output.type, weights_.output.bda, lm_in_bda, vk_logits_.bda,
                          d_model, cfg.vocab_size, 0u, logit_rows);
         rt_.cmd_barrier_compute(vk_cb_);
         if (cfg.final_logit_softcapping > 0.0f) {
@@ -3520,9 +3827,32 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
         cmd_copy(vk_logits_, vk_logits_host_, static_cast<size_t>(u_lv) * sizeof(float));
         rt_.cmd_barrier_host_read(vk_cb_);
     }
+    if (capture_mtp) {
+        rt_.cmd_barrier_host_read(vk_cb_);
+        cmd_copy(mtp_.use_post_norm_hidden ? vk_out_norm_ : vk_x_, vk_x_host_,
+                 static_cast<size_t>(u_bd) * sizeof(float));
+        rt_.cmd_barrier_host_read(vk_cb_);
+    }
 
     rt_.end_cmd(vk_cb_);
     rt_.submit_and_wait(vk_cb_);
+
+    if (capture_mtp) {
+        const float* h_src = static_cast<const float*>(vk_x_host_.host_ptr);
+        if (is_tree_verify) {
+            std::memcpy(mtp_.last_verify_hidden.data(), h_src, static_cast<size_t>(u_bd) * sizeof(float));
+        } else if (token_ids) {
+            for (int32_t b = 0; b < batch; ++b) {
+                const int32_t p = base_pos + b;
+                if (p >= 0 && p < cfg.max_seq_len) {
+                    mtp_.committed_toks[static_cast<size_t>(p)] = token_ids[b];
+                    std::memcpy(mtp_.trunk_h_hist.data() + static_cast<size_t>(p) * d_model,
+                                h_src + static_cast<size_t>(b) * d_model,
+                                static_cast<size_t>(d_model) * sizeof(float));
+                }
+            }
+        }
+    }
 
     if (compute_logits) {
         const size_t copy_bytes = static_cast<size_t>(logit_rows) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
@@ -3653,8 +3983,23 @@ bool Gemma4Runner::forward_token_internal(int32_t token_id,
     }
 
     // 4. Final norm + LM head + optional final_logit_softcapping
-    if (compute_logits) {
+    if (compute_logits || (mtp_.loaded && mtp_.use_post_norm_hidden)) {
         rms_norm(x_.data(), weights_.output_norm.data(), out_norm_.data(), d_model, cfg.rms_eps);
+    }
+    if (mtp_.loaded) {
+        const float* h_src = mtp_.use_post_norm_hidden ? out_norm_.data() : x_.data();
+        if (is_verify_node) {
+            if (verify_node_idx >= 0 && verify_node_idx < DraftTree::kMaxNodes) {
+                std::memcpy(mtp_.last_verify_hidden.data() + static_cast<size_t>(verify_node_idx) * d_model,
+                            h_src, static_cast<size_t>(d_model) * sizeof(float));
+            }
+        } else if (q_pos >= 0 && q_pos < cfg.max_seq_len) {
+            mtp_.committed_toks[static_cast<size_t>(q_pos)] = token_id;
+            std::memcpy(mtp_.trunk_h_hist.data() + static_cast<size_t>(q_pos) * d_model,
+                        h_src, static_cast<size_t>(d_model) * sizeof(float));
+        }
+    }
+    if (compute_logits) {
         float* dst_logits = out_logits
             ? out_logits
             : (logits_buf_.data() + static_cast<size_t>(is_verify_node ? verify_node_idx : 0) * cfg.vocab_size);
@@ -3868,6 +4213,19 @@ bool Gemma4Runner::commit_verify_path(const int32_t* accept_nodes,
         }
     }
 
+    if (mtp_.loaded) {
+        const int32_t d_model = weights_.cfg.d_model;
+        for (int32_t d = 0; d < n_accept; ++d) {
+            const int32_t node = accept_nodes[d];
+            const int32_t dst_pos = start_pos + d;
+            if (dst_pos >= 0 && dst_pos < weights_.cfg.max_seq_len) {
+                mtp_.committed_toks[static_cast<size_t>(dst_pos)] = last_verify_tree_.token_ids[node];
+                std::memcpy(mtp_.trunk_h_hist.data() + static_cast<size_t>(dst_pos) * d_model,
+                            mtp_.last_verify_hidden.data() + static_cast<size_t>(node) * d_model,
+                            static_cast<size_t>(d_model) * sizeof(float));
+            }
+        }
+    }
     cur_pos_ = start_pos + n_accept;
     if (drafter_) {
         drafter_->commit_accepted(nullptr, n_accept, accept_nodes);
@@ -3910,12 +4268,22 @@ int32_t Gemma4Runner::step(int32_t token_id,
             &rng_state_);
     };
 
-    if (drafter_ && max_out > 1 && pos + 1 < weights_.cfg.max_seq_len) {
+    if ((drafter_ || mtp_drafter_) && max_out > 1 && pos + 1 < weights_.cfg.max_seq_len) {
         DraftTree tree{};
+        ISpeculativeDrafter* active_drafter = nullptr;
         const int32_t cap = std::min<int32_t>({DraftTree::kMaxNodes, max_out, weights_.cfg.max_seq_len - pos});
-        if (drafter_->draft_tree(nullptr, target_view(), token_id, pos, cap, &tree) &&
-            tree.num_nodes > 1 &&
-            forward_verify_tree(tree, pos, /*compute_logits=*/true)) {
+        bool drafted = false;
+        if (drafter_ && drafter_->draft_tree(nullptr, target_view(), token_id, pos, cap, &tree) && tree.num_nodes > 1) {
+            drafted = true;
+            active_drafter = drafter_;
+        } else if (mtp_drafter_ && mtp_.loaded && drafter_ != mtp_drafter_.get()) {
+            tree = DraftTree{};
+            if (mtp_drafter_->draft_tree(nullptr, target_view(), token_id, pos, cap, &tree) && tree.num_nodes > 1) {
+                drafted = true;
+                active_drafter = mtp_drafter_.get();
+            }
+        }
+        if (drafted && forward_verify_tree(tree, pos, /*compute_logits=*/true)) {
             int32_t target_toks[DraftTree::kMaxNodes]{};
             for (int32_t i = 0; i < tree.num_nodes; ++i) {
                 const float* node_l = logits_buf_.data() + static_cast<size_t>(i) * vocab_size;
@@ -3926,15 +4294,24 @@ int32_t Gemma4Runner::step(int32_t token_id,
             }
             auto is_stop = [this](int32_t tok) { return tokenizer_.is_stop_token(tok); };
             const TreeVerifyPathResult res = find_longest_accepted_path(tree, target_toks, max_out, is_stop);
-            if (res.emitted_len > 0 &&
-                commit_verify_path(res.path_indices, res.path_len, pos)) {
+            ISpeculativeDrafter* saved_drafter = drafter_;
+            if (active_drafter != saved_drafter) drafter_ = active_drafter;
+            const bool committed = (res.emitted_len > 0) && commit_verify_path(res.path_indices, res.path_len, pos);
+            drafter_ = saved_drafter;
+            if (committed) {
                 int32_t max_d = 0;
                 for (int32_t i = 0; i < tree.num_nodes; ++i) max_d = std::max(max_d, tree.depth[i]);
-                drafter_->on_verify_result(res.path_indices, res.path_len, max_d);
+                if (active_drafter) {
+                    active_drafter->on_verify_result(res.path_indices, res.path_len, max_d);
+                }
+                if (active_drafter == mtp_drafter_.get()) {
+                    mtp_.rounds += 1;
+                    mtp_.accepted_tokens += std::max<int32_t>(0, res.path_len - 1);
+                }
                 for (int32_t i = 0; i < res.emitted_len; ++i) {
                     out_tokens[i] = res.emitted_tokens[i];
                 }
-                last_step_committed_tree_ = true;
+                last_step_committed_tree_ = (active_drafter == saved_drafter);
                 return res.emitted_len;
             }
         }
@@ -4164,6 +4541,14 @@ int32_t Gemma4Runner::generate(const int32_t* prompt_tokens,
         out_metrics->decode_tok_per_sec  = (t_d1 > t_d0 && generated > 1)
                                              ? (1000.0 * (generated - 1) / (t_d1 - t_d0))
                                              : 0.0;
+        out_metrics->mtp_rounds          = mtp_.rounds;
+        out_metrics->mtp_accepted_tokens = mtp_.accepted_tokens;
+        out_metrics->mtp_mean_accept_len = (mtp_.rounds > 0)
+                                             ? (static_cast<double>(mtp_.accepted_tokens) / static_cast<double>(mtp_.rounds))
+                                             : 0.0;
+        out_metrics->mtp_accept_rate     = (mtp_.rounds > 0 && mtp_.depth > 0)
+                                             ? (out_metrics->mtp_mean_accept_len / static_cast<double>(mtp_.depth))
+                                             : 0.0;
     }
     return generated;
 }
@@ -4312,6 +4697,750 @@ bool Gemma4Runner::encode_audio_tokens(const float* audio_embeds,
         if (err) *err = "Failed to prefill Gemma 4 audio soft tokens.";
         return false;
     }
+    return true;
+}
+
+// ============================================================================
+// Gemma 4 Sidecar MTP (NextN) Drafter
+// Matches Glacier.Inference GpuMtpParityTests.cs equations exactly.
+// ============================================================================
+bool Gemma4MtpDrafter::draft_tree(void* /*cmd_buf*/,
+                                  const SpeculativeTargetView& /*view*/,
+                                  int32_t anchor_tok,
+                                  int32_t start_pos,
+                                  int32_t max_nodes,
+                                  DraftTree* out_tree) {
+    if (!runner_ || !out_tree) return false;
+    return runner_->mtp_draft_chain(anchor_tok, start_pos, std::min<int32_t>(max_nodes, max_depth_ + 1), out_tree);
+}
+
+void Gemma4Runner::destroy_mtp() {
+#if STRIX_HAS_VULKAN
+    if (mtp_.vk_ready && rt_.device() != VK_NULL_HANDLE) {
+        rt_.wait_idle();
+        mtp_.vk_weight_arena.destroy();
+    }
+#endif
+    mtp_.vk_k_cache = mtp_.vk_v_cache = mtp_.vk_eh_in = mtp_.vk_emb_in = mtp_.vk_h_in = {};
+    mtp_.vk_enorm_bda = mtp_.vk_hnorm_bda = mtp_.vk_shared_head_norm_bda = 0;
+    mtp_.vk_attn_norm_bda = mtp_.vk_attn_q_norm_bda = mtp_.vk_attn_k_norm_bda = mtp_.vk_ffn_norm_bda = 0;
+    mtp_.vk_ready = false;
+
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtp_.mtl_ready && mtl_.is_initialized()) {
+        mtl_.wait_idle();
+        mtp_.mtl_weight_arena.destroy();
+    }
+    mtp_.mtl_enorm = mtp_.mtl_hnorm = mtp_.mtl_shared_head_norm = {};
+    mtp_.mtl_attn_norm = mtp_.mtl_attn_q_norm = mtp_.mtl_attn_k_norm = mtp_.mtl_ffn_norm = {};
+    mtp_.mtl_eh_proj = mtp_.mtl_attn_q = mtp_.mtl_attn_k = mtp_.mtl_attn_v = mtp_.mtl_attn_output = {};
+    mtp_.mtl_ffn_gate = mtp_.mtl_ffn_up = mtp_.mtl_ffn_down = {};
+    mtp_.mtl_k_cache = mtp_.mtl_v_cache = mtp_.mtl_eh_in = mtp_.mtl_emb_in = mtp_.mtl_h_in = {};
+    mtp_.mtl_ready = false;
+#endif
+    mtp_.archive.close();
+    mtp_.loaded = false;
+    mtp_.kv_pos = 0;
+    mtp_.rounds = 0;
+    mtp_.accepted_tokens = 0;
+    mtp_.committed_toks.clear();
+    mtp_.trunk_h_hist.clear();
+    mtp_.last_verify_hidden.clear();
+    mtp_.k_cache.clear();
+    mtp_.v_cache.clear();
+    if (drafter_ == mtp_drafter_.get()) {
+        drafter_ = nullptr;
+    }
+    mtp_drafter_.reset();
+}
+
+void Gemma4Runner::reset_mtp_state() {
+    mtp_.kv_pos = 0;
+    mtp_.rounds = 0;
+    mtp_.accepted_tokens = 0;
+    if (!mtp_.loaded) return;
+    std::fill(mtp_.committed_toks.begin(), mtp_.committed_toks.end(), -1);
+    std::fill(mtp_.k_cache.begin(), mtp_.k_cache.end(), 0.0f);
+    std::fill(mtp_.v_cache.begin(), mtp_.v_cache.end(), 0.0f);
+#if STRIX_HAS_VULKAN
+    if (mtp_.vk_ready && mtp_.vk_k_cache.valid() && mtp_.vk_v_cache.valid()) {
+        const uint32_t cnt = static_cast<uint32_t>(mtp_.vk_k_cache.size / sizeof(float));
+        rt_.begin_cmd(vk_cb_, true);
+        PcGemma4Ops pck{0, 0, mtp_.vk_k_cache.bda, 0, 0, 3u, 4u, cnt, 0, 0, 0, 0.0f, 0.0f};
+        PcGemma4Ops pcv{0, 0, mtp_.vk_v_cache.bda, 0, 0, 3u, 4u, cnt, 0, 0, 0, 0.0f, 0.0f};
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pck, sizeof(pck), (cnt + 255u) / 256u, 1u, 1u);
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcv, sizeof(pcv), (cnt + 255u) / 256u, 1u, 1u);
+        rt_.cmd_barrier_compute(vk_cb_);
+        rt_.end_cmd(vk_cb_);
+        rt_.submit_and_wait(vk_cb_);
+    }
+#endif
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtp_.mtl_ready) {
+        mtl_.wait_idle();
+        if (mtp_.mtl_k_cache.valid()) std::memset(mtp_.mtl_k_cache.host_ptr, 0, mtp_.mtl_k_cache.size);
+        if (mtp_.mtl_v_cache.valid()) std::memset(mtp_.mtl_v_cache.host_ptr, 0, mtp_.mtl_v_cache.size);
+    }
+#endif
+}
+
+bool Gemma4Runner::init_mtp_gpu_resources() {
+    if (!mtp_.loaded) return false;
+#if STRIX_HAS_VULKAN
+    if (vk_active_) {
+        const size_t total_w =
+            mtp_.eh_proj.byte_size + mtp_.attn_q.byte_size + mtp_.attn_k.byte_size +
+            mtp_.attn_v.byte_size + mtp_.attn_output.byte_size +
+            mtp_.ffn_gate.byte_size + mtp_.ffn_up.byte_size + mtp_.ffn_down.byte_size;
+        const size_t kv_bytes = static_cast<size_t>(weights_.cfg.max_seq_len) * static_cast<size_t>(mtp_.kv_dim) * sizeof(float);
+        const size_t arena_bytes = std::max<size_t>(16ULL << 20, total_w + 2 * kv_bytes + (8ULL << 20));
+        const bool dev_only = !rt_.caps().is_unified_memory;
+        mtp_.vk_weight_arena.init(&rt_, arena_bytes, /*host_cached=*/false, /*device_only=*/dev_only);
+        {
+            auto up_f32 = [&](const std::vector<float>& v) -> uint64_t {
+                if (v.empty()) return 0;
+                VkBufferRef r = mtp_.vk_weight_arena.alloc_copy(v.data(), v.size() * sizeof(float), 256);
+                return r.valid() ? r.bda : 0;
+            };
+            auto up_tv = [&](Gemma4TensorView& tv) -> bool {
+                if (!tv.valid() || !gpu_gemv_supported(tv.type, static_cast<int32_t>(tv.ne[0]))) return false;
+                VkBufferRef r = mtp_.vk_weight_arena.alloc_copy(tv.host_ptr, tv.byte_size, 256);
+                if (!r.valid()) return false;
+                tv.bda = r.bda;
+                return true;
+            };
+            mtp_.vk_enorm_bda            = up_f32(mtp_.enorm);
+            mtp_.vk_hnorm_bda            = up_f32(mtp_.hnorm);
+            mtp_.vk_shared_head_norm_bda = up_f32(mtp_.shared_head_norm);
+            mtp_.vk_attn_norm_bda        = up_f32(mtp_.attn_norm);
+            mtp_.vk_attn_q_norm_bda      = up_f32(mtp_.attn_q_norm);
+            mtp_.vk_attn_k_norm_bda      = up_f32(mtp_.attn_k_norm);
+            mtp_.vk_ffn_norm_bda         = up_f32(mtp_.ffn_norm);
+            bool ok = up_tv(mtp_.eh_proj) && up_tv(mtp_.attn_q) && up_tv(mtp_.attn_k) &&
+                      up_tv(mtp_.attn_v) && up_tv(mtp_.attn_output) &&
+                      up_tv(mtp_.ffn_gate) && up_tv(mtp_.ffn_up) && up_tv(mtp_.ffn_down) &&
+                      !mtp_.use_swiglu;
+            const size_t d_bytes = static_cast<size_t>(weights_.cfg.d_model) * sizeof(float);
+            mtp_.vk_k_cache = mtp_.vk_weight_arena.alloc_zeroed(kv_bytes, 256);
+            mtp_.vk_v_cache = mtp_.vk_weight_arena.alloc_zeroed(kv_bytes, 256);
+            mtp_.vk_eh_in   = mtp_.vk_weight_arena.alloc_zeroed(2 * d_bytes, 256);
+            mtp_.vk_emb_in  = mtp_.vk_weight_arena.alloc_zeroed(d_bytes, 256);
+            mtp_.vk_h_in    = mtp_.vk_weight_arena.alloc_zeroed(d_bytes, 256);
+            ok = ok && mtp_.vk_k_cache.valid() && mtp_.vk_v_cache.valid() &&
+                 mtp_.vk_eh_in.valid() && mtp_.vk_emb_in.valid() && mtp_.vk_h_in.valid();
+            mtp_.vk_ready = ok;
+            if (!ok) {
+                mtp_.vk_weight_arena.destroy();
+            }
+        }
+    }
+#endif
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_) {
+        const size_t total_w =
+            mtp_.eh_proj.byte_size + mtp_.attn_q.byte_size + mtp_.attn_k.byte_size +
+            mtp_.attn_v.byte_size + mtp_.attn_output.byte_size +
+            mtp_.ffn_gate.byte_size + mtp_.ffn_up.byte_size + mtp_.ffn_down.byte_size;
+        const size_t kv_bytes = static_cast<size_t>(weights_.cfg.max_seq_len) * static_cast<size_t>(mtp_.kv_dim) * sizeof(float);
+        mtp_.mtl_weight_arena.init(&mtl_, std::max<size_t>(16ULL << 20, total_w + 2 * kv_bytes + (8ULL << 20)));
+        auto up_tv = [&](const Gemma4TensorView& tv) -> MetalBufferRef {
+            if (!tv.valid() || !gpu_gemv_supported(tv.type, static_cast<int32_t>(tv.ne[0]))) return {};
+            return mtp_.mtl_weight_arena.alloc_copy(tv.host_ptr, tv.byte_size, 256);
+        };
+        mtp_.mtl_enorm            = mtp_.mtl_weight_arena.alloc_copy(mtp_.enorm.data(), mtp_.enorm.size() * sizeof(float), 256);
+        mtp_.mtl_hnorm            = mtp_.mtl_weight_arena.alloc_copy(mtp_.hnorm.data(), mtp_.hnorm.size() * sizeof(float), 256);
+        mtp_.mtl_shared_head_norm = mtp_.mtl_weight_arena.alloc_copy(mtp_.shared_head_norm.data(), mtp_.shared_head_norm.size() * sizeof(float), 256);
+        mtp_.mtl_attn_norm        = mtp_.mtl_weight_arena.alloc_copy(mtp_.attn_norm.data(), mtp_.attn_norm.size() * sizeof(float), 256);
+        mtp_.mtl_attn_q_norm      = mtp_.mtl_weight_arena.alloc_copy(mtp_.attn_q_norm.data(), mtp_.attn_q_norm.size() * sizeof(float), 256);
+        mtp_.mtl_attn_k_norm      = mtp_.mtl_weight_arena.alloc_copy(mtp_.attn_k_norm.data(), mtp_.attn_k_norm.size() * sizeof(float), 256);
+        mtp_.mtl_ffn_norm         = mtp_.mtl_weight_arena.alloc_copy(mtp_.ffn_norm.data(), mtp_.ffn_norm.size() * sizeof(float), 256);
+        mtp_.mtl_eh_proj          = up_tv(mtp_.eh_proj);
+        mtp_.mtl_attn_q           = up_tv(mtp_.attn_q);
+        mtp_.mtl_attn_k           = up_tv(mtp_.attn_k);
+        mtp_.mtl_attn_v           = up_tv(mtp_.attn_v);
+        mtp_.mtl_attn_output      = up_tv(mtp_.attn_output);
+        mtp_.mtl_ffn_gate         = up_tv(mtp_.ffn_gate);
+        mtp_.mtl_ffn_up           = up_tv(mtp_.ffn_up);
+        mtp_.mtl_ffn_down         = up_tv(mtp_.ffn_down);
+        const size_t d_bytes = static_cast<size_t>(weights_.cfg.d_model) * sizeof(float);
+        mtp_.mtl_k_cache = mtp_.mtl_weight_arena.alloc_zeroed(kv_bytes, 256);
+        mtp_.mtl_v_cache = mtp_.mtl_weight_arena.alloc_zeroed(kv_bytes, 256);
+        mtp_.mtl_eh_in   = mtp_.mtl_weight_arena.alloc_zeroed(2 * d_bytes, 256);
+        mtp_.mtl_emb_in  = mtp_.mtl_weight_arena.alloc_zeroed(d_bytes, 256);
+        mtp_.mtl_h_in    = mtp_.mtl_weight_arena.alloc_zeroed(d_bytes, 256);
+        mtp_.mtl_ready = !mtp_.use_swiglu &&
+                         mtp_.mtl_eh_proj.valid() && mtp_.mtl_attn_q.valid() && mtp_.mtl_attn_k.valid() &&
+                         mtp_.mtl_attn_v.valid() && mtp_.mtl_attn_output.valid() &&
+                         mtp_.mtl_ffn_gate.valid() && mtp_.mtl_ffn_up.valid() && mtp_.mtl_ffn_down.valid() &&
+                         mtp_.mtl_k_cache.valid() && mtp_.mtl_v_cache.valid() &&
+                         mtp_.mtl_eh_in.valid() && mtp_.mtl_emb_in.valid() && mtp_.mtl_h_in.valid();
+        if (!mtp_.mtl_ready) {
+            mtp_.mtl_weight_arena.destroy();
+        }
+    }
+#endif
+    return mtp_.vk_ready
+#if STRIX_HAS_METAL && defined(__APPLE__)
+        || mtp_.mtl_ready
+#endif
+        ;
+}
+
+bool Gemma4Runner::init_mtp_from_archive(std::string* err) {
+    const Gemma4Config& cfg = weights_.cfg;
+    const GgufArchive& ar = mtp_.archive;
+
+    int32_t blk_idx = ar.get_i32("gemma4.mtp.block_index", -1);
+    if (blk_idx < 0) {
+        for (const auto& ti : ar.tensors()) {
+            const size_t pos = ti.name.find(".nextn.eh_proj.weight");
+            if (pos != std::string::npos && ti.name.compare(0, 4, "blk.") == 0) {
+                blk_idx = std::atoi(ti.name.c_str() + 4);
+                break;
+            }
+        }
+    }
+    if (blk_idx < 0) {
+        if (err) *err = "Gemma 4 MTP sidecar missing gemma4.mtp.block_index and nextn.eh_proj.weight";
+        return false;
+    }
+    const std::string p = "blk." + std::to_string(blk_idx) + ".";
+    mtp_.block_idx            = blk_idx;
+    mtp_.n_heads              = ar.get_i32("gemma4.attention.head_count", cfg.n_heads);
+    mtp_.n_kv_heads           = ar.get_i32("gemma4.attention.head_count_kv", cfg.n_kv_heads);
+    mtp_.head_dim             = ar.get_i32("gemma4.attention.key_length", 256);
+    mtp_.ffn_dim              = ar.get_i32("gemma4.feed_forward_length", cfg.ffn_dim);
+    mtp_.kv_dim               = mtp_.n_kv_heads * mtp_.head_dim;
+    mtp_.rope_freq_base       = ar.get_f32("gemma4.rope.freq_base", 10000.0f);
+    mtp_.rms_eps              = ar.get_f32("gemma4.attention.layer_norm_rms_epsilon", cfg.rms_eps);
+    mtp_.attn_scale           = ar.get_f32("gemma4.mtp.attn_scale", 1.0f / std::sqrt(static_cast<float>(std::max(1, mtp_.head_dim))));
+    mtp_.v_norm               = (ar.get_i32("gemma4.mtp.v_norm", 1) != 0);
+    mtp_.use_post_norm_hidden = (ar.get_i32("gemma4.mtp.use_post_norm_hidden", 1) != 0);
+    mtp_.use_swiglu           = (ar.get_str("gemma4.mtp.ffn_activation", "geglu") == "swiglu");
+
+    auto load_req_vec = [&](const std::string& name, std::vector<float>& out) -> bool {
+        const GgufTensorInfo* ti = ar.find_tensor(name);
+        if (!ti) { if (err) *err = "MTP sidecar missing tensor: " + name; return false; }
+        return load_float_vec(ti, out, err);
+    };
+    auto load_mat_bf16_if_f16 = [&](const std::string& name, std::vector<uint16_t>& bf16_buf, Gemma4TensorView& out_view) -> bool {
+        const GgufTensorInfo* ti = ar.find_tensor(name);
+        if (!ti || !ti->host_ptr) { if (err) *err = "MTP sidecar missing tensor: " + name; return false; }
+        if (ti->type == GgmlType::F16) {
+            const size_t n = static_cast<size_t>(ti->ne[0]) * static_cast<size_t>(ti->ne[1]);
+            bf16_buf.resize(n);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(ti->host_ptr);
+            for (size_t i = 0; i < n; ++i) bf16_buf[i] = f32_to_bf16_rn(fp16_to_fp32(src[i]));
+            out_view.host_ptr  = reinterpret_cast<const uint8_t*>(bf16_buf.data());
+            out_view.type      = GgmlType::BF16;
+            out_view.ne[0]     = ti->ne[0];
+            out_view.ne[1]     = ti->ne[1];
+            out_view.ne[2]     = ti->ne[2];
+            out_view.ne[3]     = ti->ne[3];
+            out_view.byte_size = n * sizeof(uint16_t);
+            return true;
+        }
+        out_view = make_view(ti);
+        return true;
+    };
+
+    bool ok = load_req_vec(p + "nextn.enorm.weight", mtp_.enorm) &&
+              load_req_vec(p + "nextn.hnorm.weight", mtp_.hnorm) &&
+              load_req_vec(p + "nextn.shared_head_norm.weight", mtp_.shared_head_norm) &&
+              load_req_vec(p + "attn_norm.weight", mtp_.attn_norm) &&
+              load_req_vec(p + "attn_q_norm.weight", mtp_.attn_q_norm) &&
+              load_req_vec(p + "attn_k_norm.weight", mtp_.attn_k_norm) &&
+              load_req_vec(p + "ffn_norm.weight", mtp_.ffn_norm) &&
+              load_mat_bf16_if_f16(p + "nextn.eh_proj.weight", mtp_.bf16_eh_proj, mtp_.eh_proj) &&
+              load_mat_bf16_if_f16(p + "attn_q.weight", mtp_.bf16_attn_q, mtp_.attn_q) &&
+              load_mat_bf16_if_f16(p + "attn_k.weight", mtp_.bf16_attn_k, mtp_.attn_k) &&
+              load_mat_bf16_if_f16(p + "attn_v.weight", mtp_.bf16_attn_v, mtp_.attn_v) &&
+              load_mat_bf16_if_f16(p + "attn_output.weight", mtp_.bf16_attn_output, mtp_.attn_output) &&
+              load_mat_bf16_if_f16(p + "ffn_gate.weight", mtp_.bf16_ffn_gate, mtp_.ffn_gate) &&
+              load_mat_bf16_if_f16(p + "ffn_up.weight", mtp_.bf16_ffn_up, mtp_.ffn_up) &&
+              load_mat_bf16_if_f16(p + "ffn_down.weight", mtp_.bf16_ffn_down, mtp_.ffn_down);
+    if (!ok) {
+        destroy_mtp();
+        return false;
+    }
+
+    const size_t max_s = static_cast<size_t>(cfg.max_seq_len);
+    const size_t d_sz  = static_cast<size_t>(cfg.d_model);
+    mtp_.committed_toks.assign(max_s, -1);
+    mtp_.trunk_h_hist.assign(max_s * d_sz, 0.0f);
+    mtp_.last_verify_hidden.assign(static_cast<size_t>(DraftTree::kMaxNodes) * d_sz, 0.0f);
+    mtp_.k_cache.assign(max_s * static_cast<size_t>(mtp_.kv_dim), 0.0f);
+    mtp_.v_cache.assign(max_s * static_cast<size_t>(mtp_.kv_dim), 0.0f);
+    mtp_.kv_pos = 0;
+    mtp_.rounds = 0;
+    mtp_.accepted_tokens = 0;
+    mtp_.loaded = true;
+
+    (void)init_mtp_gpu_resources();
+    mtp_drafter_ = std::make_unique<Gemma4MtpDrafter>(this, mtp_.depth);
+    return true;
+}
+
+bool Gemma4Runner::load_mtp_sidecar(const std::string& mtp_path, std::string* err) {
+    if (!initialized_) {
+        if (err) *err = "Gemma4Runner must be initialized before load_mtp_sidecar.";
+        return false;
+    }
+    destroy_mtp();
+    if (!mtp_.archive.open(mtp_path, err)) return false;
+    return init_mtp_from_archive(err);
+}
+
+bool Gemma4Runner::load_mtp_sidecar_buffer(const uint8_t* data, size_t size, std::string* err) {
+    if (!initialized_) {
+        if (err) *err = "Gemma4Runner must be initialized before load_mtp_sidecar_buffer.";
+        return false;
+    }
+    destroy_mtp();
+    if (!mtp_.archive.open_buffer(data, size, err)) return false;
+    return init_mtp_from_archive(err);
+}
+
+bool Gemma4Runner::mtp_step_cpu(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok) {
+    const Gemma4Config& cfg = weights_.cfg;
+    if (!mtp_.loaded || pos < 0 || pos >= cfg.max_seq_len || tok_id < 0 || tok_id >= cfg.vocab_size || !prev_h) {
+        return false;
+    }
+    const int32_t E = cfg.d_model;
+    const int32_t hd = mtp_.head_dim;
+    const int32_t q_dim = mtp_.n_heads * hd;
+    const int32_t kv_dim = mtp_.kv_dim;
+    const int32_t ffn = mtp_.ffn_dim;
+
+    std::vector<float> emb(static_cast<size_t>(E));
+    const size_t emb_rb = ggml_row_bytes(weights_.tok_embd.type, static_cast<uint64_t>(E));
+    dequant_row(weights_.tok_embd.type, weights_.tok_embd.host_ptr + static_cast<size_t>(tok_id) * emb_rb, emb.data(), E);
+    const float emb_scale = std::sqrt(static_cast<float>(E));
+    for (int32_t i = 0; i < E; ++i) emb[static_cast<size_t>(i)] *= emb_scale;
+
+    std::vector<float> eh(static_cast<size_t>(2 * E));
+    rms_norm(emb.data(), mtp_.enorm.data(), eh.data(), E, mtp_.rms_eps);
+    rms_norm(prev_h, mtp_.hnorm.data(), eh.data() + E, E, mtp_.rms_eps);
+
+    std::vector<float> hidden(static_cast<size_t>(E));
+    matvec_cpu(mtp_.eh_proj, eh.data(), hidden.data(), 2 * E, E, dequant_tmp_);
+
+    std::vector<float> norm(static_cast<size_t>(std::max({E, ffn})));
+    rms_norm(hidden.data(), mtp_.attn_norm.data(), norm.data(), E, mtp_.rms_eps);
+
+    std::vector<float> q(static_cast<size_t>(q_dim));
+    std::vector<float> k(static_cast<size_t>(kv_dim));
+    std::vector<float> v(static_cast<size_t>(kv_dim));
+    matvec_cpu(mtp_.attn_q, norm.data(), q.data(), E, q_dim, dequant_tmp_);
+    matvec_cpu(mtp_.attn_k, norm.data(), k.data(), E, kv_dim, dequant_tmp_);
+    matvec_cpu(mtp_.attn_v, norm.data(), v.data(), E, kv_dim, dequant_tmp_);
+
+    for (int32_t h = 0; h < mtp_.n_heads; ++h) {
+        float* qh = q.data() + static_cast<size_t>(h) * hd;
+        rms_norm(qh, mtp_.attn_q_norm.data(), qh, hd, mtp_.rms_eps);
+    }
+    apply_rope_neox(q.data(), mtp_.n_heads, hd, hd, pos, mtp_.rope_freq_base, nullptr, 0, rope_cos_, rope_sin_);
+
+    for (int32_t h = 0; h < mtp_.n_kv_heads; ++h) {
+        float* kh = k.data() + static_cast<size_t>(h) * hd;
+        rms_norm(kh, mtp_.attn_k_norm.data(), kh, hd, mtp_.rms_eps);
+        if (mtp_.v_norm) {
+            float* vh = v.data() + static_cast<size_t>(h) * hd;
+            rms_norm(vh, nullptr, vh, hd, mtp_.rms_eps);
+        }
+    }
+    apply_rope_neox(k.data(), mtp_.n_kv_heads, hd, hd, pos, mtp_.rope_freq_base, nullptr, 0, rope_cos_, rope_sin_);
+    std::memcpy(mtp_.k_cache.data() + static_cast<size_t>(pos) * kv_dim, k.data(), static_cast<size_t>(kv_dim) * sizeof(float));
+    std::memcpy(mtp_.v_cache.data() + static_cast<size_t>(pos) * kv_dim, v.data(), static_cast<size_t>(kv_dim) * sizeof(float));
+
+    if (!emit_logits) return true;
+
+    std::vector<float> attn_out(static_cast<size_t>(q_dim), 0.0f);
+    const int32_t group = std::max(1, mtp_.n_heads / mtp_.n_kv_heads);
+    std::vector<float> sc(static_cast<size_t>(pos + 1));
+    for (int32_t h = 0; h < mtp_.n_heads; ++h) {
+        const int32_t kvh = h / group;
+        const float* qh = q.data() + static_cast<size_t>(h) * hd;
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int32_t t = 0; t <= pos; ++t) {
+            const float* kt = mtp_.k_cache.data() + (static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kvh) * hd);
+            float dp = 0.0f;
+            for (int32_t d = 0; d < hd; ++d) dp += qh[d] * kt[d];
+            dp *= mtp_.attn_scale;
+            sc[static_cast<size_t>(t)] = dp;
+            if (dp > mx) mx = dp;
+        }
+        float sum_e = 0.0f;
+        for (int32_t t = 0; t <= pos; ++t) {
+            const float e = std::exp(sc[static_cast<size_t>(t)] - mx);
+            sc[static_cast<size_t>(t)] = e;
+            sum_e += e;
+        }
+        const float inv = sum_e > 0.0f ? (1.0f / sum_e) : 0.0f;
+        float* oh = attn_out.data() + static_cast<size_t>(h) * hd;
+        for (int32_t t = 0; t <= pos; ++t) {
+            const float w = sc[static_cast<size_t>(t)] * inv;
+            const float* vt = mtp_.v_cache.data() + (static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kvh) * hd);
+            for (int32_t d = 0; d < hd; ++d) oh[d] += w * vt[d];
+        }
+    }
+
+    std::vector<float> proj(static_cast<size_t>(E));
+    matvec_cpu(mtp_.attn_output, attn_out.data(), proj.data(), q_dim, E, dequant_tmp_);
+    for (int32_t i = 0; i < E; ++i) hidden[static_cast<size_t>(i)] += proj[static_cast<size_t>(i)];
+
+    rms_norm(hidden.data(), mtp_.ffn_norm.data(), norm.data(), E, mtp_.rms_eps);
+    std::vector<float> fg(static_cast<size_t>(ffn)), fu(static_cast<size_t>(ffn)), fa(static_cast<size_t>(ffn));
+    matvec_cpu(mtp_.ffn_gate, norm.data(), fg.data(), E, ffn, dequant_tmp_);
+    matvec_cpu(mtp_.ffn_up,   norm.data(), fu.data(), E, ffn, dequant_tmp_);
+    for (int32_t i = 0; i < ffn; ++i) {
+        const float g = fg[static_cast<size_t>(i)];
+        fa[static_cast<size_t>(i)] = (mtp_.use_swiglu ? silu_f32(g) : gelu_tanh(g)) * fu[static_cast<size_t>(i)];
+    }
+    matvec_cpu(mtp_.ffn_down, fa.data(), proj.data(), ffn, E, dequant_tmp_);
+    for (int32_t i = 0; i < E; ++i) out_h[i] = hidden[static_cast<size_t>(i)] + proj[static_cast<size_t>(i)];
+
+    rms_norm(out_h, mtp_.shared_head_norm.data(), norm.data(), E, mtp_.rms_eps);
+    matvec_cpu(weights_.output, norm.data(), logits_buf_.data(), E, cfg.vocab_size, dequant_tmp_);
+    if (cfg.final_logit_softcapping > 0.0f) {
+        const float cap = cfg.final_logit_softcapping;
+        const float inv = 1.0f / cap;
+        for (int32_t v_i = 0; v_i < cfg.vocab_size; ++v_i) {
+            logits_buf_[static_cast<size_t>(v_i)] = cap * std::tanh(logits_buf_[static_cast<size_t>(v_i)] * inv);
+        }
+    }
+    if (out_tok) *out_tok = avx512::sample_greedy(logits_buf_.data(), cfg.vocab_size, nullptr);
+    return true;
+}
+
+bool Gemma4Runner::mtp_step_vulkan(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok) {
+#if STRIX_HAS_VULKAN
+    if (!vk_active_ || !mtp_.vk_ready) return false;
+    const Gemma4Config& cfg = weights_.cfg;
+    const int32_t E = cfg.d_model;
+    const uint32_t uE = static_cast<uint32_t>(E);
+    const uint32_t uH = static_cast<uint32_t>(mtp_.n_heads);
+    const uint32_t uKvH = static_cast<uint32_t>(mtp_.n_kv_heads);
+    const uint32_t uHd = static_cast<uint32_t>(mtp_.head_dim);
+    const uint32_t uQ = uH * uHd;
+    const uint32_t uKv = uKvH * uHd;
+    const uint32_t uFfn = static_cast<uint32_t>(mtp_.ffn_dim);
+    const size_t d_bytes = static_cast<size_t>(E) * sizeof(float);
+
+    float* x_host = static_cast<float*>(vk_x_host_.host_ptr);
+    const size_t emb_rb = ggml_row_bytes(weights_.tok_embd.type, static_cast<uint64_t>(E));
+    dequant_row(weights_.tok_embd.type, weights_.tok_embd.host_ptr + static_cast<size_t>(tok_id) * emb_rb, x_host, E);
+    const float emb_scale = std::sqrt(static_cast<float>(E));
+    for (int32_t i = 0; i < E; ++i) x_host[i] *= emb_scale;
+    std::memcpy(x_host + E, prev_h, d_bytes);
+
+    auto cmd_copy = [&](const VkBufferRef& src, const VkBufferRef& dst, size_t bytes, size_t src_off = 0, size_t dst_off = 0) {
+        VkBufferCopy cp{src.offset + src_off, dst.offset + dst_off, bytes};
+        vkCmdCopyBuffer(vk_cb_, src.buffer, dst.buffer, 1, &cp);
+    };
+    auto cmd_rmsnorm = [&](uint64_t xa, uint64_t wa, uint64_t ya, uint32_t dim) {
+        PcGemma4Ops pc{xa, wa, ya, 0, 0, 0u, 0u, dim, 1u, 0u, 0u, mtp_.rms_eps, 1.0f};
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc, sizeof(pc), 1u, 1u, 1u);
+    };
+    auto cmd_add = [&](uint64_t a, uint64_t b, uint64_t c, uint32_t n) {
+        PcGemma4Ops pc{a, b, c, 0, 0, 3u, 0u, n, 0u, 0u, 0u, 0.0f, 0.0f};
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc, sizeof(pc), (n + 255u) / 256u, 1u, 1u);
+    };
+
+    rt_.begin_cmd(vk_cb_, true);
+    cmd_copy(vk_x_host_, mtp_.vk_emb_in, d_bytes, 0, 0);
+    cmd_copy(vk_x_host_, mtp_.vk_h_in, d_bytes, d_bytes, 0);
+    rt_.cmd_barrier_transfer_to_compute(vk_cb_);
+
+    cmd_rmsnorm(mtp_.vk_emb_in.bda, mtp_.vk_enorm_bda, mtp_.vk_eh_in.bda, uE);
+    cmd_rmsnorm(mtp_.vk_h_in.bda, mtp_.vk_hnorm_bda, mtp_.vk_eh_in.bda + d_bytes, uE);
+    rt_.cmd_barrier_compute(vk_cb_);
+    dispatch_gemv_vk(vk_cb_, mtp_.eh_proj.type, mtp_.eh_proj.bda, mtp_.vk_eh_in.bda, vk_x_.bda, 2 * E, E, 0u, 1);
+    rt_.cmd_barrier_compute(vk_cb_);
+
+    cmd_rmsnorm(vk_x_.bda, mtp_.vk_attn_norm_bda, vk_attn_in_.bda, uE);
+    rt_.cmd_barrier_compute(vk_cb_);
+    dispatch_gemv_vk(vk_cb_, mtp_.attn_q.type, mtp_.attn_q.bda, vk_attn_in_.bda, vk_q_.bda, E, static_cast<int32_t>(uQ), 0u, 1);
+    dispatch_gemv_vk(vk_cb_, mtp_.attn_k.type, mtp_.attn_k.bda, vk_attn_in_.bda, vk_k_.bda, E, static_cast<int32_t>(uKv), 0u, 1);
+    dispatch_gemv_vk(vk_cb_, mtp_.attn_v.type, mtp_.attn_v.bda, vk_attn_in_.bda, vk_v_.bda, E, static_cast<int32_t>(uKv), 0u, 1);
+    rt_.cmd_barrier_compute(vk_cb_);
+
+    PcGemma4Ops pcq{vk_q_.bda, mtp_.vk_attn_q_norm_bda, 0, 0, 0, 1u, 3u, uHd, uH, uHd, static_cast<uint32_t>(pos), mtp_.rms_eps, mtp_.rope_freq_base};
+    PcGemma4Ops pck{vk_k_.bda, mtp_.vk_attn_k_norm_bda, 0, 0, 0, 1u, 3u, uHd, uKvH, uHd, static_cast<uint32_t>(pos), mtp_.rms_eps, mtp_.rope_freq_base};
+    rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcq, sizeof(pcq), uH, 1u, 1u);
+    rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pck, sizeof(pck), uKvH, 1u, 1u);
+    if (mtp_.v_norm) {
+        PcGemma4Ops pcv{vk_v_.bda, 0, 0, 0, 0, 1u, 1u, uHd, uKvH, 0u, 0u, mtp_.rms_eps, 1.0f};
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcv, sizeof(pcv), uKvH, 1u, 1u);
+    }
+    rt_.cmd_barrier_compute(vk_cb_);
+    PcGemma4Ops pcs{vk_k_.bda, vk_v_.bda, mtp_.vk_k_cache.bda, mtp_.vk_v_cache.bda, 0, 2u, 0u, uKv, 1u, 0u, static_cast<uint32_t>(pos), 0.0f, 0.0f};
+    rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (uKv + 255u) / 256u, 1u, 1u);
+    rt_.cmd_barrier_compute(vk_cb_);
+
+    if (emit_logits) {
+        PcGemma4Attn pca{};
+        pca.q_addr = vk_q_.bda;
+        pca.k_cache_addr = mtp_.vk_k_cache.bda;
+        pca.v_cache_addr = mtp_.vk_v_cache.bda;
+        pca.out_addr = vk_attn_out_.bda;
+        pca.n_heads = uH;
+        pca.n_kv_heads = uKvH;
+        pca.head_dim = uHd;
+        pca.base_pos = static_cast<uint32_t>(pos);
+        pca.batch = 1u;
+        pca.sliding_window = 0u;
+        pca.flags = 0u;
+        pca.attn_scale = mtp_.attn_scale;
+        pca.softcap = 0.0f;
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_, &pca, sizeof(pca), uH, 1u, 1u);
+        rt_.cmd_barrier_compute(vk_cb_);
+
+        dispatch_gemv_vk(vk_cb_, mtp_.attn_output.type, mtp_.attn_output.bda, vk_attn_out_.bda, vk_attn_proj_.bda, static_cast<int32_t>(uQ), E, 0u, 1);
+        rt_.cmd_barrier_compute(vk_cb_);
+        cmd_add(vk_x_.bda, vk_attn_proj_.bda, vk_x_.bda, uE);
+        rt_.cmd_barrier_compute(vk_cb_);
+
+        cmd_rmsnorm(vk_x_.bda, mtp_.vk_ffn_norm_bda, vk_ffn_in_.bda, uE);
+        rt_.cmd_barrier_compute(vk_cb_);
+        dispatch_gemv_vk(vk_cb_, mtp_.ffn_gate.type, mtp_.ffn_gate.bda, vk_ffn_in_.bda, vk_ffn_gate_.bda, E, static_cast<int32_t>(uFfn), 0u, 1);
+        dispatch_gemv_vk(vk_cb_, mtp_.ffn_up.type, mtp_.ffn_up.bda, vk_ffn_in_.bda, vk_ffn_up_.bda, E, static_cast<int32_t>(uFfn), 0u, 1);
+        rt_.cmd_barrier_compute(vk_cb_);
+        PcGeglu pcg{vk_ffn_gate_.bda, vk_ffn_up_.bda, vk_ffn_act_.bda, 0u, uFfn, 1u, 0u};
+        rt_.cmd_dispatch(vk_cb_, p_geglu_, &pcg, sizeof(pcg), (uFfn + 255u) / 256u, 1u, 1u);
+        rt_.cmd_barrier_compute(vk_cb_);
+        dispatch_gemv_vk(vk_cb_, mtp_.ffn_down.type, mtp_.ffn_down.bda, vk_ffn_act_.bda, vk_ffn_out_.bda, static_cast<int32_t>(uFfn), E, 0u, 1);
+        rt_.cmd_barrier_compute(vk_cb_);
+        cmd_add(vk_x_.bda, vk_ffn_out_.bda, vk_x_.bda, uE);
+        rt_.cmd_barrier_compute(vk_cb_);
+
+        cmd_rmsnorm(vk_x_.bda, mtp_.vk_shared_head_norm_bda, vk_out_norm_.bda, uE);
+        rt_.cmd_barrier_compute(vk_cb_);
+        dispatch_gemv_vk(vk_cb_, weights_.output.type, weights_.output.bda, vk_out_norm_.bda, vk_logits_.bda, E, cfg.vocab_size, 0u, 1);
+        rt_.cmd_barrier_compute(vk_cb_);
+        if (cfg.final_logit_softcapping > 0.0f) {
+            const uint32_t uV = static_cast<uint32_t>(cfg.vocab_size);
+            PcGemma4Ops pcc{vk_logits_.bda, 0, vk_logits_.bda, 0, 0, 3u, 2u, uV, 0, 0, 0, cfg.final_logit_softcapping, 0.0f};
+            rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcc, sizeof(pcc), (uV + 255u) / 256u, 1u, 1u);
+            rt_.cmd_barrier_compute(vk_cb_);
+        }
+        rt_.cmd_barrier_host_read(vk_cb_);
+        cmd_copy(vk_x_, vk_x_host_, d_bytes, 0, 0);
+        cmd_copy(vk_logits_, vk_logits_host_, static_cast<size_t>(cfg.vocab_size) * sizeof(float), 0, 0);
+        rt_.cmd_barrier_host_read(vk_cb_);
+    }
+
+    rt_.end_cmd(vk_cb_);
+    rt_.submit_and_wait(vk_cb_);
+    if (emit_logits) {
+        if (out_h) std::memcpy(out_h, vk_x_host_.host_ptr, d_bytes);
+        std::memcpy(logits_buf_.data(), vk_logits_host_.host_ptr, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+        if (out_tok) *out_tok = avx512::sample_greedy(logits_buf_.data(), cfg.vocab_size, nullptr);
+    }
+    return true;
+#else
+    (void)pos; (void)tok_id; (void)prev_h; (void)out_h; (void)emit_logits; (void)out_tok;
+    return false;
+#endif
+}
+
+bool Gemma4Runner::mtp_step_metal(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok) {
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (!mtl_active_ || !mtp_.mtl_ready) return false;
+    const Gemma4Config& cfg = weights_.cfg;
+    const int32_t E = cfg.d_model;
+    const uint32_t uE = static_cast<uint32_t>(E);
+    const uint32_t uH = static_cast<uint32_t>(mtp_.n_heads);
+    const uint32_t uKvH = static_cast<uint32_t>(mtp_.n_kv_heads);
+    const uint32_t uHd = static_cast<uint32_t>(mtp_.head_dim);
+    const uint32_t uQ = uH * uHd;
+    const uint32_t uKv = uKvH * uHd;
+    const uint32_t uFfn = static_cast<uint32_t>(mtp_.ffn_dim);
+    const size_t d_bytes = static_cast<size_t>(E) * sizeof(float);
+
+    struct MtlOpsPc { uint32_t mode, sub_op, p0, p1, p2, p3, flags, _pad; float f0, f1; };
+    struct MtlAttnPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags; float attn_scale, softcap; uint32_t _pad; };
+    struct MtlGegluPc { uint32_t dim, batch, mode, _pad; };
+
+    float* emb_dst = static_cast<float*>(mtp_.mtl_emb_in.host_ptr);
+    const size_t emb_rb = ggml_row_bytes(weights_.tok_embd.type, static_cast<uint64_t>(E));
+    dequant_row(weights_.tok_embd.type, weights_.tok_embd.host_ptr + static_cast<size_t>(tok_id) * emb_rb, emb_dst, E);
+    const float emb_scale = std::sqrt(static_cast<float>(E));
+    for (int32_t i = 0; i < E; ++i) emb_dst[i] *= emb_scale;
+    std::memcpy(mtp_.mtl_h_in.host_ptr, prev_h, d_bytes);
+
+    void* cb  = mtl_.begin_step_command_buffer();
+    void* enc = mtl_.begin_compute_encoder(cb);
+    auto ops_dispatch = [&](const MtlOpsPc& pc, const MetalBufferRef* a, size_t ao, const MetalBufferRef* b, size_t bo,
+                            const MetalBufferRef* c, size_t co, const MetalBufferRef* d, size_t dof, uint32_t gx) {
+        mtl_.encoder_set_pipeline(enc, mp_gemma4_ops_);
+        mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+        mtl_.encoder_set_buffer(enc, a, ao, 1);
+        mtl_.encoder_set_buffer(enc, b, bo, 2);
+        mtl_.encoder_set_buffer(enc, c, co, 3);
+        mtl_.encoder_set_buffer(enc, d, dof, 4);
+        mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
+        mtl_.encoder_dispatch_threadgroups(enc, gx, 1u, 1u, 256u, 1u, 1u);
+    };
+    auto m_rmsnorm = [&](const MetalBufferRef& x, const MetalBufferRef& w, const MetalBufferRef& y, size_t y_off, uint32_t dim) {
+        MtlOpsPc pc{0u, 0u, dim, 1u, 0u, 0u, 1u, 0u, mtp_.rms_eps, 1.0f};
+        ops_dispatch(pc, &x, 0, &w, 0, &y, y_off, nullptr, 0, 1u);
+    };
+    auto m_add = [&](const MetalBufferRef& a, const MetalBufferRef& b, const MetalBufferRef& c, uint32_t n) {
+        MtlOpsPc pc{3u, 0u, n, 0u, 0u, 0u, 1u, 0u, 0.0f, 0.0f};
+        ops_dispatch(pc, &a, 0, &b, 0, &c, 0, nullptr, 0, (n + 255u) / 256u);
+    };
+
+    m_rmsnorm(mtp_.mtl_emb_in, mtp_.mtl_enorm, mtp_.mtl_eh_in, 0, uE);
+    m_rmsnorm(mtp_.mtl_h_in, mtp_.mtl_hnorm, mtp_.mtl_eh_in, d_bytes, uE);
+    mtl_.encoder_memory_barrier(enc);
+    dispatch_gemv_mtl(enc, cb, mtp_.eh_proj.type, mtp_.mtl_eh_proj, mtp_.mtl_eh_in, 0, mtl_x_, 0, 2 * E, E, 0u, 1);
+    mtl_.encoder_memory_barrier(enc);
+
+    m_rmsnorm(mtl_x_, mtp_.mtl_attn_norm, mtl_attn_in_, 0, uE);
+    mtl_.encoder_memory_barrier(enc);
+    dispatch_gemv_mtl(enc, cb, mtp_.attn_q.type, mtp_.mtl_attn_q, mtl_attn_in_, 0, mtl_q_, 0, E, static_cast<int32_t>(uQ), 0u, 1);
+    dispatch_gemv_mtl(enc, cb, mtp_.attn_k.type, mtp_.mtl_attn_k, mtl_attn_in_, 0, mtl_k_, 0, E, static_cast<int32_t>(uKv), 0u, 1);
+    dispatch_gemv_mtl(enc, cb, mtp_.attn_v.type, mtp_.mtl_attn_v, mtl_attn_in_, 0, mtl_v_, 0, E, static_cast<int32_t>(uKv), 0u, 1);
+    mtl_.encoder_memory_barrier(enc);
+
+    MtlOpsPc pcq{1u, 3u, uHd, uH, uHd, static_cast<uint32_t>(pos), 1u, 0u, mtp_.rms_eps, mtp_.rope_freq_base};
+    MtlOpsPc pck{1u, 3u, uHd, uKvH, uHd, static_cast<uint32_t>(pos), 1u, 0u, mtp_.rms_eps, mtp_.rope_freq_base};
+    ops_dispatch(pcq, &mtl_q_, 0, &mtp_.mtl_attn_q_norm, 0, nullptr, 0, nullptr, 0, uH);
+    ops_dispatch(pck, &mtl_k_, 0, &mtp_.mtl_attn_k_norm, 0, nullptr, 0, nullptr, 0, uKvH);
+    if (mtp_.v_norm) {
+        MtlOpsPc pcv{1u, 1u, uHd, uKvH, 0u, 0u, 0u, 0u, mtp_.rms_eps, 1.0f};
+        ops_dispatch(pcv, &mtl_v_, 0, nullptr, 0, nullptr, 0, nullptr, 0, uKvH);
+    }
+    mtl_.encoder_memory_barrier(enc);
+    MtlOpsPc pcs{2u, 0u, uKv, 1u, 0u, static_cast<uint32_t>(pos), 0u, 0u, 0.0f, 0.0f};
+    ops_dispatch(pcs, &mtl_k_, 0, &mtl_v_, 0, &mtp_.mtl_k_cache, 0, &mtp_.mtl_v_cache, 0, (uKv + 255u) / 256u);
+    mtl_.encoder_memory_barrier(enc);
+
+    if (emit_logits) {
+        MtlAttnPc pca{uH, uKvH, uHd, static_cast<uint32_t>(pos), 1u, 0u, 0u, mtp_.attn_scale, 0.0f, 0u};
+        mtl_.encoder_set_pipeline(enc, mp_gemma4_attn_);
+        mtl_.encoder_set_bytes(enc, &pca, sizeof(pca), 0, cb);
+        mtl_.encoder_set_buffer(enc, &mtl_q_, 0, 1);
+        mtl_.encoder_set_buffer(enc, &mtp_.mtl_k_cache, 0, 2);
+        mtl_.encoder_set_buffer(enc, &mtp_.mtl_v_cache, 0, 3);
+        mtl_.encoder_set_buffer(enc, nullptr, 0, 4);
+        mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
+        mtl_.encoder_set_buffer(enc, nullptr, 0, 6);
+        mtl_.encoder_set_buffer(enc, nullptr, 0, 7);
+        mtl_.encoder_set_buffer(enc, &mtl_attn_out_, 0, 8);
+        mtl_.encoder_dispatch_threadgroups(enc, uH, 1u, 1u, 128u, 1u, 1u);
+        mtl_.encoder_memory_barrier(enc);
+
+        dispatch_gemv_mtl(enc, cb, mtp_.attn_output.type, mtp_.mtl_attn_output, mtl_attn_out_, 0, mtl_attn_proj_, 0, static_cast<int32_t>(uQ), E, 0u, 1);
+        mtl_.encoder_memory_barrier(enc);
+        m_add(mtl_x_, mtl_attn_proj_, mtl_x_, uE);
+        mtl_.encoder_memory_barrier(enc);
+
+        m_rmsnorm(mtl_x_, mtp_.mtl_ffn_norm, mtl_ffn_in_, 0, uE);
+        mtl_.encoder_memory_barrier(enc);
+        dispatch_gemv_mtl(enc, cb, mtp_.ffn_gate.type, mtp_.mtl_ffn_gate, mtl_ffn_in_, 0, mtl_ffn_gate_, 0, E, static_cast<int32_t>(uFfn), 0u, 1);
+        dispatch_gemv_mtl(enc, cb, mtp_.ffn_up.type, mtp_.mtl_ffn_up, mtl_ffn_in_, 0, mtl_ffn_up_, 0, E, static_cast<int32_t>(uFfn), 0u, 1);
+        mtl_.encoder_memory_barrier(enc);
+        MtlGegluPc pcg{uFfn, 1u, 0u, 0u};
+        mtl_.encoder_set_pipeline(enc, mp_geglu_);
+        mtl_.encoder_set_bytes(enc, &pcg, sizeof(pcg), 0, cb);
+        mtl_.encoder_set_buffer(enc, &mtl_ffn_gate_, 0, 1);
+        mtl_.encoder_set_buffer(enc, &mtl_ffn_up_, 0, 2);
+        mtl_.encoder_set_buffer(enc, &mtl_ffn_act_, 0, 3);
+        mtl_.encoder_dispatch_threads(enc, uFfn, 1u, 1u, 256u, 1u, 1u);
+        mtl_.encoder_memory_barrier(enc);
+        dispatch_gemv_mtl(enc, cb, mtp_.ffn_down.type, mtp_.mtl_ffn_down, mtl_ffn_act_, 0, mtl_ffn_out_, 0, static_cast<int32_t>(uFfn), E, 0u, 1);
+        mtl_.encoder_memory_barrier(enc);
+        m_add(mtl_x_, mtl_ffn_out_, mtl_x_, uE);
+        mtl_.encoder_memory_barrier(enc);
+
+        m_rmsnorm(mtl_x_, mtp_.mtl_shared_head_norm, mtl_out_norm_, 0, uE);
+        mtl_.encoder_memory_barrier(enc);
+        dispatch_gemv_mtl(enc, cb, weights_.output.type, mtl_output_weight_, mtl_out_norm_, 0, mtl_logits_, 0, E, cfg.vocab_size, 0u, 1);
+        mtl_.encoder_memory_barrier(enc);
+        if (cfg.final_logit_softcapping > 0.0f) {
+            const uint32_t uV = static_cast<uint32_t>(cfg.vocab_size);
+            MtlOpsPc pcc{3u, 2u, uV, 0u, 0u, 0u, 0u, 0u, cfg.final_logit_softcapping, 0.0f};
+            ops_dispatch(pcc, &mtl_logits_, 0, nullptr, 0, &mtl_logits_, 0, nullptr, 0, (uV + 255u) / 256u);
+        }
+    }
+
+    mtl_.end_encoder(enc);
+    mtl_.commit_and_wait(cb);
+    if (emit_logits) {
+        if (out_h) std::memcpy(out_h, mtl_x_.host_ptr, d_bytes);
+        std::memcpy(logits_buf_.data(), mtl_logits_.host_ptr, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+        if (out_tok) *out_tok = avx512::sample_greedy(logits_buf_.data(), cfg.vocab_size, nullptr);
+    }
+    return true;
+#else
+    (void)pos; (void)tok_id; (void)prev_h; (void)out_h; (void)emit_logits; (void)out_tok;
+    return false;
+#endif
+}
+
+bool Gemma4Runner::mtp_step_dispatch(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok) {
+    if (vk_active_ && mtp_.vk_ready) {
+        return mtp_step_vulkan(pos, tok_id, prev_h, out_h, emit_logits, out_tok);
+    }
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_ && mtp_.mtl_ready) {
+        return mtp_step_metal(pos, tok_id, prev_h, out_h, emit_logits, out_tok);
+    }
+#endif
+    return mtp_step_cpu(pos, tok_id, prev_h, out_h, emit_logits, out_tok);
+}
+
+bool Gemma4Runner::mtp_draft_chain(int32_t anchor_tok, int32_t start_pos, int32_t max_nodes, DraftTree* out_tree) {
+    if (!initialized_ || !mtp_.loaded || !out_tree || start_pos < 1 || max_nodes < 2) return false;
+    const Gemma4Config& cfg = weights_.cfg;
+    const int32_t E = cfg.d_model;
+    const int32_t pair_pos = start_pos - 1;
+    if (pair_pos >= cfg.max_seq_len) return false;
+
+    // 1. Catch up any un-ingested committed pairs [mtp_.kv_pos .. pair_pos - 1]
+    while (mtp_.kv_pos < pair_pos) {
+        const int32_t p = mtp_.kv_pos;
+        const int32_t next_tok = mtp_.committed_toks[static_cast<size_t>(p + 1)];
+        if (next_tok < 0 || next_tok >= cfg.vocab_size) return false;
+        const float* h_p = mtp_.trunk_h_hist.data() + static_cast<size_t>(p) * E;
+        if (!mtp_step_dispatch(p, next_tok, h_p, nullptr, /*emit_logits=*/false, nullptr)) {
+            return false;
+        }
+        mtp_.kv_pos = p + 1;
+    }
+
+    // 2. Autoregressive draft chain starting at pair_pos with (anchor_tok, trunk_h[pair_pos])
+    const int32_t n_draft = std::min<int32_t>({mtp_.depth, max_nodes - 1, DraftTree::kMaxNodes - 1, cfg.max_seq_len - pair_pos - 1});
+    if (n_draft <= 0) return false;
+
+    DraftTree tree{};
+    tree.num_nodes = 1;
+    tree.token_ids[0] = anchor_tok;
+    tree.parent_idx[0] = -1;
+    tree.depth[0] = 0;
+
+    std::vector<float> h_cur(static_cast<size_t>(E));
+    std::vector<float> h_next(static_cast<size_t>(E));
+    const float* h_prev = mtp_.trunk_h_hist.data() + static_cast<size_t>(pair_pos) * E;
+    int32_t tok = anchor_tok;
+
+    for (int32_t d = 0; d < n_draft; ++d) {
+        int32_t pred = -1;
+        if (!mtp_step_dispatch(pair_pos + d, tok, h_prev, h_next.data(), /*emit_logits=*/true, &pred) || pred < 0) {
+            break;
+        }
+        const int32_t ni = tree.num_nodes++;
+        tree.token_ids[ni] = pred;
+        tree.parent_idx[ni] = ni - 1;
+        tree.depth[ni] = ni;
+        tok = pred;
+        h_cur.swap(h_next);
+        h_prev = h_cur.data();
+    }
+    if (tree.num_nodes <= 1 || !tree.rebuild_masks()) return false;
+    *out_tree = tree;
     return true;
 }
 
