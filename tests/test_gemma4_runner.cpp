@@ -258,7 +258,7 @@ std::vector<uint8_t> build_dense_ple_gemma4_gguf(const Gemma4VocabFixture& vf) {
     add_str("general.architecture", "gemma4");
     add_u32("gemma4.block_count", kLayers);
     add_u32("gemma4.embedding_length", kDModel);
-    add_u32("gemma4.feed_forward_length", kFfnDim);
+    add_iarr("gemma4.feed_forward_length", {16, kFfnDim, 16, kFfnDim});
     add_u32("gemma4.attention.head_count", kHeads);
     add_u32("gemma4.attention.head_count_kv", kKvHeads);
     add_u32("gemma4.attention.key_length", kHdGlob);
@@ -327,10 +327,11 @@ std::vector<uint8_t> build_dense_ple_gemma4_gguf(const Gemma4VocabFixture& vf) {
         if (!cross_kv) ts.push_back({p + "attn_k_norm.weight", {static_cast<uint64_t>(hd)}, ones(hd)});
         ts.push_back({p + "post_attention_norm.weight", {kDModel}, ones(kDModel, 0.9f)});
 
+        const int32_t layer_ffn = (l == 0 || l == 2) ? 16 : kFfnDim;
         ts.push_back({p + "ffn_norm.weight", {kDModel}, ones(kDModel)});
-        ts.push_back({p + "ffn_gate.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
-        ts.push_back({p + "ffn_up.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
-        ts.push_back({p + "ffn_down.weight", {kFfnDim, kDModel}, rvec(kDModel * kFfnDim, 0.2f)});
+        ts.push_back({p + "ffn_gate.weight", {kDModel, static_cast<uint64_t>(layer_ffn)}, rvec(static_cast<size_t>(layer_ffn) * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_up.weight", {kDModel, static_cast<uint64_t>(layer_ffn)}, rvec(static_cast<size_t>(layer_ffn) * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_down.weight", {static_cast<uint64_t>(layer_ffn), kDModel}, rvec(static_cast<size_t>(kDModel) * layer_ffn, 0.2f)});
         ts.push_back({p + "post_ffw_norm_1.weight", {kDModel}, ones(kDModel, 0.95f)});
 
         // Per-layer Direct PLE gate/proj/post_norm/output_scale
@@ -378,7 +379,7 @@ std::vector<uint8_t> build_moe_26b_style_gemma4_gguf(const Gemma4VocabFixture& v
     add_str("general.architecture", "gemma4");
     add_u32("gemma4.block_count", kLayers);
     add_u32("gemma4.embedding_length", kDModel);
-    add_u32("gemma4.feed_forward_length", kFfnDim);
+    add_iarr("gemma4.feed_forward_length", {16, kFfnDim, 16, kFfnDim});
     add_u32("gemma4.expert_count", kExperts);
     add_u32("gemma4.expert_used_count", kTopK);
     add_u32("gemma4.expert_feed_forward_length", kMoeFfn);
@@ -422,10 +423,11 @@ std::vector<uint8_t> build_moe_26b_style_gemma4_gguf(const Gemma4VocabFixture& v
         ts.push_back({p + "attn_k_norm.weight", {kHd}, ones(kHd)});
 
         // Dense FFN
+        const int32_t layer_ffn = (l == 0 || l == 2) ? 16 : kFfnDim;
         ts.push_back({p + "ffn_norm.weight", {kDModel}, ones(kDModel)});
-        ts.push_back({p + "ffn_gate.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
-        ts.push_back({p + "ffn_up.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
-        ts.push_back({p + "ffn_down.weight", {kFfnDim, kDModel}, rvec(kDModel * kFfnDim, 0.2f)});
+        ts.push_back({p + "ffn_gate.weight", {kDModel, static_cast<uint64_t>(layer_ffn)}, rvec(static_cast<size_t>(layer_ffn) * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_up.weight", {kDModel, static_cast<uint64_t>(layer_ffn)}, rvec(static_cast<size_t>(layer_ffn) * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_down.weight", {static_cast<uint64_t>(layer_ffn), kDModel}, rvec(static_cast<size_t>(kDModel) * layer_ffn, 0.2f)});
         ts.push_back({p + "post_ffw_norm_1.weight", {kDModel}, ones(kDModel, 0.9f)});
 
         // MoE FFN (Dual Dense + MoE)
@@ -473,6 +475,12 @@ void test_dense_ple_iswa_and_c_api() {
     EXPECT_TRUE(runner.weights().layers[1].is_intra_kv_shared, "layer 1 is intra-layer K=V");
     EXPECT_TRUE(runner.weights().layers[3].is_cross_kv_shared && runner.weights().layers[3].shared_kv_source_layer == 1,
                 "layer 3 is cross-layer KV shared from layer 1");
+    EXPECT_TRUE(cfg.ffn_dim == 32 &&
+                runner.weights().layers[0].ffn_dim == 16 &&
+                runner.weights().layers[1].ffn_dim == 32 &&
+                runner.weights().layers[2].ffn_dim == 16 &&
+                runner.weights().layers[3].ffn_dim == 32,
+                "per-layer feed_forward_length I32Arr parsed (max into cfg.ffn_dim)");
     EXPECT_TRUE(runner.ple().is_direct_token_mode(), "DirectToken PLE active");
 
     // 1a. Phase 4 multimodal soft-token embedding prefill validates inputs & advances KV position
@@ -1042,9 +1050,10 @@ void test_gemma4_sidecar_mtp_parity() {
     const std::vector<uint8_t> mtp_bytes = serialize_gguf_v3(kvs, ts);
 
     strix::Gemma4LoadOptions opts{};
-    opts.max_seq_len = 64;
-    opts.max_batch   = 16;
-    opts.force_cpu   = true;
+    opts.max_seq_len       = 64;
+    opts.max_batch         = 16;
+    opts.force_cpu         = true;
+    opts.use_mtp_shortlist = false;
 
     strix::Gemma4Runner base_cpu, mtp_cpu;
     std::string err;
@@ -1052,6 +1061,7 @@ void test_gemma4_sidecar_mtp_parity() {
     EXPECT_TRUE(mtp_cpu.init_from_buffer(opts, base_bytes.data(), base_bytes.size(), &err), "MTP runner CPU init");
     EXPECT_TRUE(mtp_cpu.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load synthetic MTP sidecar");
     EXPECT_TRUE(mtp_cpu.has_mtp(), "mtp_cpu.has_mtp() == true");
+    EXPECT_TRUE(mtp_cpu.mtp_shortlist_size() == 0, "full-vocab MTP has shortlist_size == 0");
     mtp_cpu.set_mtp_depth(3);
 
     const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
@@ -1068,13 +1078,31 @@ void test_gemma4_sidecar_mtp_parity() {
     strix_metrics_t met_mtp{};
     base_cpu.generate(prompt, 6, gp, cb, &toks_base, nullptr);
     mtp_cpu.generate(prompt, 6, gp, cb, &toks_mtp, &met_mtp);
-    EXPECT_TRUE(!toks_base.empty() && toks_base == toks_mtp, "CPU greedy decode MTP ON == MTP OFF");
+    EXPECT_TRUE(!toks_base.empty() && toks_base == toks_mtp, "CPU greedy decode MTP ON (full) == MTP OFF");
     EXPECT_TRUE(met_mtp.mtp_rounds > 0, "MTP executed >= 1 speculative draft round");
+
+    // Shortlisted MTP (32 rows on vocab_size=64) must also keep 100% verbatim greedy parity.
+    {
+        strix::Gemma4LoadOptions opts_sl = opts;
+        opts_sl.use_mtp_shortlist  = true;
+        opts_sl.mtp_shortlist_rows = 32;
+        strix::Gemma4Runner mtp_sl;
+        EXPECT_TRUE(mtp_sl.init_from_buffer(opts_sl, base_bytes.data(), base_bytes.size(), &err), "MTP shortlist CPU init");
+        EXPECT_TRUE(mtp_sl.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load MTP sidecar (shortlist)");
+        EXPECT_TRUE(mtp_sl.mtp_shortlist_size() == 32, "shortlist MTP has shortlist_size == 32");
+        mtp_sl.set_mtp_depth(3);
+        std::vector<int32_t> toks_sl;
+        strix_metrics_t met_sl{};
+        mtp_sl.generate(prompt, 6, gp, cb, &toks_sl, &met_sl);
+        EXPECT_TRUE(toks_sl == toks_base, "CPU greedy decode MTP ON (shortlist=32) == MTP OFF");
+        EXPECT_TRUE(met_sl.mtp_rounds > 0, "shortlist MTP executed >= 1 draft round");
+    }
 
 #if STRIX_HAS_VULKAN
     {
         strix::Gemma4LoadOptions opts_vk = opts;
         opts_vk.force_cpu = false;
+        opts_vk.use_mtp_shortlist = false;
         strix::Gemma4Runner mtp_vk;
         if (mtp_vk.init_from_buffer(opts_vk, base_bytes.data(), base_bytes.size(), &err) && mtp_vk.has_vulkan()) {
             EXPECT_TRUE(mtp_vk.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load MTP sidecar (Vulkan)");
@@ -1082,8 +1110,22 @@ void test_gemma4_sidecar_mtp_parity() {
             std::vector<int32_t> toks_vk;
             strix_metrics_t met_vk{};
             mtp_vk.generate(prompt, 6, gp, cb, &toks_vk, &met_vk);
-            EXPECT_TRUE(toks_vk == toks_base, "Vulkan greedy decode MTP ON == CPU base");
+            EXPECT_TRUE(toks_vk == toks_base, "Vulkan greedy decode MTP ON (full) == CPU base");
             EXPECT_TRUE(met_vk.mtp_rounds > 0, "Vulkan MTP executed >= 1 draft round");
+        }
+        strix::Gemma4LoadOptions opts_vk_sl = opts_vk;
+        opts_vk_sl.use_mtp_shortlist  = true;
+        opts_vk_sl.mtp_shortlist_rows = 32;
+        strix::Gemma4Runner mtp_vk_sl;
+        if (mtp_vk_sl.init_from_buffer(opts_vk_sl, base_bytes.data(), base_bytes.size(), &err) && mtp_vk_sl.has_vulkan()) {
+            EXPECT_TRUE(mtp_vk_sl.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load MTP sidecar (Vulkan shortlist)");
+            EXPECT_TRUE(mtp_vk_sl.mtp_shortlist_size() == 32, "Vulkan shortlist MTP has shortlist_size == 32");
+            mtp_vk_sl.set_mtp_depth(3);
+            std::vector<int32_t> toks_vk_sl;
+            strix_metrics_t met_vk_sl{};
+            mtp_vk_sl.generate(prompt, 6, gp, cb, &toks_vk_sl, &met_vk_sl);
+            EXPECT_TRUE(toks_vk_sl == toks_base, "Vulkan greedy decode MTP ON (shortlist=32) == CPU base");
+            EXPECT_TRUE(met_vk_sl.mtp_rounds > 0, "Vulkan shortlist MTP executed >= 1 draft round");
         }
     }
 #endif
@@ -1091,6 +1133,7 @@ void test_gemma4_sidecar_mtp_parity() {
     {
         strix::Gemma4LoadOptions opts_mtl = opts;
         opts_mtl.force_cpu = false;
+        opts_mtl.use_mtp_shortlist = false;
         strix::Gemma4Runner mtp_mtl;
         if (mtp_mtl.init_from_buffer(opts_mtl, base_bytes.data(), base_bytes.size(), &err) && mtp_mtl.has_metal()) {
             EXPECT_TRUE(mtp_mtl.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load MTP sidecar (Metal)");
@@ -1098,8 +1141,22 @@ void test_gemma4_sidecar_mtp_parity() {
             std::vector<int32_t> toks_mtl;
             strix_metrics_t met_mtl{};
             mtp_mtl.generate(prompt, 6, gp, cb, &toks_mtl, &met_mtl);
-            EXPECT_TRUE(toks_mtl == toks_base, "Metal greedy decode MTP ON == CPU base");
+            EXPECT_TRUE(toks_mtl == toks_base, "Metal greedy decode MTP ON (full) == CPU base");
             EXPECT_TRUE(met_mtl.mtp_rounds > 0, "Metal MTP executed >= 1 draft round");
+        }
+        strix::Gemma4LoadOptions opts_mtl_sl = opts_mtl;
+        opts_mtl_sl.use_mtp_shortlist  = true;
+        opts_mtl_sl.mtp_shortlist_rows = 32;
+        strix::Gemma4Runner mtp_mtl_sl;
+        if (mtp_mtl_sl.init_from_buffer(opts_mtl_sl, base_bytes.data(), base_bytes.size(), &err) && mtp_mtl_sl.has_metal()) {
+            EXPECT_TRUE(mtp_mtl_sl.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load MTP sidecar (Metal shortlist)");
+            EXPECT_TRUE(mtp_mtl_sl.mtp_shortlist_size() == 32, "Metal shortlist MTP has shortlist_size == 32");
+            mtp_mtl_sl.set_mtp_depth(3);
+            std::vector<int32_t> toks_mtl_sl;
+            strix_metrics_t met_mtl_sl{};
+            mtp_mtl_sl.generate(prompt, 6, gp, cb, &toks_mtl_sl, &met_mtl_sl);
+            EXPECT_TRUE(toks_mtl_sl == toks_base, "Metal greedy decode MTP ON (shortlist=32) == CPU base");
+            EXPECT_TRUE(met_mtl_sl.mtp_rounds > 0, "Metal shortlist MTP executed >= 1 draft round");
         }
     }
 #endif
