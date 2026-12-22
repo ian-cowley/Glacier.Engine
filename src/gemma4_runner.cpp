@@ -4352,8 +4352,30 @@ int32_t Gemma4Runner::generate(const int32_t* prompt_tokens,
                                strix_token_cb_t callback,
                                void* user_data,
                                strix_metrics_t* out_metrics) {
+    return generate_internal(prompt_tokens, n_prompt, gen_params, callback, user_data, out_metrics, /*do_reset=*/true);
+}
+
+int32_t Gemma4Runner::generate_continuation(const int32_t* prompt_tokens,
+                                            int32_t n_prompt,
+                                            const strix_gen_params_t& gen_params,
+                                            strix_token_cb_t callback,
+                                            void* user_data,
+                                            strix_metrics_t* out_metrics) {
+    return generate_internal(prompt_tokens, n_prompt, gen_params, callback, user_data, out_metrics, /*do_reset=*/false);
+}
+
+int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
+                                        int32_t n_prompt,
+                                        const strix_gen_params_t& gen_params,
+                                        strix_token_cb_t callback,
+                                        void* user_data,
+                                        strix_metrics_t* out_metrics,
+                                        bool do_reset) {
     if (!initialized_ || !prompt_tokens || n_prompt <= 0) return -1;
-    reset();
+    if (do_reset) {
+        reset();
+    }
+    const int32_t start_pos = do_reset ? 0 : cur_pos_;
 
     if (gen_params.seed != 0) rng_state_ = gen_params.seed;
     const int32_t max_tokens = gen_params.max_tokens > 0 ? gen_params.max_tokens : 128;
@@ -4378,10 +4400,10 @@ int32_t Gemma4Runner::generate(const int32_t* prompt_tokens,
     }
 
     const int32_t eff_n = static_cast<int32_t>(effective_prompt.size());
-    if (eff_n >= weights_.cfg.max_seq_len) return -2;
+    if (start_pos + eff_n >= weights_.cfg.max_seq_len) return -2;
 
     const double t_p0 = now_ms();
-    if (!prefill(effective_prompt.data(), eff_n, 0, nullptr, /*compute_logits=*/true)) {
+    if (!prefill(effective_prompt.data(), eff_n, start_pos, nullptr, /*compute_logits=*/true)) {
         return -2;
     }
     const double t_p1 = now_ms();
@@ -4480,7 +4502,7 @@ int32_t Gemma4Runner::generate(const int32_t* prompt_tokens,
     if (auto* pld = dynamic_cast<PromptLookupDrafter*>(drafter_)) {
         pld->push_token(cur_tok);
     }
-    int32_t pos = eff_n;
+    int32_t pos = start_pos + eff_n;
 
     auto maybe_force_close_think = [&]() {
         if (!keep_going || forced_think_close || !in_think || resolved_think_budget <= 0 ||
@@ -4554,7 +4576,7 @@ int32_t Gemma4Runner::generate(const int32_t* prompt_tokens,
     const double t_d1 = now_ms();
 
     if (out_metrics) {
-        out_metrics->prompt_tokens       = eff_n;
+        out_metrics->prompt_tokens       = start_pos + eff_n;
         out_metrics->generated_tokens    = generated;
         out_metrics->prefill_ms          = t_p1 - t_p0;
         out_metrics->decode_ms           = t_d1 - t_d0;

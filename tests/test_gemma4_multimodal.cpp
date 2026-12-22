@@ -279,6 +279,19 @@ int main() {
     const int32_t g_cpu = cpu.forward_single(5, 6, lc.data(), true);
     EXPECT_TRUE(g_cpu >= 0 && g_cpu < cpu.config().vocab_size, "CPU multimodal continuation greedy token valid");
 
+    // Verify generate_continuation preserves prior img(2)+aud(4) KV positions and reports prompt_tokens == 6 + n_prompt
+    cpu.reset();
+    EXPECT_TRUE(cpu.encode_image_tokens(img_soft.data(), 2, 0, &err), "CPU re-encode image for generate_continuation");
+    EXPECT_TRUE(cpu.encode_audio_tokens(aud_soft.data(), 4, 2, &err), "CPU re-encode audio for generate_continuation");
+    const int32_t cont_prompt[2] = {5, 6};
+    strix_gen_params_t cgp{};
+    cgp.max_tokens = 4;
+    cgp.temperature = 0.0f;
+    cgp.top_k = 1;
+    strix_metrics_t cmet{};
+    const int32_t n_cont = cpu.generate_continuation(cont_prompt, 2, cgp, nullptr, nullptr, &cmet);
+    EXPECT_TRUE(n_cont >= 1 && cmet.prompt_tokens == 8, "generate_continuation preserves KV pos (6+2=8)");
+
     strix::Gemma4LoadOptions opts_gpu = opts_cpu;
     opts_gpu.force_cpu = false;
 #if STRIX_HAS_VULKAN

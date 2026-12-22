@@ -2,11 +2,16 @@
 
 All notable changes to `Glacier.Engine` *(formerly `Glacier.Strix`)* are documented here chronologically.
 
-## [Unreleased]
+## v0.2.0 (2026-12-22)
 
-### Changed
-- Renamed repository from `Glacier.Strix` to **`Glacier.Engine`** (`GlacierEngine` CMake project with `Glacier::Engine` alias target) and added `backends/{amd,nvidia,apple}/README.md` documenting `Glacier.Engine.Amd`, `Glacier.Engine.Nvidia`, and `Glacier.Engine.Apple`.
-- Preserved all existing binary names (`strix-serve`, `strix-bench`, `libglacier_strix`), CMake targets, and C ABI symbols (`strix_api.h`) for backward compatibility.
+### Added & Changed
+- **Unified 3-Tier MoE Memory Hierarchy & ABI v3 (`PR #23`, `#25`, `#27`, `#29`, `#31`):** Added `ExpertMemoryManager` (Tier 0 `.gmoe.profile` GPRF v1 LRU cache, Tier 1 pinned host RAM + async DMA prefetch, Tier 2 4 KiB sector-aligned NVMe reads with 4 GiB OS headroom floor), bumped `STRIX_ABI_VERSION` to `3` (`192 B` `strix_load_params_t`), and added `.gmoe.profile` auto-save.
+- **Model-Agnostic Speculative Draft Trees (`ISpeculativeDrafter`, `DraftTree` `kMaxNodes=16`):** Decoupled `DFlash2Drafter`, `MtpSpeculator`, and `PromptLookupDrafter` behind `ISpeculativeDrafter` and widened tree verification across Qwen 4 and NemoChonk (`PR #23`, `#25`, `#27`, `#37`).
+- **C++ Apple Silicon Metal 4 Backend (`backends/apple/`):** Added native Objective-C++20 Metal 4 runtime (`15/15` `.metal` shaders, `MTLResourceStorageModeShared` GPU MoE slot pool) and ARM64 NEON kernels (`strix::neon`), passing `14/14` CTest on Apple M6.
+- **First-Class Gemma 4 & Multimodal HTTP Serving:** Added `Gemma4Runner` (CPU/Vulkan/Metal 4), `PleMode::DirectToken` (`E2B`/`E4B`), per-layer `feed_forward_length` array support, `shared_kv_layers` matching `llama.cpp`, `Q5_1` kernels, sidecar NextN MTP drafter with 16K GPU shortlist (`+14.3%` EVO-X1 `depth=1`, `+50.7%` warm M6 `depth=2`), C++ `Gemma4VisionTower`/`Gemma4AudioTower` (`--mmproj` + additive C ABI exports), and `strix-serve` OpenAI multimodal `/v1/chat/completions` (`image_url` P6 PPM/BMP/`x-strix-f32`, `image_patches`, `input_audio` WAV/`f32_mel`, buffered + SSE streaming) via `generate_continuation()`.
+- **CI Hygiene:** Bumped `actions/upload-artifact` from `v4` to `v7` in `.github/workflows/fuzz.yml`.
+- **Hardware Verification:** Full real-weight verification across EVO-X1 Vulkan (`gemma-4-E2B` 48/48 verbatim `llama.cpp`, `26B-A4B`, `31B`), Apple M6 Metal 4 (`E2B` `47.57 tok/s`, `26B-A4B` `29.73 tok/s` lookup / `15.23 tok/s` warm `.gmoe.profile`), and live `strix-serve` HTTP multimodal endpoints (`200` on both hosts).
+- **Repo Rename:** Renamed repository from `Glacier.Strix` to **`Glacier.Engine`** (`GlacierEngine` CMake project with `Glacier::Engine` alias target), preserving all `strix-*` binaries, `libglacier_strix`, and `strix_api.h` symbols.
 
 ## v0.1.0 (2026-12-10)
 

@@ -18,7 +18,7 @@ Because 64 GiB LPDDR5X-7500 APUs share a single `~112 GB/s` memory controller ac
 | :--- | :--- | :--- |
 | **`Glacier.Engine.Amd`** | [`backends/amd/`](backends/amd/README.md) | Active — Vulkan 1.3/1.4 RADV (`shaders/*.comp`) + Zen 5 AVX-512 (Strix Point / Radeon 890M `gfx1150`) |
 | **`Glacier.Engine.Nvidia`** | [`backends/nvidia/`](backends/nvidia/README.md) | Partial — CUDA DS4.1 HTQ2 MoE bridge (`cuda/*.cu`) + Windows/Linux Vulkan |
-| **`Glacier.Engine.Apple`** | [`backends/apple/`](backends/apple/README.md) | Planned — C++/Obj-C++ Metal 4 UMA + ARM64 NEON (C# Metal 4 already live in `Glacier.Gpu`, `Glacier.Tensor`, `Glacier.Inference`) |
+| **`Glacier.Engine.Apple`** | [`backends/apple/`](backends/apple/README.md) | Active — C++/Obj-C++20 Metal 4 UMA (15/15 `.metal` shaders, GPU MoE slot pool) + ARM64 NEON (`strix::neon`) |
 
 ![Glacier.Engine Overview](assets/overview.jpg)
 
@@ -55,6 +55,7 @@ Measured on a 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (Ryzen A
 | **Hybrid Drafter & Shaders** | **`1.17x–1.28x`** 40L GPU speedup · **`39x–51x`** `StrixSpinPool` vs `libgomp` | `CN=16` GDN prefill, chunk-extrema LM head, `HybridDrafterRouter` (`DFlash2` + `blk.40` MTP) |
 | **Multi-Node Team Fleet** | **4/4** encrypted `strixs://` peers · **1.36x** SSE dispatch speedup | `X25519+ML-KEM-768+ChaCha20-Poly1305` links with `delta.reasoning_content` & `prefer_member` routing |
 | **`IQ4_NL` PLE Split Shards** | Native `GGML_TYPE_IQ4_NL` PLE Engram + auto shard 2/2 attach | Loads split-shard GGUF PLE Engram tables (e.g., `LuceQwen4-35B-Fast-UD-Q4_K_XL` with embedded `blk.40` MTP) with SIMD parity |
+| **Gemma 4 + Multimodal (`v0.2.0`)** | **E2B `47.57 tok/s`** (M6 Metal 4) · **26B-A4B `17.40 tok/s`** (EVO-X1 MTP) / **`29.73–32.94`** (Lookup) · **31B `2.91 tok/s`** | `PLE=DIRECT`, `shared_kv_layers`, `mmproj` Vision+Audio HTTP `/v1/chat/completions` (PPM/BMP/WAV/`f32_mel`/SSE), 16K MTP shortlist, `.gmoe.profile` warm-load (`+78%` M6) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for the hardware bus shootout, `2026-12-09` R&D suite, 5-request parity proof, and OpenCode progression.
 
@@ -63,9 +64,9 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the hardware bus shootout, `202
 - [Getting Started Tutorial](docs/tutorials/01_getting_started.md) — prerequisites, CMake build, weight downloads, and first completion
 - [User Manual](docs/manual.md) — `strix-serve` / `strix-bench` flags, environment overrides, `--team` fleet dispatch, and OpenCode + `MemEx` setup
 - [Architecture](docs/architecture.md) — `VkMegaArena` BDA shaders, `HybridDrafterRouter`, `INT8` QSA KV, `StrixSpinPool`, and layout
-- [C ABI Reference](docs/reference/c_abi.md) — `STRIX_ABI_VERSION 2`, `strix_load_params_t`, `strix_api.h` lifecycle, and `Glacier.Inference` P/Invoke notes
-- [Benchmarks](docs/benchmarks.md) — complete EVO-X1 hardware shootout, R&D suites, `256K` 3-needle runs, and fleet metrics
-- [Changelog](CHANGELOG.md) — release history through `v0.1.0`
+- [C ABI Reference](docs/reference/c_abi.md) — `STRIX_ABI_VERSION 3`, `strix_load_params_t` (`192 B`), multimodal exports, and `Glacier.Inference` P/Invoke notes
+- [Benchmarks](docs/benchmarks.md) — complete EVO-X1 & Apple M6 Metal 4 hardware shootout, Gemma 4 tables, `256K` 3-needle runs, and fleet metrics
+- [Changelog](CHANGELOG.md) — release history through `v0.2.0`
 
 ## Part of the Glacier Ecosystem
 
