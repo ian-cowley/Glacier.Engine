@@ -362,7 +362,7 @@ void main() {
         uint upScOff     = isUp2 ? UP_SC2_OFF    : UP_SC_OFF;
         uint64_t upRowStride = isUp2 ? 192ul : 288ul;
 
-        if (SPEC_B1 == 1u) {
+        if (SPEC_B1 == 1u || (SPEC_B1 == 0u && (pc.flags & 1u) != 0u)) {
             uint eid = U32Buf(pc.c_addr).d[grpIdx];
             if (eid >= N_EXP) return;
             uint64_t expBase  = pc.a_addr + uint64_t(eid) * uint64_t(strideBytes);
@@ -685,7 +685,7 @@ void main() {
         uint dnQ2Off     = isUp2 ? DN_Q2_2_OFF   : DN_Q2_OFF;
         uint dnScOff     = isUp2 ? DN_SC2_OFF    : DN_SC_OFF;
 
-        if (SPEC_B1 == 1u) {
+        if (SPEC_B1 == 1u || (SPEC_B1 == 0u && (pc.flags & 1u) != 0u)) {
             uint eid = U32Buf(pc.c_addr).d[grpIdx];
             if (eid >= N_EXP) {
                 if (lane == 0u) {

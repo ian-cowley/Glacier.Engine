@@ -317,8 +317,8 @@ if(STRIX_ENGINE_SOURCES AND (STRIX_HAS_AVX512 OR STRIX_HAS_NEON))
         target_link_libraries(strix-bench PRIVATE strix_engine)
     endif()
 
-    # Nemochonk Variable-Quant sensitivity profiler & Core GGUF repacker
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_nemochonk_varquant.cpp")
+    # Nemochonk Variable-Quant sensitivity profiler & Core GGUF repacker (requires Vulkan)
+    if(STRIX_ENABLE_VULKAN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_nemochonk_varquant.cpp")
         add_executable(strix-nemochonk-varquant src/strix_nemochonk_varquant.cpp)
         target_compile_options(strix-nemochonk-varquant PRIVATE ${STRIX_CXX_FLAGS})
         target_link_libraries(strix-nemochonk-varquant PRIVATE strix_engine Threads::Threads)
@@ -424,7 +424,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parser_regressions.cpp" AND EX
     add_test(NAME test_parser_regressions COMMAND test_parser_regressions)
 endif()
 
-if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_runner.cpp")
+if(STRIX_ENABLE_VULKAN AND TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_runner.cpp")
     enable_testing()
     add_executable(test_nemochonk_runner tests/test_nemochonk_runner.cpp)
     target_include_directories(test_nemochonk_runner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")

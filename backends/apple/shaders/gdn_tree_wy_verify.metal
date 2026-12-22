@@ -8,7 +8,7 @@
 //   sKQ[16][16]  float  : 16 * 16 *  4 =  1,024 bytes
 //   sGamma[16]   float  :      16 *  4 =     64 bytes
 //   sParent[16]  int    :      16 *  4 =     64 bytes
-//   TOTAL                             = 18,432 bytes (18.00 KiB <= 32.00 KiB cap)
+//   TOTAL                             = 18,560 bytes (18.125 KiB <= 32.00 KiB cap)
 //
 // Dispatch: threadgroups = (1024, 1, 1), threadsPerThreadgroup = (128, 1, 1) (4 simdgroups x 32 lanes).
 
@@ -32,7 +32,7 @@ constant uint kGdnTreeWyTgBytes =
     + (16u * sizeof(float))        // sGamma
     + (16u * sizeof(int));         // sParent
 
-static_assert(kGdnTreeWyTgBytes == 18432u && kGdnTreeWyTgBytes <= 32768u,
+static_assert(kGdnTreeWyTgBytes == 18560u && kGdnTreeWyTgBytes <= 32768u,
               "gdn_tree_wy_verify threadgroup memory exceeds 32 KiB Apple Silicon limit!");
 
 inline float4 load_bf16x4(const device uint2* B, uint idx) {

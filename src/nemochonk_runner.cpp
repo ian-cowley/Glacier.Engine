@@ -395,7 +395,9 @@ bool stream_strixm5_layer(VkRuntime& rt,
         }
 
 #if !defined(_WIN32)
+#if defined(POSIX_FADV_SEQUENTIAL)
         ::posix_fadvise(fd, static_cast<off_t>(hdr.data_offset), static_cast<off_t>(payload_bytes), POSIX_FADV_SEQUENTIAL);
+#endif
         const size_t chunk_sz = 64ULL << 20;
         void* mapped = ::mmap(nullptr, static_cast<size_t>(hdr.data_offset) + payload_bytes, PROT_READ, MAP_SHARED, fd, 0);
         if (mapped != MAP_FAILED) {
@@ -428,7 +430,9 @@ bool stream_strixm5_layer(VkRuntime& rt,
                 }
             }
         }
+#if defined(POSIX_FADV_DONTNEED)
         ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
         ::close(fd);
 #else
         const size_t chunk_sz = 16ULL << 20;

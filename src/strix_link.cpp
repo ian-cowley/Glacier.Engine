@@ -1463,6 +1463,9 @@ bool random_bytes(uint8_t* dst, size_t len) {
         off += chunk;
     }
     return true;
+#elif defined(__APPLE__)
+    ::arc4random_buf(dst, len);
+    return true;
 #else
     size_t off = 0;
     while (off < len) {

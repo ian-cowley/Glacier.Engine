@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Wave32 BDA Q5_1 Direct-FP32 GEMV (used by Gemma 4 26B-A4B UD-Q4_K_M ffn_down_exps).
+// Block layout (24 bytes = 6 uint32 per 32 elements):
+//   [0]:    packHalf2x16(d, m)
+//   [1]:    qh (bit j is the 5th bit of element j in 0..31)
+//   [2..5]: qs[16] (low nibble = elem 0..15, high nibble = elem 16..31)
+// Dispatch: n_wg = (N + 3) / 4, gx = min(n_wg, 32768), gy = (n_wg + 32767) / 32768,
+//           local_size_x = 128 (requiredSubgroupSize = 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t xds_addr;
+    uint64_t y_addr;
+    uint     K;
+    uint     N;
+    uint     B;
+    uint     flags;
+} pc;
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row  = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 4u + warp;
+    if (row >= pc.N) return;
+
+    uint nb32 = pc.K >> 5;
+    U32Buf   W = U32Buf(pc.w_addr + uint64_t(row) * uint64_t(nb32) * 24ul);
+    F32ROBuf X = F32ROBuf(pc.x_addr);
+
+    float acc[MAX_B];
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) acc[bi] = 0.0;
+
+    for (uint blk = lane; blk < nb32; blk += 32u) {
+        uint bo = blk * 6u;
+        vec2 dm = unpackHalf2x16(W.d[bo]);
+        float d = dm.x;
+        float m = dm.y;
+        uint qh = W.d[bo + 1u];
+        uint xBase = blk * 32u;
+
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint qw = W.d[bo + 2u + j];
+            [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+                uint el = j * 4u + l;
+                uint b  = (qw >> (l * 8u)) & 0xFFu;
+                float q_lo = float((b & 0x0Fu) | (((qh >> el) & 1u) << 4u));
+                float q_hi = float((b >> 4u)   | (((qh >> (el + 16u)) & 1u) << 4u));
+                float w_lo = fma(d, q_lo, m);
+                float w_hi = fma(d, q_hi, m);
+                [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                    if (bi < pc.B) {
+                        uint xb = bi * pc.K + xBase + el;
+                        acc[bi] += w_lo * X.d[xb] + w_hi * X.d[xb + 16u];
+                    }
+                }
+            }
+        }
+    }
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+        if (bi < pc.B) {
+            float s = subgroupAdd(acc[bi]);
+            if (lane == 0u) {
+                uint yidx = bi * pc.N + row;
+                if ((pc.flags & 1u) != 0u) Y.d[yidx] += s;
+                else Y.d[yidx] = s;
+            }
+        }
+    }
+}

@@ -2,6 +2,12 @@
 #include "strix/nemochonk_moe.h"
 #include "strix/vk_runtime.h"
 
+#if !STRIX_HAS_VULKAN
+static constexpr uint32_t VK_PHYSICAL_DEVICE_TYPE_OTHER        = 0u;
+static constexpr uint32_t VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU = 2u;
+static constexpr uint32_t VK_PHYSICAL_DEVICE_TYPE_CPU          = 4u;
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -350,12 +356,14 @@ void test_vk_device_filtering() {
                     "Software-only host rejected");
     }
 
+#if STRIX_HAS_VULKAN
     // Out-of-range & negative ordinals must fail cleanly with a diagnostic message.
     strix::VkRuntime vk;
     std::string err;
     EXPECT_TRUE(!vk.init(99, &err) && !err.empty(), "VkRuntime::init(99) fails cleanly with diagnostic");
     err.clear();
     EXPECT_TRUE(!vk.init(-1, &err) && !err.empty(), "VkRuntime::init(-1) fails cleanly with diagnostic");
+#endif
 }
 
 } // namespace

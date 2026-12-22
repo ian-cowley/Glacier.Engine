@@ -665,7 +665,9 @@ bool GgufArchive::parse_file(const std::string& path,
 
     fsize = static_cast<size_t>(st.st_size);
     if (no_mmap) {
+#if defined(POSIX_FADV_RANDOM) && defined(POSIX_FADV_SEQUENTIAL)
         (void)::posix_fadvise(fd, 0, 0, random_access ? POSIX_FADV_RANDOM : POSIX_FADV_SEQUENTIAL);
+#endif
     } else {
         base = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
         if (base == MAP_FAILED) {
@@ -846,7 +848,9 @@ bool GgufArchive::parse_file(const std::string& path,
 
 #ifndef _WIN32
     if (no_mmap && fd >= 0) {
+#if defined(POSIX_FADV_DONTNEED)
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     }
 #endif
 

@@ -142,4 +142,18 @@ if(APPLE AND STRIX_ENABLE_METAL)
         "${STRIX_FOUNDATION_FRAMEWORK}"
     )
     set(STRIX_HAS_METAL_BACKEND TRUE)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metal_runtime.cpp")
+        enable_testing()
+        add_executable(test_metal_runtime "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metal_runtime.cpp")
+        target_include_directories(test_metal_runtime PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${STRIX_APPLE_DIR}"
+        )
+        if(DEFINED STRIX_CXX_FLAGS)
+            target_compile_options(test_metal_runtime PRIVATE ${STRIX_CXX_FLAGS})
+        endif()
+        target_link_libraries(test_metal_runtime PRIVATE strix_metal strix_core Threads::Threads)
+        add_test(NAME test_metal_runtime COMMAND test_metal_runtime)
+    endif()
 endif()

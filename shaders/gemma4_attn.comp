@@ -34,10 +34,10 @@ layout(push_constant) uniform PC {
     uint     base_pos;
     uint     batch;
     uint     sliding_window;   // 0 = global attention, >0 = SWA window & ring capacity
-    uint     flags;            // bit 0: is_tree_verify
+    uint     flags;            // bit 0: is_tree_verify, bit 1: single_verify_node (_pad = node_idx)
     float    attn_scale;       // 1.0f for Gemma 4
     float    softcap;          // >0 = logit softcap (e.g. 50.0f), 0 = disabled
-    uint     _pad;
+    uint     _pad;             // when (flags & 2u) != 0: verify_node_idx (0..15)
 } pc;
 
 shared float sRed[128];
@@ -77,11 +77,13 @@ void main() {
     uint groupSize = max(1u, pc.n_heads / pc.n_kv_heads);
     uint kvh       = qh / groupSize;
     uint hd        = pc.head_dim;
-    bool isTree    = (pc.flags & 1u) != 0u;
+    bool isTree       = (pc.flags & 1u) != 0u;
+    bool isSingleNode = (pc.flags & 2u) != 0u;
+    uint maskIdx      = isSingleNode ? pc._pad : tok;
 
-    uint qPos = pc.base_pos + tok;
+    uint qPos = pc.base_pos + maskIdx;
     if (isTree && pc.node_pos_addr != 0ul) {
-        qPos = U32ROBuf(pc.node_pos_addr).d[tok];
+        qPos = U32ROBuf(pc.node_pos_addr).d[maskIdx];
     }
 
     uint winStart = 0u;
@@ -131,12 +133,12 @@ void main() {
         mVal = mNew;
     }
 
-    // 2. Attend over active DraftTree verify nodes [0 .. batch - 1] matching ancestor_mask
+    // 2. Attend over active DraftTree verify nodes [0 .. nNodes - 1] matching ancestor_mask
     if (isTree && pc.k_verify_addr != 0ul && pc.v_verify_addr != 0ul) {
-        uint mask = (pc.tree_mask_addr != 0ul && tok < 16u) ? U32ROBuf(pc.tree_mask_addr).d[tok] : 0xFFFFu;
+        uint mask = (pc.tree_mask_addr != 0ul && maskIdx < 16u) ? U32ROBuf(pc.tree_mask_addr).d[maskIdx] : 0xFFFFu;
         F32ROBuf KV = F32ROBuf(pc.k_verify_addr);
         F32ROBuf VV = F32ROBuf(pc.v_verify_addr);
-        uint nNodes = min(pc.batch, 16u);
+        uint nNodes = min(isSingleNode ? (maskIdx + 1u) : pc.batch, 16u);
         for (uint rel = 0u; rel < nNodes; ++rel) {
             if (((mask >> rel) & 1u) == 0u) continue;
             uint rPos = (pc.node_pos_addr != 0ul) ? U32ROBuf(pc.node_pos_addr).d[rel] : (pc.base_pos + rel);
