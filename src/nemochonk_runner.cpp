@@ -1520,7 +1520,7 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
                 rt_->cmd_dispatch(cb, pipe_moe_m3_b1_, &pm3, sizeof(pm3), 96u, 10u, 1u);
                 cmd_barrier(cb);
             } else {
-                const bool cap2 = (ub <= 3u);
+                const bool cap2 = (ub <= 2u);
                 PcNemochonkMoe pm1{
                     sc_.moe_topk_ids.bda, sc_.moe_groups.bda, sc_.moe_group_meta.bda, sc_.moe_indirect.bda,
                     0ul, 0ul, 0ul, 0ul,
@@ -2920,7 +2920,7 @@ bool NemochonkRunner::profile_lab_stages(const int32_t* sample_tokens,
                         rt_->cmd_dispatch(work_cb_, pipe_moe_m3_b1_, &pm3, sizeof(pm3), 96u, 10u, 1u);
                         cmd_barrier(work_cb_);
                     } else {
-                        const bool cap2 = (ub <= 3u);
+                        const bool cap2 = (ub <= 2u);
                         PcNemochonkMoe pm1{sc_.moe_topk_ids.bda, sc_.moe_groups.bda, sc_.moe_group_meta.bda, sc_.moe_indirect.bda, 0ul, 0ul, 0ul, 0ul, 1u, ub, cap2 ? 2u : 0u, cfg_.routed_scale, cfg_.relu_clamp, 0u};
                         rt_->cmd_dispatch(work_cb_, pipe_moe_m1_, &pm1, sizeof(pm1), 1u, 1u, 1u);
                         cmd_barrier(work_cb_);
