@@ -141,6 +141,22 @@ STRIX_API int32_t strix_generate(strix_engine_t* engine,
                                  void* user_data,
                                  strix_metrics_t* out_metrics);
 
+// Multimodal soft-token prefill (Gemma 4 Vision / Audio tower outputs).
+// Returns 0 on success, -1 on invalid args, -2 on unsupported engine/failure, -3 on exception.
+STRIX_API int32_t strix_prefill_embeddings(strix_engine_t* engine,
+                                           const float* embeddings,
+                                           int32_t n_tokens,
+                                           int32_t start_pos,
+                                           float* out_logits);
+STRIX_API int32_t strix_encode_image_tokens(strix_engine_t* engine,
+                                            const float* soft_tokens,
+                                            int32_t n_tokens,
+                                            int32_t start_pos);
+STRIX_API int32_t strix_encode_audio_tokens(strix_engine_t* engine,
+                                            const float* soft_tokens,
+                                            int32_t n_tokens,
+                                            int32_t start_pos);
+
 // Tokenizer & metadata helpers for thin C# / Python wrappers.
 STRIX_API int32_t strix_vocab_size(const strix_engine_t* engine);
 STRIX_API int32_t strix_eos_token(const strix_engine_t* engine);

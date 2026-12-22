@@ -676,6 +676,28 @@ void test_dense_ple_iswa_and_c_api() {
 
                 strix_metrics_t met{};
                 EXPECT_TRUE(p_gen(eng, prompt, 6, &gp, nullptr, nullptr, &met) >= 0, "strix_generate Gemma 4 succeeds");
+
+                // Verify additive multimodal C ABI exports on live Gemma 4 engine
+                using fn_pe_t  = int32_t (*)(strix_engine_t*, const float*, int32_t, int32_t, float*);
+                using fn_img_t = int32_t (*)(strix_engine_t*, const float*, int32_t, int32_t);
+                using fn_aud_t = int32_t (*)(strix_engine_t*, const float*, int32_t, int32_t);
+                using fn_rst_t = void (*)(strix_engine_t*);
+                auto p_pe  = reinterpret_cast<fn_pe_t>(load_sym("strix_prefill_embeddings"));
+                auto p_img = reinterpret_cast<fn_img_t>(load_sym("strix_encode_image_tokens"));
+                auto p_aud = reinterpret_cast<fn_aud_t>(load_sym("strix_encode_audio_tokens"));
+                auto p_rst = reinterpret_cast<fn_rst_t>(load_sym("strix_reset"));
+                EXPECT_TRUE(p_pe && p_img && p_aud && p_rst, "multimodal C ABI symbols exported");
+                if (p_pe && p_img && p_aud && p_rst) {
+                    p_rst(eng);
+                    std::vector<float> emb(static_cast<size_t>(cfg.d_model), 0.05f);
+                    std::vector<float> mlog(static_cast<size_t>(cfg.vocab_size), 0.0f);
+                    EXPECT_TRUE(p_pe(eng, nullptr, 1, 0, nullptr) == -1, "strix_prefill_embeddings rejects null embeds");
+                    EXPECT_TRUE(p_img(eng, nullptr, 1, 0) == -1, "strix_encode_image_tokens rejects null");
+                    EXPECT_TRUE(p_aud(eng, nullptr, 1, 0) == -1, "strix_encode_audio_tokens rejects null");
+                    EXPECT_TRUE(p_pe(eng, emb.data(), 1, 0, mlog.data()) == 0, "strix_prefill_embeddings succeeds");
+                    EXPECT_TRUE(p_img(eng, emb.data(), 1, 1) == 0, "strix_encode_image_tokens succeeds");
+                    EXPECT_TRUE(p_aud(eng, emb.data(), 1, 2) == 0, "strix_encode_audio_tokens succeeds");
+                }
                 p_free(eng);
             }
 #ifdef _WIN32
@@ -958,6 +980,131 @@ void test_metal_vs_cpu_parity() {
 }
 #endif
 
+void test_gemma4_sidecar_mtp_parity() {
+    std::printf("[test] 4. Gemma4Runner sidecar MTP (draft parity & greedy MTP ON == OFF)...\n");
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    const std::vector<uint8_t> base_bytes = build_dense_ple_gemma4_gguf(vf);
+
+    // Build synthetic single-layer Gemma 4 NextN MTP sidecar matching base dims (d=16, h=2, kvh=1, hd=8, ffn=32)
+    constexpr int32_t d = 16, n_heads = 2, n_kv = 1, hd = 8, ffn = 32;
+    uint32_t rng = 0x51A7BEEFu;
+    auto rand_vec = [&](size_t n, float scale = 0.25f) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            v[i] = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * scale;
+        }
+        return v;
+    };
+    auto ones_vec = [&](size_t n) { return std::vector<float>(n, 1.0f); };
+
+    std::vector<GgufKvDef> kvs;
+    auto add_str = [&](const std::string& k, const std::string& v) {
+        GgufKvDef kv{}; kv.key = k; kv.kind = GgufKvDef::Str; kv.s = v; kvs.push_back(std::move(kv));
+    };
+    auto add_u32 = [&](const std::string& k, uint32_t v) {
+        GgufKvDef kv{}; kv.key = k; kv.kind = GgufKvDef::U32; kv.u32 = v; kvs.push_back(std::move(kv));
+    };
+    auto add_f32 = [&](const std::string& k, float v) {
+        GgufKvDef kv{}; kv.key = k; kv.kind = GgufKvDef::F32; kv.f32 = v; kvs.push_back(std::move(kv));
+    };
+    add_str("general.architecture", "gemma4");
+    add_u32("gemma4.mtp.block_index", 6u);
+    add_u32("gemma4.mtp.v_norm", 1u);
+    add_u32("gemma4.mtp.use_post_norm_hidden", 1u);
+    add_str("gemma4.mtp.ffn_activation", "geglu");
+    add_f32("gemma4.mtp.attn_scale", 1.0f / std::sqrt(static_cast<float>(hd)));
+    add_u32("gemma4.attention.head_count", static_cast<uint32_t>(n_heads));
+    add_u32("gemma4.attention.head_count_kv", static_cast<uint32_t>(n_kv));
+    add_u32("gemma4.attention.key_length", static_cast<uint32_t>(hd));
+    add_u32("gemma4.feed_forward_length", static_cast<uint32_t>(ffn));
+    add_f32("gemma4.rope.freq_base", 10000.0f);
+    add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+
+    const std::string p = "blk.6.";
+    std::vector<GgufTensorDef> ts = {
+        {p + "nextn.enorm.weight",            {d},            ones_vec(d)},
+        {p + "nextn.hnorm.weight",            {d},            ones_vec(d)},
+        {p + "nextn.eh_proj.weight",          {2 * d, d},     rand_vec(2 * d * d)},
+        {p + "nextn.shared_head_norm.weight", {d},            ones_vec(d)},
+        {p + "attn_norm.weight",              {d},            ones_vec(d)},
+        {p + "attn_q.weight",                 {d, n_heads * hd}, rand_vec(d * n_heads * hd)},
+        {p + "attn_k.weight",                 {d, n_kv * hd}, rand_vec(d * n_kv * hd)},
+        {p + "attn_v.weight",                 {d, n_kv * hd}, rand_vec(d * n_kv * hd)},
+        {p + "attn_output.weight",            {n_heads * hd, d}, rand_vec(n_heads * hd * d)},
+        {p + "attn_q_norm.weight",            {hd},           ones_vec(hd)},
+        {p + "attn_k_norm.weight",            {hd},           ones_vec(hd)},
+        {p + "ffn_norm.weight",               {d},            ones_vec(d)},
+        {p + "ffn_gate.weight",               {d, ffn},       rand_vec(d * ffn)},
+        {p + "ffn_up.weight",                 {d, ffn},       rand_vec(d * ffn)},
+        {p + "ffn_down.weight",               {ffn, d},       rand_vec(ffn * d)},
+    };
+    const std::vector<uint8_t> mtp_bytes = serialize_gguf_v3(kvs, ts);
+
+    strix::Gemma4LoadOptions opts{};
+    opts.max_seq_len = 64;
+    opts.max_batch   = 16;
+    opts.force_cpu   = true;
+
+    strix::Gemma4Runner base_cpu, mtp_cpu;
+    std::string err;
+    EXPECT_TRUE(base_cpu.init_from_buffer(opts, base_bytes.data(), base_bytes.size(), &err), "MTP base CPU init");
+    EXPECT_TRUE(mtp_cpu.init_from_buffer(opts, base_bytes.data(), base_bytes.size(), &err), "MTP runner CPU init");
+    EXPECT_TRUE(mtp_cpu.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load synthetic MTP sidecar");
+    EXPECT_TRUE(mtp_cpu.has_mtp(), "mtp_cpu.has_mtp() == true");
+    mtp_cpu.set_mtp_depth(3);
+
+    const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+    strix_gen_params_t gp{};
+    gp.max_tokens  = 12;
+    gp.temperature = 0.0f;
+    gp.top_k       = 1;
+
+    std::vector<int32_t> toks_base, toks_mtp;
+    auto cb = [](int32_t tok, const char*, void* ud) -> int {
+        static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+        return 0;
+    };
+    strix_metrics_t met_mtp{};
+    base_cpu.generate(prompt, 6, gp, cb, &toks_base, nullptr);
+    mtp_cpu.generate(prompt, 6, gp, cb, &toks_mtp, &met_mtp);
+    EXPECT_TRUE(!toks_base.empty() && toks_base == toks_mtp, "CPU greedy decode MTP ON == MTP OFF");
+    EXPECT_TRUE(met_mtp.mtp_rounds > 0, "MTP executed >= 1 speculative draft round");
+
+#if STRIX_HAS_VULKAN
+    {
+        strix::Gemma4LoadOptions opts_vk = opts;
+        opts_vk.force_cpu = false;
+        strix::Gemma4Runner mtp_vk;
+        if (mtp_vk.init_from_buffer(opts_vk, base_bytes.data(), base_bytes.size(), &err) && mtp_vk.has_vulkan()) {
+            EXPECT_TRUE(mtp_vk.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load MTP sidecar (Vulkan)");
+            mtp_vk.set_mtp_depth(3);
+            std::vector<int32_t> toks_vk;
+            strix_metrics_t met_vk{};
+            mtp_vk.generate(prompt, 6, gp, cb, &toks_vk, &met_vk);
+            EXPECT_TRUE(toks_vk == toks_base, "Vulkan greedy decode MTP ON == CPU base");
+            EXPECT_TRUE(met_vk.mtp_rounds > 0, "Vulkan MTP executed >= 1 draft round");
+        }
+    }
+#endif
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    {
+        strix::Gemma4LoadOptions opts_mtl = opts;
+        opts_mtl.force_cpu = false;
+        strix::Gemma4Runner mtp_mtl;
+        if (mtp_mtl.init_from_buffer(opts_mtl, base_bytes.data(), base_bytes.size(), &err) && mtp_mtl.has_metal()) {
+            EXPECT_TRUE(mtp_mtl.load_mtp_sidecar_buffer(mtp_bytes.data(), mtp_bytes.size(), &err), "load MTP sidecar (Metal)");
+            mtp_mtl.set_mtp_depth(3);
+            std::vector<int32_t> toks_mtl;
+            strix_metrics_t met_mtl{};
+            mtp_mtl.generate(prompt, 6, gp, cb, &toks_mtl, &met_mtl);
+            EXPECT_TRUE(toks_mtl == toks_base, "Metal greedy decode MTP ON == CPU base");
+            EXPECT_TRUE(met_mtl.mtp_rounds > 0, "Metal MTP executed >= 1 draft round");
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -970,6 +1117,7 @@ int main() {
 #if STRIX_HAS_METAL && defined(__APPLE__)
     test_metal_vs_cpu_parity();
 #endif
+    test_gemma4_sidecar_mtp_parity();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_gemma4_runner all checks passed!\n");

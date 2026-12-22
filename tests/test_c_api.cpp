@@ -177,6 +177,12 @@ void test_load_guards() {
     EXPECT_TRUE(strix_m5_open_dir(nullptr, err, sizeof(err)) < 0, "strix_m5_open_dir rejects nullptr");
     EXPECT_TRUE(strix_m5_open_dir("", err, sizeof(err)) < 0, "strix_m5_open_dir rejects empty path");
     strix_m5_forward_moe_task(0, nullptr, nullptr, nullptr, 1, nullptr, -1, 1); // must safely no-op on bad ith/ptrs
+
+    // Multimodal C ABI v3 guards
+    float dummy_emb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    EXPECT_TRUE(strix_prefill_embeddings(nullptr, dummy_emb, 1, 0, nullptr) == -1, "strix_prefill_embeddings rejects nullptr engine");
+    EXPECT_TRUE(strix_encode_image_tokens(nullptr, dummy_emb, 1, 0) == -1, "strix_encode_image_tokens rejects nullptr engine");
+    EXPECT_TRUE(strix_encode_audio_tokens(nullptr, dummy_emb, 1, 0) == -1, "strix_encode_audio_tokens rejects nullptr engine");
 }
 #endif
 
