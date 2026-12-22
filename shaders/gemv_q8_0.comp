@@ -177,7 +177,56 @@ void main() {
         }
     } else {
         Vec4Buf X4 = Vec4Buf(pc.x_addr);
-        if (MAX_B == 1u && nb32 >= 32u) {
+        if (MAX_B == 1u && nb32 == 96u) {
+            if (!splitK || warp == 0u) {
+            uint bo0 = lane * 17u;
+            uint bo1 = (lane + 32u) * 17u;
+            uint bo2 = (lane + 64u) * 17u;
+            float wd0 = unpackHalf2x16(uint(W.d[bo0])).x;
+            float wd1 = unpackHalf2x16(uint(W.d[bo1])).x;
+            float wd2 = unpackHalf2x16(uint(W.d[bo2])).x;
+            u16vec4 a0 = U16x4Buf(rowAddr + uint64_t(bo0 + 1u)  * 2ul).d[0];
+            u16vec4 a1 = U16x4Buf(rowAddr + uint64_t(bo0 + 5u)  * 2ul).d[0];
+            u16vec4 a2 = U16x4Buf(rowAddr + uint64_t(bo0 + 9u)  * 2ul).d[0];
+            u16vec4 a3 = U16x4Buf(rowAddr + uint64_t(bo0 + 13u) * 2ul).d[0];
+            u16vec4 b0 = U16x4Buf(rowAddr + uint64_t(bo1 + 1u)  * 2ul).d[0];
+            u16vec4 b1 = U16x4Buf(rowAddr + uint64_t(bo1 + 5u)  * 2ul).d[0];
+            u16vec4 b2 = U16x4Buf(rowAddr + uint64_t(bo1 + 9u)  * 2ul).d[0];
+            u16vec4 b3 = U16x4Buf(rowAddr + uint64_t(bo1 + 13u) * 2ul).d[0];
+            u16vec4 c0 = U16x4Buf(rowAddr + uint64_t(bo2 + 1u)  * 2ul).d[0];
+            u16vec4 c1 = U16x4Buf(rowAddr + uint64_t(bo2 + 5u)  * 2ul).d[0];
+            u16vec4 c2 = U16x4Buf(rowAddr + uint64_t(bo2 + 9u)  * 2ul).d[0];
+            u16vec4 c3 = U16x4Buf(rowAddr + uint64_t(bo2 + 13u) * 2ul).d[0];
+            uint xb0 = lane * 8u;
+            uint xb1 = (lane + 32u) * 8u;
+            uint xb2 = (lane + 64u) * 8u;
+            float s0 = dot(unpackS8x4(uint(a0.x), uint(a0.y)), X4.d[xb0 + 0u])
+                     + dot(unpackS8x4(uint(a0.z), uint(a0.w)), X4.d[xb0 + 1u])
+                     + dot(unpackS8x4(uint(a1.x), uint(a1.y)), X4.d[xb0 + 2u])
+                     + dot(unpackS8x4(uint(a1.z), uint(a1.w)), X4.d[xb0 + 3u])
+                     + dot(unpackS8x4(uint(a2.x), uint(a2.y)), X4.d[xb0 + 4u])
+                     + dot(unpackS8x4(uint(a2.z), uint(a2.w)), X4.d[xb0 + 5u])
+                     + dot(unpackS8x4(uint(a3.x), uint(a3.y)), X4.d[xb0 + 6u])
+                     + dot(unpackS8x4(uint(a3.z), uint(a3.w)), X4.d[xb0 + 7u]);
+            float s1 = dot(unpackS8x4(uint(b0.x), uint(b0.y)), X4.d[xb1 + 0u])
+                     + dot(unpackS8x4(uint(b0.z), uint(b0.w)), X4.d[xb1 + 1u])
+                     + dot(unpackS8x4(uint(b1.x), uint(b1.y)), X4.d[xb1 + 2u])
+                     + dot(unpackS8x4(uint(b1.z), uint(b1.w)), X4.d[xb1 + 3u])
+                     + dot(unpackS8x4(uint(b2.x), uint(b2.y)), X4.d[xb1 + 4u])
+                     + dot(unpackS8x4(uint(b2.z), uint(b2.w)), X4.d[xb1 + 5u])
+                     + dot(unpackS8x4(uint(b3.x), uint(b3.y)), X4.d[xb1 + 6u])
+                     + dot(unpackS8x4(uint(b3.z), uint(b3.w)), X4.d[xb1 + 7u]);
+            float s2 = dot(unpackS8x4(uint(c0.x), uint(c0.y)), X4.d[xb2 + 0u])
+                     + dot(unpackS8x4(uint(c0.z), uint(c0.w)), X4.d[xb2 + 1u])
+                     + dot(unpackS8x4(uint(c1.x), uint(c1.y)), X4.d[xb2 + 2u])
+                     + dot(unpackS8x4(uint(c1.z), uint(c1.w)), X4.d[xb2 + 3u])
+                     + dot(unpackS8x4(uint(c2.x), uint(c2.y)), X4.d[xb2 + 4u])
+                     + dot(unpackS8x4(uint(c2.z), uint(c2.w)), X4.d[xb2 + 5u])
+                     + dot(unpackS8x4(uint(c3.x), uint(c3.y)), X4.d[xb2 + 6u])
+                     + dot(unpackS8x4(uint(c3.z), uint(c3.w)), X4.d[xb2 + 7u]);
+            acc[0] = fma(wd0, s0, fma(wd1, s1, wd2 * s2));
+            }
+        } else if (MAX_B == 1u && nb32 >= 32u) {
             if (!splitK || warp == 0u) {
             float sum0 = 0.0, sum1 = 0.0;
             uint blk = lane;
@@ -239,28 +288,62 @@ void main() {
             uint blk0 = splitK ? (warp * 32u + lane) : lane;
             uint blkStep = splitK ? 128u : 32u;
             if (pc.B == MAX_B) {
-                for (uint blk = blk0; blk < nb32; blk += blkStep) {
+                uint blk = blk0;
+                for (; blk + blkStep < nb32; blk += blkStep * 2u) {
+                    uint bo0 = blk * 17u;
+                    uint bo1 = (blk + blkStep) * 17u;
+                    float wd0 = unpackHalf2x16(uint(W.d[bo0])).x;
+                    float wd1 = unpackHalf2x16(uint(W.d[bo1])).x;
+                    u16vec4 a0 = U16x4Buf(rowAddr + uint64_t(bo0 + 1u) * 2ul).d[0];
+                    u16vec4 a1 = U16x4Buf(rowAddr + uint64_t(bo0 + 5u) * 2ul).d[0];
+                    u16vec4 a2 = U16x4Buf(rowAddr + uint64_t(bo0 + 9u) * 2ul).d[0];
+                    u16vec4 a3 = U16x4Buf(rowAddr + uint64_t(bo0 + 13u) * 2ul).d[0];
+                    u16vec4 b0 = U16x4Buf(rowAddr + uint64_t(bo1 + 1u) * 2ul).d[0];
+                    u16vec4 b1 = U16x4Buf(rowAddr + uint64_t(bo1 + 5u) * 2ul).d[0];
+                    u16vec4 b2 = U16x4Buf(rowAddr + uint64_t(bo1 + 9u) * 2ul).d[0];
+                    u16vec4 b3 = U16x4Buf(rowAddr + uint64_t(bo1 + 13u) * 2ul).d[0];
+                    uint xoff0 = blk * 8u;
+                    uint xoff1 = (blk + blkStep) * 8u;
+                    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                        uint xb0 = bi * k4 + xoff0;
+                        uint xb1 = bi * k4 + xoff1;
+                        float s0 = dot(unpackS8x4(uint(a0.x), uint(a0.y)), X4.d[xb0 + 0u])
+                                 + dot(unpackS8x4(uint(a0.z), uint(a0.w)), X4.d[xb0 + 1u])
+                                 + dot(unpackS8x4(uint(a1.x), uint(a1.y)), X4.d[xb0 + 2u])
+                                 + dot(unpackS8x4(uint(a1.z), uint(a1.w)), X4.d[xb0 + 3u])
+                                 + dot(unpackS8x4(uint(a2.x), uint(a2.y)), X4.d[xb0 + 4u])
+                                 + dot(unpackS8x4(uint(a2.z), uint(a2.w)), X4.d[xb0 + 5u])
+                                 + dot(unpackS8x4(uint(a3.x), uint(a3.y)), X4.d[xb0 + 6u])
+                                 + dot(unpackS8x4(uint(a3.z), uint(a3.w)), X4.d[xb0 + 7u]);
+                        float s1 = dot(unpackS8x4(uint(b0.x), uint(b0.y)), X4.d[xb1 + 0u])
+                                 + dot(unpackS8x4(uint(b0.z), uint(b0.w)), X4.d[xb1 + 1u])
+                                 + dot(unpackS8x4(uint(b1.x), uint(b1.y)), X4.d[xb1 + 2u])
+                                 + dot(unpackS8x4(uint(b1.z), uint(b1.w)), X4.d[xb1 + 3u])
+                                 + dot(unpackS8x4(uint(b2.x), uint(b2.y)), X4.d[xb1 + 4u])
+                                 + dot(unpackS8x4(uint(b2.z), uint(b2.w)), X4.d[xb1 + 5u])
+                                 + dot(unpackS8x4(uint(b3.x), uint(b3.y)), X4.d[xb1 + 6u])
+                                 + dot(unpackS8x4(uint(b3.z), uint(b3.w)), X4.d[xb1 + 7u]);
+                        acc[bi] = fma(wd0, s0, fma(wd1, s1, acc[bi]));
+                    }
+                }
+                if (blk < nb32) {
                     uint bo = blk * 17u;
                     float wd = unpackHalf2x16(uint(W.d[bo])).x;
                     u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 1u) * 2ul).d[0];
                     u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 5u) * 2ul).d[0];
                     u16vec4 v2 = U16x4Buf(rowAddr + uint64_t(bo + 9u) * 2ul).d[0];
                     u16vec4 v3 = U16x4Buf(rowAddr + uint64_t(bo + 13u) * 2ul).d[0];
-                    vec4 w0 = unpackS8x4(uint(v0.x), uint(v0.y));
-                    vec4 w1 = unpackS8x4(uint(v0.z), uint(v0.w));
-                    vec4 w2 = unpackS8x4(uint(v1.x), uint(v1.y));
-                    vec4 w3 = unpackS8x4(uint(v1.z), uint(v1.w));
-                    vec4 w4 = unpackS8x4(uint(v2.x), uint(v2.y));
-                    vec4 w5 = unpackS8x4(uint(v2.z), uint(v2.w));
-                    vec4 w6 = unpackS8x4(uint(v3.x), uint(v3.y));
-                    vec4 w7 = unpackS8x4(uint(v3.z), uint(v3.w));
                     uint xoff = blk * 8u;
                     [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
                         uint xb = bi * k4 + xoff;
-                        float s = dot(w0, X4.d[xb + 0u]) + dot(w1, X4.d[xb + 1u])
-                                + dot(w2, X4.d[xb + 2u]) + dot(w3, X4.d[xb + 3u])
-                                + dot(w4, X4.d[xb + 4u]) + dot(w5, X4.d[xb + 5u])
-                                + dot(w6, X4.d[xb + 6u]) + dot(w7, X4.d[xb + 7u]);
+                        float s = dot(unpackS8x4(uint(v0.x), uint(v0.y)), X4.d[xb + 0u])
+                                + dot(unpackS8x4(uint(v0.z), uint(v0.w)), X4.d[xb + 1u])
+                                + dot(unpackS8x4(uint(v1.x), uint(v1.y)), X4.d[xb + 2u])
+                                + dot(unpackS8x4(uint(v1.z), uint(v1.w)), X4.d[xb + 3u])
+                                + dot(unpackS8x4(uint(v2.x), uint(v2.y)), X4.d[xb + 4u])
+                                + dot(unpackS8x4(uint(v2.z), uint(v2.w)), X4.d[xb + 5u])
+                                + dot(unpackS8x4(uint(v3.x), uint(v3.y)), X4.d[xb + 6u])
+                                + dot(unpackS8x4(uint(v3.z), uint(v3.w)), X4.d[xb + 7u]);
                         acc[bi] = fma(wd, s, acc[bi]);
                     }
                 }
@@ -298,16 +381,19 @@ void main() {
             for (uint blk = blk0; blk < nb32; blk += 16u) {
                 uint bo = blk * 17u;
                 float wd = unpackHalf2x16(uint(W.d[bo])).x;
-                vec4 wf0 = unpackS8x4(uint(W.d[bo + wOff + 0u]), uint(W.d[bo + wOff + 1u])) * wd;
-                vec4 wf1 = unpackS8x4(uint(W.d[bo + wOff + 2u]), uint(W.d[bo + wOff + 3u])) * wd;
-                vec4 wf2 = unpackS8x4(uint(W.d[bo + wOff + 4u]), uint(W.d[bo + wOff + 5u])) * wd;
-                vec4 wf3 = unpackS8x4(uint(W.d[bo + wOff + 6u]), uint(W.d[bo + wOff + 7u])) * wd;
+                u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + wOff + 0u) * 2ul).d[0];
+                u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + wOff + 4u) * 2ul).d[0];
+                vec4 w0 = unpackS8x4(uint(v0.x), uint(v0.y));
+                vec4 w1 = unpackS8x4(uint(v0.z), uint(v0.w));
+                vec4 w2 = unpackS8x4(uint(v1.x), uint(v1.y));
+                vec4 w3 = unpackS8x4(uint(v1.z), uint(v1.w));
                 uint xoff = blk * 8u + qOff;
                 [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
                     if (bi < pc.B) {
                         uint xb = bi * k4 + xoff;
-                        acc[bi] += dot(wf0, X4.d[xb + 0u]) + dot(wf1, X4.d[xb + 1u])
-                                 + dot(wf2, X4.d[xb + 2u]) + dot(wf3, X4.d[xb + 3u]);
+                        float s = dot(w0, X4.d[xb + 0u]) + dot(w1, X4.d[xb + 1u])
+                                + dot(w2, X4.d[xb + 2u]) + dot(w3, X4.d[xb + 3u]);
+                        acc[bi] = fma(wd, s, acc[bi]);
                     }
                 }
             }

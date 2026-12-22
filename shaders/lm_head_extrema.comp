@@ -141,7 +141,66 @@ void main() {
     uint lb16 = lb4 * 2u;
     uint is = lb4 >> 2;
 
-    for (uint r = 0u; r < 16u; r++) {
+    if (QTYPE == 3u && MAX_B == 1u && nb32 == 96u) {
+        uint bo0 = lane * 17u, bo1 = (lane + 32u) * 17u, bo2 = (lane + 64u) * 17u;
+        uint x0 = lane * 8u, x1 = (lane + 32u) * 8u, x2 = (lane + 64u) * 8u;
+        uint row = chunkId * 64u + warp;
+        if (row < pc.N) {
+            uint64_t rA = pc.w_addr + uint64_t(row) * uint64_t(96u * 34u);
+            U16Buf WA = U16Buf(rA);
+            float wd0 = unpackHalf2x16(uint(WA.d[bo0])).x;
+            float wd1 = unpackHalf2x16(uint(WA.d[bo1])).x;
+            float wd2 = unpackHalf2x16(uint(WA.d[bo2])).x;
+            u16vec4 a0 = U16x4Buf(rA + uint64_t(bo0 + 1u) * 2ul).d[0], a1 = U16x4Buf(rA + uint64_t(bo0 + 5u) * 2ul).d[0];
+            u16vec4 a2 = U16x4Buf(rA + uint64_t(bo0 + 9u) * 2ul).d[0], a3 = U16x4Buf(rA + uint64_t(bo0 + 13u) * 2ul).d[0];
+            u16vec4 b0 = U16x4Buf(rA + uint64_t(bo1 + 1u) * 2ul).d[0], b1 = U16x4Buf(rA + uint64_t(bo1 + 5u) * 2ul).d[0];
+            u16vec4 b2 = U16x4Buf(rA + uint64_t(bo1 + 9u) * 2ul).d[0], b3 = U16x4Buf(rA + uint64_t(bo1 + 13u) * 2ul).d[0];
+            u16vec4 c0 = U16x4Buf(rA + uint64_t(bo2 + 1u) * 2ul).d[0], c1 = U16x4Buf(rA + uint64_t(bo2 + 5u) * 2ul).d[0];
+            u16vec4 c2 = U16x4Buf(rA + uint64_t(bo2 + 9u) * 2ul).d[0], c3 = U16x4Buf(rA + uint64_t(bo2 + 13u) * 2ul).d[0];
+            for (uint r = 0u; r < 16u; ++r) {
+                uint nextRow = row + 4u;
+                bool hasNext = (r + 1u < 16u) && (nextRow < pc.N);
+                float nwd0 = 0.0, nwd1 = 0.0, nwd2 = 0.0;
+                u16vec4 na0, na1, na2, na3, nb0, nb1, nb2, nb3, nc0, nc1, nc2, nc3;
+                if (hasNext) {
+                    uint64_t nrA = pc.w_addr + uint64_t(nextRow) * uint64_t(96u * 34u);
+                    U16Buf NWA = U16Buf(nrA);
+                    nwd0 = unpackHalf2x16(uint(NWA.d[bo0])).x;
+                    nwd1 = unpackHalf2x16(uint(NWA.d[bo1])).x;
+                    nwd2 = unpackHalf2x16(uint(NWA.d[bo2])).x;
+                    na0 = U16x4Buf(nrA + uint64_t(bo0 + 1u) * 2ul).d[0]; na1 = U16x4Buf(nrA + uint64_t(bo0 + 5u) * 2ul).d[0];
+                    na2 = U16x4Buf(nrA + uint64_t(bo0 + 9u) * 2ul).d[0]; na3 = U16x4Buf(nrA + uint64_t(bo0 + 13u) * 2ul).d[0];
+                    nb0 = U16x4Buf(nrA + uint64_t(bo1 + 1u) * 2ul).d[0]; nb1 = U16x4Buf(nrA + uint64_t(bo1 + 5u) * 2ul).d[0];
+                    nb2 = U16x4Buf(nrA + uint64_t(bo1 + 9u) * 2ul).d[0]; nb3 = U16x4Buf(nrA + uint64_t(bo1 + 13u) * 2ul).d[0];
+                    nc0 = U16x4Buf(nrA + uint64_t(bo2 + 1u) * 2ul).d[0]; nc1 = U16x4Buf(nrA + uint64_t(bo2 + 5u) * 2ul).d[0];
+                    nc2 = U16x4Buf(nrA + uint64_t(bo2 + 9u) * 2ul).d[0]; nc3 = U16x4Buf(nrA + uint64_t(bo2 + 13u) * 2ul).d[0];
+                }
+                float s0 = dot(unpackS8x4_u16(uint(a0.x), uint(a0.y)), X4.d[x0 + 0u]) + dot(unpackS8x4_u16(uint(a0.z), uint(a0.w)), X4.d[x0 + 1u])
+                         + dot(unpackS8x4_u16(uint(a1.x), uint(a1.y)), X4.d[x0 + 2u]) + dot(unpackS8x4_u16(uint(a1.z), uint(a1.w)), X4.d[x0 + 3u])
+                         + dot(unpackS8x4_u16(uint(a2.x), uint(a2.y)), X4.d[x0 + 4u]) + dot(unpackS8x4_u16(uint(a2.z), uint(a2.w)), X4.d[x0 + 5u])
+                         + dot(unpackS8x4_u16(uint(a3.x), uint(a3.y)), X4.d[x0 + 6u]) + dot(unpackS8x4_u16(uint(a3.z), uint(a3.w)), X4.d[x0 + 7u]);
+                float s1 = dot(unpackS8x4_u16(uint(b0.x), uint(b0.y)), X4.d[x1 + 0u]) + dot(unpackS8x4_u16(uint(b0.z), uint(b0.w)), X4.d[x1 + 1u])
+                         + dot(unpackS8x4_u16(uint(b1.x), uint(b1.y)), X4.d[x1 + 2u]) + dot(unpackS8x4_u16(uint(b1.z), uint(b1.w)), X4.d[x1 + 3u])
+                         + dot(unpackS8x4_u16(uint(b2.x), uint(b2.y)), X4.d[x1 + 4u]) + dot(unpackS8x4_u16(uint(b2.z), uint(b2.w)), X4.d[x1 + 5u])
+                         + dot(unpackS8x4_u16(uint(b3.x), uint(b3.y)), X4.d[x1 + 6u]) + dot(unpackS8x4_u16(uint(b3.z), uint(b3.w)), X4.d[x1 + 7u]);
+                float s2 = dot(unpackS8x4_u16(uint(c0.x), uint(c0.y)), X4.d[x2 + 0u]) + dot(unpackS8x4_u16(uint(c0.z), uint(c0.w)), X4.d[x2 + 1u])
+                         + dot(unpackS8x4_u16(uint(c1.x), uint(c1.y)), X4.d[x2 + 2u]) + dot(unpackS8x4_u16(uint(c1.z), uint(c1.w)), X4.d[x2 + 3u])
+                         + dot(unpackS8x4_u16(uint(c2.x), uint(c2.y)), X4.d[x2 + 4u]) + dot(unpackS8x4_u16(uint(c2.z), uint(c2.w)), X4.d[x2 + 5u])
+                         + dot(unpackS8x4_u16(uint(c3.x), uint(c3.y)), X4.d[x2 + 6u]) + dot(unpackS8x4_u16(uint(c3.z), uint(c3.w)), X4.d[x2 + 7u]);
+                float outv = subgroupAdd(fma(wd0, s0, fma(wd1, s1, wd2 * s2)));
+                if (lane == 0u) {
+                    LOG.d[row] = outv;
+                    if (outv > bestV[0] || (outv == bestV[0] && row < bestI[0])) { bestV[0] = outv; bestI[0] = row; }
+                }
+                if (!hasNext) break;
+                row = nextRow;
+                wd0 = nwd0; wd1 = nwd1; wd2 = nwd2;
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
+                c0 = nc0; c1 = nc1; c2 = nc2; c3 = nc3;
+            }
+        }
+    } else for (uint r = 0u; r < 16u; r++) {
         uint row = chunkId * 64u + r * 4u + warp;
         if (row < pc.N) {
             float acc[MAX_B];

@@ -37,10 +37,34 @@ void main() {
     float acc[MAX_B];
     [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) acc[bi] = 0.0;
 
-    for (uint i = lane; i < k4; i += 32u) {
-        vec4 wv = W.d[i];
-        [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
-            if (bi < pc.B) acc[bi] += dot(wv, X.d[bi * k4 + i]);
+    if (pc.B == MAX_B) {
+        uint i = lane;
+        for (; i + 224u < k4; i += 256u) {
+            vec4 w0 = W.d[i +   0u]; vec4 w1 = W.d[i +  32u];
+            vec4 w2 = W.d[i +  64u]; vec4 w3 = W.d[i +  96u];
+            vec4 w4 = W.d[i + 128u]; vec4 w5 = W.d[i + 160u];
+            vec4 w6 = W.d[i + 192u]; vec4 w7 = W.d[i + 224u];
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                uint xb = bi * k4 + i;
+                float s0 = dot(w0, X.d[xb +   0u]) + dot(w1, X.d[xb +  32u]);
+                float s1 = dot(w2, X.d[xb +  64u]) + dot(w3, X.d[xb +  96u]);
+                float s2 = dot(w4, X.d[xb + 128u]) + dot(w5, X.d[xb + 160u]);
+                float s3 = dot(w6, X.d[xb + 192u]) + dot(w7, X.d[xb + 224u]);
+                acc[bi] += (s0 + s1) + (s2 + s3);
+            }
+        }
+        for (; i < k4; i += 32u) {
+            vec4 wv = W.d[i];
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                acc[bi] += dot(wv, X.d[bi * k4 + i]);
+            }
+        }
+    } else {
+        for (uint i = lane; i < k4; i += 32u) {
+            vec4 wv = W.d[i];
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                if (bi < pc.B) acc[bi] += dot(wv, X.d[bi * k4 + i]);
+            }
         }
     }
 
