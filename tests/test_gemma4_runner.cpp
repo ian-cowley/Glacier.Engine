@@ -1,0 +1,757 @@
+#include "strix/gemma4_model.h"
+#include "strix/speculative_drafter.h"
+#include "strix/strix_api.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond, msg)                                                              \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));          \
+            ++g_failures;                                                                   \
+        }                                                                                   \
+    } while (0)
+
+#define EXPECT_NEAR(a, b, tol, label)                                                       \
+    do {                                                                                    \
+        const float _va = (a);                                                              \
+        const float _vb = (b);                                                              \
+        const float _diff = std::fabs(_va - _vb);                                           \
+        if (!(_diff <= (tol)) || std::isnan(_va) != std::isnan(_vb)) {                      \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s got=%.7g ref=%.7g diff=%.7g tol=%.7g\n", \
+                         __FILE__, __LINE__, (label), _va, _vb, _diff, (tol));              \
+            ++g_failures;                                                                   \
+        }                                                                                   \
+    } while (0)
+
+struct TempFileGuard {
+    fs::path path;
+    explicit TempFileGuard(fs::path p) : path(std::move(p)) {}
+    ~TempFileGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    }
+};
+
+fs::path make_temp_path(const char* stem, const char* ext = ".gguf") {
+    static std::atomic<uint64_t> seq{1};
+    const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+    return fs::temp_directory_path() / (std::string(stem) + "_" + std::to_string(id) + ext);
+}
+
+double cosine_sim(const float* a, const float* b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na  += static_cast<double>(a[i]) * a[i];
+        nb  += static_cast<double>(b[i]) * b[i];
+    }
+    const double den = std::sqrt(na) * std::sqrt(nb);
+    return den > 0.0 ? (dot / den) : 0.0;
+}
+
+// ============================================================================
+// Synthetic Gemma 4 GGUF v3 Builder
+// ============================================================================
+struct GgufTensorDef {
+    std::string           name;
+    std::vector<uint64_t> ne;
+    std::vector<float>    f32;
+};
+
+struct GgufKvDef {
+    enum Kind { Str, U32, F32, BoolArr, StrArr, I32Arr };
+    std::string              key;
+    Kind                     kind;
+    std::string              s;
+    uint32_t                 u32 = 0;
+    float                    f32 = 0.0f;
+    std::vector<bool>        barr;
+    std::vector<std::string> sarr;
+    std::vector<int32_t>     iarr;
+};
+
+std::vector<uint8_t> serialize_gguf_v3(const std::vector<GgufKvDef>& kvs,
+                                       const std::vector<GgufTensorDef>& tensors) {
+    std::vector<uint8_t> buf;
+    auto put_u8 = [&](uint8_t v) { buf.push_back(v); };
+    auto put_u32 = [&](uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + 4);
+    };
+    auto put_i32 = [&](int32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + 4);
+    };
+    auto put_u64 = [&](uint64_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + 8);
+    };
+    auto put_f32 = [&](float v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + 4);
+    };
+    auto put_str = [&](const std::string& s) {
+        put_u64(s.size());
+        buf.insert(buf.end(), s.begin(), s.end());
+    };
+
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    put_u32(3u);
+    put_u64(tensors.size());
+    put_u64(kvs.size());
+
+    for (const auto& kv : kvs) {
+        put_str(kv.key);
+        switch (kv.kind) {
+            case GgufKvDef::Str:
+                put_u32(8u); put_str(kv.s); break;
+            case GgufKvDef::U32:
+                put_u32(4u); put_u32(kv.u32); break;
+            case GgufKvDef::F32:
+                put_u32(6u); put_f32(kv.f32); break;
+            case GgufKvDef::BoolArr:
+                put_u32(9u); put_u32(7u); put_u64(kv.barr.size());
+                for (bool b : kv.barr) put_u8(b ? 1u : 0u);
+                break;
+            case GgufKvDef::StrArr:
+                put_u32(9u); put_u32(8u); put_u64(kv.sarr.size());
+                for (const auto& str : kv.sarr) put_str(str);
+                break;
+            case GgufKvDef::I32Arr:
+                put_u32(9u); put_u32(5u); put_u64(kv.iarr.size());
+                for (int32_t v : kv.iarr) put_i32(v);
+                break;
+        }
+    }
+
+    uint64_t data_off = 0;
+    for (const auto& t : tensors) {
+        put_str(t.name);
+        put_u32(static_cast<uint32_t>(t.ne.size()));
+        for (uint64_t d : t.ne) put_u64(d);
+        put_u32(0u); // GgmlType::F32
+        put_u64(data_off);
+        const size_t bytes = t.f32.size() * sizeof(float);
+        data_off += ((bytes + 31u) / 32u) * 32u;
+    }
+    while ((buf.size() % 32u) != 0u) buf.push_back(0u);
+    for (const auto& t : tensors) {
+        const auto* p = reinterpret_cast<const uint8_t*>(t.f32.data());
+        buf.insert(buf.end(), p, p + t.f32.size() * sizeof(float));
+        while ((buf.size() % 32u) != 0u) buf.push_back(0u);
+    }
+    return buf;
+}
+
+struct Gemma4VocabFixture {
+    std::vector<std::string> tokens;
+    std::vector<int32_t>     types;
+    int32_t bos_id = 0, eos_id = 0, pad_id = 0, unk_id = 0;
+    int32_t turn_id = 0, turn_end_id = 0, ch_id = 0, ch_end_id = 0, think_id = 0, call_id = 0, call_end_id = 0;
+    int32_t tok_user = 0, tok_model = 0, tok_thought = 0, tok_hello = 0, tok_world = 0, tok_nl = 0;
+};
+
+Gemma4VocabFixture make_gemma4_vocab() {
+    Gemma4VocabFixture vf;
+    auto add = [&](const std::string& s, int32_t ttype) -> int32_t {
+        const int32_t id = static_cast<int32_t>(vf.tokens.size());
+        vf.tokens.push_back(s);
+        vf.types.push_back(ttype);
+        return id;
+    };
+    vf.pad_id      = add("<pad>", 3);
+    vf.eos_id      = add("<eos>", 3);
+    vf.bos_id      = add("<bos>", 3);
+    vf.unk_id      = add("<unk>", 2);
+    vf.turn_id     = add("<|turn>", 3);
+    vf.turn_end_id = add("<turn|>", 3);
+    vf.ch_id       = add("<|channel>", 3);
+    vf.ch_end_id   = add("<channel|>", 3);
+    vf.think_id    = add("<|think|>", 3);
+    vf.call_id     = add("<|call:get_weather>", 3);
+    vf.call_end_id = add("<call|>", 3);
+    vf.tok_user    = add("user", 1);
+    vf.tok_model   = add("model", 1);
+    vf.tok_thought = add("thought", 1);
+    vf.tok_hello   = add("\xE2\x96\x81hello", 1);
+    vf.tok_world   = add("\xE2\x96\x81world", 1);
+    vf.tok_nl      = add("<0x0A>", 6);
+    add("hello", 1);
+    add("world", 1);
+    add("step", 1);
+    add("alpha", 1);
+    add("beta", 1);
+    add("gamma", 1);
+    for (int c = 32; c <= 126 && vf.tokens.size() < 64; ++c) {
+        if (c == ' ') continue;
+        std::string s(1, static_cast<char>(c));
+        if (std::find(vf.tokens.begin(), vf.tokens.end(), s) == vf.tokens.end()) {
+            add(s, 1);
+        }
+    }
+    while (vf.tokens.size() < 64) add("t" + std::to_string(vf.tokens.size()), 1);
+    return vf;
+}
+
+std::vector<uint8_t> build_dense_ple_gemma4_gguf(const Gemma4VocabFixture& vf) {
+    // 4 layers: [SWA(hd=8), Global K=V(hd=16), SWA(hd=8), Global cross-KV-shared(hd=16)]
+    constexpr int32_t kLayers      = 4;
+    constexpr int32_t kDModel      = 16;
+    constexpr int32_t kFfnDim      = 32;
+    constexpr int32_t kHeads       = 2;
+    constexpr int32_t kKvHeads     = 1;
+    constexpr int32_t kHdSwa       = 8;
+    constexpr int32_t kHdGlob      = 16;
+    constexpr int32_t kPleDim      = 8;
+    constexpr int32_t kVocab       = 64;
+
+    uint32_t rng = 0x12345678u;
+    auto rvec = [&](size_t n, float scale) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            v[i] = (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * scale;
+        }
+        return v;
+    };
+    auto ones = [&](size_t n, float val = 1.0f) { return std::vector<float>(n, val); };
+
+    std::vector<GgufKvDef> kvs;
+    auto add_str  = [&](const std::string& k, const std::string& v) { kvs.push_back({k, GgufKvDef::Str, v}); };
+    auto add_u32  = [&](const std::string& k, uint32_t v) { kvs.push_back({k, GgufKvDef::U32, "", v}); };
+    auto add_f32  = [&](const std::string& k, float v) { kvs.push_back({k, GgufKvDef::F32, "", 0u, v}); };
+    auto add_barr = [&](const std::string& k, std::vector<bool> v) { kvs.push_back({k, GgufKvDef::BoolArr, "", 0u, 0.0f, std::move(v)}); };
+    auto add_sarr = [&](const std::string& k, std::vector<std::string> v) { kvs.push_back({k, GgufKvDef::StrArr, "", 0u, 0.0f, {}, std::move(v)}); };
+    auto add_iarr = [&](const std::string& k, std::vector<int32_t> v) { kvs.push_back({k, GgufKvDef::I32Arr, "", 0u, 0.0f, {}, {}, std::move(v)}); };
+
+    add_str("general.architecture", "gemma4");
+    add_u32("gemma4.block_count", kLayers);
+    add_u32("gemma4.embedding_length", kDModel);
+    add_u32("gemma4.feed_forward_length", kFfnDim);
+    add_u32("gemma4.attention.head_count", kHeads);
+    add_u32("gemma4.attention.head_count_kv", kKvHeads);
+    add_u32("gemma4.attention.key_length", kHdGlob);
+    add_u32("gemma4.attention.key_length_swa", kHdSwa);
+    add_u32("gemma4.attention.sliding_window", 4u);
+    add_u32("gemma4.attention.shared_kv_layers", 1u);
+    add_barr("gemma4.attention.sliding_window_pattern", {true, false, true, false});
+    add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+    add_f32("gemma4.attention.logit_softcapping", 50.0f);
+    add_f32("gemma4.final_logit_softcapping", 30.0f);
+    add_f32("gemma4.rope.freq_base", 1000000.0f);
+    add_f32("gemma4.rope.freq_base_swa", 10000.0f);
+    add_u32("gemma4.rope.dimension_count", kHdGlob);
+    add_u32("gemma4.embedding_length_per_layer_input", kPleDim);
+
+    add_str("tokenizer.ggml.model", "llama");
+    add_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(vf.bos_id));
+    add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(vf.eos_id));
+    add_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(vf.pad_id));
+    add_u32("tokenizer.ggml.unknown_token_id", static_cast<uint32_t>(vf.unk_id));
+    add_sarr("tokenizer.ggml.tokens", vf.tokens);
+    add_iarr("tokenizer.ggml.token_type", vf.types);
+
+    std::vector<GgufTensorDef> ts;
+    ts.push_back({"token_embd.weight", {kDModel, kVocab}, rvec(kVocab * kDModel, 0.35f)});
+    ts.push_back({"output_norm.weight", {kDModel}, ones(kDModel)});
+
+    // Zero stop-token rows and set opposite non-zero rows for "alpha" (20) / "beta" (21)
+    // so greedy decode never terminates early on a stop token during max_think_tokens tests.
+    auto out_w = rvec(kVocab * kDModel, 0.25f);
+    for (int32_t stop_id : {vf.pad_id, vf.eos_id, vf.turn_end_id, vf.ch_end_id}) {
+        for (int32_t d = 0; d < kDModel; ++d) out_w[static_cast<size_t>(stop_id) * kDModel + d] = 0.0f;
+    }
+    for (int32_t d = 0; d < kDModel; ++d) {
+        out_w[21u * kDModel + d] = -out_w[20u * kDModel + d];
+    }
+    ts.push_back({"output.weight", {kDModel, kVocab}, std::move(out_w)});
+
+    // p-RoPE frequencies for global layers
+    std::vector<float> rf(kHdGlob / 2);
+    for (int32_t i = 0; i < kHdGlob / 2; ++i) rf[i] = 1.0f + 0.1f * static_cast<float>(i);
+    ts.push_back({"rope_freqs.weight", {kHdGlob / 2}, std::move(rf)});
+
+    // DirectToken PLE global tensors
+    ts.push_back({"per_layer_model_proj.weight", {kDModel, kLayers * kPleDim}, rvec(kLayers * kPleDim * kDModel, 0.2f)});
+    ts.push_back({"per_layer_proj_norm.weight", {kPleDim}, ones(kPleDim)});
+    ts.push_back({"per_layer_token_embd.weight", {kLayers * kPleDim, kVocab}, rvec(kVocab * kLayers * kPleDim, 0.2f)});
+
+    for (int32_t l = 0; l < kLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool is_swa = (l == 0 || l == 2);
+        const int32_t hd  = is_swa ? kHdSwa : kHdGlob;
+        const bool intra_kv = (l == 1); // Global layer 1: K=V (attn_k present, attn_v omitted)
+        const bool cross_kv = (l == 3); // Global layer 3: cross-layer shared from layer 1 (no attn_k, no attn_v)
+
+        ts.push_back({p + "attn_norm.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "attn_q.weight", {kDModel, static_cast<uint64_t>(kHeads * hd)}, rvec(kHeads * hd * kDModel, 0.2f)});
+        if (!cross_kv) {
+            ts.push_back({p + "attn_k.weight", {kDModel, static_cast<uint64_t>(kKvHeads * hd)}, rvec(kKvHeads * hd * kDModel, 0.2f)});
+            if (!intra_kv) {
+                ts.push_back({p + "attn_v.weight", {kDModel, static_cast<uint64_t>(kKvHeads * hd)}, rvec(kKvHeads * hd * kDModel, 0.2f)});
+            }
+        }
+        ts.push_back({p + "attn_output.weight", {static_cast<uint64_t>(kHeads * hd), kDModel}, rvec(kDModel * kHeads * hd, 0.2f)});
+        ts.push_back({p + "attn_q_norm.weight", {static_cast<uint64_t>(hd)}, ones(hd)});
+        if (!cross_kv) ts.push_back({p + "attn_k_norm.weight", {static_cast<uint64_t>(hd)}, ones(hd)});
+        ts.push_back({p + "post_attention_norm.weight", {kDModel}, ones(kDModel, 0.9f)});
+
+        ts.push_back({p + "ffn_norm.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "ffn_gate.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_up.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_down.weight", {kFfnDim, kDModel}, rvec(kDModel * kFfnDim, 0.2f)});
+        ts.push_back({p + "post_ffw_norm_1.weight", {kDModel}, ones(kDModel, 0.95f)});
+
+        // Per-layer Direct PLE gate/proj/post_norm/output_scale
+        ts.push_back({p + "inp_gate.weight", {kDModel, kPleDim}, rvec(kPleDim * kDModel, 0.2f)});
+        ts.push_back({p + "proj.weight", {kPleDim, kDModel}, rvec(kDModel * kPleDim, 0.2f)});
+        ts.push_back({p + "post_norm.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "layer_output_scale.weight", {1}, {0.9f}});
+    }
+
+    return serialize_gguf_v3(kvs, ts);
+}
+
+std::vector<uint8_t> build_moe_26b_style_gemma4_gguf(const Gemma4VocabFixture& vf) {
+    // 2 layers Dual Dense + MoE (8 experts, top_k=4, GeLU-GLU, ffn_gate_inp.scale, ffn_down_exps.scale)
+    constexpr int32_t kLayers   = 2;
+    constexpr int32_t kDModel   = 16;
+    constexpr int32_t kFfnDim   = 24;
+    constexpr int32_t kMoeFfn   = 16;
+    constexpr int32_t kExperts  = 8;
+    constexpr int32_t kTopK     = 4;
+    constexpr int32_t kHeads    = 2;
+    constexpr int32_t kKvHeads  = 1;
+    constexpr int32_t kHd       = 8;
+    constexpr int32_t kVocab    = 64;
+
+    uint32_t rng = 0x87654321u;
+    auto rvec = [&](size_t n, float scale) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            v[i] = (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * scale;
+        }
+        return v;
+    };
+    auto ones = [&](size_t n, float val = 1.0f) { return std::vector<float>(n, val); };
+
+    std::vector<GgufKvDef> kvs;
+    auto add_str  = [&](const std::string& k, const std::string& v) { kvs.push_back({k, GgufKvDef::Str, v}); };
+    auto add_u32  = [&](const std::string& k, uint32_t v) { kvs.push_back({k, GgufKvDef::U32, "", v}); };
+    auto add_f32  = [&](const std::string& k, float v) { kvs.push_back({k, GgufKvDef::F32, "", 0u, v}); };
+    auto add_barr = [&](const std::string& k, std::vector<bool> v) { kvs.push_back({k, GgufKvDef::BoolArr, "", 0u, 0.0f, std::move(v)}); };
+    auto add_sarr = [&](const std::string& k, std::vector<std::string> v) { kvs.push_back({k, GgufKvDef::StrArr, "", 0u, 0.0f, {}, std::move(v)}); };
+    auto add_iarr = [&](const std::string& k, std::vector<int32_t> v) { kvs.push_back({k, GgufKvDef::I32Arr, "", 0u, 0.0f, {}, {}, std::move(v)}); };
+
+    add_str("general.architecture", "gemma4");
+    add_u32("gemma4.block_count", kLayers);
+    add_u32("gemma4.embedding_length", kDModel);
+    add_u32("gemma4.feed_forward_length", kFfnDim);
+    add_u32("gemma4.expert_count", kExperts);
+    add_u32("gemma4.expert_used_count", kTopK);
+    add_u32("gemma4.expert_feed_forward_length", kMoeFfn);
+    add_u32("gemma4.attention.head_count", kHeads);
+    add_u32("gemma4.attention.head_count_kv", kKvHeads);
+    add_u32("gemma4.attention.key_length", kHd);
+    add_u32("gemma4.attention.key_length_swa", kHd);
+    add_u32("gemma4.attention.sliding_window", 8u);
+    add_barr("gemma4.attention.sliding_window_pattern", {true, false});
+    add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+    add_f32("gemma4.attention.logit_softcapping", 50.0f);
+    add_f32("gemma4.final_logit_softcapping", 30.0f);
+    add_f32("gemma4.rope.freq_base", 1000000.0f);
+    add_f32("gemma4.rope.freq_base_swa", 10000.0f);
+
+    add_str("tokenizer.ggml.model", "llama");
+    add_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(vf.bos_id));
+    add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(vf.eos_id));
+    add_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(vf.pad_id));
+    add_sarr("tokenizer.ggml.tokens", vf.tokens);
+    add_iarr("tokenizer.ggml.token_type", vf.types);
+
+    std::vector<GgufTensorDef> ts;
+    ts.push_back({"token_embd.weight", {kDModel, kVocab}, rvec(kVocab * kDModel, 0.35f)});
+    ts.push_back({"output_norm.weight", {kDModel}, ones(kDModel)});
+    auto moe_out_w = rvec(kVocab * kDModel, 0.25f);
+    for (int32_t stop_id : {vf.pad_id, vf.eos_id, vf.turn_end_id, vf.ch_end_id}) {
+        for (int32_t d = 0; d < kDModel; ++d) moe_out_w[static_cast<size_t>(stop_id) * kDModel + d] = 0.0f;
+    }
+    for (int32_t d = 0; d < kDModel; ++d) moe_out_w[21u * kDModel + d] = -moe_out_w[20u * kDModel + d];
+    ts.push_back({"output.weight", {kDModel, kVocab}, std::move(moe_out_w)});
+
+    for (int32_t l = 0; l < kLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        ts.push_back({p + "attn_norm.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "attn_q.weight", {kDModel, kHeads * kHd}, rvec(kHeads * kHd * kDModel, 0.2f)});
+        ts.push_back({p + "attn_k.weight", {kDModel, kKvHeads * kHd}, rvec(kKvHeads * kHd * kDModel, 0.2f)});
+        ts.push_back({p + "attn_v.weight", {kDModel, kKvHeads * kHd}, rvec(kKvHeads * kHd * kDModel, 0.2f)});
+        ts.push_back({p + "attn_output.weight", {kHeads * kHd, kDModel}, rvec(kDModel * kHeads * kHd, 0.2f)});
+        ts.push_back({p + "attn_q_norm.weight", {kHd}, ones(kHd)});
+        ts.push_back({p + "attn_k_norm.weight", {kHd}, ones(kHd)});
+
+        // Dense FFN
+        ts.push_back({p + "ffn_norm.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "ffn_gate.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_up.weight", {kDModel, kFfnDim}, rvec(kFfnDim * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_down.weight", {kFfnDim, kDModel}, rvec(kDModel * kFfnDim, 0.2f)});
+        ts.push_back({p + "post_ffw_norm_1.weight", {kDModel}, ones(kDModel, 0.9f)});
+
+        // MoE FFN (Dual Dense + MoE)
+        ts.push_back({p + "pre_ffw_norm_2.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "ffn_gate_inp.weight", {kDModel, kExperts}, rvec(kExperts * kDModel, 0.3f)});
+        ts.push_back({p + "ffn_gate_inp.scale", {kDModel}, ones(kDModel, 1.25f)});
+        ts.push_back({p + "ffn_gate_inp.bias", {kExperts}, rvec(kExperts, 0.05f)});
+        ts.push_back({p + "ffn_gate_up_exps.weight", {kDModel, 2 * kMoeFfn, kExperts},
+                      rvec(kExperts * 2 * kMoeFfn * kDModel, 0.2f)});
+        ts.push_back({p + "ffn_down_exps.weight", {kMoeFfn, kDModel, kExperts},
+                      rvec(kExperts * kDModel * kMoeFfn, 0.2f)});
+        std::vector<float> dsc(kExperts);
+        for (int e = 0; e < kExperts; ++e) dsc[e] = 0.8f + 0.05f * static_cast<float>(e);
+        ts.push_back({p + "ffn_down_exps.scale", {kExperts}, std::move(dsc)});
+        ts.push_back({p + "post_ffw_norm_2.weight", {kDModel}, ones(kDModel, 0.95f)});
+        ts.push_back({p + "post_ffw_norm.weight", {kDModel}, ones(kDModel)});
+    }
+    return serialize_gguf_v3(kvs, ts);
+}
+
+// ============================================================================
+// 1. Dense E2B/E4B (Direct PLE + Alternating SWA + K=V + Cross-KV + p-RoPE + DraftTree + C ABI)
+// ============================================================================
+void test_dense_ple_iswa_and_c_api() {
+    std::printf("[test] 1. Gemma4Runner Dense E2B/E4B (Direct PLE, SWA/Global, K=V, shared_kv, p-RoPE, DraftTree, C ABI)...\n");
+
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    const auto gguf_bytes = build_dense_ple_gemma4_gguf(vf);
+
+    strix::Gemma4LoadOptions opts{};
+    opts.force_cpu   = true;
+    opts.max_seq_len = 64;
+    opts.max_batch   = 16;
+
+    strix::Gemma4Runner runner;
+    std::string err;
+    EXPECT_TRUE(runner.init_from_buffer(opts, gguf_bytes.data(), gguf_bytes.size(), &err),
+                "init Dense PLE Gemma4Runner from buffer");
+
+    const auto& cfg = runner.config();
+    EXPECT_TRUE(cfg.n_layers == 4 && cfg.ple_dim == 8 && cfg.shared_kv_layers == 1,
+                "Gemma4Config parsed n_layers, ple_dim, shared_kv_layers");
+    EXPECT_TRUE(cfg.is_swa_layer[0] && !cfg.is_swa_layer[1] && cfg.is_swa_layer[2] && !cfg.is_swa_layer[3],
+                "sliding_window_pattern parsed");
+    EXPECT_TRUE(runner.weights().layers[1].is_intra_kv_shared, "layer 1 is intra-layer K=V");
+    EXPECT_TRUE(runner.weights().layers[3].is_cross_kv_shared && runner.weights().layers[3].shared_kv_source_layer == 1,
+                "layer 3 is cross-layer KV shared from layer 1");
+    EXPECT_TRUE(runner.ple().is_direct_token_mode(), "DirectToken PLE active");
+
+    // 1a. Phase 4 multimodal boundary hook fails gracefully
+    std::string img_err;
+    const float dummy_img[16]{};
+    EXPECT_TRUE(!runner.encode_image_tokens(dummy_img, 1, 0, &img_err) && !img_err.empty(),
+                "encode_image_tokens cleanly defers Phase 4");
+
+    // 1b. Tokenizer turn/channel/tool round-trip
+    const auto& tok = runner.tokenizer();
+    EXPECT_TRUE(tok.is_gemma() && tok.has_gemma4_turns(), "tokenizer detects Gemma 4 turns");
+    const std::string tmpl_nothink = tok.apply_chat_template({{"user", "hello"}}, true, false);
+    EXPECT_TRUE(tmpl_nothink.find("<|turn>user\n") != std::string::npos &&
+                tmpl_nothink.find("<|channel>thought\n<channel|>") != std::string::npos,
+                "apply_chat_template suppress thinking emits closed channel");
+    const std::string tmpl_think = tok.apply_chat_template({{"user", "hello"}}, true, true);
+    EXPECT_TRUE(tmpl_think.rfind("<|channel>thought\n") != std::string::npos &&
+                tmpl_think.find("<channel|>") == std::string::npos,
+                "apply_chat_template enable_thinking opens thought channel");
+    const std::vector<int32_t> sp_ids = tok.encode("<|turn>model\n<|channel>thought<channel|><|think|><|call:get_weather><call|>", true);
+    EXPECT_TRUE(!sp_ids.empty(), "Gemma 4 turn/channel/tool tokens encode non-empty");
+    const std::string sp_dec = tok.decode(sp_ids, false);
+    EXPECT_TRUE(sp_dec.find("<|turn>") != std::string::npos &&
+                sp_dec.find("<|channel>") != std::string::npos &&
+                sp_dec.find("<channel|>") != std::string::npos &&
+                sp_dec.find("<|think|>") != std::string::npos &&
+                sp_dec.find("<|call:get_weather>") != std::string::npos,
+                "Gemma 4 special/tool tokens decode cleanly");
+
+    // 1c. Prefill vs sequential forward_single parity (including SWA wrap beyond sliding_window=4)
+    const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.tok_world, vf.turn_end_id};
+    std::vector<float> prefill_logits(cfg.vocab_size, 0.0f);
+    EXPECT_TRUE(runner.prefill(prompt, 6, 0, prefill_logits.data(), true), "prefill 6 tokens");
+
+    strix::Gemma4Runner runner_seq;
+    EXPECT_TRUE(runner_seq.init_from_buffer(opts, gguf_bytes.data(), gguf_bytes.size(), &err), "init seq runner");
+    std::vector<float> seq_logits(cfg.vocab_size, 0.0f);
+    for (int32_t p = 0; p < 6; ++p) {
+        EXPECT_TRUE(runner_seq.forward_single(prompt[p], p, seq_logits.data(), p == 5) >= 0, "forward_single");
+    }
+    float max_prefill_diff = 0.0f;
+    for (int32_t v = 0; v < cfg.vocab_size; ++v) {
+        max_prefill_diff = std::max(max_prefill_diff, std::fabs(prefill_logits[v] - seq_logits[v]));
+    }
+    EXPECT_TRUE(max_prefill_diff <= 1e-3f, "Gemma4Runner prefill matches sequential forward_single <= 1e-3");
+    EXPECT_TRUE(cosine_sim(prefill_logits.data(), seq_logits.data(), cfg.vocab_size) >= 0.9999,
+                "prefill vs sequential cosine >= 0.9999");
+
+    // 1d. DraftTree forward_verify_tree + commit_verify_path parity vs sequential decode
+    strix::DraftTree tree{};
+    tree.num_nodes = 5;
+    // Branching: 0 -> {1, 2}, 1 -> {3}, 2 -> {4}
+    tree.token_ids[0] = vf.tok_model; tree.parent_idx[0] = -1;
+    tree.token_ids[1] = vf.tok_hello; tree.parent_idx[1] = 0;
+    tree.token_ids[2] = vf.tok_world; tree.parent_idx[2] = 0;
+    tree.token_ids[3] = vf.tok_nl;    tree.parent_idx[3] = 1;
+    tree.token_ids[4] = vf.tok_thought; tree.parent_idx[4] = 2;
+    EXPECT_TRUE(tree.rebuild_masks(), "build 5-node Gemma4 verify tree");
+    EXPECT_TRUE(runner.forward_verify_tree(tree, 6, true), "forward_verify_tree");
+
+    // Compare branch 0 -> 2 -> 4 against runner_seq advancing tokens [0, 2, 4] at pos [6, 7, 8]
+    const int32_t branch[3] = {0, 2, 4};
+    std::vector<float> branch_ref(cfg.vocab_size, 0.0f);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(runner_seq.forward_single(tree.token_ids[branch[i]], 6 + i, branch_ref.data(), i == 2) >= 0,
+                    "seq branch decode");
+    }
+    const float* verify_node4 = runner.logits_buffer().data() + 4 * cfg.vocab_size;
+    float max_tree_diff = 0.0f;
+    for (int32_t v = 0; v < cfg.vocab_size; ++v) {
+        max_tree_diff = std::max(max_tree_diff, std::fabs(verify_node4[v] - branch_ref[v]));
+    }
+    EXPECT_TRUE(max_tree_diff <= 1e-3f, "DraftTree verify branch logits match sequential decode <= 1e-3");
+
+    // Commit branch [0, 2, 4] and verify next token at pos 9 matches!
+    EXPECT_TRUE(runner.commit_verify_path(branch, 3, 6), "commit_verify_path");
+    std::vector<float> after_commit(cfg.vocab_size), after_seq(cfg.vocab_size);
+    const int32_t g1 = runner.forward_single(vf.tok_hello, 9, after_commit.data(), true);
+    const int32_t g2 = runner_seq.forward_single(vf.tok_hello, 9, after_seq.data(), true);
+    EXPECT_TRUE(g1 >= 0 && g1 == g2, "post-commit next token matches sequential decode");
+
+    // 1e. Thinking suppression (enable_thinking == 0) and max_think_tokens budget cutoff
+    {
+        const std::vector<int32_t> open_prompt = tok.encode(
+            "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n", true);
+        strix_gen_params_t gp{};
+        gp.max_tokens       = 10;
+        gp.temperature      = 0.0f;
+        gp.top_k            = 1;
+        gp.enable_thinking  = 1;
+        gp.max_think_tokens = 3;
+
+        std::string gen_text;
+        auto cb = [](int32_t, const char* piece, void* ud) -> int {
+            if (piece) *static_cast<std::string*>(ud) += piece;
+            return 0;
+        };
+        const int32_t ng = runner.generate(open_prompt.data(), static_cast<int32_t>(open_prompt.size()), gp, cb, &gen_text, nullptr);
+        EXPECT_TRUE(ng >= 4, "max_think_tokens test generated tokens");
+        EXPECT_TRUE(gen_text.find("<channel|>") != std::string::npos,
+                    "max_think_tokens budget cutoff emits <channel|>");
+
+        // enable_thinking == 0 closes an open thought channel cleanly
+        gp.enable_thinking  = 0;
+        gp.max_think_tokens = 0;
+        gen_text.clear();
+        strix_metrics_t met_open{};
+        const auto close_ch_toks = tok.encode("<channel|>", true);
+        const int32_t ng_off = runner.generate(open_prompt.data(), static_cast<int32_t>(open_prompt.size()), gp, cb, &gen_text, &met_open);
+        EXPECT_TRUE(ng_off > 0, "enable_thinking == 0 generates cleanly on open thought prompt");
+        EXPECT_TRUE(met_open.prompt_tokens == static_cast<int32_t>(open_prompt.size() + close_ch_toks.size()),
+                    "enable_thinking == 0 appends <channel|> to close open thought prompt");
+        EXPECT_TRUE(gen_text.find("<|channel>thought") == std::string::npos &&
+                    gen_text.find("<|think|>") == std::string::npos,
+                    "enable_thinking == 0 open-thought continuation does not open reasoning");
+
+        // Regression check for 13-char "<|turn>model\n" suffix suppression:
+        // enable_thinking == 0 must inject "<|channel>thought\n<channel|>" before prefill.
+        const std::vector<int32_t> model_prompt = tok.encode(
+            "<bos><|turn>user\nhi<turn|>\n<|turn>model\n", true);
+        const auto skip_ch_toks = tok.encode("<|channel>thought\n<channel|>", true);
+        EXPECT_TRUE(!skip_ch_toks.empty(), "<|channel>thought\\n<channel|> encodes to non-empty tokens");
+        gen_text.clear();
+        strix_metrics_t met_model{};
+        const int32_t ng_model = runner.generate(model_prompt.data(), static_cast<int32_t>(model_prompt.size()), gp, cb, &gen_text, &met_model);
+        EXPECT_TRUE(ng_model > 0, "enable_thinking == 0 generates cleanly on <|turn>model\\n prompt");
+        EXPECT_TRUE(met_model.prompt_tokens == static_cast<int32_t>(model_prompt.size() + skip_ch_toks.size()),
+                    "enable_thinking == 0 injects <|channel>thought\\n<channel|> after 13-char <|turn>model\\n");
+        EXPECT_TRUE(gen_text.find("<|channel>thought") == std::string::npos &&
+                    gen_text.find("<|think|>") == std::string::npos,
+                    "enable_thinking == 0 <|turn>model\\n output does not open reasoning");
+    }
+
+    // 1f. C ABI v3 dynamic load check (when glacier_strix shared lib is present alongside test binary)
+    {
+        const fs::path gguf_file = make_temp_path("strix_gemma4_cabi");
+        TempFileGuard file_guard(gguf_file);
+        {
+            std::ofstream ofs(gguf_file, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(gguf_bytes.data()), static_cast<std::streamsize>(gguf_bytes.size()));
+        }
+
+#ifdef _WIN32
+        HMODULE mod = ::LoadLibraryA("glacier_strix.dll");
+        auto load_sym = [&](const char* name) { return ::GetProcAddress(mod, name); };
+#else
+        void* mod = ::dlopen("libglacier_strix.so", RTLD_LAZY);
+        if (!mod) mod = ::dlopen("libglacier_strix.dylib", RTLD_LAZY);
+        auto load_sym = [&](const char* name) { return ::dlsym(mod, name); };
+#endif
+        if (mod) {
+            using fn_abi_t     = int32_t (*)();
+            using fn_def_lp_t  = void (*)(strix_load_params_t*);
+            using fn_def_gp_t  = void (*)(strix_gen_params_t*);
+            using fn_load_t    = strix_engine_t* (*)(const strix_load_params_t*, char*, size_t);
+            using fn_free_t    = void (*)(strix_engine_t*);
+            using fn_prefill_t = int32_t (*)(strix_engine_t*, const int32_t*, int32_t, int32_t, float*);
+            using fn_step_t    = int32_t (*)(strix_engine_t*, int32_t, int32_t, const strix_gen_params_t*, int32_t*, int32_t, float*);
+            using fn_gen_t     = int32_t (*)(strix_engine_t*, const int32_t*, int32_t, const strix_gen_params_t*, strix_token_cb_t, void*, strix_metrics_t*);
+
+            auto p_abi  = reinterpret_cast<fn_abi_t>(load_sym("strix_abi_version"));
+            auto p_dlp  = reinterpret_cast<fn_def_lp_t>(load_sym("strix_default_load_params"));
+            auto p_dgp  = reinterpret_cast<fn_def_gp_t>(load_sym("strix_default_gen_params"));
+            auto p_load = reinterpret_cast<fn_load_t>(load_sym("strix_load"));
+            auto p_free = reinterpret_cast<fn_free_t>(load_sym("strix_free"));
+            auto p_pre  = reinterpret_cast<fn_prefill_t>(load_sym("strix_prefill"));
+            auto p_step = reinterpret_cast<fn_step_t>(load_sym("strix_step"));
+            auto p_gen  = reinterpret_cast<fn_gen_t>(load_sym("strix_generate"));
+
+            EXPECT_TRUE(p_abi && p_abi() == STRIX_ABI_VERSION, "C ABI reports STRIX_ABI_VERSION == 3");
+            strix_load_params_t lp{};
+            p_dlp(&lp);
+            const std::string gpath = gguf_file.string();
+            lp.model_gguf_path = gpath.c_str();
+            lp.max_seq_len     = 64;
+            lp.max_batch       = 16;
+            char cerr[512]{};
+            strix_engine_t* eng = p_load(&lp, cerr, sizeof(cerr));
+            EXPECT_TRUE(eng != nullptr, "strix_load loads Gemma 4 GGUF via C ABI v3");
+            if (eng) {
+                std::vector<float> cl(cfg.vocab_size, 0.0f);
+                EXPECT_TRUE(p_pre(eng, prompt, 6, 0, cl.data()) == 0, "strix_prefill Gemma 4 succeeds");
+                float max_cabi_diff = 0.0f;
+                for (int32_t v = 0; v < cfg.vocab_size; ++v) {
+                    max_cabi_diff = std::max(max_cabi_diff, std::fabs(cl[v] - prefill_logits[v]));
+                }
+                EXPECT_TRUE(max_cabi_diff <= 1e-3f, "C ABI strix_prefill matches C++ Gemma4Runner <= 1e-3");
+
+                strix_gen_params_t gp{};
+                p_dgp(&gp);
+                gp.max_tokens = 4;
+                int32_t out_toks[4]{};
+                EXPECT_TRUE(p_step(eng, vf.tok_model, 6, &gp, out_toks, 4, nullptr) >= 1, "strix_step Gemma 4 succeeds");
+
+                strix_metrics_t met{};
+                EXPECT_TRUE(p_gen(eng, prompt, 6, &gp, nullptr, nullptr, &met) >= 0, "strix_generate Gemma 4 succeeds");
+                p_free(eng);
+            }
+#ifdef _WIN32
+            ::FreeLibrary(mod);
+#else
+            ::dlclose(mod);
+#endif
+        }
+    }
+}
+
+// ============================================================================
+// 2. MoE 26B-A4B (Dual Dense+MoE FFN + Tier 0/1/2 Eviction Parity)
+// ============================================================================
+void test_moe_dual_ffn_and_eviction_parity() {
+    std::printf("[test] 2. Gemma4Runner MoE 26B-A4B (Dual Dense+MoE GeLU-GLU & ExpertMemoryManager eviction parity)...\n");
+
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    const auto gguf_bytes = build_moe_26b_style_gemma4_gguf(vf);
+
+    strix::Gemma4LoadOptions opts_res{};
+    opts_res.force_cpu             = true;
+    opts_res.max_seq_len           = 64;
+    opts_res.max_batch             = 16;
+    opts_res.vram_expert_budget_mb = 64u;
+    opts_res.arena_budget_mb       = 64u;
+
+    strix::Gemma4Runner runner_res;
+    std::string err;
+    EXPECT_TRUE(runner_res.init_from_buffer(opts_res, gguf_bytes.data(), gguf_bytes.size(), &err),
+                "init resident MoE Gemma4Runner");
+    EXPECT_TRUE(runner_res.config().n_experts == 8 && runner_res.config().top_k == 4,
+                "MoE Gemma4Config parsed n_experts=8, top_k=4");
+
+    // Constrained eviction configuration (forces CPU/Tier 1 + fallback routing across tail layers)
+    strix::Gemma4LoadOptions opts_evict{};
+    opts_evict.force_cpu             = true;
+    opts_evict.max_seq_len           = 64;
+    opts_evict.max_batch             = 16;
+    opts_evict.vram_expert_budget_mb = 0u;
+    opts_evict.arena_budget_mb       = 1u;
+    opts_evict.moe_cpu_layers        = 1;
+
+    strix::Gemma4Runner runner_evict;
+    EXPECT_TRUE(runner_evict.init_from_buffer(opts_evict, gguf_bytes.data(), gguf_bytes.size(), &err),
+                "init constrained-eviction MoE Gemma4Runner");
+
+    const int32_t prompt[4] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello};
+    const int32_t vocab = runner_res.config().vocab_size;
+    std::vector<float> l_res(vocab), l_ev(vocab);
+    EXPECT_TRUE(runner_res.prefill(prompt, 4, 0, l_res.data(), true), "MoE resident prefill");
+    EXPECT_TRUE(runner_evict.prefill(prompt, 4, 0, l_ev.data(), true), "MoE evicted prefill");
+
+    float max_diff = 0.0f;
+    for (int32_t v = 0; v < vocab; ++v) max_diff = std::max(max_diff, std::fabs(l_res[v] - l_ev[v]));
+    EXPECT_TRUE(max_diff <= 1e-4f, "MoE prefill logits match between resident and constrained-eviction <= 1e-4");
+
+    strix_gen_params_t gp{};
+    gp.max_tokens  = 12;
+    gp.temperature = 0.0f;
+    gp.top_k       = 1;
+    std::vector<int32_t> toks_res, toks_ev;
+    auto cb = [](int32_t tok, const char*, void* ud) -> int {
+        static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+        return 0;
+    };
+    runner_res.generate(prompt, 4, gp, cb, &toks_res, nullptr);
+    runner_evict.generate(prompt, 4, gp, cb, &toks_ev, nullptr);
+    EXPECT_TRUE(toks_res.size() == 12u && toks_res == toks_ev,
+                "exact 12-token greedy parity under constrained Tier 0/1 MoE eviction");
+}
+
+} // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    test_dense_ple_iswa_and_c_api();
+    test_moe_dual_ffn_and_eviction_parity();
+
+    if (g_failures == 0) {
+        std::printf("[PASS] test_gemma4_runner all checks passed!\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] test_gemma4_runner had %d failure(s).\n", g_failures);
+    return 1;
+}

@@ -2,6 +2,12 @@
 #include "strix/gguf.h"
 #include "strix/ple_engram.h"
 #include "strix/vk_runtime.h"
+#if __has_include("arm64_neon_kernels.h")
+#include "arm64_neon_kernels.h"
+#define STRIX_TEST_HAS_NEON 1
+#else
+#define STRIX_TEST_HAS_NEON 0
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -2179,6 +2185,187 @@ void test_ple_iq4_nl_and_split_shard() {
     std::filesystem::remove(bad_path, rm_ec);
 }
 
+// ============================================================================
+// 11. strix::neon vs strix::avx512 Parity (PLE, Embeddings, LM Head, Samplers, MoE GeLU-GLU)
+// ============================================================================
+void test_neon_vs_avx512_parity() {
+#if !STRIX_TEST_HAS_NEON
+    std::printf("[skip] 11. strix::neon vs strix::avx512 parity skipped (arm64_neon_kernels.h not found).\n");
+#else
+    std::printf("[test] 11. strix::neon vs strix::avx512 parity (PLE, embeddings, shortlist Q4_K, samplers, MoE SiluGlu/GeluGlu)...\n");
+    TestRng rng{1101};
+
+    // 11a. PLE gather_dequant Q8_0 & FP8 E4M3FN
+    {
+        constexpr int32_t n_heads = 16, head_dim = 128, n_rows = 24;
+        std::vector<RefQ8_0> q8_tbl(static_cast<size_t>(n_rows) * (head_dim / 32));
+        for (auto& blk : q8_tbl) {
+            blk.d = f32_to_f16_ref(rng.next_f32(-0.4f, 0.4f));
+            for (int i = 0; i < 32; ++i) blk.qs[i] = rng.next_i8();
+        }
+        int64_t rids[n_heads]{};
+        for (int h = 0; h < n_heads; ++h) rids[h] = (h == 4) ? -1 : ((h * 5 + 1) % n_rows);
+
+        std::vector<float> a_out(n_heads * head_dim), n_out(n_heads * head_dim);
+        strix::avx512::ple_gather_dequant_q8_0(reinterpret_cast<const uint8_t*>(q8_tbl.data()), rids, n_heads, head_dim, a_out.data(), 0.5f, false);
+        strix::neon::ple_gather_dequant_q8_0(reinterpret_cast<const uint8_t*>(q8_tbl.data()), rids, n_heads, head_dim, n_out.data(), 0.5f, false);
+        for (size_t i = 0; i < a_out.size(); ++i) EXPECT_NEAR(n_out[i], a_out[i], 1e-4f, "neon_vs_avx_ple_q8_0");
+
+        std::vector<uint8_t> fp8_tbl(static_cast<size_t>(n_heads) * head_dim);
+        for (size_t i = 0; i < fp8_tbl.size(); ++i) fp8_tbl[i] = static_cast<uint8_t>(i & 0xFFu);
+        for (int h = 0; h < n_heads; ++h) rids[h] = h;
+        strix::avx512::ple_gather_dequant_fp8_e4m3(fp8_tbl.data(), rids, n_heads, head_dim, a_out.data(), 8.72802734375e-3f, false);
+        strix::neon::ple_gather_dequant_fp8_e4m3(fp8_tbl.data(), rids, n_heads, head_dim, n_out.data(), 8.72802734375e-3f, false);
+        for (size_t i = 0; i < a_out.size(); ++i) EXPECT_NEAR(n_out[i], a_out[i], 1e-4f, "neon_vs_avx_ple_fp8");
+    }
+
+    // 11b. extract_embedding_row (F32, F16, BF16, Q8_0, Q4_K, Q6_K)
+    {
+        constexpr int32_t dim = 256, n_tok = 3, tok = 2;
+        std::vector<float> f32_emb(n_tok * dim);
+        std::vector<uint16_t> f16_emb(n_tok * dim), bf16_emb(n_tok * dim);
+        for (int i = 0; i < n_tok * dim; ++i) {
+            f32_emb[i]  = rng.next_f32(-3.0f, 3.0f);
+            f16_emb[i]  = f32_to_f16_ref(f32_emb[i]);
+            bf16_emb[i] = f32_to_bf16_ref(f32_emb[i]);
+        }
+        std::vector<RefQ8_0> q8_emb(n_tok * (dim / 32));
+        for (auto& b : q8_emb) { b.d = f32_to_f16_ref(0.05f); for (int l = 0; l < 32; ++l) b.qs[l] = rng.next_i8(); }
+        std::vector<RefQ4_K> q4k_emb(n_tok * (dim / 256));
+        for (auto& b : q4k_emb) { b.d = f32_to_f16_ref(0.05f); b.dmin = f32_to_f16_ref(0.02f); for (auto& s : b.scales) s = rng.next_u8(); for (auto& q : b.qs) q = rng.next_u8(); }
+        std::vector<RefQ6_K> q6k_emb(n_tok * (dim / 256));
+        for (auto& b : q6k_emb) { for (auto& q : b.ql) q = rng.next_u8(); for (auto& q : b.qh) q = rng.next_u8(); for (auto& s : b.scales) s = rng.next_i8(); b.d = f32_to_f16_ref(0.04f); }
+
+        auto cmp_emb = [&](strix::GgmlType t, const void* base, float tol, const char* lbl) {
+            std::vector<float> va(dim), vn(dim);
+            strix::avx512::extract_embedding_row(t, reinterpret_cast<const uint8_t*>(base), tok, dim, va.data());
+            strix::neon::extract_embedding_row(t, reinterpret_cast<const uint8_t*>(base), tok, dim, vn.data());
+            for (int i = 0; i < dim; ++i) EXPECT_NEAR(vn[i], va[i], tol, lbl);
+        };
+        cmp_emb(strix::GgmlType::F32,  f32_emb.data(),  1e-4f, "neon_vs_avx_emb_F32");
+        cmp_emb(strix::GgmlType::F16,  f16_emb.data(),  1e-4f, "neon_vs_avx_emb_F16");
+        cmp_emb(strix::GgmlType::BF16, bf16_emb.data(), 1e-4f, "neon_vs_avx_emb_BF16");
+        cmp_emb(strix::GgmlType::Q8_0, q8_emb.data(),   1e-2f, "neon_vs_avx_emb_Q8_0");
+        cmp_emb(strix::GgmlType::Q4_K, q4k_emb.data(),  1e-2f, "neon_vs_avx_emb_Q4_K");
+        cmp_emb(strix::GgmlType::Q6_K, q6k_emb.data(),  1e-2f, "neon_vs_avx_emb_Q6_K");
+    }
+
+    // 11c. shortlist_lmhead_q4_k & samplers
+    {
+        constexpr int32_t n_rows = 67, dim = 256;
+        std::vector<RefQ4_K> w(n_rows);
+        for (auto& b : w) {
+            b.d = f32_to_f16_ref(rng.next_f32(0.01f, 0.05f));
+            b.dmin = f32_to_f16_ref(rng.next_f32(0.005f, 0.03f));
+            for (auto& s : b.scales) s = rng.next_u8();
+            for (auto& q : b.qs) q = rng.next_u8();
+        }
+        std::vector<float> h(dim);
+        for (float& v : h) v = rng.next_f32(-1.0f, 1.0f);
+
+        std::vector<float> la(n_rows), ln(n_rows);
+        int32_t ia = -1, in = -1;
+        float va = 0.0f, vn = 0.0f;
+        strix::avx512::shortlist_lmhead_q4_k(reinterpret_cast<const uint8_t*>(w.data()), n_rows, dim, h.data(), la.data(), &ia, &va);
+        strix::neon::shortlist_lmhead_q4_k(reinterpret_cast<const uint8_t*>(w.data()), n_rows, dim, h.data(), ln.data(), &in, &vn);
+        for (int32_t r = 0; r < n_rows; ++r) EXPECT_NEAR(ln[r], la[r], 1e-2f, "neon_vs_avx_shortlist_q4_k");
+        EXPECT_TRUE(ia == in, "neon_vs_avx_shortlist_argmax_idx");
+
+        float ga = 0.0f, gn = 0.0f;
+        EXPECT_TRUE(strix::avx512::sample_greedy(la.data(), n_rows, &ga) ==
+                    strix::neon::sample_greedy(ln.data(), n_rows, &gn),
+                    "neon_vs_avx_sample_greedy_idx");
+        uint64_t rng_a = 0xCAFE1234ULL, rng_n = 0xCAFE1234ULL;
+        EXPECT_TRUE(strix::avx512::sample_top_k_top_p(la.data(), n_rows, 0.8f, 16, 0.95f, &rng_a) ==
+                    strix::neon::sample_top_k_top_p(la.data(), n_rows, 0.8f, 16, 0.95f, &rng_n),
+                    "neon_vs_avx_sample_top_k_top_p_parity");
+    }
+
+    // 11d. moe_routed_forward (F32 & Q4_K, SiluGlu & Gemma4 GeluGlu + down_exps_scale)
+    {
+        constexpr int32_t kD = 256, kMoe = 256, kExp = 4, kTopK = 2, kBatch = 2;
+        std::vector<float> x_in(kBatch * kD);
+        for (float& v : x_in) v = rng.next_f32(-0.5f, 0.5f);
+        uint32_t tids[kBatch * kTopK] = {0u, 2u, 1u, 3u};
+        float    twts[kBatch * kTopK] = {0.6f, 0.4f, 0.7f, 0.3f};
+        uint32_t act_k[kBatch] = {kTopK, kTopK};
+        float    dscales[kExp] = {0.8f, 1.1f, 0.95f, 1.25f};
+
+        // F32 GeluGlu + down_exps_scale
+        {
+            std::vector<float> g_f32(kExp * kMoe * kD), u_f32(kExp * kMoe * kD), d_f32(kExp * kD * kMoe);
+            for (float& v : g_f32) v = rng.next_f32(-0.2f, 0.2f);
+            for (float& v : u_f32) v = rng.next_f32(-0.2f, 0.2f);
+            for (float& v : d_f32) v = rng.next_f32(-0.2f, 0.2f);
+
+            strix::avx512::MoeCpuLayerParams mp{};
+            mp.gate_type       = strix::GgmlType::F32;
+            mp.up_type         = strix::GgmlType::F32;
+            mp.down_type       = strix::GgmlType::F32;
+            mp.gate_exps       = reinterpret_cast<const uint8_t*>(g_f32.data());
+            mp.up_exps         = reinterpret_cast<const uint8_t*>(u_f32.data());
+            mp.down_exps       = reinterpret_cast<const uint8_t*>(d_f32.data());
+            mp.gate_exp_stride = static_cast<uint64_t>(kMoe) * kD * sizeof(float);
+            mp.up_exp_stride   = static_cast<uint64_t>(kMoe) * kD * sizeof(float);
+            mp.down_exp_stride = static_cast<uint64_t>(kD) * kMoe * sizeof(float);
+            mp.d_model         = kD;
+            mp.moe_ffn         = kMoe;
+            mp.shared_ffn      = 0;
+            mp.n_experts       = kExp;
+            mp.top_k           = kTopK;
+            mp.activation      = strix::avx512::MoeActivation::GeluGlu;
+            mp.down_exps_scale = dscales;
+
+            std::vector<float> ya(kBatch * kD, 0.0f), yn(kBatch * kD, 0.0f);
+            strix::avx512::moe_routed_forward(mp, x_in.data(), tids, twts, act_k, nullptr, nullptr, ya.data(), kBatch);
+            strix::neon::moe_routed_forward(mp, x_in.data(), tids, twts, act_k, nullptr, nullptr, yn.data(), kBatch);
+            for (size_t i = 0; i < ya.size(); ++i) EXPECT_NEAR(yn[i], ya[i], 1e-4f, "neon_vs_avx_moe_f32_geluglu");
+        }
+
+        // Quantized Q4_K / Q8_0 SiluGlu & GeluGlu
+        {
+            std::vector<RefQ4_K> g_q4(kExp * kMoe), u_q4(kExp * kMoe);
+            std::vector<RefQ8_0> d_q8(kExp * kD * (kMoe / 32));
+            for (auto& b : g_q4) { b.d = f32_to_f16_ref(0.0002f); b.dmin = f32_to_f16_ref(0.0001f); for (auto& s : b.scales) s = rng.next_u8(); for (auto& q : b.qs) q = rng.next_u8(); }
+            for (auto& b : u_q4) { b.d = f32_to_f16_ref(0.0002f); b.dmin = f32_to_f16_ref(0.0001f); for (auto& s : b.scales) s = rng.next_u8(); for (auto& q : b.qs) q = rng.next_u8(); }
+            for (auto& b : d_q8) { b.d = f32_to_f16_ref(0.002f); for (int l = 0; l < 32; ++l) b.qs[l] = rng.next_i8(); }
+
+            strix::avx512::MoeCpuLayerParams mp{};
+            mp.gate_type       = strix::GgmlType::Q4_K;
+            mp.up_type         = strix::GgmlType::Q4_K;
+            mp.down_type       = strix::GgmlType::Q8_0;
+            mp.gate_exps       = reinterpret_cast<const uint8_t*>(g_q4.data());
+            mp.up_exps         = reinterpret_cast<const uint8_t*>(u_q4.data());
+            mp.down_exps       = reinterpret_cast<const uint8_t*>(d_q8.data());
+            mp.gate_exp_stride = static_cast<uint64_t>(kMoe) * sizeof(RefQ4_K);
+            mp.up_exp_stride   = static_cast<uint64_t>(kMoe) * sizeof(RefQ4_K);
+            mp.down_exp_stride = static_cast<uint64_t>(kD) * (kMoe / 32) * sizeof(RefQ8_0);
+            mp.d_model         = kD;
+            mp.moe_ffn         = kMoe;
+            mp.shared_ffn      = 0;
+            mp.n_experts       = kExp;
+            mp.top_k           = kTopK;
+            mp.activation      = strix::avx512::MoeActivation::SiluGlu;
+
+            std::vector<float> ya(kBatch * kD, 0.0f), yn(kBatch * kD, 0.0f);
+            strix::avx512::moe_routed_forward(mp, x_in.data(), tids, twts, act_k, nullptr, nullptr, ya.data(), kBatch);
+            strix::neon::moe_routed_forward(mp, x_in.data(), tids, twts, act_k, nullptr, nullptr, yn.data(), kBatch);
+            for (size_t i = 0; i < ya.size(); ++i) EXPECT_NEAR(yn[i], ya[i], 1e-2f, "neon_vs_avx_moe_q4k_siluglu");
+
+            mp.activation      = strix::avx512::MoeActivation::GeluGlu;
+            mp.down_exps_scale = dscales;
+            std::fill(ya.begin(), ya.end(), 0.0f);
+            std::fill(yn.begin(), yn.end(), 0.0f);
+            strix::avx512::moe_routed_forward(mp, x_in.data(), tids, twts, act_k, nullptr, nullptr, ya.data(), kBatch);
+            strix::neon::moe_routed_forward_ex(
+                mp, x_in.data(), tids, twts, act_k, nullptr, nullptr, yn.data(), kBatch,
+                strix::neon::MoeActivation::GeluGlu, dscales);
+            for (size_t i = 0; i < ya.size(); ++i) EXPECT_NEAR(yn[i], ya[i], 1e-2f, "neon_vs_avx_moe_q4k_geluglu");
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2201,6 +2388,7 @@ int main(int argc, char** argv) {
         std::printf("[skip] 9. Vulkan Round-2 GPU shader parity skipped (--cpu-only).\n");
     }
     test_ple_iq4_nl_and_split_shard();
+    test_neon_vs_avx512_parity();
 
     if (g_failures == 0) {
         std::printf("[PASS] All strix::avx512 SIMD & StrixSpinPool parity tests passed!\n");

@@ -7,9 +7,11 @@
 #include <vector>
 
 #include "strix/avx512_kernels.h"
+#include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
 #include "strix/nemochonk_moe.h"
 #include "strix/qwen4_model.h"
+#include "strix/speculative_drafter.h"
 #include "strix/tokenizer.h"
 #include "strix/vk_runtime.h"
 
@@ -70,7 +72,7 @@ struct NemochonkConfig {
     // Runtime & Tokenizer
     int32_t max_seq_len          = 8192;
     int32_t max_batch            = 256;
-    int32_t max_verify_k         = 8;
+    int32_t max_verify_k         = 16;
     int32_t bos_token_id         = 1;
     int32_t eos_token_id         = 2;
     int32_t pad_token_id         = 11;
@@ -140,10 +142,12 @@ struct NemochonkLayerWeights {
 
     VkBufferRef strixm5_up_inv_s{}; // [768] F32 (empty if flags & 1 == 0)
     VkBufferRef strixm5_experts{};  // [512 * 2162688 or 1769472] STRIXM5 device buffer
-    uint32_t    up_bits      = 3u;
-    uint32_t    down_bits    = 2u;
-    bool        has_up_inv_s = false;
-    std::vector<float> exp_probs_b_host; // host copy if moe_on_gpu == false
+    uint32_t    up_bits               = 3u;
+    uint32_t    down_bits             = 2u;
+    bool        has_up_inv_s          = false;
+    uint64_t    strixm5_data_offset   = 4096ULL;
+    uint32_t    strixm5_expert_stride = 0u;
+    std::vector<float> exp_probs_b_host; // host copy if moe_on_gpu == false or dynamic CPU split
 
     // blk.40 MTP extra projections
     VkBufferRef nextn_enorm{};             // [3072] F32
@@ -208,11 +212,11 @@ struct NemochonkScratch {
 
     // 16-head shared-KV split-KV decode partials + speculative tree metadata
     VkBufferRef mqa_split_out{};    // [max_verify_k, 16, 16, 260] F32
-    VkBufferRef verify_tree_meta{}; // [32] U32 (host_cached: parents[0..7], anc_mask[8..15], pos[16..23])
+    VkBufferRef verify_tree_meta{}; // [48] U32 (host_cached: parents[0..15], anc_mask[16..31], pos[32..47])
 
     // Final hidden, MTP state, LM head & argmax
     VkBufferRef final_hidden{};   // [max_batch, 3072] F32 (host_cached)
-    VkBufferRef mtp_h_in{};       // [16, 3072] F32 (multi-slot trunk/rolled h_in for MTP verify/draft!)
+    VkBufferRef mtp_h_in{};       // [32, 3072] F32 (0..15 active/verify, 16..31 backup for tree commit)
     VkBufferRef mtp_emb_cat{};    // [max_batch, 6144] F32
     VkBufferRef mtp_res{};        // [max_batch, 3072] F32
     VkBufferRef mtp_out{};        // [max_batch, 3072] F32
@@ -344,6 +348,20 @@ public:
     bool    align_to_live_frontier(const Qwen4Tokenizer& tok, std::vector<int32_t>& prompt_tokens, int32_t steer_tag = -1) const;
     void    clear_prefix_cache();
 
+    // Workstream A & B: Tiered ExpertMemoryManager & ISpeculativeDrafter / DraftTree hooks
+    ExpertMemoryManager& expert_memory_manager() { return expert_mgr_; }
+    const ExpertMemoryManager& expert_memory_manager() const { return expert_mgr_; }
+    SpeculativeTargetView target_view(bool use_shortlist = false) const;
+    ISpeculativeDrafter* active_drafter() const { return active_drafter_; }
+    void set_active_drafter(ISpeculativeDrafter* drafter) { active_drafter_ = drafter; }
+    PromptLookupDrafter& prompt_lookup_drafter() { return lookup_drafter_; }
+
+    bool verify_draft_tree(const DraftTree& tree, int32_t start_pos,
+                           std::vector<int32_t>* out_node_argmax = nullptr,
+                           bool compute_full_lmhead = true);
+    bool commit_draft_tree_path(const DraftTree& tree, const TreeVerifyPathResult& path, int32_t start_pos);
+    void rollback_to_pos(int32_t new_pos);
+
     // Hardware stage profiler for 7-node Eigenswarm lab calibration (resets KV/GDP state afterward)
     bool profile_lab_stages(const int32_t* sample_tokens,
                             int32_t n_sample,
@@ -358,6 +376,7 @@ public:
 private:
     bool load_weights_and_strixm5(const std::string& core_gguf_path, std::string* err);
     bool init_pipelines(const std::string& shader_dir, std::string* err);
+    bool init_expert_memory(std::string* err);
     bool allocate_scratch(std::string* err);
     void record_layer_forward(VkCommandBuffer cb,
                               int32_t layer_idx,
@@ -376,6 +395,7 @@ private:
                             int32_t draft_topk = 0);
     bool record_single_cb(std::string* err);
     void run_cpu_moe_fallback(int32_t layer_idx, int32_t batch);
+    bool resolve_or_cpu_split_moe(int32_t layer_idx, int32_t batch);
     void sync_mirror_scratch(Qwen4Scratch& mirror_scratch);
 
     // Inline Nemochonk shader dispatch helpers
@@ -477,9 +497,15 @@ private:
 
     int32_t cur_pos_    = 0;
     int32_t mtp_kv_pos_ = 0;
+    int32_t snap_verify_k_ = 8;
     std::vector<int32_t> active_kv_tokens_;
     std::vector<float>   logits_host_tmp_;
     GgufArchive          gguf_;
+    std::string          core_gguf_path_;
+
+    ExpertMemoryManager  expert_mgr_{};
+    ISpeculativeDrafter* active_drafter_ = nullptr;
+    PromptLookupDrafter  lookup_drafter_{};
 };
 
 } // namespace strix

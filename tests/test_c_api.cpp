@@ -29,15 +29,15 @@ int g_failures = 0;
         }                                                                                   \
     } while (0)
 
-static_assert(STRIX_ABI_VERSION == 2, "Expected STRIX_ABI_VERSION == 2");
+static_assert(STRIX_ABI_VERSION == 3, "Expected STRIX_ABI_VERSION == 3");
 static_assert(sizeof(void*) == 8, "64-bit ABI expected");
-static_assert(sizeof(strix_load_params_t) == 168, "strix_load_params_t must be 168 bytes");
+static_assert(sizeof(strix_load_params_t) == 192, "strix_load_params_t must be 192 bytes");
 static_assert(sizeof(strix_gen_params_t) == 32, "strix_gen_params_t must be 32 bytes");
 static_assert(sizeof(strix_metrics_t) == 72, "strix_metrics_t must be 72 bytes");
 
 void test_struct_layout_and_offsets() {
-    std::printf("[test] 1. Verifying strix_load_params_t ABI v2 size and field offsets...\n");
-    EXPECT_EQ_U64(sizeof(strix_load_params_t), 168u, "sizeof(strix_load_params_t)");
+    std::printf("[test] 1. Verifying strix_load_params_t ABI v3 size and field offsets...\n");
+    EXPECT_EQ_U64(sizeof(strix_load_params_t), 192u, "sizeof(strix_load_params_t)");
     EXPECT_EQ_U64(offsetof(strix_load_params_t, struct_size),          0u,   "offset(struct_size)");
     EXPECT_EQ_U64(offsetof(strix_load_params_t, device_ordinal),       4u,   "offset(device_ordinal)");
     EXPECT_EQ_U64(offsetof(strix_load_params_t, model_gguf_path),      8u,   "offset(model_gguf_path)");
@@ -71,6 +71,11 @@ void test_struct_layout_and_offsets() {
     EXPECT_EQ_U64(offsetof(strix_load_params_t, cache_disk_gb),        156u, "offset(cache_disk_gb)");
     EXPECT_EQ_U64(offsetof(strix_load_params_t, steer_thinking_only),  160u, "offset(steer_thinking_only)");
     EXPECT_EQ_U64(offsetof(strix_load_params_t, moe_cpu_layers),       164u, "offset(moe_cpu_layers)");
+    EXPECT_EQ_U64(offsetof(strix_load_params_t, arena_budget_mb),      168u, "offset(arena_budget_mb)");
+    EXPECT_EQ_U64(offsetof(strix_load_params_t, vram_expert_budget_mb),172u, "offset(vram_expert_budget_mb)");
+    EXPECT_EQ_U64(offsetof(strix_load_params_t, enable_async_prefetch),176u, "offset(enable_async_prefetch)");
+    EXPECT_EQ_U64(offsetof(strix_load_params_t, reserved_tier_flags),  180u, "offset(reserved_tier_flags)");
+    EXPECT_EQ_U64(offsetof(strix_load_params_t, gmoe_profile_path),    184u, "offset(gmoe_profile_path)");
 
     EXPECT_EQ_U64(sizeof(strix_gen_params_t), 32u, "sizeof(strix_gen_params_t)");
     EXPECT_EQ_U64(offsetof(strix_gen_params_t, max_think_tokens), 28u, "offset(max_think_tokens)");
@@ -111,6 +116,11 @@ void test_abi_version_and_defaults() {
     EXPECT_TRUE(lp.cache_disk_gb == 64, "default cache_disk_gb == 64");
     EXPECT_TRUE(lp.steer_thinking_only == 0, "default steer_thinking_only == 0");
     EXPECT_TRUE(lp.moe_cpu_layers == 0, "default moe_cpu_layers == 0");
+    EXPECT_TRUE(lp.arena_budget_mb == 0u, "default arena_budget_mb == 0");
+    EXPECT_TRUE(lp.vram_expert_budget_mb == 0u, "default vram_expert_budget_mb == 0");
+    EXPECT_TRUE(lp.enable_async_prefetch == 1u, "default enable_async_prefetch == 1");
+    EXPECT_TRUE(lp.reserved_tier_flags == 0u, "default reserved_tier_flags == 0");
+    EXPECT_TRUE(lp.gmoe_profile_path == nullptr, "default gmoe_profile_path is null");
 
     strix_gen_params_t gp{};
     strix_default_gen_params(&gp);
@@ -141,6 +151,20 @@ void test_load_guards() {
     std::memset(err, 0, sizeof(err));
     EXPECT_TRUE(strix_load(&bad, err, sizeof(err)) == nullptr, "strix_load rejects struct_size == 120");
     EXPECT_TRUE(std::strstr(err, "struct_size") != nullptr, "error mentions struct_size mismatch");
+
+    bad.struct_size = 168; // ABI v2 size
+    std::memset(err, 0, sizeof(err));
+    EXPECT_TRUE(strix_load(&bad, err, sizeof(err)) == nullptr, "strix_load rejects struct_size == 168 (ABI v2)");
+    EXPECT_TRUE(std::strstr(err, "struct_size") != nullptr, "error mentions struct_size mismatch for v2");
+
+    // Non-zero reserved_tier_flags guard
+    strix_load_params_t bad_flags{};
+    strix_default_load_params(&bad_flags);
+    bad_flags.model_gguf_path = "dummy.gguf";
+    bad_flags.reserved_tier_flags = 1u;
+    std::memset(err, 0, sizeof(err));
+    EXPECT_TRUE(strix_load(&bad_flags, err, sizeof(err)) == nullptr, "strix_load rejects non-zero reserved_tier_flags");
+    EXPECT_TRUE(std::strstr(err, "reserved_tier_flags") != nullptr, "error mentions reserved_tier_flags");
 
     // Missing model_gguf_path guard
     strix_load_params_t missing_path{};

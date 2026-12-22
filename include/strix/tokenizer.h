@@ -31,12 +31,22 @@ public:
     int32_t think_start_id() const { return think_start_id_; }
     int32_t think_end_id() const { return think_end_id_; }
     bool    is_nemochonk() const { return is_nemochonk_; }
+    bool    is_gemma() const { return is_gemma_; }
+    bool    is_sentencepiece() const { return is_sentencepiece_; }
+    bool    has_gemma4_turns() const { return has_gemma4_turns_; }
+    bool    add_bos_token() const { return add_bos_token_; }
+    bool    add_eos_token() const { return add_eos_token_; }
+    int32_t unk_id() const { return unk_id_; }
+    int32_t turn_end_id() const { return turn_end_id_; }
+    int32_t channel_start_id() const { return channel_start_id_; }
+    int32_t channel_end_id() const { return channel_end_id_; }
 
     bool is_special_token(int32_t id) const;
     bool is_stop_token(int32_t id) const;
 
-    // Encode UTF-8 text into Qwen4 token IDs (recognizing special tokens when parse_special == true).
+    // Encode UTF-8 text into token IDs (recognizing special tokens when parse_special == true).
     std::vector<int32_t> encode(const std::string& text, bool parse_special = true) const;
+    std::vector<int32_t> encode(const std::string& text, bool parse_special, bool add_bos) const;
 
     // Decode a single token ID into raw UTF-8 bytes.
     std::string decode_token(int32_t id, bool skip_special = false) const;
@@ -45,9 +55,8 @@ public:
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const;
     std::string decode(const int32_t* ids, size_t count, bool skip_special = false) const;
 
-    // Format OpenAI-style chat messages using Qwen3/Qwen4 ChatML (`<|im_start|>role\n...<|im_end|>\n`),
-    // supporting `--reasoning off` (injects empty `<think>\n\n</think>\n\n` prefix when enable_thinking == false)
-    // and optional native tool definitions JSON.
+    // Format OpenAI-style chat messages using Qwen4 ChatML, Nemochonk, or Gemma 4 turns
+    // (`<bos><|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n<|channel>thought\n<channel|>`).
     std::string apply_chat_template(const std::vector<ChatMessage>& messages,
                                     bool add_generation_prompt = true,
                                     bool enable_thinking = false,
@@ -58,6 +67,9 @@ public:
 
 private:
     void bpe_encode_chunk(const std::string& byte_encoded, std::vector<int32_t>& out) const;
+    void encode_sentencepiece_segment(const std::string& segment, bool prepend_space_prefix, std::vector<int32_t>& out) const;
+    void bpe_merge_pieces(std::vector<std::string>& pieces) const;
+    void add_utf8_byte_fallback(const std::string& piece, std::vector<int32_t>& out) const;
     std::vector<std::string> pretokenize_qwen(const std::string& text) const;
     std::vector<std::string> pretokenize_tekken(const std::string& text, bool num3) const;
 
@@ -67,17 +79,30 @@ private:
     std::unordered_map<uint64_t, int32_t>    merge_ranks_; // key = ((uint64_t)id_a << 32) | id_b
     std::vector<std::pair<std::string, int32_t>> special_tokens_; // sorted longest-first
     bool                                 special_first_byte_[256]{};
+    std::vector<int32_t>                 stop_token_ids_;
 
-    bool    is_nemochonk_   = false;
-    bool    tekken_pre_     = false;
-    bool    tekken_num3_    = false;
-    int32_t bos_id_         = -1;
-    int32_t eos_id_         = 248046;
-    int32_t pad_id_         = 248044;
-    int32_t im_start_id_    = -1;
-    int32_t im_end_id_      = 248046;
-    int32_t think_start_id_ = -1;
-    int32_t think_end_id_   = -1;
+    bool    is_nemochonk_    = false;
+    bool    is_gemma_        = false;
+    bool    is_sentencepiece_ = false;
+    bool    add_space_prefix_ = false;
+    bool    add_bos_token_   = false;
+    bool    add_eos_token_   = false;
+    bool    has_gemma4_turns_ = false;
+    bool    tekken_pre_      = false;
+    bool    tekken_num3_     = false;
+    int32_t bos_id_          = -1;
+    int32_t eos_id_          = 248046;
+    int32_t pad_id_          = 248044;
+    int32_t unk_id_          = 0;
+    int32_t im_start_id_     = -1;
+    int32_t im_end_id_       = 248046;
+    int32_t think_start_id_  = -1;
+    int32_t think_end_id_    = -1;
+    int32_t turn_end_id_     = -1;
+    int32_t channel_start_id_ = -1;
+    int32_t channel_end_id_  = -1;
 };
+
+using Tokenizer = Qwen4Tokenizer;
 
 } // namespace strix

@@ -1,0 +1,408 @@
+#pragma once
+
+#include "strix/vk_runtime.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace strix {
+
+// ============================================================================
+// Expert Key & Residency State
+// ============================================================================
+
+struct ExpertKey {
+    uint64_t raw = 0;
+
+    static constexpr ExpertKey make(uint32_t layer_idx, uint32_t expert_idx) noexcept {
+        return ExpertKey{(static_cast<uint64_t>(layer_idx) << 32) | static_cast<uint64_t>(expert_idx)};
+    }
+
+    constexpr uint32_t layer() const noexcept {
+        return static_cast<uint32_t>(raw >> 32);
+    }
+
+    constexpr uint32_t expert() const noexcept {
+        return static_cast<uint32_t>(raw & 0xFFFFFFFFu);
+    }
+
+    constexpr bool operator==(const ExpertKey& other) const noexcept { return raw == other.raw; }
+    constexpr bool operator!=(const ExpertKey& other) const noexcept { return raw != other.raw; }
+    constexpr bool operator<(const ExpertKey& other) const noexcept { return raw < other.raw; }
+};
+
+struct ExpertKeyHash {
+    size_t operator()(const ExpertKey& k) const noexcept {
+        // SplitMix64 finalizer for low-collision (layer, expert) hashing.
+        uint64_t z = k.raw + 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return static_cast<size_t>(z ^ (z >> 31));
+    }
+};
+
+enum class ExpertResidencyTier : uint8_t {
+    Tier2Disk       = 0,
+    Tier1PinnedHost = 1,
+    Tier0Device     = 2,
+    InFlightDma     = 3,
+};
+
+// ============================================================================
+// .gmoe.profile Binary Contract (GPRF v1 — matches ExpertRoutingProfile.cs)
+// ============================================================================
+
+inline constexpr uint32_t kGmoeProfileMagic      = 0x46525047u; // "GPRF" little-endian
+inline constexpr uint32_t kGmoeProfileVersion    = 1u;
+inline constexpr size_t   kGmoeProfileHeaderSize = 32u;
+
+struct GmoeProfileEntry {
+    uint32_t layer_idx         = 0;
+    uint32_t expert_idx        = 0;
+    double   score             = 0.0;
+    int64_t  total_activations = 0;
+};
+
+struct GmoeProfile {
+    int32_t              num_layers   = 0;
+    int32_t              num_experts  = 0;
+    double               decay_factor = 0.995;
+    int64_t              step_count   = 0;
+    std::vector<double>  scores;
+    std::vector<int64_t> total_activations;
+
+    bool valid() const noexcept {
+        return num_layers > 0 && num_experts > 0 &&
+               scores.size() == static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts) &&
+               total_activations.size() == scores.size();
+    }
+
+    // Returns top entries ordered by descending score, descending total_activations, ascending flat index.
+    std::vector<GmoeProfileEntry> top_pairs(size_t max_count, bool include_zero_scores = false) const;
+};
+
+// Fail-safe GPRF v1 loader: rejects truncated files, bad magic/version, non-positive dims,
+// or non-finite scores without throwing/crashing.
+bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::string* err = nullptr);
+
+// ============================================================================
+// Injected CPU Fallback Delegate (zero link dependency on strix_avx512)
+// ============================================================================
+
+struct MoeCpuFallbackRequest {
+    uint32_t              layer_idx      = 0;
+    uint32_t              batch          = 0;
+    uint32_t              top_k          = 0;
+    const uint32_t*       expert_ids     = nullptr;
+    const uint32_t*       miss_indices   = nullptr;
+    uint32_t              miss_count     = 0;
+    const uint8_t* const* expert_slices  = nullptr; // Optional host slice pointers [miss_count]
+    const size_t*         slice_bytes    = nullptr; // Optional byte sizes [miss_count]
+    const float*          x_in           = nullptr;
+    const float*          expert_weights = nullptr;
+    float*                y_out          = nullptr;
+    void*                 user_ctx       = nullptr;
+};
+
+using MoeCpuFallbackFn = std::function<void(const MoeCpuFallbackRequest&)>;
+
+// ============================================================================
+// Expert Source Descriptor & Memory Budget Configuration
+// ============================================================================
+
+struct ExpertSliceSource {
+    const uint8_t* host_ptr    = nullptr; // Non-null if host-resident/mmap'd
+    int32_t        shard_id    = -1;      // Registered Tier 2 shard ID if disk-backed
+    uint64_t       abs_offset  = 0;       // Byte offset inside shard file (need not be 4K-aligned)
+    size_t         byte_size   = 0;       // Exact byte size of expert slice
+    uint64_t       aux_tag     = 0;       // Optional caller metadata (e.g. HTQ1 vs HTQ2 flag)
+
+    bool valid() const noexcept {
+        return byte_size > 0 && (host_ptr != nullptr || shard_id >= 0);
+    }
+};
+
+struct ExpertMemoryConfig {
+    uint32_t         arena_budget_mb         = 0;     // 0 = env STRIX_ARENA_BUDGET_MB or auto (avail_ram - 4096 MiB)
+    uint32_t         vram_expert_budget_mb   = 0;     // 0 = auto; >0 = explicit Tier 0 budget in MiB
+    uint32_t         enable_async_prefetch   = 1;     // 1 = async DMA staging ring; 0 = synchronous
+    std::string      gmoe_profile_path;               // Optional .gmoe.profile hot-expert seed file
+    int32_t          moe_cpu_layers          = 0;     // Tail layers forced to CPU/Tier 1 (compatibility override)
+    int32_t          total_layers            = 0;     // Total trunk MoE layers
+    int32_t          experts_per_layer       = 0;     // Routed experts per layer
+    size_t           slot_size_bytes         = 0;     // Max expert bytes across routed experts (aligned up to 256B)
+    bool             is_unified_memory       = false; // True on APUs / Apple Silicon UMA
+    bool             uma_shared_alias        = false; // Alias Tier 0 and Tier 1 on large-ReBAR UMA / Metal shared
+    uint64_t         trunk_resident_bytes    = 0;     // Trunk non-expert resident DRAM footprint (for UMA cap)
+    uint64_t         kv_cache_bytes          = 0;     // KV + state DRAM footprint (for UMA cap)
+    uint64_t         avail_ram_override_bytes = 0;    // 0 = query OS; >0 = deterministic override for testing
+    uint32_t         staging_ring_size       = 3;     // Double/multi-buffered DMA staging slots (clamped 2..4)
+    uint32_t         max_experts_per_staging = 16;    // Staging slot capacity in expert slots
+    uint32_t         bounce_cache_slots      = 16;    // Bounded LRU of 4 KiB-aligned Tier 2 bounce buffers
+    double           lfu_decay_tau           = 64.0;  // Half-life tau (in steps) for LFU+LRU eviction score
+    bool             allow_host_tier0_fallback = true;// Allow host-backed Tier 0 pool when vk == nullptr (tests/CPU)
+    MoeCpuFallbackFn cpu_fallback;                    // Injected CPU fallback delegate
+};
+
+struct ExpertMemoryBudgets {
+    uint64_t avail_ram_bytes          = 0;
+    uint64_t os_headroom_bytes        = 0;
+    uint64_t ram_ceiling_bytes        = 0;
+    uint64_t tier0_budget_bytes       = 0;
+    uint64_t tier1_budget_bytes       = 0;
+    uint64_t uma_combined_cap_bytes   = 0;
+    uint32_t effective_arena_mb       = 0;
+    uint32_t tier0_slots              = 0;
+    uint32_t tier1_slots              = 0;
+    bool     uma_alias_active         = false;
+};
+
+struct ExpertMemoryTelemetry {
+    uint64_t tier0_hits       = 0;
+    uint64_t tier1_hits       = 0;
+    uint64_t tier2_reads      = 0;
+    uint64_t cpu_split_events = 0;
+    uint64_t evictions        = 0;
+    uint64_t dma_promotions   = 0;
+    uint64_t profile_seeded   = 0;
+};
+
+// Queries OS physical available RAM (GlobalMemoryStatusEx on Windows, sysctl/sysconf on POSIX).
+uint64_t query_os_available_ram_bytes() noexcept;
+
+// Computes Tier 0 / Tier 1 budgets enforcing the 4096 MiB OS headroom floor and single UMA combined cap.
+ExpertMemoryBudgets compute_expert_memory_budgets(const ExpertMemoryConfig& cfg,
+                                                  bool has_large_rebar_uma = false,
+                                                  uint64_t device_local_bytes = 0) noexcept;
+
+// ============================================================================
+// Unified 3-Tier ExpertMemoryManager
+// ============================================================================
+
+class ExpertMemoryManager {
+public:
+    static constexpr uint64_t kOsHeadroomFloorBytes = 4096ULL * 1024ULL * 1024ULL; // 4096 MiB
+    static constexpr size_t   kSlotAlignmentBytes   = 256ULL;
+    static constexpr size_t   kSectorAlignBytes     = 4096ULL;
+
+    ExpertMemoryManager() = default;
+    ~ExpertMemoryManager();
+
+    ExpertMemoryManager(const ExpertMemoryManager&) = delete;
+    ExpertMemoryManager& operator=(const ExpertMemoryManager&) = delete;
+
+    // Initialize Tier 0/1/2 pools, optional Vulkan staging ring, and optional .gmoe.profile seeding.
+    // vk may be nullptr for CPU-only / unit-test operation or STRIX_HAS_VULKAN == 0.
+    bool init(const ExpertMemoryConfig& cfg, VkRuntime* vk = nullptr, std::string* err = nullptr);
+    void shutdown();
+
+    bool is_initialized() const noexcept { return initialized_; }
+    const ExpertMemoryConfig& config() const noexcept { return cfg_; }
+    const ExpertMemoryBudgets& budgets() const noexcept { return budgets_; }
+    size_t slot_size_bytes() const noexcept { return slot_size_bytes_; }
+    uint32_t tier0_capacity() const noexcept { return budgets_.tier0_slots; }
+    uint32_t tier1_capacity() const noexcept { return budgets_.tier1_slots; }
+    uint32_t tier0_resident_count() const;
+    uint32_t tier1_resident_count() const;
+
+    // Register an isolated read-only Tier 2 shard file (FILE_FLAG_OVERLAPPED|NO_BUFFERING on Win32,
+    // F_NOCACHE/pread on POSIX). Returns shard_id >= 0 on success, -1 on failure.
+    int32_t register_shard_file(const std::string& path, std::string* err = nullptr);
+
+    // Register an expert source (host pointer or Tier 2 shard slice).
+    // Automatically uploads if this key was pre-seeded into Tier 0 from .gmoe.profile.
+    bool register_expert_slice(ExpertKey key, const ExpertSliceSource& src, std::string* err = nullptr);
+
+    // Register an expert slice and optionally pre-populate Tier 0 immediately (e.g. prewarm).
+    bool prewarm_expert(ExpertKey key, const void* host_ptr, size_t byte_size, std::string* err = nullptr);
+
+    // Issue asynchronous Tier 1/2 -> Tier 0 DMA prefetch for a layer's predicted expert IDs.
+    // Non-blocking with respect to GPU compute; safe to call concurrently from router/prefetch stage.
+    void prefetch_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t k);
+
+    // Wait only for InFlightDma experts belonging to `layer`, pin all Tier 0 hits (`pin_count++`),
+    // and report hit slot indices (`out_resolved_slots[i]`, or UINT32_MAX on miss) plus `out_miss_indices`.
+    // Optional `out_slot_bdas` receives the 64-bit GPU BDA for each hit (0 on miss).
+    void wait_and_resolve(uint32_t layer,
+                          const uint32_t* expert_ids,
+                          uint32_t k,
+                          uint32_t* out_resolved_slots,
+                          uint32_t* out_miss_indices,
+                          uint32_t* out_miss_count,
+                          uint64_t* out_slot_bdas = nullptr);
+
+    // Synchronously promote an expert into Tier 0 if a slot can be allocated/evicted.
+    // Returns assigned Tier 0 slot index, or UINT32_MAX if pool is exhausted/all pinned.
+    uint32_t promote_to_tier0(ExpertKey key, uint64_t* out_bda = nullptr);
+
+    // Release active-layer pins acquired during `wait_and_resolve`.
+    void release_pins(uint32_t layer, const uint32_t* expert_ids, uint32_t k);
+
+    // Materialize an expert's raw bytes into `out_ptr` (at least `byte_size` bytes), reading from
+    // Tier 0 (if host-mapped), Tier 1 pinned host arena, registered host pointer, or Tier 2 aligned bounce read.
+    // Also promotes into Tier 1 pinned arena when Tier 1 capacity permits.
+    bool read_expert_bytes(ExpertKey key, void* out_ptr, size_t max_bytes, size_t* out_bytes = nullptr);
+
+    // Return a direct host pointer if cached in Tier 1 (or UMA Tier 0 / host source), else copy into `scratch`.
+    const uint8_t* acquire_host_slice(ExpertKey key, std::vector<uint8_t>& scratch, size_t* out_bytes = nullptr);
+
+    // Low-level 4 KiB sector-aligned enclosing-span bounce read from a registered Tier 2 shard.
+    bool read_shard_aligned(int32_t shard_id, uint64_t abs_offset, size_t byte_size, void* dst, std::string* err = nullptr);
+
+    // Dynamic >60% miss CPU-split predicate (mirrors TieredMoEMissSplitter.cs).
+    static constexpr bool should_cpu_split(uint32_t miss_count, uint32_t total_k) noexcept {
+        return total_k > 0u && (static_cast<uint64_t>(miss_count) * 10ULL > static_cast<uint64_t>(total_k) * 6ULL);
+    }
+
+    // Compatibility override: tail `moe_cpu_layers` forced to CPU / Tier 1.
+    bool is_layer_forced_cpu(uint32_t layer) const noexcept;
+
+    // Invoke injected CPU fallback delegate (and record telemetry counter).
+    bool invoke_cpu_fallback(const MoeCpuFallbackRequest& req);
+    void record_cpu_split() noexcept;
+
+    // Query residency tier / BDA / telemetry snapshot.
+    ExpertResidencyTier query_tier(ExpertKey key) const;
+    uint64_t slot_bda(uint32_t slot_idx) const noexcept;
+    void*    slot_host_ptr(uint32_t slot_idx) const noexcept;
+    ExpertMemoryTelemetry telemetry() const noexcept;
+    void reset_telemetry() noexcept;
+
+private:
+    struct Tier0Slot {
+        ExpertKey           key{};
+        ExpertResidencyTier tier                = ExpertResidencyTier::Tier2Disk;
+        uint32_t            pin_count           = 0;
+        uint32_t            inflight_ring_idx   = UINT32_MAX;
+        uint64_t            inflight_seq        = 0;
+        uint32_t            slab_idx            = 0;
+        size_t              offset_in_slab      = 0;
+        uint64_t            bda                 = 0;
+        void*               host_ptr            = nullptr;
+        double              freq                = 0.0;
+        uint64_t            last_step           = 0;
+        bool                occupied            = false;
+        bool                seeded_pending_load = false;
+    };
+
+    struct Tier1Entry {
+        ExpertKey key{};
+        size_t    offset_bytes = 0;
+        size_t    byte_size    = 0;
+        uint64_t  last_step    = 0;
+        double    freq         = 0.0;
+        bool      occupied     = false;
+    };
+
+    enum class StagingState : uint8_t {
+        Free      = 0,
+        Preparing = 1,
+        Submitted = 2,
+    };
+
+    struct StagingRingSlot {
+        TransferStagingBuffer                      xfer{};
+        StagingState                               state            = StagingState::Free;
+        uint64_t                                   submission_seq   = 0;
+        uint64_t                                   timeline_val     = 0;
+        uint32_t                                   waiters          = 0;
+        bool                                       wait_in_progress = false;
+        std::vector<std::pair<uint32_t, uint32_t>> pending_slots; // (layer, tier0_slot)
+    };
+
+    struct ShardHandle {
+        std::string path;
+        uint64_t    file_size = 0;
+#ifdef _WIN32
+        void*       win_handle = nullptr; // HANDLE
+        bool        no_buffering = false;
+#else
+        int         fd = -1;
+#endif
+        ~ShardHandle();
+    };
+
+    struct BounceBuffer {
+        uint8_t* ptr         = nullptr;
+        size_t   capacity    = 0;
+        int32_t  shard_id    = -1;
+        uint64_t aligned_off = 0;
+        size_t   aligned_len = 0;
+        size_t   valid_bytes = 0;
+        uint64_t lru_stamp   = 0;
+        bool     in_use      = false;
+    };
+
+    struct AlignedDeleter {
+        void operator()(uint8_t* p) const noexcept;
+    };
+
+    uint32_t select_tier0_victim_locked() const noexcept;
+    uint32_t allocate_or_evict_tier0_locked(ExpertKey key, double init_freq, bool* out_was_eviction = nullptr);
+    double   compute_eviction_score(const Tier0Slot& slot) const noexcept;
+    bool     load_source_bytes_unlocked(const ExpertSliceSource& src, void* dst, size_t max_bytes, size_t* out_bytes);
+    bool     upload_tier0_slot_sync(Tier0Slot& slot, const void* src_bytes, size_t bytes);
+    void     retire_completed_staging_locked();
+    bool     wait_staging_slot_locked(uint32_t ring_idx, std::unique_lock<std::mutex>& lk);
+    uint8_t* ensure_tier1_cached_locked(ExpertKey key, const ExpertSliceSource& src, size_t* out_bytes);
+
+    ExpertMemoryConfig cfg_{};
+    ExpertMemoryBudgets budgets_{};
+    VkRuntime* vk_ = nullptr;
+    size_t slot_size_bytes_ = 0;
+    bool initialized_ = false;
+
+    mutable std::mutex mu_;
+    uint64_t current_step_ = 1;
+
+    // Tier 0 storage & slot map
+    std::vector<VkBufferRef> tier0_slabs_;
+    std::vector<std::unique_ptr<uint8_t, AlignedDeleter>> tier0_host_slabs_;
+    std::vector<Tier0Slot> tier0_slots_;
+    std::unordered_map<ExpertKey, uint32_t, ExpertKeyHash> key_to_tier0_;
+
+    // Tier 1 pinned host arena
+    VkBufferRef tier1_vk_arena_{};
+    std::unique_ptr<uint8_t, AlignedDeleter> tier1_host_arena_;
+    uint8_t* tier1_base_ptr_ = nullptr;
+    std::vector<Tier1Entry> tier1_slots_;
+    std::unordered_map<ExpertKey, uint32_t, ExpertKeyHash> key_to_tier1_;
+
+    // Async DMA staging ring
+    std::vector<StagingRingSlot> staging_ring_;
+    std::condition_variable staging_cv_;
+    uint64_t next_submission_seq_ = 1;
+    std::atomic<uint64_t> next_timeline_val_{1};
+    mutable std::mutex vk_transfer_mu_;
+
+    // Registered expert sources
+    std::unordered_map<ExpertKey, ExpertSliceSource, ExpertKeyHash> sources_;
+
+    // Tier 2 isolated shard file descriptors + bounded 4 KiB bounce buffer LRU
+    mutable std::mutex shard_mu_;
+    std::vector<std::shared_ptr<ShardHandle>> shards_;
+    std::mutex bounce_mu_;
+    std::vector<BounceBuffer> bounce_pool_;
+    uint64_t bounce_lru_clock_ = 1;
+
+    // Telemetry
+    struct AtomicTelemetry {
+        std::atomic<uint64_t> tier0_hits{0};
+        std::atomic<uint64_t> tier1_hits{0};
+        std::atomic<uint64_t> tier2_reads{0};
+        std::atomic<uint64_t> cpu_split_events{0};
+        std::atomic<uint64_t> evictions{0};
+        std::atomic<uint64_t> dma_promotions{0};
+        std::atomic<uint64_t> profile_seeded{0};
+    } telemetry_{};
+};
+
+} // namespace strix

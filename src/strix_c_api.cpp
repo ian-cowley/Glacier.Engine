@@ -1,5 +1,6 @@
 #include "strix/strix_api.h"
 #include "strix/avx512_kernels.h"
+#include "strix/gemma4_model.h"
 #include "strix/nemochonk_moe.h"
 #include "engine_internal.h"
 
@@ -10,12 +11,24 @@
 #include <memory>
 #include <string>
 
-static_assert(sizeof(strix_load_params_t) == 168, "strix_load_params_t ABI v2 must be 168 bytes");
-static_assert(sizeof(strix_gen_params_t) == 32, "strix_gen_params_t ABI v2 must be 32 bytes");
+static_assert(STRIX_ABI_VERSION == 3, "Expected STRIX_ABI_VERSION == 3");
+static_assert(sizeof(strix_load_params_t) == 192, "strix_load_params_t ABI v3 must be 192 bytes");
+static_assert(offsetof(strix_load_params_t, arena_budget_mb) == 168, "strix_load_params_t::arena_budget_mb must occupy offset 168");
+static_assert(offsetof(strix_load_params_t, vram_expert_budget_mb) == 172, "strix_load_params_t::vram_expert_budget_mb must occupy offset 172");
+static_assert(offsetof(strix_load_params_t, enable_async_prefetch) == 176, "strix_load_params_t::enable_async_prefetch must occupy offset 176");
+static_assert(offsetof(strix_load_params_t, reserved_tier_flags) == 180, "strix_load_params_t::reserved_tier_flags must occupy offset 180");
+static_assert(offsetof(strix_load_params_t, gmoe_profile_path) == 184, "strix_load_params_t::gmoe_profile_path must occupy offset 184");
+static_assert(sizeof(strix_gen_params_t) == 32, "strix_gen_params_t ABI v3 must be 32 bytes");
 static_assert(offsetof(strix_gen_params_t, max_think_tokens) == 28, "strix_gen_params_t::max_think_tokens must occupy offset 28");
+static_assert(sizeof(strix_metrics_t) == 72, "strix_metrics_t ABI v3 must be 72 bytes");
 
 struct strix_engine_t {
-    strix::StrixEngineImpl impl;
+#if STRIX_HAS_VULKAN
+    strix::StrixEngineImpl                       impl;
+#endif
+    std::unique_ptr<strix::Gemma4Runner>         gemma4;
+    std::unique_ptr<strix::PromptLookupDrafter>  gemma4_lookup;
+    bool is_gemma4           = false;
     bool steer_thinking_only = false;
 };
 
@@ -46,6 +59,7 @@ void try_set_opt_moe_cpu_layers(Opts& o, int32_t v) {
 }
 
 void apply_thinking_steering(strix_engine_t* engine, int32_t enable_thinking) {
+#if STRIX_HAS_VULKAN
     if (!engine || !engine->impl.runner.steering_enabled()) return;
     if (engine->steer_thinking_only) {
         const bool want_pause = (enable_thinking == 0);
@@ -55,6 +69,10 @@ void apply_thinking_steering(strix_engine_t* engine, int32_t enable_thinking) {
         engine->impl.runner.set_steering_paused(false);
         engine->impl.runner.set_prefix_steer_tag(1u);
     }
+#else
+    (void)engine;
+    (void)enable_thinking;
+#endif
 }
 
 } // anonymous namespace
@@ -88,6 +106,11 @@ STRIX_API void strix_default_load_params(strix_load_params_t* params) {
     params->cache_disk_gb        = 64;
     params->steer_thinking_only  = 0;
     params->moe_cpu_layers       = 0;
+    params->arena_budget_mb      = 0;
+    params->vram_expert_budget_mb = 0;
+    params->enable_async_prefetch = 1;
+    params->reserved_tier_flags  = 0;
+    params->gmoe_profile_path    = nullptr;
 }
 
 STRIX_API void strix_default_gen_params(strix_gen_params_t* params) {
@@ -113,6 +136,10 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
                   std::to_string(sizeof(strix_load_params_t)) + ", got " +
                   std::to_string(params->struct_size) + "; STRIX_ABI_VERSION=" +
                   std::to_string(STRIX_ABI_VERSION) + ").");
+        return nullptr;
+    }
+    if (params->reserved_tier_flags != 0) {
+        write_err(err_buf, err_buf_len, "strix_load: reserved_tier_flags must be 0 in ABI v3.");
         return nullptr;
     }
     if (!params->model_gguf_path || params->model_gguf_path[0] == '\0') {
@@ -153,9 +180,62 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
         opts.drafter_long_ctx     = params->drafter_long_ctx >= 0 ? params->drafter_long_ctx : 8192;
         opts.cache_disk_max_gb    = params->cache_disk_gb >= 0 ? params->cache_disk_gb : 64;
         try_set_opt_moe_cpu_layers(opts, params->moe_cpu_layers);
+        opts.arena_budget_mb       = params->arena_budget_mb;
+        opts.vram_expert_budget_mb = params->vram_expert_budget_mb;
+        opts.enable_async_prefetch = params->enable_async_prefetch != 0;
+        if (params->gmoe_profile_path && params->gmoe_profile_path[0] != '\0') {
+            opts.gmoe_profile_path = params->gmoe_profile_path;
+        }
 
         const bool enable_prompt_lookup = (params->use_prompt_lookup >= 0) ? (params->use_prompt_lookup != 0) : opts.use_mtp;
         const int32_t lookup_max = params->lookup_max > 0 ? std::clamp<int32_t>(params->lookup_max, 3, 7) : 6;
+
+        // Lightweight GGUF architecture probe to route Gemma 4 to Gemma4Runner cleanly.
+        std::string arch;
+        {
+            strix::GgufArchive probe;
+            std::string probe_err;
+            if (!probe.open(params->model_gguf_path, &probe_err)) {
+                write_err(err_buf, err_buf_len, probe_err.empty() ? "Failed to open GGUF model." : probe_err);
+                return nullptr;
+            }
+            arch = probe.get_str("general.architecture");
+            probe.close();
+        }
+
+        if (arch == "gemma4") {
+            eng->is_gemma4 = true;
+            eng->gemma4    = std::make_unique<strix::Gemma4Runner>();
+
+            strix::Gemma4LoadOptions gopts{};
+            gopts.device_ordinal        = params->device_ordinal;
+            gopts.max_seq_len           = opts.max_seq_len;
+            gopts.max_batch             = opts.max_batch;
+            gopts.shader_dir            = opts.shader_dir;
+            gopts.arena_budget_mb       = opts.arena_budget_mb;
+            gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
+            gopts.enable_async_prefetch = params->enable_async_prefetch;
+            gopts.moe_cpu_layers        = params->moe_cpu_layers > 0 ? params->moe_cpu_layers : 0;
+            gopts.gmoe_profile_path     = opts.gmoe_profile_path;
+
+            std::string err;
+            if (!eng->gemma4->init(gopts, params->model_gguf_path, &err)) {
+                write_err(err_buf, err_buf_len, err.empty() ? "Gemma4Runner::init failed." : err);
+                return nullptr;
+            }
+            if (enable_prompt_lookup) {
+                eng->gemma4_lookup = std::make_unique<strix::PromptLookupDrafter>();
+                eng->gemma4_lookup->set_config(2, lookup_max, false, 3);
+                const auto* g4 = eng->gemma4.get();
+                eng->gemma4_lookup->set_boundary_predicate([g4](int32_t tok) {
+                    return g4->tokenizer().is_stop_token(tok) || g4->tokenizer().is_special_token(tok);
+                });
+                eng->gemma4->set_drafter(eng->gemma4_lookup.get());
+            }
+            return eng.release();
+        }
+
+#if STRIX_HAS_VULKAN
         eng->impl.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
         eng->impl.enable_prefix_cache = !opts.cache_disk_dir.empty();
 
@@ -183,6 +263,12 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
         }
 
         return eng.release();
+#else
+        write_err(err_buf, err_buf_len,
+                  "strix_load: Vulkan backend disabled (STRIX_HAS_VULKAN=0) and architecture '" +
+                  arch + "' requires Vulkan.");
+        return nullptr;
+#endif
     } catch (const std::exception& ex) {
         write_err(err_buf, err_buf_len, ex.what());
         return nullptr;
@@ -195,7 +281,14 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
 STRIX_API void strix_free(strix_engine_t* engine) {
     if (!engine) return;
     try {
-        engine->impl.runner.destroy();
+        if (engine->is_gemma4 && engine->gemma4) {
+            engine->gemma4->destroy();
+        }
+#if STRIX_HAS_VULKAN
+        else {
+            engine->impl.runner.destroy();
+        }
+#endif
     } catch (...) {
     }
     delete engine;
@@ -203,8 +296,15 @@ STRIX_API void strix_free(strix_engine_t* engine) {
 
 STRIX_API void strix_reset(strix_engine_t* engine) {
     if (!engine) return;
-    engine->impl.runner.reset();
-    engine->impl.speculator.reset_stats();
+    if (engine->is_gemma4 && engine->gemma4) {
+        engine->gemma4->reset();
+    }
+#if STRIX_HAS_VULKAN
+    else {
+        engine->impl.runner.reset();
+        engine->impl.speculator.reset_stats();
+    }
+#endif
 }
 
 STRIX_API int32_t strix_prefill(strix_engine_t* engine,
@@ -215,7 +315,14 @@ STRIX_API int32_t strix_prefill(strix_engine_t* engine,
     if (!engine || (!tokens && n_tokens > 0) || n_tokens < 0) return -1;
     if (n_tokens == 0) return 0;
     try {
+        if (engine->is_gemma4 && engine->gemma4) {
+            return engine->gemma4->prefill(tokens, n_tokens, start_pos, out_logits, /*compute_logits=*/(out_logits != nullptr)) ? 0 : -2;
+        }
+#if STRIX_HAS_VULKAN
         return engine->impl.runner.prefill(tokens, n_tokens, start_pos, out_logits) ? 0 : -2;
+#else
+        return -2;
+#endif
     } catch (...) {
         return -3;
     }
@@ -236,6 +343,10 @@ STRIX_API int32_t strix_step(strix_engine_t* engine,
         } else {
             strix_default_gen_params(&gp);
         }
+        if (engine->is_gemma4 && engine->gemma4) {
+            return engine->gemma4->step(token_id, pos, gp, out_tokens, max_out, out_logits);
+        }
+#if STRIX_HAS_VULKAN
         if (gp.seed != 0) {
             engine->impl.rng_state = gp.seed;
         }
@@ -260,6 +371,10 @@ STRIX_API int32_t strix_step(strix_engine_t* engine,
                 gp.temperature, gp.top_k, gp.top_p, &engine->impl.rng_state);
         }
         return 1;
+#else
+        (void)token_id; (void)pos; (void)out_logits;
+        return -2;
+#endif
     } catch (...) {
         return -3;
     }
@@ -280,8 +395,16 @@ STRIX_API int32_t strix_generate(strix_engine_t* engine,
         } else {
             strix_default_gen_params(&gp);
         }
+        if (engine->is_gemma4 && engine->gemma4) {
+            return engine->gemma4->generate(prompt_tokens, n_prompt, gp, callback, user_data, out_metrics);
+        }
+#if STRIX_HAS_VULKAN
         apply_thinking_steering(engine, gp.enable_thinking);
         return engine->impl.generate(prompt_tokens, n_prompt, gp, callback, user_data, out_metrics);
+#else
+        (void)callback; (void)user_data; (void)out_metrics;
+        return -2;
+#endif
     } catch (...) {
         return -3;
     }
@@ -289,12 +412,22 @@ STRIX_API int32_t strix_generate(strix_engine_t* engine,
 
 STRIX_API int32_t strix_vocab_size(const strix_engine_t* engine) {
     if (!engine) return 0;
+    if (engine->is_gemma4 && engine->gemma4) return engine->gemma4->config().vocab_size;
+#if STRIX_HAS_VULKAN
     return engine->impl.runner.config().vocab_size;
+#else
+    return 0;
+#endif
 }
 
 STRIX_API int32_t strix_eos_token(const strix_engine_t* engine) {
     if (!engine) return 248046;
+    if (engine->is_gemma4 && engine->gemma4) return engine->gemma4->tokenizer().eos_id();
+#if STRIX_HAS_VULKAN
     return engine->impl.runner.tokenizer().eos_id();
+#else
+    return 248046;
+#endif
 }
 
 STRIX_API int32_t strix_encode(const strix_engine_t* engine,
@@ -304,7 +437,15 @@ STRIX_API int32_t strix_encode(const strix_engine_t* engine,
                      int32_t max_ids) {
     if (!engine || !utf8_text) return -1;
     try {
-        auto ids = engine->impl.runner.tokenizer().encode(utf8_text, parse_special != 0);
+#if STRIX_HAS_VULKAN
+        const auto& tok = (engine->is_gemma4 && engine->gemma4)
+            ? engine->gemma4->tokenizer()
+            : engine->impl.runner.tokenizer();
+#else
+        if (!engine->is_gemma4 || !engine->gemma4) return -2;
+        const auto& tok = engine->gemma4->tokenizer();
+#endif
+        auto ids = tok.encode(utf8_text, parse_special != 0);
         const int32_t total = static_cast<int32_t>(ids.size());
         if (!out_ids || max_ids <= 0) return total;
         const int32_t n = std::min(total, max_ids);
@@ -322,7 +463,15 @@ STRIX_API int32_t strix_decode(const strix_engine_t* engine,
                      int32_t max_bytes) {
     if (!engine || (!ids && n_ids > 0) || n_ids < 0) return -1;
     try {
-        std::string s = engine->impl.runner.tokenizer().decode(ids, static_cast<size_t>(n_ids), false);
+#if STRIX_HAS_VULKAN
+        const auto& tok = (engine->is_gemma4 && engine->gemma4)
+            ? engine->gemma4->tokenizer()
+            : engine->impl.runner.tokenizer();
+#else
+        if (!engine->is_gemma4 || !engine->gemma4) return -2;
+        const auto& tok = engine->gemma4->tokenizer();
+#endif
+        std::string s = tok.decode(ids, static_cast<size_t>(n_ids), false);
         const int32_t total = static_cast<int32_t>(s.size());
         if (!out_utf8 || max_bytes <= 0) return total;
         const int32_t n = std::min(total, max_bytes - 1);

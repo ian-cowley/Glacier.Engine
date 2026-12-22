@@ -1,6 +1,8 @@
 #include "strix/avx512_kernels.h"
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -13,11 +15,14 @@
 #if defined(_MSC_VER)
 #pragma comment(lib, "Synchronization.lib")
 #endif
-#else
+#elif defined(__linux__)
 #include <linux/futex.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <unistd.h>
+#else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -79,20 +84,44 @@ namespace {
 static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
               "std::atomic<uint32_t> must be 4 bytes for futex / WaitOnAddress");
 
+static inline void cpu_spin_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__clang__) || defined(__GNUC__)
+    __builtin_arm_yield();
+#else
+    __yield();
+#endif
+#else
+    std::this_thread::yield();
+#endif
+}
+
 static inline void futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected) noexcept {
 #ifdef _WIN32
     uint32_t cmp = expected;
     WaitOnAddress(static_cast<void*>(addr), &cmp, sizeof(uint32_t), INFINITE);
-#else
+#elif defined(__linux__)
     syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+#elif defined(__cpp_lib_atomic_wait) && __cpp_lib_atomic_wait >= 201907L
+    addr->wait(expected, std::memory_order_relaxed);
+#else
+    (void)addr;
+    (void)expected;
+    std::this_thread::yield();
 #endif
 }
 
 static inline void futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
 #ifdef _WIN32
     WakeByAddressSingle(static_cast<void*>(addr));
-#else
+#elif defined(__linux__)
     syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+#elif defined(__cpp_lib_atomic_wait) && __cpp_lib_atomic_wait >= 201907L
+    addr->notify_one();
+#else
+    (void)addr;
 #endif
 }
 
@@ -106,13 +135,15 @@ static inline void pin_current_thread_cpu(int cpu_id) noexcept {
             tl_last_cpu = cpu_id;
         }
     }
-#else
+#elif defined(__linux__)
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu_id, &set);
     if (sched_setaffinity(0, sizeof(set), &set) == 0) {
         tl_last_cpu = cpu_id;
     }
+#else
+    (void)cpu_id;
 #endif
 }
 
@@ -187,7 +218,7 @@ public:
         }
 
         while (in_use_.exchange(true, std::memory_order_acquire)) {
-            _mm_pause();
+            cpu_spin_pause();
         }
 
         auto thunk = +[](int tid, int nt, void* p) {
@@ -209,7 +240,7 @@ public:
 
         for (int w = 1; w < n_threads; ++w) {
             while (slots_[w].done_gen.load(std::memory_order_acquire) < g) {
-                _mm_pause();
+                cpu_spin_pause();
             }
         }
 
@@ -260,7 +291,7 @@ private:
                     break;
                 if (g != seen && tid >= nt)
                     seen = g;
-                _mm_pause();
+                cpu_spin_pause();
             }
 
             if (stop_.load(std::memory_order_acquire)) break;
@@ -2419,6 +2450,67 @@ static inline float silu_f32(float x) noexcept {
     return x / (1.0f + std::exp(-x));
 }
 
+static inline float gelu_f32(float g) noexcept {
+    const float z = -1.5957691216f * g * (1.0f + 0.044715f * g * g);
+    if (z > 15.0f) return 0.0f;
+    if (z < -15.0f) return g;
+    return g / (1.0f + std::exp(z));
+}
+
+static inline float apply_glu_act(MoeActivation act, float g, float u) noexcept {
+    return (act == MoeActivation::GeluGlu) ? (gelu_f32(g) * u) : (silu_f32(g) * u);
+}
+
+static inline float dot_bf16_f32(const uint16_t* STRIX_RESTRICT w_bf16,
+                                 const float* STRIX_RESTRICT x,
+                                 int32_t n) noexcept {
+#if STRIX_HAS_AVX512_VNNI
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    int32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_bf16 + i))), 16));
+        const __m512 w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_bf16 + i + 16))), 16));
+        acc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + i),      acc0);
+        acc1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x + i + 16), acc1);
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_bf16 + i))), 16));
+        acc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + i), acc0);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    for (; i < n; ++i) sum += bf16_to_fp32(w_bf16[i]) * x[i];
+    return sum;
+#elif STRIX_HAS_AVX2
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w_bf16 + i))), 16));
+        const __m256 w1 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w_bf16 + i + 8))), 16));
+        acc0 = strix_fmadd_ps(w0, _mm256_loadu_ps(x + i),     acc0);
+        acc1 = strix_fmadd_ps(w1, _mm256_loadu_ps(x + i + 8), acc1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w_bf16 + i))), 16));
+        acc0 = strix_fmadd_ps(w0, _mm256_loadu_ps(x + i), acc0);
+    }
+    float sum = hsum256_ps(_mm256_add_ps(acc0, acc1));
+    for (; i < n; ++i) sum += bf16_to_fp32(w_bf16[i]) * x[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int32_t i = 0; i < n; ++i) sum += bf16_to_fp32(w_bf16[i]) * x[i];
+    return sum;
+#endif
+}
+
 static inline void quantize_sub32_to_q8_1(const float* STRIX_RESTRICT x32,
                                           int8_t* STRIX_RESTRICT qs32,
                                           float* STRIX_RESTRICT out_d,
@@ -3363,11 +3455,44 @@ static inline void dot_quant_nr_nt(GgmlType type,
     }
 }
 
+template <int NR, int NT>
+static inline void dot_matrix_nr_nt(GgmlType type,
+                                    const uint8_t* w_base,
+                                    size_t row_bytes,
+                                    int32_t row0,
+                                    const BlockQ8_1_256* const (&xq8)[NT],
+                                    const float* const (&xf)[NT],
+                                    int32_t k_elems,
+                                    int32_t nb,
+                                    float (&out)[NR][NT]) noexcept {
+    if (type == GgmlType::F32) {
+        for (int r = 0; r < NR; ++r) {
+            const float* wp = reinterpret_cast<const float*>(w_base + static_cast<size_t>(row0 + r) * row_bytes);
+            for (int t = 0; t < NT; ++t) {
+                out[r][t] = dot_f32(wp, xf[t], k_elems);
+            }
+        }
+        return;
+    }
+    if (type == GgmlType::BF16) {
+        for (int r = 0; r < NR; ++r) {
+            const uint16_t* wp = reinterpret_cast<const uint16_t*>(w_base + static_cast<size_t>(row0 + r) * row_bytes);
+            for (int t = 0; t < NT; ++t) {
+                out[r][t] = dot_bf16_f32(wp, xf[t], k_elems);
+            }
+        }
+        return;
+    }
+    dot_quant_nr_nt<NR, NT>(type, w_base, row_bytes, row0, xq8, nb, out);
+}
+
 template <int NT>
 static inline void eval_gate_up_rows_nt(GgmlType g_type, const uint8_t* g_base, size_t g_rb,
                                         GgmlType u_type, const uint8_t* u_base, size_t u_rb,
-                                        const BlockQ8_1_256* const (&x)[NT],
-                                        int32_t r0, int32_t r1, int32_t nb_d,
+                                        const BlockQ8_1_256* const (&xq8)[NT],
+                                        const float* const (&xf)[NT],
+                                        int32_t r0, int32_t r1, int32_t d_elems, int32_t nb_d,
+                                        MoeActivation act_mode,
                                         float* const (&act_out)[NT]) noexcept {
 #if STRIX_HAS_AVX512_VNNI
     constexpr int kFastNR = 4;
@@ -3378,30 +3503,31 @@ static inline void eval_gate_up_rows_nt(GgmlType g_type, const uint8_t* g_base, 
     for (; r + kFastNR <= r1; r += kFastNR) {
         float g_val[kFastNR][NT];
         float u_val[kFastNR][NT];
-        dot_quant_nr_nt<kFastNR, NT>(g_type, g_base, g_rb, r, x, nb_d, g_val);
-        dot_quant_nr_nt<kFastNR, NT>(u_type, u_base, u_rb, r, x, nb_d, u_val);
+        dot_matrix_nr_nt<kFastNR, NT>(g_type, g_base, g_rb, r, xq8, xf, d_elems, nb_d, g_val);
+        dot_matrix_nr_nt<kFastNR, NT>(u_type, u_base, u_rb, r, xq8, xf, d_elems, nb_d, u_val);
         for (int t = 0; t < NT; ++t) {
             for (int k = 0; k < kFastNR; ++k) {
-                act_out[t][(r - r0) + k] = silu_f32(g_val[k][t]) * u_val[k][t];
+                act_out[t][(r - r0) + k] = apply_glu_act(act_mode, g_val[k][t], u_val[k][t]);
             }
         }
     }
     for (; r < r1; ++r) {
         float g_val[1][NT];
         float u_val[1][NT];
-        dot_quant_nr_nt<1, NT>(g_type, g_base, g_rb, r, x, nb_d, g_val);
-        dot_quant_nr_nt<1, NT>(u_type, u_base, u_rb, r, x, nb_d, u_val);
+        dot_matrix_nr_nt<1, NT>(g_type, g_base, g_rb, r, xq8, xf, d_elems, nb_d, g_val);
+        dot_matrix_nr_nt<1, NT>(u_type, u_base, u_rb, r, xq8, xf, d_elems, nb_d, u_val);
         for (int t = 0; t < NT; ++t) {
-            act_out[t][r - r0] = silu_f32(g_val[0][t]) * u_val[0][t];
+            act_out[t][r - r0] = apply_glu_act(act_mode, g_val[0][t], u_val[0][t]);
         }
     }
 }
 
 template <int NT>
 static inline void accum_down_rows_nt(GgmlType d_type, const uint8_t* d_base, size_t d_rb,
-                                      const BlockQ8_1_256* const (&a)[NT],
+                                      const BlockQ8_1_256* const (&aq8)[NT],
+                                      const float* const (&af)[NT],
                                       const float (&wts)[NT],
-                                      int32_t d0, int32_t d1, int32_t nb_f,
+                                      int32_t d0, int32_t d1, int32_t f_elems, int32_t nb_f,
                                       float* const (&out_ptrs)[NT]) noexcept {
 #if STRIX_HAS_AVX512_VNNI
     constexpr int kFastNR = 4;
@@ -3411,7 +3537,7 @@ static inline void accum_down_rows_nt(GgmlType d_type, const uint8_t* d_base, si
     int32_t d = d0;
     for (; d + kFastNR <= d1; d += kFastNR) {
         float y_val[kFastNR][NT];
-        dot_quant_nr_nt<kFastNR, NT>(d_type, d_base, d_rb, d, a, nb_f, y_val);
+        dot_matrix_nr_nt<kFastNR, NT>(d_type, d_base, d_rb, d, aq8, af, f_elems, nb_f, y_val);
         for (int t = 0; t < NT; ++t) {
             const float w = wts[t];
             float* dst = out_ptrs[t] + d;
@@ -3422,7 +3548,7 @@ static inline void accum_down_rows_nt(GgmlType d_type, const uint8_t* d_base, si
     }
     for (; d < d1; ++d) {
         float y_val[1][NT];
-        dot_quant_nr_nt<1, NT>(d_type, d_base, d_rb, d, a, nb_f, y_val);
+        dot_matrix_nr_nt<1, NT>(d_type, d_base, d_rb, d, aq8, af, f_elems, nb_f, y_val);
         for (int t = 0; t < NT; ++t) {
             out_ptrs[t][d] += wts[t] * y_val[0][t];
         }
@@ -3444,10 +3570,12 @@ struct MoePhase1Task {
     int32_t group_idx; // -1 = shared expert CPU fallback
     int32_t t0;
     int32_t nt;        // 1..4
-    int32_t sb;        // 0..nb_f-1 (256-row tile)
+    int32_t sb;        // 0..n_tiles_f-1 (256-row tile)
 };
 
 struct MoeCpuScratch {
+    std::vector<int32_t>       counts;
+    std::vector<int32_t>       starts;
     std::vector<BlockQ8_1_256> x_q8;
     std::vector<float>         moe_act_f32;
     std::vector<BlockQ8_1_256> moe_act_q8;
@@ -3484,49 +3612,77 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
                         int32_t batch)
 {
     if (!mixed_in || !topk_ids || !topk_weights || !proj_out || batch <= 0) return;
-    if (!params.gate_exps || !params.up_exps || !params.down_exps) return;
+    if (!params.gate_exps || !params.down_exps) return;
     const int32_t D  = params.d_model;
     const int32_t F  = params.moe_ffn;
     const int32_t SF = params.shared_ffn;
     const int32_t E  = params.n_experts;
     const int32_t K  = params.top_k;
-    if (D <= 0 || F <= 0 || E <= 0 || K <= 0 || (D % 256) != 0 || (F % 256) != 0) return;
+    if (D <= 0 || F <= 0 || E <= 0 || K <= 0) return;
+
+    const bool fused_gate_up = (params.up_exps == nullptr);
+    const GgmlType eff_up_type = fused_gate_up ? params.gate_type : params.up_type;
+
+    const bool cpu_shared = (sh_down_in == nullptr && params.gate_shexp && params.up_shexp && params.down_shexp && SF > 0);
+
+    auto needs_q8_act = [](GgmlType t) noexcept {
+        return t != GgmlType::F32 && t != GgmlType::BF16;
+    };
+    const bool need_x_q8 = needs_q8_act(params.gate_type) || needs_q8_act(eff_up_type) ||
+                           (cpu_shared && (needs_q8_act(params.sh_gate_type) || needs_q8_act(params.sh_up_type)));
+    const bool need_moe_act_q8 = needs_q8_act(params.down_type);
+    const bool need_sh_act_q8  = cpu_shared && needs_q8_act(params.sh_down_type);
+
+    if (need_x_q8 && (D % 256) != 0) return;
+    if (need_moe_act_q8 && (F % 256) != 0) return;
+    if (need_sh_act_q8 && (SF % 256) != 0) return;
 
     const int32_t nb_d  = D / 256;
     const int32_t nb_f  = F / 256;
     const int32_t nb_sf = SF / 256;
+    const int32_t n_tiles_f  = (F + 255) / 256;
+    const int32_t n_tiles_sf = cpu_shared ? ((SF + 255) / 256) : 0;
 
     const size_t g_rb = ggml_row_bytes(params.gate_type, static_cast<uint64_t>(D));
-    const size_t u_rb = ggml_row_bytes(params.up_type,   static_cast<uint64_t>(D));
+    const size_t u_rb = ggml_row_bytes(eff_up_type,      static_cast<uint64_t>(D));
     const size_t d_rb = ggml_row_bytes(params.down_type, static_cast<uint64_t>(F));
-
-    const bool cpu_shared = (sh_down_in == nullptr && params.gate_shexp && params.up_shexp && params.down_shexp &&
-                             SF > 0 && (SF % 256) == 0);
+    const uint64_t eff_gate_stride = (params.gate_exp_stride > 0)
+        ? params.gate_exp_stride
+        : (static_cast<uint64_t>(fused_gate_up ? 2 * F : F) * g_rb);
+    const uint64_t eff_up_stride = (params.up_exp_stride > 0)
+        ? params.up_exp_stride
+        : (static_cast<uint64_t>(F) * u_rb);
+    const uint64_t eff_down_stride = (params.down_exp_stride > 0)
+        ? params.down_exp_stride
+        : (static_cast<uint64_t>(D) * d_rb);
 
     thread_local MoeCpuScratch tl;
     MoeCpuScratch& sc = tl;
-    const size_t x_q8_need = static_cast<size_t>(batch) * static_cast<size_t>(nb_d);
-    if (sc.x_q8.size() < x_q8_need) sc.x_q8.resize(x_q8_need);
 
-    // 1. Quantize input mixed[batch, D] -> Q8_1_256
-    if (batch == 1) {
-        quantize_f32_to_q8_1_256(mixed_in, sc.x_q8.data(), D);
-    } else {
-        StrixSpinPool::instance().parallel_for(12, [&, mixed_in, batch, D, nb_d](int tid, int nt) {
-            pin_current_thread_cpu(tid);
-            const int32_t chunk = (batch + nt - 1) / nt;
-            const int32_t b0 = tid * chunk;
-            const int32_t b1 = std::min(b0 + chunk, batch);
-            for (int32_t b = b0; b < b1; ++b) {
-                quantize_f32_to_q8_1_256(mixed_in + static_cast<size_t>(b) * D,
-                                         sc.x_q8.data() + static_cast<size_t>(b) * nb_d,
-                                         D);
-            }
-        });
+    // 1. Quantize input mixed[batch, D] -> Q8_1_256 (when any weight is quantized)
+    if (need_x_q8) {
+        const size_t x_q8_need = static_cast<size_t>(batch) * static_cast<size_t>(nb_d);
+        if (sc.x_q8.size() < x_q8_need) sc.x_q8.resize(x_q8_need);
+        if (batch == 1) {
+            quantize_f32_to_q8_1_256(mixed_in, sc.x_q8.data(), D);
+        } else {
+            StrixSpinPool::instance().parallel_for(12, [&, mixed_in, batch, D, nb_d](int tid, int nt) {
+                pin_current_thread_cpu(tid);
+                const int32_t chunk = (batch + nt - 1) / nt;
+                const int32_t b0 = tid * chunk;
+                const int32_t b1 = std::min(b0 + chunk, batch);
+                for (int32_t b = b0; b < b1; ++b) {
+                    quantize_f32_to_q8_1_256(mixed_in + static_cast<size_t>(b) * D,
+                                             sc.x_q8.data() + static_cast<size_t>(b) * nb_d,
+                                             D);
+                }
+            });
+        }
     }
 
     // 2. Group active (token, slot) pairs by expert ID
-    int32_t counts[256]{};
+    sc.counts.assign(static_cast<size_t>(E), 0);
+    sc.starts.assign(static_cast<size_t>(E), 0);
     int32_t total_pairs = 0;
     for (int32_t b = 0; b < batch; ++b) {
         const uint32_t ak = topk_act_k ? std::min<uint32_t>(topk_act_k[b], static_cast<uint32_t>(K))
@@ -3535,7 +3691,7 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
             const size_t p = static_cast<size_t>(b) * static_cast<size_t>(K) + k;
             const uint32_t e = topk_ids[p];
             if (e < static_cast<uint32_t>(E) && topk_weights[p] > 0.0f) {
-                counts[e]++;
+                sc.counts[e]++;
                 total_pairs++;
             }
         }
@@ -3559,13 +3715,12 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
     sc.groups.clear();
     sc.pairs.resize(static_cast<size_t>(total_pairs));
 
-    int32_t starts[256]{};
     int32_t cur_off = 0;
     for (int32_t e = 0; e < E; ++e) {
-        if (counts[e] > 0) {
-            starts[e] = cur_off;
-            sc.groups.push_back({e, cur_off, counts[e]});
-            cur_off += counts[e];
+        if (sc.counts[e] > 0) {
+            sc.starts[e] = cur_off;
+            sc.groups.push_back({e, cur_off, sc.counts[e]});
+            cur_off += sc.counts[e];
         }
     }
 
@@ -3577,35 +3732,42 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
             const uint32_t e = topk_ids[p];
             const float w = topk_weights[p];
             if (e < static_cast<uint32_t>(E) && w > 0.0f) {
-                const int32_t dst_idx = starts[e]++;
+                const int32_t dst_idx = sc.starts[e]++;
                 sc.pairs[static_cast<size_t>(dst_idx)] = {b, w};
             }
         }
     }
 
-    const size_t act_q8_need = static_cast<size_t>(total_pairs) * static_cast<size_t>(nb_f);
-    if (sc.moe_act_q8.size() < act_q8_need) sc.moe_act_q8.resize(act_q8_need);
-    if (params.has_had_down) {
+    const bool keep_moe_f32 = params.has_had_down || !need_moe_act_q8;
+    const bool keep_sh_f32  = params.has_had_down || !need_sh_act_q8;
+
+    if (need_moe_act_q8) {
+        const size_t act_q8_need = static_cast<size_t>(total_pairs) * static_cast<size_t>(nb_f);
+        if (sc.moe_act_q8.size() < act_q8_need) sc.moe_act_q8.resize(act_q8_need);
+    }
+    if (keep_moe_f32) {
         const size_t act_f32_need = static_cast<size_t>(total_pairs) * static_cast<size_t>(F);
         if (sc.moe_act_f32.size() < act_f32_need) sc.moe_act_f32.resize(act_f32_need);
     }
     if (cpu_shared) {
-        const size_t sh_q8_need = static_cast<size_t>(batch) * static_cast<size_t>(nb_sf);
-        if (sc.sh_act_q8.size() < sh_q8_need) sc.sh_act_q8.resize(sh_q8_need);
-        if (params.has_had_down) {
+        if (need_sh_act_q8) {
+            const size_t sh_q8_need = static_cast<size_t>(batch) * static_cast<size_t>(nb_sf);
+            if (sc.sh_act_q8.size() < sh_q8_need) sc.sh_act_q8.resize(sh_q8_need);
+        }
+        if (keep_sh_f32) {
             const size_t sh_f32_need = static_cast<size_t>(batch) * static_cast<size_t>(SF);
             if (sc.sh_act_f32.size() < sh_f32_need) sc.sh_act_f32.resize(sh_f32_need);
         }
     }
 
-    // 3. Phase 1: Fused Gate + Up + SwiGLU (+ optional H_512 FWHT -> Q8_1_256)
+    // 3. Phase 1: Fused Gate + Up + (SiLU-GLU | GeLU-GLU) (+ optional H_512 FWHT -> Q8_1_256 / F32)
     sc.p1_tasks.clear();
     const int32_t n_groups = static_cast<int32_t>(sc.groups.size());
     for (int32_t g = 0; g < n_groups; ++g) {
         const int32_t cnt = sc.groups[static_cast<size_t>(g)].count;
         for (int32_t t0 = 0; t0 < cnt; t0 += 4) {
             const int32_t nt_c = std::min(4, cnt - t0);
-            for (int32_t sb = 0; sb < nb_f; ++sb) {
+            for (int32_t sb = 0; sb < n_tiles_f; ++sb) {
                 sc.p1_tasks.push_back({g, t0, nt_c, sb});
             }
         }
@@ -3613,7 +3775,7 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
     if (cpu_shared) {
         for (int32_t t0 = 0; t0 < batch; t0 += 4) {
             const int32_t nt_c = std::min(4, batch - t0);
-            for (int32_t sb = 0; sb < nb_sf; ++sb) {
+            for (int32_t sb = 0; sb < n_tiles_sf; ++sb) {
                 sc.p1_tasks.push_back({-1, t0, nt_c, sb});
             }
         }
@@ -3621,7 +3783,9 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
 
     const int32_t n_p1 = static_cast<int32_t>(sc.p1_tasks.size());
     if (n_p1 > 0) {
-        StrixSpinPool::instance().parallel_for(12, [&, n_p1, cpu_shared, g_rb, u_rb, D, F, SF, nb_d, nb_f, nb_sf](int tid, int nt) {
+        StrixSpinPool::instance().parallel_for(12, [&, n_p1, cpu_shared, fused_gate_up, eff_up_type,
+                                                    g_rb, u_rb, eff_gate_stride, eff_up_stride,
+                                                    D, F, SF, nb_d, nb_f, nb_sf](int tid, int nt) {
             pin_current_thread_cpu(tid);
             const int32_t chunk = (n_p1 + nt - 1) / nt;
             const int32_t i0 = tid * chunk;
@@ -3635,7 +3799,7 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
                 const uint8_t* g_base = nullptr;
                 const uint8_t* u_base = nullptr;
                 GgmlType g_type = params.gate_type;
-                GgmlType u_type = params.up_type;
+                GgmlType u_type = eff_up_type;
                 size_t cur_g_rb = g_rb;
                 size_t cur_u_rb = u_rb;
                 int32_t row_total = F;
@@ -3650,22 +3814,27 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
                     row_total = SF;
                 } else {
                     const auto& grp = sc.groups[static_cast<size_t>(tk.group_idx)];
-                    g_base = params.gate_exps + static_cast<size_t>(grp.expert_id) * params.gate_exp_stride;
-                    u_base = params.up_exps   + static_cast<size_t>(grp.expert_id) * params.up_exp_stride;
+                    g_base = params.gate_exps + static_cast<size_t>(grp.expert_id) * eff_gate_stride;
+                    u_base = fused_gate_up
+                        ? (g_base + static_cast<size_t>(F) * g_rb)
+                        : (params.up_exps + static_cast<size_t>(grp.expert_id) * eff_up_stride);
                 }
 
                 const int32_t r0 = tk.sb * 256;
                 const int32_t r1 = std::min(r0 + 256, row_total);
                 const int32_t pair_base = is_sh ? tk.t0 : (sc.groups[static_cast<size_t>(tk.group_idx)].start + tk.t0);
+                const bool write_f32_directly = is_sh ? keep_sh_f32 : keep_moe_f32;
 
                 dispatch_nt(tk.nt, [&](auto tag) {
                     constexpr int NT_C = decltype(tag)::value;
-                    const BlockQ8_1_256* xp[NT_C];
+                    const BlockQ8_1_256* xp_q8[NT_C];
+                    const float* xp_f[NT_C];
                     float* ap[NT_C];
                     for (int t = 0; t < NT_C; ++t) {
                         const int32_t tok = is_sh ? (tk.t0 + t) : sc.pairs[static_cast<size_t>(pair_base + t)].tok;
-                        xp[t] = sc.x_q8.data() + static_cast<size_t>(tok) * nb_d;
-                        if (params.has_had_down) {
+                        xp_q8[t] = need_x_q8 ? (sc.x_q8.data() + static_cast<size_t>(tok) * nb_d) : nullptr;
+                        xp_f[t]  = mixed_in + static_cast<size_t>(tok) * D;
+                        if (write_f32_directly) {
                             float* base_f32 = is_sh ? (sc.sh_act_f32.data() + static_cast<size_t>(pair_base + t) * row_total)
                                                     : (sc.moe_act_f32.data() + static_cast<size_t>(pair_base + t) * row_total);
                             ap[t] = base_f32 + r0;
@@ -3675,8 +3844,9 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
                     }
                     eval_gate_up_rows_nt<NT_C>(g_type, g_base, cur_g_rb,
                                                u_type, u_base, cur_u_rb,
-                                               xp, r0, r1, nb_d, ap);
-                    if (!params.has_had_down) {
+                                               xp_q8, xp_f, r0, r1, D, nb_d,
+                                               params.activation, ap);
+                    if (!write_f32_directly) {
                         for (int t = 0; t < NT_C; ++t) {
                             BlockQ8_1_256* dst_q8 = is_sh
                                 ? (sc.sh_act_q8.data() + static_cast<size_t>(pair_base + t) * nb_sf + tk.sb)
@@ -3692,7 +3862,8 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
     if (params.has_had_down) {
         const int32_t total_had = total_pairs + (cpu_shared ? batch : 0);
         if (total_had > 0) {
-            StrixSpinPool::instance().parallel_for(12, [&, total_had, total_pairs, F, SF, nb_f, nb_sf](int tid, int nt) {
+            StrixSpinPool::instance().parallel_for(12, [&, total_had, total_pairs, F, SF, nb_f, nb_sf,
+                                                        need_moe_act_q8, need_sh_act_q8](int tid, int nt) {
                 pin_current_thread_cpu(tid);
                 const int32_t chunk = (total_had + nt - 1) / nt;
                 const int32_t i0 = tid * chunk;
@@ -3701,24 +3872,30 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
                     if (idx < total_pairs) {
                         float* f = sc.moe_act_f32.data() + static_cast<size_t>(idx) * F;
                         fwht_f32_inplace(f, F);
-                        quantize_f32_to_q8_1_256(f, sc.moe_act_q8.data() + static_cast<size_t>(idx) * nb_f, F);
+                        if (need_moe_act_q8) {
+                            quantize_f32_to_q8_1_256(f, sc.moe_act_q8.data() + static_cast<size_t>(idx) * nb_f, F);
+                        }
                     } else {
                         const int32_t b = idx - total_pairs;
                         float* f = sc.sh_act_f32.data() + static_cast<size_t>(b) * SF;
                         fwht_f32_inplace(f, SF);
-                        quantize_f32_to_q8_1_256(f, sc.sh_act_q8.data() + static_cast<size_t>(b) * nb_sf, SF);
+                        if (need_sh_act_q8) {
+                            quantize_f32_to_q8_1_256(f, sc.sh_act_q8.data() + static_cast<size_t>(b) * nb_sf, SF);
+                        }
                     }
                 }
             });
         }
     }
 
-    // 4. Phase 2: Disjoint output row slices [d0, d1) across D=2048 -> zero atomics, L1-resident W_down!
+    // 4. Phase 2: Disjoint output row slices [d0, d1) across D -> zero atomics, L1-resident W_down!
     constexpr int32_t kRowSlice = 32;
     const int32_t n_slices = (D + kRowSlice - 1) / kRowSlice;
     const size_t sh_d_rb = cpu_shared ? ggml_row_bytes(params.sh_down_type, static_cast<uint64_t>(SF)) : 0;
 
-    StrixSpinPool::instance().parallel_for(12, [&, n_slices, n_groups, cpu_shared, d_rb, sh_d_rb, D, nb_f, nb_sf](int tid, int nt) {
+    StrixSpinPool::instance().parallel_for(12, [&, n_slices, n_groups, cpu_shared, d_rb, sh_d_rb,
+                                                eff_down_stride, D, F, SF, nb_f, nb_sf,
+                                                need_moe_act_q8, need_sh_act_q8, keep_moe_f32, keep_sh_f32](int tid, int nt) {
         pin_current_thread_cpu(tid);
         const int32_t chunk = (n_slices + nt - 1) / nt;
         const int32_t s0 = tid * chunk;
@@ -3751,17 +3928,19 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
                     const int32_t nt_c = std::min(4, batch - t0);
                     dispatch_nt(nt_c, [&](auto tag) {
                         constexpr int NT_C = decltype(tag)::value;
-                        const BlockQ8_1_256* ap[NT_C];
+                        const BlockQ8_1_256* ap_q8[NT_C];
+                        const float* ap_f[NT_C];
                         float wts[NT_C];
                         float* op[NT_C];
                         for (int t = 0; t < NT_C; ++t) {
                             const int32_t b = t0 + t;
-                            ap[t]  = sc.sh_act_q8.data() + static_cast<size_t>(b) * nb_sf;
-                            wts[t] = shared_gate ? shared_gate[b] : 1.0f;
-                            op[t]  = proj_out + static_cast<size_t>(b) * D;
+                            ap_q8[t] = need_sh_act_q8 ? (sc.sh_act_q8.data() + static_cast<size_t>(b) * nb_sf) : nullptr;
+                            ap_f[t]  = keep_sh_f32 ? (sc.sh_act_f32.data() + static_cast<size_t>(b) * SF) : nullptr;
+                            wts[t]   = shared_gate ? shared_gate[b] : 1.0f;
+                            op[t]    = proj_out + static_cast<size_t>(b) * D;
                         }
                         accum_down_rows_nt<NT_C>(params.sh_down_type, params.down_shexp, sh_d_rb,
-                                                 ap, wts, d0, d1, nb_sf, op);
+                                                 ap_q8, ap_f, wts, d0, d1, SF, nb_sf, op);
                     });
                 }
             }
@@ -3769,23 +3948,26 @@ void moe_routed_forward(const MoeCpuLayerParams& params,
             // Accumulate routed experts (grouped by expert so W_down[exp, d0..d1] stays hot in L1!)
             for (int32_t g = 0; g < n_groups; ++g) {
                 const auto& grp = sc.groups[static_cast<size_t>(g)];
-                const uint8_t* d_base = params.down_exps + static_cast<size_t>(grp.expert_id) * params.down_exp_stride;
+                const uint8_t* d_base = params.down_exps + static_cast<size_t>(grp.expert_id) * eff_down_stride;
+                const float exp_scale = params.down_exps_scale ? params.down_exps_scale[grp.expert_id] : 1.0f;
                 for (int32_t t0 = 0; t0 < grp.count; t0 += 4) {
                     const int32_t nt_c = std::min(4, grp.count - t0);
                     dispatch_nt(nt_c, [&](auto tag) {
                         constexpr int NT_C = decltype(tag)::value;
-                        const BlockQ8_1_256* ap[NT_C];
+                        const BlockQ8_1_256* ap_q8[NT_C];
+                        const float* ap_f[NT_C];
                         float wts[NT_C];
                         float* op[NT_C];
                         for (int t = 0; t < NT_C; ++t) {
                             const int32_t pidx = grp.start + t0 + t;
                             const MoePairInfo& pi = sc.pairs[static_cast<size_t>(pidx)];
-                            ap[t]  = sc.moe_act_q8.data() + static_cast<size_t>(pidx) * nb_f;
-                            wts[t] = pi.weight;
-                            op[t]  = proj_out + static_cast<size_t>(pi.tok) * D;
+                            ap_q8[t] = need_moe_act_q8 ? (sc.moe_act_q8.data() + static_cast<size_t>(pidx) * nb_f) : nullptr;
+                            ap_f[t]  = keep_moe_f32 ? (sc.moe_act_f32.data() + static_cast<size_t>(pidx) * F) : nullptr;
+                            wts[t]   = pi.weight * exp_scale;
+                            op[t]    = proj_out + static_cast<size_t>(pi.tok) * D;
                         }
                         accum_down_rows_nt<NT_C>(params.down_type, d_base, d_rb,
-                                                 ap, wts, d0, d1, nb_f, op);
+                                                 ap_q8, ap_f, wts, d0, d1, F, nb_f, op);
                     });
                 }
             }

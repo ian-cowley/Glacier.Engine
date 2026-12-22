@@ -60,6 +60,7 @@ shared float sSpL[(USE_SHARED_KV == 0u) ? 16u : 1u];
 // Shared KV tile LDS (USE_SHARED_KV != 0): 8 KV slots * 256 F16 (= 32 uvec4 per slot)
 shared uvec4 sK[(USE_SHARED_KV != 0u) ? 256u : 1u];
 shared uvec4 sV[(USE_SHARED_KV != 0u) ? 256u : 1u];
+shared uint  sTreeValid[(USE_SHARED_KV != 0u) ? 8u : 1u];
 
 void unpackF16x8(uvec4 p, out vec4 a, out vec4 b) {
     vec2 h0 = unpackHalf2x16(p.x);
@@ -104,6 +105,8 @@ void main() {
         uint kvLen = basePos + tok + 1u;
         uint qh = qHalf * 8u + sg;
         uint qStride4 = pc.stride_or_topk >> 2u;
+        bool treeMode = ((pc.flags & 4u) != 0u) && (pc.ctrl_addr != 0ul);
+        uint ancMask = treeMode ? U32Buf(pc.ctrl_addr).d[16u + tok] : 0xFFFFFFFFu;
 
         U32Buf SCNT  = U32Buf(pc.aux_addr);
         U32Buf CELLS = U32Buf(pc.idx_k_cache_addr);
@@ -127,13 +130,22 @@ void main() {
             uint tileLen = min(8u, nSteps - s0);
             if (sg < tileLen) {
                 uint cell = isSparse ? CELLS.d[cOff + s0 + sg] : (s0 + sg);
-                uint kvBase4 = cell * 32u + lane;
-                sK[sg * 32u + lane] = KC4.d[kvBase4];
-                sV[sg * 32u + lane] = VC4.d[kvBase4];
+                bool cellOk = true;
+                if (treeMode && cell >= basePos) {
+                    uint bit = cell - basePos;
+                    cellOk = (bit < 16u) && (((ancMask >> bit) & 1u) != 0u);
+                }
+                if (lane == 0u) sTreeValid[sg] = cellOk ? 1u : 0u;
+                if (cellOk) {
+                    uint kvBase4 = cell * 32u + lane;
+                    sK[sg * 32u + lane] = KC4.d[kvBase4];
+                    sV[sg * 32u + lane] = VC4.d[kvBase4];
+                }
             }
             barrier();
 
             for (uint ts = 0u; ts < tileLen; ts++) {
+                if (treeMode && sTreeValid[ts] == 0u) continue;
                 vec4 k0, k1, v0, v1;
                 unpackF16x8(sK[ts * 32u + lane], k0, k1);
                 float score = subgroupAdd(dot(q0, k0) + dot(q1, k1));
@@ -216,7 +228,7 @@ void main() {
         uint basePos = resolve_base_pos();
         bool treeMode = ((pc.flags & 4u) != 0u) && (pc.ctrl_addr != 0ul);
         uint kvLen = basePos + b + 1u;
-        uint ancMask = treeMode ? U32Buf(pc.ctrl_addr).d[8u + b] : 0xFFFFFFFFu;
+        uint ancMask = treeMode ? U32Buf(pc.ctrl_addr).d[16u + b] : 0xFFFFFFFFu;
         if (kv0 >= kvLen) return;
         if (treeMode && kv0 >= basePos) {
             uint bit = kv0 - basePos;
@@ -328,13 +340,14 @@ void main() {
     }
 
     if (pc.mode == 4u) {
-        // Sequential MQA K/V/IdxK compaction after speculative tree commit (1 warp, n_accept <= 8)
+        // Sequential MQA K/V/IdxK compaction after speculative tree commit (1 warp, n_accept <= 16)
         if (t < 32u) {
             U32Buf   META = U32Buf(pc.ctrl_addr);
             Uvec4Buf KC4  = Uvec4Buf(pc.k_cache_addr);
             Uvec4Buf VC4  = Uvec4Buf(pc.v_cache_addr);
             Uvec4Buf IK4  = Uvec4Buf(pc.idx_k_cache_addr);
-            for (uint i = 1u; i < pc.batch; ++i) {
+            uint nAccept = min(pc.batch, 16u);
+            for (uint i = 1u; i < nAccept; ++i) {
                 uint srcSlot = pc.start_pos + META.d[i];
                 uint dstSlot = pc.start_pos + i;
                 if (srcSlot != dstSlot) {
@@ -521,7 +534,7 @@ void main() {
     uint basePos = resolve_base_pos();
     bool treeMode = ((pc.flags & 4u) != 0u) && (pc.ctrl_addr != 0ul);
     uint kvLen = basePos + tok + 1u;
-    uint ancMask = treeMode ? U32Buf(pc.ctrl_addr).d[8u + tok] : 0xFFFFFFFFu;
+    uint ancMask = treeMode ? U32Buf(pc.ctrl_addr).d[16u + tok] : 0xFFFFFFFFu;
     uint qStride4 = pc.stride_or_topk >> 2u;
 
     U32Buf SCNT  = U32Buf(pc.aux_addr);

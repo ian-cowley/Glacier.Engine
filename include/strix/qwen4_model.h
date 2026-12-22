@@ -86,7 +86,7 @@ struct Qwen4Config {
     // Runtime allocation sizing
     int32_t max_seq_len     = 8192;
     int32_t max_batch       = 512; // max prefill chunk size (MoE compute-bound & multi-CB TDR-safe)
-    int32_t max_verify_k    = 8;   // max speculative chain/tree verify nodes
+    int32_t max_verify_k    = 16;  // max speculative chain/tree verify nodes
     bool    kv_int8         = false; // per-64 symmetric INT8 QSA+MTP K/V cache (528 B/tok vs 1024 B/tok FP16)
     int32_t moe_cpu_layers  = 0;   // tail trunk layers keeping routed ffn_*_exps on host CPU
 
@@ -139,6 +139,12 @@ struct RuntimeOptions {
     // Tiered CPU-MoE Controls (default 0 = 100% GPU MoE, zero overhead)
     int32_t     moe_cpu_layers          = 0;    // --moe-cpu-layers <N>: tail trunk layers with routed MoE on CPU
     float       vram_budget_gb          = 0.0f; // --vram-budget-gb <GB>: auto-compute moe_cpu_layers when moe_cpu_layers == 0
+
+    // Workstream A: Dynamic Tiered Expert Memory & Async Prefetch (default 0 = legacy residency)
+    uint32_t    arena_budget_mb         = 0;    // host pinned/mapped expert arena budget (MB; 0 = auto/unlimited)
+    uint32_t    vram_expert_budget_mb   = 0;    // device VRAM expert cache budget (MB; 0 = all fit)
+    bool        enable_async_prefetch   = true; // overlap async H2D/storage expert prefetch
+    std::string gmoe_profile_path;              // optional .gmoe.profile hot-expert warmup profile path
 };
 
 struct Qwen4LayerWeights {

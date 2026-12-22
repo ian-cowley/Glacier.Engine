@@ -1,5 +1,6 @@
 #include "strix/ds41_gpu_moe.h"
 #include "strix/ds41_ops.h"
+#include "strix/expert_memory_manager.h"
 #include "strix/vk_runtime.h"
 
 #include <algorithm>
@@ -64,6 +65,13 @@ public:
     ~Ds41VulkanMoeBackend() override { destroy(); }
 
     bool init(const std::string& shader_dir, int device_ord, uint32_t max_vram_mb, std::string* err) {
+#if !STRIX_HAS_VULKAN
+        (void)shader_dir;
+        (void)device_ord;
+        (void)max_vram_mb;
+        if (err) *err = "Vulkan backend disabled at compile time (STRIX_HAS_VULKAN=0)";
+        return false;
+#else
         if (!vk_.init(device_ord, err)) return false;
 
         std::string sdir = shader_dir;
@@ -97,7 +105,6 @@ public:
         const size_t pool_budget = (max_bytes > work_bytes + expert_stride_)
                                      ? (max_bytes - work_bytes)
                                      : (32u * expert_stride_);
-        const uint32_t desired_slots = std::max<uint32_t>(32u, static_cast<uint32_t>(pool_budget / expert_stride_));
         const size_t max_buf = static_cast<size_t>(vk_.max_buffer_alloc_bytes());
         size_t slab_bytes = std::min<size_t>(1024ull * 1024ull * 1024ull, max_buf);
         if (slab_bytes < expert_stride_) {
@@ -120,16 +127,21 @@ public:
             return false;
         }
 
-        slot_refs_.reserve(desired_slots);
-        for (uint32_t s = 0; s < desired_slots; ++s) {
-            VkBufferRef ref = arena_.alloc(expert_stride_, 4096u);
-            if (!ref.valid()) {
-                break;
-            }
-            slot_refs_.push_back(ref);
+        ExpertMemoryConfig em_cfg{};
+        em_cfg.vram_expert_budget_mb     = static_cast<uint32_t>(std::max<size_t>(1u, pool_budget / (1024ull * 1024ull)));
+        em_cfg.arena_budget_mb           = 0u;
+        em_cfg.enable_async_prefetch     = 1u;
+        em_cfg.slot_size_bytes           = expert_stride_;
+        em_cfg.is_unified_memory         = caps.is_unified_memory;
+        em_cfg.uma_shared_alias          = caps.has_large_rebar_uma;
+        em_cfg.staging_ring_size         = 2u;
+        em_cfg.max_experts_per_staging   = 8u;
+        em_cfg.allow_host_tier0_fallback = false;
+        if (!expert_mgr_.init(em_cfg, &vk_, err)) {
+            destroy();
+            return false;
         }
-        pool_slots_ = static_cast<uint32_t>(slot_refs_.size());
-        if (pool_slots_ < 16u) {
+        if (expert_mgr_.tier0_capacity() < 16u) {
             if (err) *err = "Vulkan MoE expert pool allocation failed (<16 slots)";
             destroy();
             return false;
@@ -137,14 +149,34 @@ public:
 
         cb_ = vk_.alloc_command_buffer();
         fence_ = vk_.create_fence(false);
-        slot_keys_.assign(pool_slots_, 0xFFFFFFFFu);
-        slot_freq_.assign(pool_slots_, 0u);
-        slot_stamp_.assign(pool_slots_, 0u);
         x_rot_scratch_.resize(static_cast<size_t>(kMaxB_) * kDim_);
         return true;
+#endif
     }
 
     const char* name() const noexcept override { return "vulkan"; }
+
+    uint32_t pool_slots() const noexcept override {
+        return expert_mgr_.tier0_capacity();
+    }
+
+    bool prewarm_expert(uint32_t key, const void* host_ptr) override {
+        if (!expert_mgr_.is_initialized() || !host_ptr) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        const ExpertKey ek = ExpertKey::make(key >> 16, key & 0xFFFFu);
+        return expert_mgr_.prewarm_expert(ek, host_ptr, expert_stride_);
+    }
+
+    bool get_cache_stats(uint64_t& out_hits, uint64_t& out_total,
+                         size_t& out_dense_used, size_t& out_dense_cap) const noexcept override {
+        if (!expert_mgr_.is_initialized()) return false;
+        const ExpertMemoryTelemetry t = expert_mgr_.telemetry();
+        out_hits = t.tier0_hits;
+        out_total = total_lookups_;
+        out_dense_used = static_cast<size_t>(expert_mgr_.tier0_resident_count()) * expert_stride_;
+        out_dense_cap = static_cast<size_t>(expert_mgr_.tier0_capacity()) * expert_stride_;
+        return true;
+    }
 
     bool run_moe(const Ds41ExpertLayer& layer,
                  const float* x_in,
@@ -155,6 +187,11 @@ public:
                  float swiglu_limit,
                  float routed_scale,
                  float* y_out) override {
+#if !STRIX_HAS_VULKAN
+        (void)layer; (void)x_in; (void)exp_ids; (void)exp_wts;
+        (void)B; (void)topk; (void)swiglu_limit; (void)routed_scale; (void)y_out;
+        return false;
+#else
         if (B == 0u || B > kMaxB_ || layer.dim() != kDim_ || layer.inter_dim() != kInter_) return false;
         std::lock_guard<std::mutex> lk(mu_);
 
@@ -162,89 +199,103 @@ public:
         if (pairs > kMaxPairs_) return false;
         std::vector<StrixExpertGroup> all_groups(pairs);
         const uint32_t ng = build_expert_groups(exp_ids, exp_wts, B, topk, routed_scale, all_groups.data(), 5u);
-
-        ++batch_stamp_;
-        if (batch_stamp_ == 0u) {
-            std::fill(slot_stamp_.begin(), slot_stamp_.end(), 0u);
-            batch_stamp_ = 1u;
+        if (ng == 0u) {
+            std::memset(y_out, 0, static_cast<size_t>(B) * kDim_ * sizeof(float));
+            return true;
         }
 
-        std::vector<uint8_t> is_hit(ng, 0u);
+        const uint32_t layer_ns = layer.cache_key_id();
+        std::vector<uint32_t> group_eids(ng);
+        std::vector<uint32_t> resolved_slots(ng, UINT32_MAX);
+        std::vector<uint64_t> resolved_bdas(ng, 0ull);
+        std::vector<uint32_t> miss_indices(ng, 0u);
+        uint32_t miss_count = 0u;
+        std::vector<uint8_t> cold_scratch;
+
+        for (uint32_t g = 0; g < ng; ++g) {
+            const uint32_t eid = all_groups[g].expert_id;
+            group_eids[g] = eid;
+            const ExpertKey ek = ExpertKey::make(layer_ns, eid);
+            if (registered_keys_.find(ek.raw) == registered_keys_.end()) {
+                const uint8_t* ep = layer.get_expert_ptr(eid, cold_scratch);
+                if (!ep) return false;
+                ExpertSliceSource src{};
+                src.host_ptr = ep;
+                src.byte_size = expert_stride_;
+                if (!expert_mgr_.register_expert_slice(ek, src)) {
+                    return false;
+                }
+                registered_keys_[ek.raw] = 1u;
+            }
+        }
+
+        expert_mgr_.wait_and_resolve(layer_ns,
+                                     group_eids.data(),
+                                     ng,
+                                     resolved_slots.data(),
+                                     miss_indices.data(),
+                                     &miss_count,
+                                     resolved_bdas.data());
+        total_lookups_ += ng;
+
+        struct PinGuard {
+            ExpertMemoryManager* mgr = nullptr;
+            uint32_t layer_id = 0;
+            const uint32_t* eids = nullptr;
+            uint32_t count = 0;
+            ~PinGuard() {
+                if (mgr && eids && count > 0) {
+                    mgr->release_pins(layer_id, eids, count);
+                }
+            }
+        } pin_guard{&expert_mgr_, layer_ns, group_eids.data(), ng};
+
         std::vector<StrixExpertGroup> gpu_groups;
         std::vector<StrixExpertGroup> cpu_groups;
         gpu_groups.reserve(ng);
-        cpu_groups.reserve(ng);
+        cpu_groups.reserve(miss_count);
 
-        // Pass 1: resolve existing VRAM cache hits first so Clock-LFU never evicts a same-batch hit.
         for (uint32_t g = 0; g < ng; ++g) {
-            const uint32_t key = (layer.layer_id() << 16) | (all_groups[g].expert_id & 0xFFFFu);
-            auto it = key_to_slot_.find(key);
-            if (it != key_to_slot_.end()) {
-                const uint32_t slot = it->second;
-                is_hit[g] = 1u;
-                slot_stamp_[slot] = batch_stamp_;
-                if (slot_freq_[slot] < 15u) {
-                    ++slot_freq_[slot];
-                }
+            if (resolved_slots[g] != UINT32_MAX) {
                 StrixExpertGroup gg = all_groups[g];
-                const uint64_t bda = slot_refs_[slot].bda;
-                gg.expert_id = slot;
+                const uint64_t bda = resolved_bdas[g];
+                gg.expert_id = resolved_slots[g];
                 gg._pad0 = static_cast<uint32_t>(bda & 0xFFFFFFFFull);
                 gg._pad1 = static_cast<uint32_t>(bda >> 32);
                 gpu_groups.push_back(gg);
             }
         }
 
-        // Pass 2: 2-hit Clock-LFU promotion (capped per call); remaining misses run concurrently on CPU.
-        const bool cold_fill = (key_to_slot_.size() < pool_slots_);
-        const uint32_t max_promo = cold_fill ? (B >= 16u ? 16u : 4u) : (B >= 16u ? 8u : 2u);
+        // Dynamic >60% miss check & 2-hit LFU promotion (capped per call) via ExpertMemoryManager.
+        const uint32_t pool_cap = expert_mgr_.tier0_capacity();
+        const bool cold_fill = (expert_mgr_.tier0_resident_count() < pool_cap);
+        const bool cpu_split_dominant = !cold_fill && ExpertMemoryManager::should_cpu_split(miss_count, ng);
+        if (cpu_split_dominant) {
+            expert_mgr_.record_cpu_split();
+        }
+        const uint32_t max_promo = cpu_split_dominant ? 0u : (cold_fill ? (B >= 16u ? 16u : 4u) : (B >= 16u ? 8u : 2u));
         uint32_t promotions = 0u;
-        std::vector<uint8_t> cold_scratch;
 
-        for (uint32_t g = 0; g < ng; ++g) {
-            if (is_hit[g]) continue;
+        for (uint32_t mi = 0; mi < miss_count; ++mi) {
+            const uint32_t g = miss_indices[mi];
             const uint32_t orig_eid = all_groups[g].expert_id;
-            const uint32_t key = (layer.layer_id() << 16) | (orig_eid & 0xFFFFu);
-            uint8_t& hits = seen_hits_[key];
+            const ExpertKey ek = ExpertKey::make(layer_ns, orig_eid);
+            uint8_t& hits = seen_hits_[ek.raw];
             if (hits < 255u) {
                 ++hits;
             }
 
-            const bool eligible = (key_to_slot_.size() < pool_slots_) || (hits >= 2u);
-            if (eligible && promotions < max_promo && pool_slots_ > 0u) {
-                const uint8_t* ep = layer.get_expert_ptr(orig_eid, cold_scratch);
-                if (!ep) return false;
-
-                uint32_t victim = 0xFFFFFFFFu;
-                for (uint32_t steps = 0; steps < pool_slots_ * 17u; ++steps) {
-                    const uint32_t idx = clock_hand_;
-                    clock_hand_ = (clock_hand_ + 1u) % pool_slots_;
-                    if (slot_stamp_[idx] == batch_stamp_) continue;
-                    if (slot_freq_[idx] == 0u) {
-                        victim = idx;
-                        break;
-                    }
-                    --slot_freq_[idx];
-                }
-                if (victim != 0xFFFFFFFFu) {
-                    if (!vk_.upload_to_buffer(slot_refs_[victim], ep, expert_stride_, 0u)) {
-                        return false;
-                    }
-                    if (slot_keys_[victim] != 0xFFFFFFFFu) {
-                        key_to_slot_.erase(slot_keys_[victim]);
-                    }
-                    slot_keys_[victim] = key;
-                    slot_freq_[victim] = 1u;
-                    slot_stamp_[victim] = batch_stamp_;
-                    key_to_slot_[key] = victim;
-                    seen_hits_[key] = 0u;
+            const bool eligible = cold_fill || (hits >= 2u);
+            if (eligible && promotions < max_promo && pool_cap > 0u) {
+                uint64_t promo_bda = 0ull;
+                const uint32_t slot = expert_mgr_.promote_to_tier0(ek, &promo_bda);
+                if (slot != UINT32_MAX) {
+                    hits = 0u;
                     ++promotions;
-
                     StrixExpertGroup gg = all_groups[g];
-                    const uint64_t bda = slot_refs_[victim].bda;
-                    gg.expert_id = victim;
-                    gg._pad0 = static_cast<uint32_t>(bda & 0xFFFFFFFFull);
-                    gg._pad1 = static_cast<uint32_t>(bda >> 32);
+                    gg.expert_id = slot;
+                    gg._pad0 = static_cast<uint32_t>(promo_bda & 0xFFFFFFFFull);
+                    gg._pad1 = static_cast<uint32_t>(promo_bda >> 32);
                     gpu_groups.push_back(gg);
                     continue;
                 }
@@ -286,8 +337,9 @@ public:
         vk_.cmd_dispatch(cb_, pipe_fwht_, &pf_in, sizeof(pf_in), (B * kDim_) / 64u);
         vk_.cmd_barrier_compute(cb_);
 
+        const uint64_t base_slot_bda = expert_mgr_.slot_bda(0u);
         const PcHtq2Swiglu ps{
-            slot_refs_[0].bda, buf_x_.bda, buf_groups_.bda, buf_mid_.bda,
+            base_slot_bda, buf_x_.bda, buf_groups_.bda, buf_mid_.bda,
             static_cast<uint64_t>(expert_stride_), kDim_, kInter_, gpu_ng, 0u, swiglu_limit, 0u
         };
         vk_.cmd_dispatch(cb_, pipe_swiglu_, &ps, sizeof(ps),
@@ -299,7 +351,7 @@ public:
         vk_.cmd_barrier_compute(cb_);
 
         const PcHtq2Down pd{
-            slot_refs_[0].bda, buf_mid_.bda, buf_groups_.bda, buf_partial_.bda,
+            base_slot_bda, buf_mid_.bda, buf_groups_.bda, buf_partial_.bda,
             static_cast<uint64_t>(expert_stride_), kDim_, kInter_, gpu_ng, 0u
         };
         vk_.cmd_dispatch(cb_, pipe_down_, &pd, sizeof(pd),
@@ -340,10 +392,12 @@ public:
             ds41_axpy_f32(y_out, static_cast<const float*>(buf_read_.host_ptr), 1.0f, B * kDim_);
         }
         return true;
+#endif
     }
 
 private:
     void destroy() {
+#if STRIX_HAS_VULKAN
         if (fence_ != VK_NULL_HANDLE) {
             vk_.destroy_fence(fence_);
             fence_ = VK_NULL_HANDLE;
@@ -356,7 +410,10 @@ private:
         vk_.destroy_pipeline(pipe_down_);
         vk_.destroy_pipeline(pipe_swiglu_);
         vk_.destroy_pipeline(pipe_fwht_);
-        slot_refs_.clear();
+#endif
+        expert_mgr_.shutdown();
+        registered_keys_.clear();
+        seen_hits_.clear();
         arena_.destroy();
         vk_.destroy();
     }
@@ -368,21 +425,16 @@ private:
 
     VkRuntime vk_;
     VkMegaArena arena_;
+    ExpertMemoryManager expert_mgr_;
     VkComputePipeline pipe_fwht_, pipe_swiglu_, pipe_down_, pipe_combine_;
-    std::vector<VkBufferRef> slot_refs_;
     VkBufferRef buf_x_, buf_mid_, buf_partial_, buf_out_, buf_groups_, buf_read_;
     VkCommandBuffer cb_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     uint32_t rows_per_wg_ = 4u;
     size_t expert_stride_ = 0u;
-    uint32_t pool_slots_ = 0u;
-    uint32_t clock_hand_ = 0u;
-    uint32_t batch_stamp_ = 0u;
-    std::vector<uint32_t> slot_keys_;
-    std::vector<uint8_t> slot_freq_;
-    std::vector<uint32_t> slot_stamp_;
-    std::unordered_map<uint32_t, uint32_t> key_to_slot_;
-    std::unordered_map<uint32_t, uint8_t> seen_hits_;
+    uint64_t total_lookups_ = 0ull;
+    std::unordered_map<uint64_t, uint8_t> registered_keys_;
+    std::unordered_map<uint64_t, uint8_t> seen_hits_;
     std::vector<float> x_rot_scratch_;
     std::mutex mu_;
 };

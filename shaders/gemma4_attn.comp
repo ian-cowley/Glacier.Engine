@@ -1,0 +1,175 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Gemma 4 Alternating SWA / Global Causal & 16-Node DraftTree Attention:
+//   - Supports head_dim <= 512 (64, 128, 256, 512), GQA (n_heads / n_kv_heads),
+//     attn_scale (1.0), optional attn_logit_softcapping (50.0 * tanh(score / 50.0)),
+//     ring-buffer SWA (sliding_window > 0) vs linear Global KV cache,
+//     and DraftTree (kMaxNodes = 16) ancestor_mask verification with separate verify KV slots.
+//   - KV_FP16 == 0: F32 KV cache, KV_FP16 == 1: F16 (uint16_t) KV cache
+//   - Dispatch: gx = batch * n_heads, local_size_x = 128
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint KV_FP16 = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16ROBuf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;           // [batch, n_heads, head_dim] F32
+    uint64_t k_cache_addr;     // [kv_cap, n_kv_heads, head_dim] (F32 or F16)
+    uint64_t v_cache_addr;     // [kv_cap, n_kv_heads, head_dim] (F32 or F16)
+    uint64_t k_verify_addr;    // [16, n_kv_heads, head_dim] F32 (when flags & 1 != 0)
+    uint64_t v_verify_addr;    // [16, n_kv_heads, head_dim] F32 (when flags & 1 != 0)
+    uint64_t out_addr;         // [batch, n_heads, head_dim] F32
+    uint64_t tree_mask_addr;   // [16] uint32 ancestor_mask (when flags & 1 != 0)
+    uint64_t node_pos_addr;    // [16] uint32 node_pos (optional; 0 -> base_pos + node)
+    uint     n_heads;
+    uint     n_kv_heads;
+    uint     head_dim;
+    uint     base_pos;
+    uint     batch;
+    uint     sliding_window;   // 0 = global attention, >0 = SWA window & ring capacity
+    uint     flags;            // bit 0: is_tree_verify
+    float    attn_scale;       // 1.0f for Gemma 4
+    float    softcap;          // >0 = logit softcap (e.g. 50.0f), 0 = disabled
+    uint     _pad;
+} pc;
+
+shared float sRed[128];
+
+float wgSum(float v, uint t) {
+    sRed[t] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (t < s) sRed[t] += sRed[t + s];
+        barrier();
+    }
+    return sRed[0];
+}
+
+float readKv(uint64_t baseAddr, uint idx) {
+    if (KV_FP16 != 0u) {
+        return unpackHalf2x16(uint(U16ROBuf(baseAddr).d[idx])).x;
+    }
+    return F32ROBuf(baseAddr).d[idx];
+}
+
+float applySoftcap(float s) {
+    if (pc.softcap <= 0.0) return s;
+    float r = s / pc.softcap;
+    if (r > 15.0) return pc.softcap;
+    if (r < -15.0) return -pc.softcap;
+    return pc.softcap * tanh(r);
+}
+
+void main() {
+    uint t  = gl_LocalInvocationID.x; // 0..127
+    uint wg = gl_WorkGroupID.x;
+    uint tok = wg / pc.n_heads;
+    uint qh  = wg - tok * pc.n_heads;
+    if (tok >= pc.batch) return;
+
+    uint groupSize = max(1u, pc.n_heads / pc.n_kv_heads);
+    uint kvh       = qh / groupSize;
+    uint hd        = pc.head_dim;
+    bool isTree    = (pc.flags & 1u) != 0u;
+
+    uint qPos = pc.base_pos + tok;
+    if (isTree && pc.node_pos_addr != 0ul) {
+        qPos = U32ROBuf(pc.node_pos_addr).d[tok];
+    }
+
+    uint winStart = 0u;
+    if (pc.sliding_window > 0u && (qPos + 1u) > pc.sliding_window) {
+        winStart = (qPos + 1u) - pc.sliding_window;
+    }
+
+    F32ROBuf Q  = F32ROBuf(pc.q_addr);
+    F32Buf   YO = F32Buf(pc.out_addr);
+
+    uint qOff = (tok * pc.n_heads + qh) * hd;
+    float qv[4];
+    float acc[4];
+    for (uint s = 0u; s < 4u; ++s) {
+        uint d = t + s * 128u;
+        qv[s]  = (d < hd) ? (Q.d[qOff + d] * pc.attn_scale) : 0.0;
+        acc[s] = 0.0;
+    }
+
+    float mVal = -1e30;
+    float lVal = 0.0;
+
+    // 1. Attend over committed KV cache positions [winStart .. committedEnd - 1]
+    uint committedEnd = isTree ? pc.base_pos : (qPos + 1u);
+    for (uint p = winStart; p < committedEnd; ++p) {
+        uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+        uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
+
+        float dotP = 0.0;
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) {
+                dotP += qv[s] * readKv(pc.k_cache_addr, kvOff + d);
+            }
+        }
+        float score = applySoftcap(wgSum(dotP, t));
+        float mNew  = max(mVal, score);
+        float alpha = exp(mVal - mNew);
+        float w     = exp(score - mNew);
+        lVal = lVal * alpha + w;
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) {
+                acc[s] = acc[s] * alpha + w * readKv(pc.v_cache_addr, kvOff + d);
+            }
+        }
+        mVal = mNew;
+    }
+
+    // 2. Attend over active DraftTree verify nodes [0 .. batch - 1] matching ancestor_mask
+    if (isTree && pc.k_verify_addr != 0ul && pc.v_verify_addr != 0ul) {
+        uint mask = (pc.tree_mask_addr != 0ul && tok < 16u) ? U32ROBuf(pc.tree_mask_addr).d[tok] : 0xFFFFu;
+        F32ROBuf KV = F32ROBuf(pc.k_verify_addr);
+        F32ROBuf VV = F32ROBuf(pc.v_verify_addr);
+        uint nNodes = min(pc.batch, 16u);
+        for (uint rel = 0u; rel < nNodes; ++rel) {
+            if (((mask >> rel) & 1u) == 0u) continue;
+            uint rPos = (pc.node_pos_addr != 0ul) ? U32ROBuf(pc.node_pos_addr).d[rel] : (pc.base_pos + rel);
+            if (rPos < winStart) continue;
+
+            uint kvOff = (rel * pc.n_kv_heads + kvh) * hd;
+            float dotP = 0.0;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) {
+                    dotP += qv[s] * KV.d[kvOff + d];
+                }
+            }
+            float score = applySoftcap(wgSum(dotP, t));
+            float mNew  = max(mVal, score);
+            float alpha = exp(mVal - mNew);
+            float w     = exp(score - mNew);
+            lVal = lVal * alpha + w;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) {
+                    acc[s] = acc[s] * alpha + w * VV.d[kvOff + d];
+                }
+            }
+            mVal = mNew;
+        }
+    }
+
+    float invL = (lVal > 0.0) ? (1.0 / lVal) : 0.0;
+    for (uint s = 0u; s < 4u; ++s) {
+        uint d = t + s * 128u;
+        if (d < hd) {
+            YO.d[qOff + d] = acc[s] * invL;
+        }
+    }
+}

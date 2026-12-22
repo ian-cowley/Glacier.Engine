@@ -2,9 +2,11 @@
 
 #include "strix/avx512_kernels.h"
 #include "strix/dflash2.h"
+#include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
 #include "strix/ple_engram.h"
 #include "strix/qwen4_model.h"
+#include "strix/speculative_drafter.h"
 #include "strix/strix_api.h"
 #include "strix/tokenizer.h"
 #include "strix/vk_runtime.h"
@@ -131,6 +133,24 @@ bool align_tokens_to_candidate(const Qwen4Tokenizer& tok,
                                const std::vector<int32_t>& candidate,
                                int32_t max_ctx_limit = 0);
 
+struct Qwen4CpuMoeView {
+    GgmlType       gate_type       = GgmlType::F32;
+    GgmlType       up_type         = GgmlType::F32;
+    GgmlType       down_type       = GgmlType::F32;
+    const uint8_t* gate_exps       = nullptr;
+    const uint8_t* up_exps         = nullptr;
+    const uint8_t* down_exps       = nullptr;
+    uint64_t       gate_exp_stride = 0;
+    uint64_t       up_exp_stride   = 0;
+    uint64_t       down_exp_stride = 0;
+    GgmlType       sh_gate_type    = GgmlType::F32;
+    GgmlType       sh_up_type      = GgmlType::F32;
+    GgmlType       sh_down_type    = GgmlType::F32;
+    const uint8_t* gate_shexp      = nullptr;
+    const uint8_t* up_shexp        = nullptr;
+    const uint8_t* down_shexp      = nullptr;
+};
+
 // ============================================================================
 // Core Qwen4-35B-A3B Forward-Pass Runner (Prefill, Single-Token Pre-Recorded CB,
 // and K=1..8 Chain/Tree Speculative Verify)
@@ -166,7 +186,7 @@ public:
                                   bool compute_full_lmhead = false,
                                   float* out_hidden = nullptr);
 
-    // K-node chain/tree speculative verify (K in 1..8) starting at `start_pos`.
+    // K-node chain/tree speculative verify (K in 1..16) starting at `start_pos`.
     // `parents[i]` is -1 for root (node 0 at start_pos), else index in [0..i-1].
     // `node_pos[i]` is exact sequence position of node i.
     // Non-mutating on DeltaNet S_0 (uses TreeWY!) and snapshots conv/PLE states for zero-cost rollback.
@@ -212,6 +232,31 @@ public:
     CsvSvdLmHead&       csv_svd() { return csv_svd_; }
     DFlash2Drafter&     dflash2() { return dflash2_; }
     VkCommandBuffer     work_cb() const { return work_cb_; }
+
+    // Workstream A & B: Tiered ExpertMemoryManager & ISpeculativeDrafter / DraftTree hooks
+    ExpertMemoryManager& expert_memory_manager() {
+        return nemochonk_ ? nemochonk_->expert_memory_manager() : expert_mgr_;
+    }
+    const ExpertMemoryManager& expert_memory_manager() const {
+        return nemochonk_ ? nemochonk_->expert_memory_manager() : expert_mgr_;
+    }
+    SpeculativeTargetView target_view(bool use_shortlist = false) const;
+    ISpeculativeDrafter* active_drafter() const {
+        return nemochonk_ ? nemochonk_->active_drafter() : active_drafter_;
+    }
+    void set_active_drafter(ISpeculativeDrafter* drafter) {
+        if (nemochonk_) nemochonk_->set_active_drafter(drafter);
+        else active_drafter_ = drafter;
+    }
+    MtpDrafterAdapter&   mtp_drafter() { return mtp_drafter_; }
+    PromptLookupDrafter& prompt_lookup_drafter() {
+        return nemochonk_ ? nemochonk_->prompt_lookup_drafter() : lookup_drafter_;
+    }
+    bool verify_draft_tree(const DraftTree& tree, int32_t start_pos,
+                           std::vector<int32_t>* out_node_argmax = nullptr,
+                           bool compute_full_lmhead = true);
+    bool commit_draft_tree_path(const DraftTree& tree, const TreeVerifyPathResult& path, int32_t start_pos);
+    void rollback_to_pos(int32_t new_pos);
 
     int32_t current_pos() const;
     void    set_current_pos(int32_t p);
@@ -284,14 +329,17 @@ private:
     Qwen4Tokenizer   tokenizer_{};
     ShortlistLmHead  shortlist_{};
     CsvSvdLmHead     csv_svd_{};
-    DFlash2Drafter   dflash2_{};
+    DFlash2Drafter      dflash2_{};
+    MtpDrafterAdapter   mtp_drafter_{this};
+    PromptLookupDrafter lookup_drafter_{};
+    ISpeculativeDrafter* active_drafter_ = nullptr;
+    ExpertMemoryManager expert_mgr_{};
 
-    static constexpr int32_t kMaxPreRecVerifyK = 8; // K=2..8 (7 pre-recorded verify CBs)
+    static constexpr int32_t kMaxPreRecVerifyK = 16; // K=2..16 (15 pre-recorded verify CBs)
     VkCommandBuffer  work_cb_         = VK_NULL_HANDLE;
     VkCommandBuffer  single_cb_       = VK_NULL_HANDLE;
     VkCommandBuffer  single_nolm_cb_  = VK_NULL_HANDLE;
-    VkCommandBuffer  verify_cb_[7]    = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                         VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE}; // K=2..8
+    VkCommandBuffer  verify_cb_[kMaxPreRecVerifyK - 1]{}; // K=2..16
     bool             single_cb_valid_ = false;
     bool             initialized_     = false;
 
@@ -423,10 +471,15 @@ private:
     std::array<int32_t, 2> ple_prev_snap_ = {-1, -1};
     std::vector<float>     ple_conv_backup_;              // [9 * 8192] = 288 KB
     std::vector<float>     gdn_conv_backup_;              // [30 * 3 * 8192] = 2.9 MB
+    bool init_expert_memory(std::string* err);
+
     std::vector<uint8_t>   qsa_k_tmp_;                    // scratch for compacting accepted tree KV cells
     std::vector<uint8_t>   qsa_v_tmp_;
     std::vector<uint16_t>  qsa_idx_tmp_;
     std::vector<float>     cpu_shortlist_logits_;
+    std::vector<float>     cpu_moe_in_tmp_;
+    std::vector<float>     cpu_moe_out_tmp_;
+    std::vector<Qwen4CpuMoeView> cpu_moe_views_;
 };
 
 // ============================================================================

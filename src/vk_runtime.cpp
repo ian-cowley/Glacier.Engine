@@ -77,7 +77,11 @@ std::string vk_err_str(const char* what, VkResult res) {
 } // namespace
 
 bool is_software_vulkan_device(uint32_t device_type, const char* device_name) noexcept {
+#if STRIX_HAS_VULKAN
     if (device_type == static_cast<uint32_t>(VK_PHYSICAL_DEVICE_TYPE_CPU)) return true;
+#else
+    if (device_type == 4u) return true;
+#endif
     try {
         const std::string name = to_lower_ascii(device_name);
         return name.find("llvmpipe") != std::string::npos ||
@@ -410,6 +414,104 @@ VkRuntime::~VkRuntime() {
     destroy();
 }
 
+#if !STRIX_HAS_VULKAN
+
+bool VkRuntime::init(int /*device_ordinal*/, std::string* err, bool /*allow_dozen_override*/) {
+    destroy();
+    if (err) *err = "Vulkan backend is disabled at build time (STRIX_HAS_VULKAN=0)";
+    return false;
+}
+
+void VkRuntime::destroy() {
+    phys_dev_ = VK_NULL_HANDLE;
+    device_ = VK_NULL_HANDLE;
+    instance_ = VK_NULL_HANDLE;
+    queue_ = VK_NULL_HANDLE;
+    queue_family_ = 0;
+    transfer_queue_ = VK_NULL_HANDLE;
+    transfer_queue_family_ = 0;
+    has_dedicated_transfer_queue_ = false;
+    cmd_pool_ = VK_NULL_HANDLE;
+    transfer_cmd_pool_ = VK_NULL_HANDLE;
+    pipe_cache_ = VK_NULL_HANDLE;
+    default_fence_ = VK_NULL_HANDLE;
+    transfer_cb_ = VK_NULL_HANDLE;
+    transfer_fence_ = VK_NULL_HANDLE;
+    pfn_get_bda_ = nullptr;
+    pfn_get_fence_status_ = nullptr;
+    caps_ = {};
+}
+
+uint32_t VkRuntime::find_memory_type(uint32_t, VkMemoryPropertyFlags, VkMemoryPropertyFlags, VkMemoryPropertyFlags) const {
+    return UINT32_MAX;
+}
+
+uint64_t VkRuntime::max_buffer_alloc_bytes() const { return 0; }
+VkBufferRef VkRuntime::alloc_buffer(size_t, bool, bool) { return {}; }
+void VkRuntime::free_buffer(VkBufferRef& ref) { ref = {}; }
+VkBufferRef VkRuntime::create_pinned_host_buffer(size_t, bool) { return {}; }
+VkBufferRef VkRuntime::create_device_buffer(size_t) { return {}; }
+bool VkRuntime::ensure_transfer_resources(size_t) { return false; }
+void VkRuntime::release_staging_buffer() {}
+
+bool VkRuntime::upload_to_buffer(const VkBufferRef& dst, const void* src, size_t bytes, size_t dst_offset) {
+    if (!dst.valid()) return false;
+    if (bytes == 0) return true;
+    if (!src || dst_offset + bytes > dst.size || dst.host_ptr == nullptr) return false;
+    std::memcpy(static_cast<uint8_t*>(dst.host_ptr) + dst_offset, src, bytes);
+    return true;
+}
+
+bool VkRuntime::zero_buffer(const VkBufferRef& dst) { return zero_buffers(&dst, 1); }
+
+bool VkRuntime::zero_buffers(const VkBufferRef* refs, size_t count) {
+    if (!refs || count == 0) return true;
+    for (size_t i = 0; i < count; ++i) {
+        const VkBufferRef& r = refs[i];
+        if (!r.valid() || r.size == 0) continue;
+        if (r.host_ptr == nullptr) return false;
+        std::memset(r.host_ptr, 0, r.size);
+    }
+    return true;
+}
+
+TransferStagingBuffer VkRuntime::create_transfer_staging_buffer(size_t, bool, bool) { return {}; }
+void VkRuntime::destroy_transfer_staging_buffer(TransferStagingBuffer& slot) { slot = {}; }
+bool VkRuntime::submit_async_copy(TransferStagingBuffer&, const VkBufferRef&, size_t, size_t, size_t, uint64_t) { return false; }
+bool VkRuntime::submit_async_copy_regions(TransferStagingBuffer&, const VkBufferRef&, const size_t*, const size_t*, const size_t*, uint32_t, uint64_t) { return false; }
+bool VkRuntime::poll_transfer_fence(TransferStagingBuffer& slot) { return !slot.in_flight; }
+bool VkRuntime::wait_transfer_fence(TransferStagingBuffer& slot, uint64_t) { return !slot.in_flight; }
+
+VkComputePipeline VkRuntime::create_pipeline_from_file(const std::string&, uint32_t, uint32_t, const std::vector<VkSpecEntry>&, std::string* err) {
+    if (err) *err = "Vulkan backend is disabled at build time (STRIX_HAS_VULKAN=0)";
+    return {};
+}
+VkComputePipeline VkRuntime::create_pipeline_from_spv(const uint32_t*, size_t, const std::string&, uint32_t, uint32_t, const std::vector<VkSpecEntry>&, std::string* err) {
+    if (err) *err = "Vulkan backend is disabled at build time (STRIX_HAS_VULKAN=0)";
+    return {};
+}
+void VkRuntime::destroy_pipeline(VkComputePipeline& p) { p = {}; }
+VkCommandBuffer VkRuntime::alloc_command_buffer() { return VK_NULL_HANDLE; }
+void VkRuntime::free_command_buffer(VkCommandBuffer) {}
+VkFence VkRuntime::create_fence(bool) { return VK_NULL_HANDLE; }
+void VkRuntime::destroy_fence(VkFence) {}
+VkSemaphore VkRuntime::create_timeline_semaphore(uint64_t) { return VK_NULL_HANDLE; }
+void VkRuntime::destroy_semaphore(VkSemaphore) {}
+void VkRuntime::begin_cmd(VkCommandBuffer, bool) {}
+void VkRuntime::end_cmd(VkCommandBuffer) {}
+void VkRuntime::cmd_barrier_compute(VkCommandBuffer) {}
+void VkRuntime::cmd_barrier_host_read(VkCommandBuffer) {}
+void VkRuntime::cmd_barrier_transfer_to_compute(VkCommandBuffer) {}
+void VkRuntime::cmd_dispatch(VkCommandBuffer, const VkComputePipeline&, const void*, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void VkRuntime::cmd_dispatch_indirect(VkCommandBuffer, const VkComputePipeline&, const void*, uint32_t, VkBuffer, VkDeviceSize) {}
+void VkRuntime::set_fence_spin_us(uint64_t us) { fence_spin_ns_ = std::min<uint64_t>(us, kMaxFenceSpinUs) * 1000ULL; }
+double VkRuntime::submit_and_wait(VkCommandBuffer, VkFence) { return 0.0; }
+void VkRuntime::submit_async(VkCommandBuffer, VkFence) {}
+void VkRuntime::wait_fence(VkFence, uint64_t) {}
+void VkRuntime::wait_idle() {}
+
+#else
+
 bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_override) {
     destroy();
 
@@ -645,6 +747,25 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     }
     queue_family_ = chosen_qf;
 
+    // Discover optional dedicated transfer-only queue family (VK_QUEUE_TRANSFER_BIT without graphics/compute).
+    // Falls back cleanly to compute queue family when no distinct DMA transfer family is exposed.
+    uint32_t chosen_tf = UINT32_MAX;
+    for (uint32_t i = 0; i < qf_count; ++i) {
+        if ((qfs[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+            !(qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+            chosen_tf = i;
+            break;
+        }
+    }
+    if (chosen_tf != UINT32_MAX) {
+        transfer_queue_family_        = chosen_tf;
+        has_dedicated_transfer_queue_ = true;
+    } else {
+        transfer_queue_family_        = queue_family_;
+        has_dedicated_transfer_queue_ = false;
+    }
+    caps_.has_dedicated_transfer_queue = has_dedicated_transfer_queue_;
+
     // Enable features cleanly.
     // AMD Windows Adrenalin advertises software-emulated VK_KHR_cooperative_matrix on RDNA 2 GPUs
     // (which have 32 KiB LDS and zero hardware WMMA cores), causing amdvlk64.dll compiler crashes and
@@ -698,17 +819,28 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     }
 
     float q_prio = 1.0f;
+    std::vector<VkDeviceQueueCreateInfo> queue_cis;
     VkDeviceQueueCreateInfo q_ci{};
     q_ci.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     q_ci.queueFamilyIndex = queue_family_;
     q_ci.queueCount       = 1;
     q_ci.pQueuePriorities = &q_prio;
+    queue_cis.push_back(q_ci);
+
+    if (has_dedicated_transfer_queue_ && transfer_queue_family_ != queue_family_) {
+        VkDeviceQueueCreateInfo xfer_qci{};
+        xfer_qci.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        xfer_qci.queueFamilyIndex = transfer_queue_family_;
+        xfer_qci.queueCount       = 1;
+        xfer_qci.pQueuePriorities = &q_prio;
+        queue_cis.push_back(xfer_qci);
+    }
 
     VkDeviceCreateInfo dev_ci{};
     dev_ci.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dev_ci.pNext                   = &en_feat2;
-    dev_ci.queueCreateInfoCount    = 1;
-    dev_ci.pQueueCreateInfos       = &q_ci;
+    dev_ci.queueCreateInfoCount    = static_cast<uint32_t>(queue_cis.size());
+    dev_ci.pQueueCreateInfos       = queue_cis.data();
     dev_ci.enabledExtensionCount   = static_cast<uint32_t>(enabled_exts.size());
     dev_ci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
 
@@ -766,6 +898,11 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     set_fence_spin_us(parse_fence_spin_us_env());
 
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    if (has_dedicated_transfer_queue_ && transfer_queue_family_ != queue_family_) {
+        vkGetDeviceQueue(device_, transfer_queue_family_, 0, &transfer_queue_);
+    } else {
+        transfer_queue_ = queue_;
+    }
 
     VkCommandPoolCreateInfo pool_ci{};
     pool_ci.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -774,6 +911,17 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     res = vkCreateCommandPool(device_, &pool_ci, nullptr, &cmd_pool_);
     if (res != VK_SUCCESS) {
         if (err) *err = vk_err_str("vkCreateCommandPool", res);
+        destroy();
+        return false;
+    }
+
+    VkCommandPoolCreateInfo xfer_pool_ci{};
+    xfer_pool_ci.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    xfer_pool_ci.queueFamilyIndex = transfer_queue_family_;
+    xfer_pool_ci.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    res = vkCreateCommandPool(device_, &xfer_pool_ci, nullptr, &transfer_cmd_pool_);
+    if (res != VK_SUCCESS) {
+        if (err) *err = vk_err_str("vkCreateCommandPool(transfer)", res);
         destroy();
         return false;
     }
@@ -810,6 +958,10 @@ void VkRuntime::destroy() {
             vkDestroyCommandPool(device_, cmd_pool_, nullptr);
             cmd_pool_ = VK_NULL_HANDLE;
         }
+        if (transfer_cmd_pool_ != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(device_, transfer_cmd_pool_, nullptr);
+            transfer_cmd_pool_ = VK_NULL_HANDLE;
+        }
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
     }
@@ -819,6 +971,10 @@ void VkRuntime::destroy() {
     }
     phys_dev_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
+    queue_family_ = 0;
+    transfer_queue_ = VK_NULL_HANDLE;
+    transfer_queue_family_ = 0;
+    has_dedicated_transfer_queue_ = false;
     pfn_get_bda_ = nullptr;
     pfn_get_fence_status_ = nullptr;
     caps_ = {};
@@ -883,7 +1039,14 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached, bool device_
                       VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    const uint32_t concurrent_qfs[2] = {queue_family_, transfer_queue_family_};
+    if (has_dedicated_transfer_queue_ && transfer_queue_family_ != queue_family_) {
+        bci.sharingMode           = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices   = concurrent_qfs;
+    } else {
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
 
     if (vkCreateBuffer(device_, &bci, nullptr, &ref.buffer) != VK_SUCCESS) {
         return {};
@@ -1015,6 +1178,193 @@ void VkRuntime::free_buffer(VkBufferRef& ref) {
         vkDestroyBuffer(device_, ref.buffer, nullptr);
     }
     ref = {};
+}
+
+VkBufferRef VkRuntime::create_pinned_host_buffer(size_t bytes, bool host_cached) {
+    return alloc_buffer(bytes, host_cached, /*device_only=*/false);
+}
+
+VkBufferRef VkRuntime::create_device_buffer(size_t bytes) {
+    return alloc_buffer(bytes, /*host_cached=*/false, /*device_only=*/true);
+}
+
+TransferStagingBuffer VkRuntime::create_transfer_staging_buffer(size_t bytes,
+                                                                bool host_cached,
+                                                                bool with_semaphore) {
+    TransferStagingBuffer slot{};
+    if (device_ == VK_NULL_HANDLE || transfer_cmd_pool_ == VK_NULL_HANDLE || bytes == 0) {
+        return slot;
+    }
+    slot.buffer = create_pinned_host_buffer(bytes, host_cached);
+    if (!slot.buffer.valid() || slot.buffer.host_ptr == nullptr) {
+        if (slot.buffer.valid()) free_buffer(slot.buffer);
+        return {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(transfer_mutex_);
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool        = transfer_cmd_pool_;
+        ai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device_, &ai, &slot.cmd_buf) != VK_SUCCESS) {
+            slot.cmd_buf = VK_NULL_HANDLE;
+        }
+    }
+    slot.fence = create_fence(false);
+    if (with_semaphore && caps_.has_timeline_semaphore) {
+        slot.signal_sem = create_timeline_semaphore(0);
+    }
+    if (!slot.valid()) {
+        destroy_transfer_staging_buffer(slot);
+        return {};
+    }
+    return slot;
+}
+
+void VkRuntime::destroy_transfer_staging_buffer(TransferStagingBuffer& slot) {
+    if (device_ != VK_NULL_HANDLE) {
+        if (slot.in_flight && slot.fence != VK_NULL_HANDLE) {
+            wait_fence(slot.fence, UINT64_MAX);
+        }
+        if (slot.fence != VK_NULL_HANDLE) {
+            vkDestroyFence(device_, slot.fence, nullptr);
+        }
+        if (slot.signal_sem != VK_NULL_HANDLE) {
+            vkDestroySemaphore(device_, slot.signal_sem, nullptr);
+        }
+        if (slot.cmd_buf != VK_NULL_HANDLE && transfer_cmd_pool_ != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> lock(transfer_mutex_);
+            vkFreeCommandBuffers(device_, transfer_cmd_pool_, 1, &slot.cmd_buf);
+        }
+        free_buffer(slot.buffer);
+    }
+    slot = {};
+}
+
+bool VkRuntime::submit_async_copy(TransferStagingBuffer& slot,
+                                  const VkBufferRef& dst,
+                                  size_t bytes,
+                                  size_t src_offset,
+                                  size_t dst_offset,
+                                  uint64_t timeline_signal_value) {
+    if (bytes == 0) return true;
+    return submit_async_copy_regions(slot, dst, &src_offset, &dst_offset, &bytes, 1, timeline_signal_value);
+}
+
+bool VkRuntime::submit_async_copy_regions(TransferStagingBuffer& slot,
+                                          const VkBufferRef& dst,
+                                          const size_t* src_offsets,
+                                          const size_t* dst_offsets,
+                                          const size_t* sizes,
+                                          uint32_t count,
+                                          uint64_t timeline_signal_value) {
+    if (device_ == VK_NULL_HANDLE || transfer_queue_ == VK_NULL_HANDLE || !slot.valid() || !dst.valid()) {
+        return false;
+    }
+    if (count == 0) return true;
+    if (!src_offsets || !dst_offsets || !sizes) return false;
+
+    std::vector<VkBufferCopy> copies;
+    copies.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const size_t sz = sizes[i];
+        if (sz == 0) continue;
+        if (src_offsets[i] > slot.buffer.size || sz > slot.buffer.size - src_offsets[i]) return false;
+        if (dst_offsets[i] > dst.size || sz > dst.size - dst_offsets[i]) return false;
+        VkBufferCopy c{};
+        c.srcOffset = static_cast<VkDeviceSize>(slot.buffer.offset + src_offsets[i]);
+        c.dstOffset = static_cast<VkDeviceSize>(dst.offset + dst_offsets[i]);
+        c.size      = static_cast<VkDeviceSize>(sz);
+        copies.push_back(c);
+    }
+    if (copies.empty()) return true;
+
+    if (slot.in_flight) {
+        if (!wait_transfer_fence(slot, UINT64_MAX)) {
+            return false;
+        }
+    }
+
+    std::lock_guard<std::mutex> xfer_lock(transfer_mutex_);
+    if (vkResetCommandBuffer(slot.cmd_buf, 0) != VK_SUCCESS) {
+        return false;
+    }
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(slot.cmd_buf, &bi) != VK_SUCCESS) {
+        return false;
+    }
+    vkCmdCopyBuffer(slot.cmd_buf,
+                    slot.buffer.buffer,
+                    dst.buffer,
+                    static_cast<uint32_t>(copies.size()),
+                    copies.data());
+    if (!has_dedicated_transfer_queue_) {
+        cmd_barrier_transfer_to_compute(slot.cmd_buf);
+    }
+    if (vkEndCommandBuffer(slot.cmd_buf) != VK_SUCCESS) {
+        return false;
+    }
+
+    if (vkResetFences(device_, 1, &slot.fence) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkTimelineSemaphoreSubmitInfo tl_info{};
+    tl_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    const bool use_tl = (slot.signal_sem != VK_NULL_HANDLE && timeline_signal_value > 0 && caps_.has_timeline_semaphore);
+    if (use_tl) {
+        tl_info.signalSemaphoreValueCount = 1;
+        tl_info.pSignalSemaphoreValues    = &timeline_signal_value;
+    }
+
+    VkSubmitInfo si{};
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.pNext              = use_tl ? &tl_info : nullptr;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers    = &slot.cmd_buf;
+    if (use_tl) {
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores    = &slot.signal_sem;
+    }
+
+    VkResult res = VK_SUCCESS;
+    if (has_dedicated_transfer_queue_ && transfer_queue_ != queue_) {
+        res = vkQueueSubmit(transfer_queue_, 1, &si, slot.fence);
+    } else {
+        std::lock_guard<std::mutex> compute_lock(compute_queue_mutex_);
+        res = vkQueueSubmit(transfer_queue_, 1, &si, slot.fence);
+    }
+    if (res != VK_SUCCESS) {
+        return false;
+    }
+    slot.in_flight = true;
+    return true;
+}
+
+bool VkRuntime::poll_transfer_fence(TransferStagingBuffer& slot) {
+    if (!slot.in_flight) return true;
+    if (device_ == VK_NULL_HANDLE || slot.fence == VK_NULL_HANDLE) return false;
+    PFN_vkGetFenceStatus get_status = pfn_get_fence_status_ ? pfn_get_fence_status_ : vkGetFenceStatus;
+    if (get_status(device_, slot.fence) == VK_SUCCESS) {
+        slot.in_flight = false;
+        return true;
+    }
+    return false;
+}
+
+bool VkRuntime::wait_transfer_fence(TransferStagingBuffer& slot, uint64_t timeout_ns) {
+    if (!slot.in_flight) return true;
+    if (device_ == VK_NULL_HANDLE || slot.fence == VK_NULL_HANDLE) return false;
+    wait_fence(slot.fence, timeout_ns);
+    PFN_vkGetFenceStatus get_status = pfn_get_fence_status_ ? pfn_get_fence_status_ : vkGetFenceStatus;
+    if (get_status(device_, slot.fence) == VK_SUCCESS) {
+        slot.in_flight = false;
+        return true;
+    }
+    return false;
 }
 
 bool VkRuntime::ensure_transfer_resources(size_t min_staging_bytes) {
@@ -1377,21 +1727,25 @@ void VkRuntime::set_fence_spin_us(uint64_t us) {
 
 double VkRuntime::submit_and_wait(VkCommandBuffer cb, VkFence fence) {
     VkFence f = (fence != VK_NULL_HANDLE) ? fence : default_fence_;
-    vkResetFences(device_, 1, &f);
-
-    VkSubmitInfo si{};
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &cb;
-
     auto t0 = std::chrono::steady_clock::now();
-    vkQueueSubmit(queue_, 1, &si, f);
+    {
+        std::lock_guard<std::mutex> lock(compute_queue_mutex_);
+        vkResetFences(device_, 1, &f);
+
+        VkSubmitInfo si{};
+        si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers    = &cb;
+
+        vkQueueSubmit(queue_, 1, &si, f);
+    }
     wait_fence(f, UINT64_MAX);
     auto t1 = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
 void VkRuntime::submit_async(VkCommandBuffer cb, VkFence fence) {
+    std::lock_guard<std::mutex> lock(compute_queue_mutex_);
     vkResetFences(device_, 1, &fence);
     VkSubmitInfo si{};
     si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1460,5 +1814,7 @@ void VkRuntime::wait_idle() {
         vkDeviceWaitIdle(device_);
     }
 }
+
+#endif // STRIX_HAS_VULKAN
 
 } // namespace strix

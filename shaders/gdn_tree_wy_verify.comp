@@ -4,7 +4,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Exact Zero-Copy TreeWY Speculative DeltaNet Verify + Fused Deferred Commit (for K <= 8 chain or tree!).
+// Exact Zero-Copy TreeWY Speculative DeltaNet Verify + Fused Deferred Commit (for K <= 16 chain or tree!).
 //   Mode 0 (Non-Mutating Verify):
 //     Reads S_0 ONCE into 4 VGPRs per lane (ZERO writes to S_0 -> 0-cost rollback on rejection!).
 //     Computes A_t = S_0 k_t, B_t = S_0 q_t, solves exact KxK lower-triangular WY system along tree_parents[t]:
@@ -36,7 +36,7 @@ layout(push_constant) uniform PC {
     uint64_t tree_gamma_addr; // [max_k, 32] F32 (already offset to this layer's slot!)
     uint64_t path_addr;       // mode0: tree_parents [K] int32 | mode1: tree_accept_path [m] int32
     uint mode;
-    uint n_nodes;             // K (mode 0) or n_accept (mode 1), 1..8
+    uint n_nodes;             // K (mode 0) or n_accept (mode 1), 1..16
     uint flags;               // bit 0: bf16_state
 } pc;
 
@@ -60,12 +60,12 @@ void storeBf16x4(Uvec2Buf B, uint idx, vec4 v) {
     B.d[idx] = uvec2((u0 & 0xFFFFu) | (u1 << 16), (u2 & 0xFFFFu) | (u3 << 16));
 }
 
-shared vec4  sQ[8][32];
-shared vec4  sK[8][32];
-shared float sKK[8][8];
-shared float sKQ[8][8];
-shared float sGamma[8];
-shared int   sParent[8];
+shared vec4  sQ[16][32];
+shared vec4  sK[16][32];
+shared float sKK[16][16];
+shared float sKQ[16][16];
+shared float sGamma[16];
+shared int   sParent[16];
 
 void main() {
     uint sg = gl_SubgroupID;
@@ -81,7 +81,7 @@ void main() {
     if (useBf16) s0 = loadBf16x4(Uvec2Buf(pc.state_addr), stateIdx);
     else         s0 = Vec4Buf(pc.state_addr).d[stateIdx];
 
-    uint K = min(pc.n_nodes, 8u);
+    uint K = min(pc.n_nodes, 16u);
     F32Buf TU = F32Buf(pc.tree_u_addr);
     Vec4Buf TK = Vec4Buf(pc.tree_k_addr);
     F32Buf TG = F32Buf(pc.tree_gamma_addr);
@@ -94,7 +94,7 @@ void main() {
         F32Buf  Y     = F32Buf(pc.y_addr);
         const float INV_SQRT_128 = 0.08838834764831844;
 
-        // Cooperatively load shared Q[0..K-1], K[0..K-1] into 2 KiB LDS (eliminates 64 VGPRs/thread spill!)
+        // Cooperatively load shared Q[0..K-1], K[0..K-1] into ~18.1 KiB LDS (< 32 KiB Metal cap)
         for (uint t = sg; t < K; t += 4u) {
             vec4 qt = CONV4.d[t * 2048u + ih * 32u + lane];
             vec4 kt = CONV4.d[t * 2048u + 512u + ih * 32u + lane];
@@ -109,7 +109,7 @@ void main() {
                 int p = PATH.d[t];
                 sParent[t] = p;
                 float dec = BA.d[t * 64u + 32u + h];
-                float g = (p < 0) ? dec : (sGamma[uint(p)] * dec);
+                float g = (p < 0 || uint(p) >= t) ? dec : (sGamma[uint(p)] * dec);
                 sGamma[t] = g;
                 if ((gl_WorkGroupID.x & 31u) == 0u) TG.d[t * 32u + h] = g;
             }
@@ -123,8 +123,9 @@ void main() {
             float kqt = subgroupAdd(dot(kt, qt));
             if (lane == 0u) sKQ[t][t] = kqt;
             int anc = sParent[t];
-            while (anc >= 0) {
+            for (uint step = 0u; step < 16u && anc >= 0; ++step) {
                 uint j = uint(anc);
+                if (j >= K) break;
                 vec4 kj = sK[j][lane];
                 float kk = subgroupAdd(dot(kj, kt));
                 float kq = subgroupAdd(dot(kj, qt));
@@ -137,7 +138,7 @@ void main() {
         }
         barrier();
 
-        float u[8];
+        float u[16];
         for (uint t = 0u; t < K; t++) {
             float At = subgroupAdd(dot(s0, sK[t][lane]));
             float Bt = subgroupAdd(dot(s0, sQ[t][lane]));
@@ -148,8 +149,9 @@ void main() {
             float acc_u = 0.0;
             float acc_o = 0.0;
             int anc = sParent[t];
-            while (anc >= 0) {
+            for (uint step = 0u; step < 16u && anc >= 0; ++step) {
                 uint j = uint(anc);
+                if (j >= t) break;
                 float ratio = gt / max(sGamma[j], 1e-30);
                 float ru = ratio * u[j];
                 acc_u = fma(ru, sKK[j][t], acc_u);

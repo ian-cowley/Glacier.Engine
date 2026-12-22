@@ -3,7 +3,7 @@
 `libglacier_strix.so` (and `glacier_strix.dll` on Windows) exposes a pure C ABI defined in [`include/strix/strix_api.h`](../../include/strix/strix_api.h) for native host bindings such as [`Qwen4StrixNativeModel`](https://github.com/ian-cowley/Glacier.Inference/blob/main/src/Glacier.Inference/Gpu/Strix/Qwen4StrixNativeModel.cs) in `Glacier.Inference`.
 
 - **Library Version:** `0.1.0` (`STRIX_VERSION_MAJOR=0`, `STRIX_VERSION_MINOR=1`, `STRIX_VERSION_PATCH=0`, `STRIX_VERSION_STRING="0.1.0"`)
-- **ABI Version:** `STRIX_ABI_VERSION = 2` (checked via `strix_abi_version()`)
+- **ABI Version:** `STRIX_ABI_VERSION = 3` (checked via `strix_abi_version()`, `sizeof(strix_load_params_t) == 192` on 64-bit LP64/LLP64)
 - **Opaque Engine Handle:** `typedef struct strix_engine_t strix_engine_t;`
 
 ---
@@ -29,7 +29,7 @@ Initialize with `strix_default_load_params(&params)` before mutating fields so `
 | `steer_path` | `const char*` | Optional rank-1 steering binary path (`NULL` disables). |
 | `max_seq_len` / `max_batch` | `int32_t` | KV cache capacity (e.g. `8192`, `32768`, `131072`) and prefill chunk size (e.g. `512`). |
 | `use_mtp` / `mtp_depth` | `int32_t` | `1` enables native MTP drafting; draft depth `2..4`. |
-| `use_tree_mtp` / `use_csv_svd` / `use_cpu_shortlist` | `int32_t` | `1` enables 5-node Width-2 Depth-3 tree + TreeWY, CSV-SVD verify LM head, or Zen 5 L3 shortlist. |
+| `use_tree_mtp` / `use_csv_svd` / `use_cpu_shortlist` | `int32_t` | `1` enables 16-node DraftTree + TreeWY, CSV-SVD verify LM head, or Zen 5 L3 shortlist. |
 | `adaptive_k_threshold` / `adaptive_k_min` / `moe_spec_budget` | `float` / `int32_t` | Tier 2 controls (`1.0f` / `8` / `0` keep lossless behavior; e.g. `0.88f` / `5` / `16`). |
 | `use_int8_kv` | `int32_t` | `0` = FP16 KV (default); `1` = per-64 symmetric INT8 QSA+MTP KV cache. |
 | `use_engram_direct` | `int32_t` | `-1` = honor `STRIX_ENGRAM_DIRECT` env, `0` = `mmap`, `1` = direct SSD streaming. |
@@ -39,7 +39,12 @@ Initialize with `strix_default_load_params(&params)` before mutating fields so `
 | `use_hybrid_router` / `drafter_long_ctx` | `int32_t` | `-1` = auto (ON when DFlash2+MTP loaded), `0` = OFF, `1` = ON; `pos >= drafter_long_ctx` routes to `blk.40` MTP (default `8192`). |
 | `cache_disk_gb` | `int32_t` | NVMe disk cache budget in GiB (`0` = `min(free/2, 64 GiB)`, default `64`). |
 | `steer_thinking_only` | `int32_t` | `0` = always active when `steer_path` loaded; `1` = active only when `enable_thinking != 0`. |
-| `moe_cpu_layers` | `int32_t` | Tail trunk layers keeping routed MoE experts on CPU (`0` = all GPU). |
+| `moe_cpu_layers` | `int32_t` | Tail trunk layers keeping routed MoE experts on CPU (`0` = all GPU, offset `164`). |
+| `arena_budget_mb` | `uint32_t` | Tier 1/2 host arena budget in MiB (`0` = auto via `4096 MiB` OS headroom floor, offset `168`). |
+| `vram_expert_budget_mb` | `uint32_t` | Tier 0 resident expert pool budget in MiB (`0` = auto, offset `172`). |
+| `enable_async_prefetch` | `uint32_t` | `1` = async DMA prefetch active (default), `0` = synchronous/off (offset `176`). |
+| `reserved_tier_flags` | `uint32_t` | Explicit alignment padding / reserved tier flags; must be `0` (offset `180`). |
+| `gmoe_profile_path` | `const char*` | Optional `.gmoe.profile` (`GPRF` v1) hot-expert seed file path (`NULL` = none, offset `184`). |
 
 ### `strix_gen_params_t`
 
@@ -78,7 +83,7 @@ Returning `0` from `strix_token_cb_t` continues streaming; returning non-zero st
 | `strix_vocab_size(engine)` / `strix_eos_token(engine)` | Query vocabulary size and EOS token ID. |
 | `strix_encode(engine, utf8_text, parse_special, out_ids, max_ids)` | UTF-8 tokenization into caller buffer. |
 | `strix_decode(engine, ids, n_ids, out_utf8, max_bytes)` | Detokenization of token IDs into UTF-8 buffer. |
-| `strix_version()` / `strix_abi_version()` | Returns `"0.1.0"` and `2` (`STRIX_ABI_VERSION`). |
+| `strix_version()` / `strix_abi_version()` | Returns `"0.1.0"` and `3` (`STRIX_ABI_VERSION`). |
 
 ---
 
@@ -86,7 +91,7 @@ Returning `0` from `strix_token_cb_t` continues streaming; returning non-zero st
 
 `Glacier.Inference.Gpu.Strix.Qwen4StrixNativeModel` binds `libglacier_strix` under Native AOT using source-generated `[LibraryImport]` declarations:
 
-- **ABI Gate:** Before `strix_load`, `ValidateAbiVersion` verifies `strix_abi_version() == ExpectedAbiVersion` (`2`) and throws `InvalidOperationException` with the version string if mismatched.
+- **ABI Gate:** Before `strix_load`, `ValidateAbiVersion` verifies `strix_abi_version() == ExpectedAbiVersion` (`3`) and throws `InvalidOperationException` with the version string if mismatched.
 - **Zero-Allocation Marshaling:** Strings (`ModelGgufPath`, `EngramGgufPath`, `ShortlistPath`, etc.) convert via `0x00`-ended UTF-8 byte arrays (`ToNullTerminatedUtf8`), and `strix_load` uses a caller-allocated error byte buffer (`errBuf`).
 - **Unmanaged Callback Trampoline:** `Generate(...)` pins a `Func<int, string, bool>` delegate with `GCHandle.Alloc` and passes `&NativeTokenTrampoline` (`[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]`) as `strix_token_cb_t`, flipping `bool` (`true` = continue -> `0`, `false` = stop -> `1`) and freeing the `GCHandle` in `finally`.
 - **KV Precision Mapping:** `ResolveKvPrecision` maps `useInt8Kv: true` to `KvCachePrecision.Q8_0` and `false` to `KvCachePrecision.Fp16`.
