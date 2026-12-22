@@ -76,12 +76,12 @@ uint resolveKvLen(uint tok, bool tree, out uint basePos) {
     return basePos + tok + 1u;
 }
 
-void buildTreeChain(uint tok, out uint chain[8], out uint chainLen) {
-    uint rev[8];
+void buildTreeChain(uint tok, out uint chain[16], out uint chainLen) {
+    uint rev[16];
     chainLen = 0u;
     I32Buf TP = I32Buf(pc.tree_parents_addr);
     int cur = int(tok);
-    while (cur >= 0 && chainLen < 8u) {
+    while (cur >= 0 && chainLen < 16u) {
         rev[chainLen++] = uint(cur);
         cur = TP.d[uint(cur)];
     }
@@ -90,7 +90,7 @@ void buildTreeChain(uint tok, out uint chain[8], out uint chainLen) {
     }
 }
 
-uint mapCell(uint logicalPos, uint basePos, bool tree, uint chain[8], uint chainLen) {
+uint mapCell(uint logicalPos, uint basePos, bool tree, uint chain[16], uint chainLen) {
     if (!tree || logicalPos < basePos) return logicalPos;
     uint rel = logicalPos - basePos;
     if (rel < chainLen) return basePos + chain[rel];
@@ -107,7 +107,7 @@ vec4 loadF16x4(U16Buf B, uint baseIdx) {
 }
 
 vec4 computeTreePooledKey(uint tok, uint blk, uint basePos, uint lane) {
-    uint chain[8];
+    uint chain[16];
     uint chainLen;
     buildTreeChain(tok, chain, chainLen);
     uint p0 = blk * 4u;
@@ -386,7 +386,7 @@ void main() {
             return;
         }
 
-        uint chain[8];
+        uint chain[16];
         uint chainLen = 0u;
         if (tree) buildTreeChain(tok, chain, chainLen);
 

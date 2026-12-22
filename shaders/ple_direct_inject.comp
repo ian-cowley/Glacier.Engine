@@ -1,0 +1,153 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Gemma 4 Direct Token-Indexed Per-Layer Embedding (PLE) Compute Shader:
+//   Mode 0 (Combine + RMSNorm per-layer PLE inputs):
+//     Dispatch: gx = batch * n_layers, local_size_x = 256
+//     a_addr = proj_ple_all [batch, n_layers * ple_dim] (in-place or out to d_addr if d_addr != 0)
+//     b_addr = per_layer_proj_norm [ple_dim] (0 = unweighted)
+//     c_addr = tok_ple_all [batch, n_layers * ple_dim] (0 = projection-only PLE)
+//     d_addr = ple_out [batch, n_layers * ple_dim] (0 = overwrite a_addr)
+//     p0 = ple_dim, p1 = n_layers, f0 = 1.0/sqrt(d_model), f1 = tok_scale (sqrt(ple_dim) or 1.0), eps = rms_eps
+//
+//   Mode 1 (GeLU gate multiply):
+//     Dispatch: gx = (batch * ple_dim + 255) / 256, local_size_x = 256
+//     a_addr = inp_gate_out [batch, ple_dim] (in-place)
+//     b_addr = ple_all [batch, n_layers * ple_dim]
+//     c_addr = gate_out [batch, ple_dim] (0 = overwrite a_addr)
+//     p0 = ple_dim, p1 = batch, p2 = layer_idx, p3 = n_layers
+//
+//   Mode 2 (Post-norm + residual inject + optional layer_output_scale):
+//     Dispatch: gx = batch, local_size_x = 256
+//     a_addr = proj_out [batch, d_model]
+//     b_addr = post_norm_w [d_model] (0 = no post_norm)
+//     c_addr = x_inout [batch, d_model]
+//     p0 = d_model, p1 = batch, f0 = layer_output_scale (1.0 if none), eps = rms_eps
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint     mode;
+    uint     p0;
+    uint     p1;
+    uint     p2;
+    uint     p3;
+    float    f0;
+    float    f1;
+    float    eps;
+} pc;
+
+shared float sRed[256];
+
+float wgSum(float v, uint t) {
+    sRed[t] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s) sRed[t] += sRed[t + s];
+        barrier();
+    }
+    return sRed[0];
+}
+
+float gelu_tanh(float x) {
+    if (x > 10.0) return x;
+    if (x < -10.0) return 0.0;
+    const float kSqrt2OverPi = 0.7978845608028654;
+    float arg = kSqrt2OverPi * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(arg));
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        uint wg       = gl_WorkGroupID.x;
+        uint ple_dim  = pc.p0;
+        uint n_layers = pc.p1;
+        uint b        = wg / n_layers;
+        uint l        = wg - b * n_layers;
+        uint base     = (b * n_layers + l) * ple_dim;
+
+        F32Buf   PROJ = F32Buf(pc.a_addr);
+        F32ROBuf NORM = F32ROBuf(pc.b_addr);
+        F32ROBuf TOK  = F32ROBuf(pc.c_addr);
+        F32Buf   OUT  = F32Buf(pc.d_addr != 0ul ? pc.d_addr : pc.a_addr);
+
+        bool has_norm = (pc.b_addr != 0ul);
+        bool has_tok  = (pc.c_addr != 0ul);
+        float invRms  = 1.0;
+        if (has_norm) {
+            float ss = 0.0;
+            for (uint i = t; i < ple_dim; i += 256u) {
+                float v = PROJ.d[base + i] * pc.f0;
+                ss += v * v;
+            }
+            invRms = inversesqrt(wgSum(ss, t) / float(ple_dim) + pc.eps);
+        }
+
+        const float kInvSqrt2 = 0.7071067811865475;
+        for (uint i = t; i < ple_dim; i += 256u) {
+            float pv = PROJ.d[base + i] * pc.f0;
+            if (has_norm) pv *= invRms * NORM.d[i];
+            if (has_tok) {
+                float tv = TOK.d[base + i] * pc.f1;
+                pv = (tv + pv) * kInvSqrt2;
+            }
+            OUT.d[base + i] = pv;
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint gid      = gl_GlobalInvocationID.x;
+        uint ple_dim  = pc.p0;
+        uint batch    = pc.p1;
+        uint layer    = pc.p2;
+        uint n_layers = pc.p3;
+        if (gid >= batch * ple_dim) return;
+
+        uint b = gid / ple_dim;
+        uint p = gid - b * ple_dim;
+        uint ple_idx = (b * n_layers + layer) * ple_dim + p;
+
+        F32Buf   GATE = F32Buf(pc.a_addr);
+        F32ROBuf PLE  = F32ROBuf(pc.b_addr);
+        F32Buf   OUT  = F32Buf(pc.c_addr != 0ul ? pc.c_addr : pc.a_addr);
+        OUT.d[gid] = gelu_tanh(GATE.d[gid]) * PLE.d[ple_idx];
+        return;
+    }
+
+    // Mode 2: Post-norm + residual add + layer_output_scale
+    uint b = gl_WorkGroupID.x;
+    if (b >= pc.p1) return;
+    uint d_model = pc.p0;
+    uint base    = b * d_model;
+
+    F32ROBuf PROJ = F32ROBuf(pc.a_addr);
+    F32ROBuf NORM = F32ROBuf(pc.b_addr);
+    F32Buf   X    = F32Buf(pc.c_addr);
+
+    bool has_norm = (pc.b_addr != 0ul);
+    float invRms = 1.0;
+    if (has_norm) {
+        float ss = 0.0;
+        for (uint i = t; i < d_model; i += 256u) {
+            float v = PROJ.d[base + i];
+            ss += v * v;
+        }
+        invRms = inversesqrt(wgSum(ss, t) / float(d_model) + pc.eps);
+    }
+
+    for (uint i = t; i < d_model; i += 256u) {
+        float pv = PROJ.d[base + i];
+        if (has_norm) pv = pv * invRms * NORM.d[i];
+        X.d[base + i] = (X.d[base + i] + pv) * pc.f0;
+    }
+}

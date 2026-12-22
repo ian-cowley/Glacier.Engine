@@ -1,9 +1,44 @@
 #pragma once
 
+#ifndef STRIX_HAS_VULKAN
+#define STRIX_HAS_VULKAN 1
+#endif
+
+#if STRIX_HAS_VULKAN
 #include <vulkan/vulkan.h>
+#else
+#include <cstdint>
+#ifndef VK_NULL_HANDLE
+#define VK_NULL_HANDLE nullptr
+#endif
+using VkInstance                       = void*;
+using VkPhysicalDevice                 = void*;
+using VkDevice                         = void*;
+using VkQueue                          = void*;
+using VkCommandPool                    = void*;
+using VkCommandBuffer                  = void*;
+using VkPipelineCache                  = void*;
+using VkPipeline                       = void*;
+using VkPipelineLayout                 = void*;
+using VkShaderModule                   = void*;
+using VkBuffer                         = void*;
+using VkDeviceMemory                   = void*;
+using VkFence                          = void*;
+using VkSemaphore                      = void*;
+using VkDeviceSize                     = uint64_t;
+using VkMemoryPropertyFlags            = uint32_t;
+using VkResult                         = int32_t;
+using PFN_vkGetBufferDeviceAddress     = void*;
+using PFN_vkGetFenceStatus             = void*;
+struct VkPhysicalDeviceMemoryProperties {
+    uint32_t memoryTypeCount = 0;
+    uint32_t memoryHeapCount = 0;
+};
+#endif
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -171,9 +206,26 @@ struct VkCapabilities {
     bool        has_coop_matrix_f16       = false;
     bool        has_coop_matrix_i8        = false;
     bool        has_timeline_semaphore    = false;
+    bool        has_dedicated_transfer_queue = false;
     uint32_t    driver_id                 = 0;
     std::string driver_name;
     bool        is_layered_dozen          = false;
+};
+
+// Reusable host-visible staging slot for asynchronous Tier 1 -> Tier 0 DMA transfers.
+struct TransferStagingBuffer {
+    VkBufferRef     buffer{};
+    VkCommandBuffer cmd_buf    = VK_NULL_HANDLE;
+    VkFence         fence      = VK_NULL_HANDLE;
+    VkSemaphore     signal_sem = VK_NULL_HANDLE;
+    bool            in_flight  = false;
+
+    bool valid() const {
+        return buffer.valid() && buffer.host_ptr != nullptr &&
+               cmd_buf != VK_NULL_HANDLE && fence != VK_NULL_HANDLE;
+    }
+    void*  mapped_ptr() const { return buffer.host_ptr; }
+    size_t capacity_bytes() const { return buffer.size; }
 };
 
 // Pure helpers for device filtering/ranking (unit-testable without a Vulkan ICD).
@@ -205,7 +257,11 @@ public:
     VkDevice         device() const { return device_; }
     VkQueue          compute_queue() const { return queue_; }
     uint32_t         compute_queue_family() const { return queue_family_; }
+    VkQueue          transfer_queue() const { return transfer_queue_; }
+    uint32_t         transfer_queue_family() const { return transfer_queue_family_; }
+    bool             has_dedicated_transfer_queue() const { return has_dedicated_transfer_queue_; }
     VkCommandPool    command_pool() const { return cmd_pool_; }
+    VkCommandPool    transfer_command_pool() const { return transfer_cmd_pool_; }
     VkPipelineCache  pipeline_cache() const { return pipe_cache_; }
 
     // Allocate a standalone GPU buffer (2 MiB aligned when size >= 2 MiB).
@@ -213,6 +269,31 @@ public:
     // memory (host_ptr == nullptr); otherwise persistently maps HOST_VISIBLE | HOST_COHERENT memory.
     VkBufferRef alloc_buffer(size_t bytes, bool host_cached = false, bool device_only = false);
     void        free_buffer(VkBufferRef& ref);
+
+    // Explicit Tier 1 (pinned host) and Tier 0 (device-local) buffer allocation helpers.
+    VkBufferRef create_pinned_host_buffer(size_t bytes, bool host_cached = true);
+    VkBufferRef create_device_buffer(size_t bytes);
+
+    // Thread-safe asynchronous DMA staging ring helpers (Tier 1 -> Tier 0 on dedicated transfer queue when available).
+    TransferStagingBuffer create_transfer_staging_buffer(size_t bytes,
+                                                         bool host_cached = false,
+                                                         bool with_semaphore = false);
+    void destroy_transfer_staging_buffer(TransferStagingBuffer& slot);
+    bool submit_async_copy(TransferStagingBuffer& slot,
+                           const VkBufferRef& dst,
+                           size_t bytes,
+                           size_t src_offset = 0,
+                           size_t dst_offset = 0,
+                           uint64_t timeline_signal_value = 0);
+    bool submit_async_copy_regions(TransferStagingBuffer& slot,
+                                   const VkBufferRef& dst,
+                                   const size_t* src_offsets,
+                                   const size_t* dst_offsets,
+                                   const size_t* sizes,
+                                   uint32_t count,
+                                   uint64_t timeline_signal_value = 0);
+    bool poll_transfer_fence(TransferStagingBuffer& slot);
+    bool wait_transfer_fence(TransferStagingBuffer& slot, uint64_t timeout_ns = UINT64_MAX);
 
     // Safe upper bound for a single buffer/slab allocation aligned down to 2 MiB.
     uint64_t max_buffer_alloc_bytes() const;
@@ -302,7 +383,11 @@ private:
     VkDevice                         device_     = VK_NULL_HANDLE;
     VkQueue                          queue_      = VK_NULL_HANDLE;
     uint32_t                         queue_family_ = 0;
+    VkQueue                          transfer_queue_ = VK_NULL_HANDLE;
+    uint32_t                         transfer_queue_family_ = 0;
+    bool                             has_dedicated_transfer_queue_ = false;
     VkCommandPool                    cmd_pool_   = VK_NULL_HANDLE;
+    VkCommandPool                    transfer_cmd_pool_ = VK_NULL_HANDLE;
     VkPipelineCache                  pipe_cache_ = VK_NULL_HANDLE;
     VkFence                          default_fence_ = VK_NULL_HANDLE;
     VkBufferRef                      staging_buf_{};
@@ -313,6 +398,8 @@ private:
     PFN_vkGetBufferDeviceAddress     pfn_get_bda_          = nullptr;
     PFN_vkGetFenceStatus             pfn_get_fence_status_ = nullptr;
     uint64_t                         fence_spin_ns_        = 1500ULL * 1000ULL;
+    mutable std::mutex               compute_queue_mutex_{};
+    mutable std::mutex               transfer_mutex_{};
 };
 
 } // namespace strix

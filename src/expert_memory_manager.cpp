@@ -1,0 +1,1931 @@
+#include "strix/expert_memory_manager.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <malloc.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+
+namespace strix {
+
+namespace {
+
+inline uint32_t read_le_u32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline int32_t read_le_i32(const uint8_t* p) noexcept {
+    const uint32_t u = read_le_u32(p);
+    int32_t v = 0;
+    std::memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+inline int64_t read_le_i64(const uint8_t* p) noexcept {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; ++i) {
+        u |= static_cast<uint64_t>(p[i]) << (8 * i);
+    }
+    int64_t v = 0;
+    std::memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+inline double read_le_f64(const uint8_t* p) noexcept {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; ++i) {
+        u |= static_cast<uint64_t>(p[i]) << (8 * i);
+    }
+    double v = 0.0;
+    std::memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+inline size_t align_up_size(size_t v, size_t align) noexcept {
+    return (align <= 1) ? v : ((v + align - 1) / align) * align;
+}
+
+uint8_t* alloc_aligned_bytes(size_t size, size_t align) noexcept {
+    if (size == 0) return nullptr;
+    const size_t a = std::max<size_t>(align, sizeof(void*));
+#ifdef _WIN32
+    return static_cast<uint8_t*>(::_aligned_malloc(size, a));
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, a, size) != 0) {
+        return nullptr;
+    }
+    return static_cast<uint8_t*>(ptr);
+#endif
+}
+
+void free_aligned_bytes(uint8_t* p) noexcept {
+    if (!p) return;
+#ifdef _WIN32
+    ::_aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
+#ifdef _WIN32
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+#endif
+
+uint32_t parse_env_u32(const char* name) noexcept {
+#ifdef _WIN32
+    char* raw = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&raw, &len, name) != 0 || !raw || raw[0] == '\0') {
+        if (raw) std::free(raw);
+        return 0u;
+    }
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(raw, &end, 10);
+    const bool empty = (end == raw);
+    std::free(raw);
+    if (empty || parsed == 0ULL) return 0u;
+    if (parsed > static_cast<unsigned long long>(UINT32_MAX)) {
+        return UINT32_MAX;
+    }
+    return static_cast<uint32_t>(parsed);
+#else
+    const char* val = std::getenv(name);
+    if (!val || val[0] == '\0') return 0u;
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(val, &end, 10);
+    if (end == val || parsed == 0ULL) return 0u;
+    if (parsed > static_cast<unsigned long long>(UINT32_MAX)) {
+        return UINT32_MAX;
+    }
+    return static_cast<uint32_t>(parsed);
+#endif
+}
+
+} // namespace
+
+// ============================================================================
+// AlignedDeleter
+// ============================================================================
+
+void ExpertMemoryManager::AlignedDeleter::operator()(uint8_t* p) const noexcept {
+    free_aligned_bytes(p);
+}
+
+// ============================================================================
+// .gmoe.profile (GPRF v1)
+// ============================================================================
+
+std::vector<GmoeProfileEntry> GmoeProfile::top_pairs(size_t max_count, bool include_zero_scores) const {
+    std::vector<GmoeProfileEntry> out;
+    if (!valid() || max_count == 0) return out;
+
+    const size_t total = scores.size();
+    std::vector<size_t> candidates;
+    candidates.reserve(total);
+    for (size_t i = 0; i < total; ++i) {
+        if (include_zero_scores || scores[i] > 0.0 || total_activations[i] > 0) {
+            candidates.push_back(i);
+        }
+    }
+    if (candidates.empty()) return out;
+
+    const size_t take = std::min(max_count, candidates.size());
+    auto cmp = [&](size_t a, size_t b) {
+        const double sa = scores[a];
+        const double sb = scores[b];
+        if (std::fabs(sa - sb) > 1e-12) {
+            return sa > sb;
+        }
+        if (total_activations[a] != total_activations[b]) {
+            return total_activations[a] > total_activations[b];
+        }
+        return a < b;
+    };
+
+    if (take < candidates.size()) {
+        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(take), candidates.end(), cmp);
+    } else {
+        std::sort(candidates.begin(), candidates.end(), cmp);
+    }
+
+    out.reserve(take);
+    const size_t ne = static_cast<size_t>(num_experts);
+    for (size_t i = 0; i < take; ++i) {
+        const size_t flat = candidates[i];
+        GmoeProfileEntry entry{};
+        entry.layer_idx         = static_cast<uint32_t>(flat / ne);
+        entry.expert_idx        = static_cast<uint32_t>(flat % ne);
+        entry.score             = scores[flat];
+        entry.total_activations = total_activations[flat];
+        out.push_back(entry);
+    }
+    return out;
+}
+
+bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::string* err) {
+    out_profile = {};
+    if (path.empty()) {
+        if (err) *err = "Empty .gmoe.profile path";
+        return false;
+    }
+
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (err) *err = "Failed to open .gmoe.profile: " + path;
+        std::fprintf(stderr, "[strix] WARNING: failed to open .gmoe.profile '%s'; falling back to cold-start LRU/LFU\n",
+                     path.c_str());
+        return false;
+    }
+
+    const std::streamoff raw_len = ifs.tellg();
+    if (raw_len < static_cast<std::streamoff>(kGmoeProfileHeaderSize)) {
+        if (err) *err = "Truncated .gmoe.profile header (<32 bytes)";
+        std::fprintf(stderr, "[strix] WARNING: .gmoe.profile '%s' is smaller than 32-byte header; ignoring\n",
+                     path.c_str());
+        return false;
+    }
+    const uint64_t file_bytes = static_cast<uint64_t>(raw_len);
+    ifs.seekg(0, std::ios::beg);
+
+    uint8_t hdr[kGmoeProfileHeaderSize]{};
+    if (!ifs.read(reinterpret_cast<char*>(hdr), static_cast<std::streamsize>(kGmoeProfileHeaderSize))) {
+        if (err) *err = "Failed reading .gmoe.profile header";
+        std::fprintf(stderr, "[strix] WARNING: failed reading header of '%s'; ignoring\n", path.c_str());
+        return false;
+    }
+
+    const uint32_t magic       = read_le_u32(hdr + 0);
+    const uint32_t version     = read_le_u32(hdr + 4);
+    const int32_t  num_layers  = read_le_i32(hdr + 8);
+    const int32_t  num_experts = read_le_i32(hdr + 12);
+    const double   decay       = read_le_f64(hdr + 16);
+    const int64_t  step_count  = read_le_i64(hdr + 24);
+
+    if (magic != kGmoeProfileMagic) {
+        if (err) *err = "Invalid .gmoe.profile magic";
+        std::fprintf(stderr, "[strix] WARNING: invalid .gmoe.profile magic 0x%08X in '%s'; ignoring\n",
+                     magic, path.c_str());
+        return false;
+    }
+    if (version != kGmoeProfileVersion) {
+        if (err) *err = "Unsupported .gmoe.profile version";
+        std::fprintf(stderr, "[strix] WARNING: unsupported .gmoe.profile version %u in '%s'; ignoring\n",
+                     version, path.c_str());
+        return false;
+    }
+    if (num_layers <= 0 || num_experts <= 0) {
+        if (err) *err = "Non-positive dimensions in .gmoe.profile";
+        std::fprintf(stderr, "[strix] WARNING: invalid dimensions (%d x %d) in '%s'; ignoring\n",
+                     num_layers, num_experts, path.c_str());
+        return false;
+    }
+    if (!std::isfinite(decay) || decay <= 0.0 || decay > 1.0) {
+        if (err) *err = "Non-finite or out-of-range decay_factor in .gmoe.profile";
+        std::fprintf(stderr, "[strix] WARNING: invalid decay_factor in '%s'; ignoring\n", path.c_str());
+        return false;
+    }
+
+    const uint64_t total_entries = static_cast<uint64_t>(num_layers) * static_cast<uint64_t>(num_experts);
+    constexpr uint64_t kMaxProfileEntries = (1ULL << 25); // 33.5M entries (~536 MiB) safety cap
+    if (total_entries > kMaxProfileEntries) {
+        if (err) *err = "Excessive entry count in .gmoe.profile";
+        std::fprintf(stderr, "[strix] WARNING: excessive entry count in '%s'; ignoring\n", path.c_str());
+        return false;
+    }
+    const uint64_t expected_bytes = kGmoeProfileHeaderSize + total_entries * (sizeof(double) + sizeof(int64_t));
+    if (file_bytes != expected_bytes) {
+        if (err) *err = "Truncated or size-mismatched .gmoe.profile";
+        std::fprintf(stderr, "[strix] WARNING: .gmoe.profile '%s' length %llu != expected %llu; ignoring\n",
+                     path.c_str(),
+                     static_cast<unsigned long long>(file_bytes),
+                     static_cast<unsigned long long>(expected_bytes));
+        return false;
+    }
+
+    const size_t n = static_cast<size_t>(total_entries);
+    std::vector<uint8_t> body(n * (sizeof(double) + sizeof(int64_t)));
+    if (!ifs.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(body.size()))) {
+        if (err) *err = "Truncated .gmoe.profile body read";
+        std::fprintf(stderr, "[strix] WARNING: failed reading body of '%s'; ignoring\n", path.c_str());
+        return false;
+    }
+
+    GmoeProfile prof;
+    prof.num_layers   = num_layers;
+    prof.num_experts  = num_experts;
+    prof.decay_factor = decay;
+    prof.step_count   = std::max<int64_t>(0, step_count);
+    prof.scores.resize(n);
+    prof.total_activations.resize(n);
+
+    const uint8_t* scores_raw = body.data();
+    const uint8_t* acts_raw   = body.data() + n * sizeof(double);
+    for (size_t i = 0; i < n; ++i) {
+        const double sc = read_le_f64(scores_raw + i * sizeof(double));
+        if (!std::isfinite(sc)) {
+            if (err) *err = "Non-finite (NaN/Inf) score in .gmoe.profile";
+            std::fprintf(stderr, "[strix] WARNING: non-finite score at index %zu in '%s'; ignoring\n",
+                         i, path.c_str());
+            return false;
+        }
+        prof.scores[i] = (sc < 0.0) ? 0.0 : sc;
+        const int64_t act = read_le_i64(acts_raw + i * sizeof(int64_t));
+        prof.total_activations[i] = (act < 0) ? 0 : act;
+    }
+
+    out_profile = std::move(prof);
+    return true;
+}
+
+// ============================================================================
+// OS Available RAM & Budget Computation
+// ============================================================================
+
+uint64_t query_os_available_ram_bytes() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        return static_cast<uint64_t>(ms.ullAvailPhys);
+    }
+    return 0ULL;
+#elif defined(__APPLE__)
+    uint64_t page_size = 16384ULL;
+    size_t len = sizeof(page_size);
+    uint32_t hw_pg = 0;
+    size_t hw_len = sizeof(hw_pg);
+    if (::sysctlbyname("hw.pagesize", &hw_pg, &hw_len, nullptr, 0) == 0 && hw_pg > 0) {
+        page_size = static_cast<uint64_t>(hw_pg);
+    }
+    uint64_t free_pages = 0;
+    len = sizeof(free_pages);
+    if (::sysctlbyname("vm.page_free_count", &free_pages, &len, nullptr, 0) == 0) {
+        return free_pages * page_size;
+    }
+    uint32_t free_pages32 = 0;
+    len = sizeof(free_pages32);
+    if (::sysctlbyname("vm.page_free_count", &free_pages32, &len, nullptr, 0) == 0) {
+        return static_cast<uint64_t>(free_pages32) * page_size;
+    }
+    return 0ULL;
+#else
+    // Prefer Linux /proc/meminfo MemAvailable (includes reclaimable page cache) over raw _SC_AVPHYS_PAGES.
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        if (meminfo) {
+            std::string line;
+            while (std::getline(meminfo, line)) {
+                if (line.rfind("MemAvailable:", 0) == 0) {
+                    const char* p = line.c_str() + 13;
+                    char* end = nullptr;
+                    unsigned long long kb = std::strtoull(p, &end, 10);
+                    if (end != p) {
+                        return static_cast<uint64_t>(kb) * 1024ULL;
+                    }
+                }
+            }
+        }
+    }
+    const long pages = ::sysconf(_SC_AVPHYS_PAGES);
+    const long psize = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    }
+    return 0ULL;
+#endif
+}
+
+ExpertMemoryBudgets compute_expert_memory_budgets(const ExpertMemoryConfig& cfg,
+                                                  bool has_large_rebar_uma,
+                                                  uint64_t device_local_bytes) noexcept {
+    ExpertMemoryBudgets b{};
+    b.os_headroom_bytes = ExpertMemoryManager::kOsHeadroomFloorBytes;
+    b.avail_ram_bytes = (cfg.avail_ram_override_bytes > 0)
+        ? cfg.avail_ram_override_bytes
+        : query_os_available_ram_bytes();
+    b.ram_ceiling_bytes = (b.avail_ram_bytes > b.os_headroom_bytes)
+        ? (b.avail_ram_bytes - b.os_headroom_bytes)
+        : 0ULL;
+
+    const uint32_t env_arena_mb = parse_env_u32("STRIX_ARENA_BUDGET_MB");
+    b.effective_arena_mb = (cfg.arena_budget_mb > 0) ? cfg.arena_budget_mb : env_arena_mb;
+
+    const uint64_t explicit_tier1_cap = static_cast<uint64_t>(b.effective_arena_mb) * 1024ULL * 1024ULL;
+    const uint64_t explicit_tier0_cap = static_cast<uint64_t>(cfg.vram_expert_budget_mb) * 1024ULL * 1024ULL;
+    const size_t   slot_bytes         = align_up_size(cfg.slot_size_bytes, ExpertMemoryManager::kSlotAlignmentBytes);
+
+    if (cfg.is_unified_memory) {
+        const uint64_t non_expert = cfg.trunk_resident_bytes + cfg.kv_cache_bytes;
+        b.uma_combined_cap_bytes = (b.ram_ceiling_bytes > non_expert) ? (b.ram_ceiling_bytes - non_expert) : 0ULL;
+
+        const uint64_t requested_tier0 = (cfg.vram_expert_budget_mb > 0)
+            ? explicit_tier0_cap
+            : ((device_local_bytes > non_expert) ? (device_local_bytes - non_expert) : b.uma_combined_cap_bytes);
+        b.tier0_budget_bytes = std::min(requested_tier0, b.uma_combined_cap_bytes);
+
+        if (cfg.uma_shared_alias || has_large_rebar_uma) {
+            // Zero-copy UMA alias mode: Tier 0 and Tier 1 share physical DRAM pages.
+            b.uma_alias_active = true;
+            b.tier1_budget_bytes = 0ULL;
+        } else {
+            b.uma_alias_active = false;
+            const uint64_t remaining = (b.uma_combined_cap_bytes > b.tier0_budget_bytes)
+                ? (b.uma_combined_cap_bytes - b.tier0_budget_bytes)
+                : 0ULL;
+            const uint64_t requested_tier1 = (b.effective_arena_mb > 0) ? explicit_tier1_cap : remaining;
+            b.tier1_budget_bytes = std::min(requested_tier1, remaining);
+        }
+    } else {
+        b.uma_alias_active = false;
+        b.uma_combined_cap_bytes = b.ram_ceiling_bytes;
+
+        if (cfg.vram_expert_budget_mb > 0) {
+            b.tier0_budget_bytes = explicit_tier0_cap;
+        } else if (device_local_bytes > 0) {
+            const uint64_t reserve = cfg.trunk_resident_bytes + cfg.kv_cache_bytes + (512ULL * 1024ULL * 1024ULL);
+            b.tier0_budget_bytes = (device_local_bytes > reserve) ? (device_local_bytes - reserve) : 0ULL;
+        } else {
+            b.tier0_budget_bytes = 0ULL;
+        }
+
+        if (b.effective_arena_mb > 0) {
+            b.tier1_budget_bytes = std::min(explicit_tier1_cap, b.ram_ceiling_bytes);
+        } else {
+            b.tier1_budget_bytes = b.ram_ceiling_bytes;
+        }
+    }
+
+    if (slot_bytes > 0) {
+        uint64_t t0 = b.tier0_budget_bytes / slot_bytes;
+        uint64_t t1 = b.tier1_budget_bytes / slot_bytes;
+        if (cfg.total_layers > 0 && cfg.experts_per_layer > 0) {
+            const uint64_t total_exps = static_cast<uint64_t>(cfg.total_layers) * static_cast<uint64_t>(cfg.experts_per_layer);
+            t0 = std::min(t0, total_exps);
+            t1 = std::min(t1, total_exps);
+        }
+        b.tier0_slots = static_cast<uint32_t>(std::min<uint64_t>(t0, UINT32_MAX));
+        b.tier1_slots = static_cast<uint32_t>(std::min<uint64_t>(t1, UINT32_MAX));
+    }
+    return b;
+}
+
+// ============================================================================
+// ExpertMemoryManager Lifecycle
+// ============================================================================
+
+ExpertMemoryManager::~ExpertMemoryManager() {
+    shutdown();
+}
+
+bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std::string* err) {
+    shutdown();
+
+    if (cfg.slot_size_bytes == 0) {
+        if (err) *err = "ExpertMemoryConfig::slot_size_bytes must be > 0";
+        return false;
+    }
+
+    cfg_ = cfg;
+    vk_ = vk;
+    slot_size_bytes_ = align_up_size(cfg.slot_size_bytes, kSlotAlignmentBytes);
+
+    telemetry_.tier0_hits.store(0, std::memory_order_relaxed);
+    telemetry_.tier1_hits.store(0, std::memory_order_relaxed);
+    telemetry_.tier2_reads.store(0, std::memory_order_relaxed);
+    telemetry_.cpu_split_events.store(0, std::memory_order_relaxed);
+    telemetry_.evictions.store(0, std::memory_order_relaxed);
+    telemetry_.dma_promotions.store(0, std::memory_order_relaxed);
+    telemetry_.profile_seeded.store(0, std::memory_order_relaxed);
+
+    bool has_rebar = false;
+    uint64_t dev_local = 0;
+#if STRIX_HAS_VULKAN
+    if (vk_ && vk_->device() != VK_NULL_HANDLE) {
+        has_rebar = vk_->caps().has_large_rebar_uma;
+        dev_local = vk_->caps().device_local_bytes;
+        if (!cfg_.is_unified_memory && vk_->caps().is_unified_memory) {
+            cfg_.is_unified_memory = true;
+        }
+    }
+#endif
+
+    budgets_ = compute_expert_memory_budgets(cfg_, has_rebar, dev_local);
+
+    // 1. Allocate Tier 0 device / host-fallback slots.
+    const bool use_vk = (
+#if STRIX_HAS_VULKAN
+        vk_ != nullptr && vk_->device() != VK_NULL_HANDLE
+#else
+        false
+#endif
+    );
+
+    if (budgets_.tier0_slots > 0) {
+        if (use_vk) {
+            const uint64_t max_buf_raw = vk_->max_buffer_alloc_bytes();
+            const size_t max_slab = (max_buf_raw >= slot_size_bytes_)
+                ? static_cast<size_t>((max_buf_raw / slot_size_bytes_) * slot_size_bytes_)
+                : slot_size_bytes_;
+            const size_t preferred_slab = std::min<size_t>(max_slab, align_up_size(256ULL * 1024ULL * 1024ULL, slot_size_bytes_));
+            const size_t slab_cap = std::max(slot_size_bytes_, preferred_slab);
+
+            uint32_t allocated_slots = 0;
+            uint32_t remaining = budgets_.tier0_slots;
+            while (remaining > 0) {
+                const uint32_t slots_in_slab = std::min<uint32_t>(
+                    remaining,
+                    static_cast<uint32_t>(std::max<size_t>(1, slab_cap / slot_size_bytes_)));
+                const size_t bytes = static_cast<size_t>(slots_in_slab) * slot_size_bytes_;
+                VkBufferRef slab = (budgets_.uma_alias_active)
+                    ? vk_->alloc_buffer(bytes, /*host_cached=*/false, /*device_only=*/false)
+                    : vk_->create_device_buffer(bytes);
+                if (!slab.valid()) {
+                    break;
+                }
+                const uint32_t slab_idx = static_cast<uint32_t>(tier0_slabs_.size());
+                tier0_slabs_.push_back(slab);
+                for (uint32_t i = 0; i < slots_in_slab; ++i) {
+                    Tier0Slot s{};
+                    s.slab_idx = slab_idx;
+                    s.offset_in_slab = static_cast<size_t>(i) * slot_size_bytes_;
+                    s.bda = slab.bda + s.offset_in_slab;
+                    s.host_ptr = slab.host_ptr ? (static_cast<uint8_t*>(slab.host_ptr) + s.offset_in_slab) : nullptr;
+                    tier0_slots_.push_back(s);
+                }
+                allocated_slots += slots_in_slab;
+                remaining -= slots_in_slab;
+            }
+            budgets_.tier0_slots = allocated_slots;
+        } else if (cfg_.allow_host_tier0_fallback) {
+            // Host-backed Tier 0 pool for CPU-only / STRIX_HAS_VULKAN=0 / unit-test execution.
+            const uint32_t cap = std::min<uint32_t>(budgets_.tier0_slots, 65536u);
+            const size_t bytes = static_cast<size_t>(cap) * slot_size_bytes_;
+            std::unique_ptr<uint8_t, AlignedDeleter> slab(alloc_aligned_bytes(bytes, kSectorAlignBytes));
+            if (slab) {
+                std::memset(slab.get(), 0, bytes);
+                uint8_t* base = slab.get();
+                tier0_host_slabs_.push_back(std::move(slab));
+                tier0_slots_.resize(cap);
+                for (uint32_t i = 0; i < cap; ++i) {
+                    tier0_slots_[i].slab_idx = 0;
+                    tier0_slots_[i].offset_in_slab = static_cast<size_t>(i) * slot_size_bytes_;
+                    tier0_slots_[i].bda = 0;
+                    tier0_slots_[i].host_ptr = base + tier0_slots_[i].offset_in_slab;
+                }
+                budgets_.tier0_slots = cap;
+            } else {
+                budgets_.tier0_slots = 0;
+            }
+        } else {
+            budgets_.tier0_slots = 0;
+        }
+    }
+
+    // 2. Allocate Tier 1 pinned host arena (lazy-safe cap when auto-sized).
+    if (!budgets_.uma_alias_active && budgets_.tier1_slots > 0 && budgets_.tier1_budget_bytes >= slot_size_bytes_) {
+        // Bound upfront single-arena reservation when total_layers/experts_per_layer is unspecified
+        // so auto-sizing on 64 GiB boxes does not eagerly commit tens of GiB before slices arrive.
+        uint32_t alloc_slots = budgets_.tier1_slots;
+        if (cfg_.total_layers <= 0 || cfg_.experts_per_layer <= 0) {
+            const uint64_t cap_bytes = (budgets_.effective_arena_mb > 0)
+                ? budgets_.tier1_budget_bytes
+                : std::min<uint64_t>(budgets_.tier1_budget_bytes, 512ULL * 1024ULL * 1024ULL);
+            alloc_slots = static_cast<uint32_t>(std::min<uint64_t>(alloc_slots, cap_bytes / slot_size_bytes_));
+        }
+        if (alloc_slots > 0) {
+            const size_t t1_bytes = static_cast<size_t>(alloc_slots) * slot_size_bytes_;
+            if (use_vk) {
+                tier1_vk_arena_ = vk_->create_pinned_host_buffer(t1_bytes, /*host_cached=*/true);
+                if (tier1_vk_arena_.valid() && tier1_vk_arena_.host_ptr != nullptr) {
+                    tier1_base_ptr_ = static_cast<uint8_t*>(tier1_vk_arena_.host_ptr);
+                } else if (tier1_vk_arena_.valid()) {
+                    vk_->free_buffer(tier1_vk_arena_);
+                }
+            }
+            if (!tier1_base_ptr_) {
+                tier1_host_arena_.reset(alloc_aligned_bytes(t1_bytes, kSectorAlignBytes));
+                if (tier1_host_arena_) {
+                    std::memset(tier1_host_arena_.get(), 0, t1_bytes);
+                    tier1_base_ptr_ = tier1_host_arena_.get();
+                }
+            }
+            if (tier1_base_ptr_) {
+                tier1_slots_.resize(alloc_slots);
+                for (uint32_t i = 0; i < alloc_slots; ++i) {
+                    tier1_slots_[i].offset_bytes = static_cast<size_t>(i) * slot_size_bytes_;
+                }
+                budgets_.tier1_slots = alloc_slots;
+            } else {
+                budgets_.tier1_slots = 0;
+            }
+        } else {
+            budgets_.tier1_slots = 0;
+        }
+    }
+
+    // 3. Allocate multi-buffered DMA staging ring when Vulkan is active and async prefetch is enabled.
+    if (use_vk && cfg_.enable_async_prefetch != 0 && budgets_.tier0_slots > 0) {
+        const uint32_t ring_n = std::clamp<uint32_t>(cfg_.staging_ring_size, 2u, 4u);
+        const uint32_t max_per = std::max<uint32_t>(1u, cfg_.max_experts_per_staging);
+        const size_t staging_bytes = static_cast<size_t>(max_per) * slot_size_bytes_;
+        staging_ring_.resize(ring_n);
+        for (uint32_t r = 0; r < ring_n; ++r) {
+            staging_ring_[r].xfer = vk_->create_transfer_staging_buffer(
+                staging_bytes, /*host_cached=*/false, /*with_semaphore=*/true);
+            if (!staging_ring_[r].xfer.valid()) {
+                // Retry with single-expert staging slot if huge allocation failed.
+                staging_ring_[r].xfer = vk_->create_transfer_staging_buffer(
+                    slot_size_bytes_, /*host_cached=*/false, /*with_semaphore=*/true);
+            }
+        }
+        // Remove invalid slots; if <1 valid slot, async DMA gracefully falls back to synchronous upload.
+        staging_ring_.erase(
+            std::remove_if(staging_ring_.begin(), staging_ring_.end(),
+                           [](const StagingRingSlot& s) { return !s.xfer.valid(); }),
+            staging_ring_.end());
+    }
+
+    // 4. Pre-allocate bounded 4 KiB-aligned Tier 2 bounce buffer pool.
+    const uint32_t bounce_n = std::max<uint32_t>(1u, cfg_.bounce_cache_slots);
+    const size_t init_bounce_cap = align_up_size(slot_size_bytes_ + kSectorAlignBytes, kSectorAlignBytes);
+    bounce_pool_.resize(bounce_n);
+    for (uint32_t i = 0; i < bounce_n; ++i) {
+        bounce_pool_[i].ptr = alloc_aligned_bytes(init_bounce_cap, kSectorAlignBytes);
+        bounce_pool_[i].capacity = bounce_pool_[i].ptr ? init_bounce_cap : 0;
+    }
+
+    // 5. Optional .gmoe.profile seeding (up to 0.75 * tier0_capacity).
+    if (!cfg_.gmoe_profile_path.empty() && budgets_.tier0_slots > 0) {
+        GmoeProfile prof;
+        std::string prof_err;
+        if (load_gmoe_profile(cfg_.gmoe_profile_path, prof, &prof_err)) {
+            const uint32_t seed_cap = static_cast<uint32_t>(
+                std::floor(static_cast<double>(budgets_.tier0_slots) * 0.75));
+            const auto hot = prof.top_pairs(static_cast<size_t>(prof.num_layers) * prof.num_experts, false);
+            uint32_t seeded = 0;
+            for (const auto& entry : hot) {
+                if (seeded >= seed_cap) break;
+                if (cfg_.total_layers > 0 && entry.layer_idx >= static_cast<uint32_t>(cfg_.total_layers)) continue;
+                if (cfg_.experts_per_layer > 0 && entry.expert_idx >= static_cast<uint32_t>(cfg_.experts_per_layer)) continue;
+                if (is_layer_forced_cpu(entry.layer_idx)) continue;
+
+                const ExpertKey key = ExpertKey::make(entry.layer_idx, entry.expert_idx);
+                if (key_to_tier0_.find(key) != key_to_tier0_.end()) continue;
+
+                const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, std::max(1.0, entry.score));
+                if (slot_idx == UINT32_MAX) break;
+                tier0_slots_[slot_idx].seeded_pending_load = true;
+                tier0_slots_[slot_idx].tier = ExpertResidencyTier::Tier0Device;
+                ++seeded;
+            }
+            telemetry_.profile_seeded.store(seeded, std::memory_order_relaxed);
+        }
+    }
+
+    initialized_ = true;
+    return true;
+}
+
+void ExpertMemoryManager::shutdown() {
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        initialized_ = false;
+        staging_cv_.notify_all();
+        for (uint32_t r = 0; r < static_cast<uint32_t>(staging_ring_.size()); ++r) {
+            while (staging_ring_[r].state != StagingState::Free || staging_ring_[r].waiters > 0) {
+                if (staging_ring_[r].state == StagingState::Submitted && !staging_ring_[r].wait_in_progress) {
+                    wait_staging_slot_locked(r, lk);
+                } else {
+                    staging_cv_.wait(lk);
+                }
+            }
+        }
+#if STRIX_HAS_VULKAN
+        if (vk_ && vk_->device() != VK_NULL_HANDLE) {
+            for (auto& rs : staging_ring_) {
+                if (rs.xfer.valid()) {
+                    vk_->wait_transfer_fence(rs.xfer, UINT64_MAX);
+                    vk_->destroy_transfer_staging_buffer(rs.xfer);
+                }
+            }
+            if (tier1_vk_arena_.valid()) {
+                vk_->free_buffer(tier1_vk_arena_);
+            }
+            for (auto& slab : tier0_slabs_) {
+                if (slab.valid()) {
+                    vk_->free_buffer(slab);
+                }
+            }
+        }
+#endif
+        staging_ring_.clear();
+        tier0_slabs_.clear();
+        tier0_host_slabs_.clear();
+        tier0_slots_.clear();
+        key_to_tier0_.clear();
+
+        tier1_vk_arena_ = {};
+        tier1_host_arena_.reset();
+        tier1_base_ptr_ = nullptr;
+        tier1_slots_.clear();
+        key_to_tier1_.clear();
+
+        sources_.clear();
+        current_step_ = 1;
+        next_submission_seq_ = 1;
+        next_timeline_val_.store(1, std::memory_order_relaxed);
+    }
+
+    {
+        std::lock_guard<std::mutex> blk(bounce_mu_);
+        for (auto& b : bounce_pool_) {
+            free_aligned_bytes(b.ptr);
+            b.ptr = nullptr;
+            b.capacity = 0;
+        }
+        bounce_pool_.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> slk(shard_mu_);
+        shards_.clear();
+    }
+
+    vk_ = nullptr;
+    slot_size_bytes_ = 0;
+    budgets_ = {};
+}
+
+ExpertMemoryManager::ShardHandle::~ShardHandle() {
+#ifdef _WIN32
+    if (win_handle && win_handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(static_cast<HANDLE>(win_handle));
+        win_handle = nullptr;
+    }
+#else
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+#endif
+}
+
+uint32_t ExpertMemoryManager::tier0_resident_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return static_cast<uint32_t>(key_to_tier0_.size());
+}
+
+uint32_t ExpertMemoryManager::tier1_resident_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return static_cast<uint32_t>(key_to_tier1_.size());
+}
+
+// ============================================================================
+// Tier 2 Isolated File Descriptors & 4 KiB Sector-Aligned Bounce Reads
+// ============================================================================
+
+int32_t ExpertMemoryManager::register_shard_file(const std::string& path, std::string* err) {
+    if (path.empty()) {
+        if (err) *err = "Empty shard file path";
+        return -1;
+    }
+
+    auto sh = std::make_shared<ShardHandle>();
+    sh->path = path;
+
+#ifdef _WIN32
+    const std::wstring wpath = utf8_to_wide(path);
+    if (wpath.empty()) {
+        if (err) *err = "Invalid UTF-8 shard path: " + path;
+        return -1;
+    }
+    HANDLE h = ::CreateFileW(
+        wpath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,
+        nullptr);
+    bool no_buf = true;
+    if (h == INVALID_HANDLE_VALUE) {
+        // Fallback without FILE_FLAG_NO_BUFFERING only if filesystem driver rejects unbuffered I/O
+        h = ::CreateFileW(
+            wpath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+            nullptr);
+        no_buf = false;
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err) *err = "CreateFileW failed for shard: " + path;
+        return -1;
+    }
+    LARGE_INTEGER li{};
+    if (!::GetFileSizeEx(h, &li) || li.QuadPart < 0) {
+        ::CloseHandle(h);
+        if (err) *err = "GetFileSizeEx failed for shard: " + path;
+        return -1;
+    }
+    sh->win_handle = static_cast<void*>(h);
+    sh->file_size = static_cast<uint64_t>(li.QuadPart);
+    sh->no_buffering = no_buf;
+#else
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err) *err = "open() failed for shard: " + path;
+        return -1;
+    }
+#ifdef F_NOCACHE
+    (void)::fcntl(fd, F_NOCACHE, 1);
+#endif
+#ifdef POSIX_FADV_RANDOM
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        if (err) *err = "fstat() failed for shard: " + path;
+        return -1;
+    }
+    sh->fd = fd;
+    sh->file_size = static_cast<uint64_t>(st.st_size);
+#endif
+
+    std::lock_guard<std::mutex> slk(shard_mu_);
+    const int32_t id = static_cast<int32_t>(shards_.size());
+    shards_.push_back(std::move(sh));
+    return id;
+}
+
+bool ExpertMemoryManager::read_shard_aligned(int32_t shard_id,
+                                             uint64_t abs_offset,
+                                             size_t byte_size,
+                                             void* dst,
+                                             std::string* err) {
+    if (byte_size == 0) return true;
+    if (!dst) {
+        if (err) *err = "Null destination buffer";
+        return false;
+    }
+
+    std::shared_ptr<ShardHandle> sh;
+    {
+        std::lock_guard<std::mutex> slk(shard_mu_);
+        if (shard_id < 0 || static_cast<size_t>(shard_id) >= shards_.size() || !shards_[shard_id]) {
+            if (err) *err = "Invalid shard_id";
+            return false;
+        }
+        sh = shards_[shard_id];
+    }
+
+    if (abs_offset > sh->file_size || byte_size > sh->file_size - abs_offset) {
+        if (err) *err = "Shard read out of file bounds";
+        return false;
+    }
+
+    // Round [abs_offset, abs_offset + byte_size) to enclosing 4 KiB sector span.
+    const uint64_t aligned_off = abs_offset & ~(static_cast<uint64_t>(kSectorAlignBytes) - 1ULL);
+    const size_t   inner_off   = static_cast<size_t>(abs_offset - aligned_off);
+    const uint64_t end_off     = abs_offset + static_cast<uint64_t>(byte_size);
+    const uint64_t aligned_end = (end_off + static_cast<uint64_t>(kSectorAlignBytes) - 1ULL) &
+                                 ~(static_cast<uint64_t>(kSectorAlignBytes) - 1ULL);
+    const size_t   aligned_len = static_cast<size_t>(aligned_end - aligned_off);
+
+    // Acquire a 4 KiB-aligned bounce buffer (cache hit or LRU victim).
+    int32_t acquired_idx = -1;
+    uint8_t* bounce_ptr = nullptr;
+    bool cache_hit = false;
+    std::unique_ptr<uint8_t, AlignedDeleter> temp_bounce;
+
+    {
+        std::lock_guard<std::mutex> blk(bounce_mu_);
+        for (size_t i = 0; i < bounce_pool_.size(); ++i) {
+            auto& b = bounce_pool_[i];
+            if (!b.in_use && b.shard_id == shard_id &&
+                b.aligned_off == aligned_off && b.aligned_len == aligned_len &&
+                b.valid_bytes >= inner_off + byte_size) {
+                b.in_use = true;
+                b.lru_stamp = ++bounce_lru_clock_;
+                acquired_idx = static_cast<int32_t>(i);
+                bounce_ptr = b.ptr;
+                cache_hit = true;
+                break;
+            }
+        }
+        if (!cache_hit) {
+            uint64_t best_lru = UINT64_MAX;
+            for (size_t i = 0; i < bounce_pool_.size(); ++i) {
+                auto& b = bounce_pool_[i];
+                if (!b.in_use && b.lru_stamp < best_lru) {
+                    best_lru = b.lru_stamp;
+                    acquired_idx = static_cast<int32_t>(i);
+                }
+            }
+            if (acquired_idx >= 0) {
+                auto& b = bounce_pool_[static_cast<size_t>(acquired_idx)];
+                if (b.capacity < aligned_len) {
+                    uint8_t* grown = alloc_aligned_bytes(aligned_len, kSectorAlignBytes);
+                    if (!grown) {
+                        if (err) *err = "Failed to allocate 4 KiB-aligned bounce buffer";
+                        return false;
+                    }
+                    free_aligned_bytes(b.ptr);
+                    b.ptr = grown;
+                    b.capacity = aligned_len;
+                }
+                b.in_use = true;
+                b.shard_id = -1;
+                b.valid_bytes = 0;
+                bounce_ptr = b.ptr;
+            }
+        }
+    }
+
+    if (!bounce_ptr) {
+        temp_bounce.reset(alloc_aligned_bytes(aligned_len, kSectorAlignBytes));
+        if (!temp_bounce) {
+            if (err) *err = "Failed to allocate temporary 4 KiB-aligned bounce buffer";
+            return false;
+        }
+        bounce_ptr = temp_bounce.get();
+    }
+
+    if (cache_hit) {
+        std::memcpy(dst, bounce_ptr + inner_off, byte_size);
+        std::lock_guard<std::mutex> blk(bounce_mu_);
+        bounce_pool_[static_cast<size_t>(acquired_idx)].in_use = false;
+        return true;
+    }
+
+    // Perform isolated unbuffered/overlapped sector-aligned read.
+    size_t total_got = 0;
+    bool read_ok = true;
+
+#ifdef _WIN32
+    HANDLE h = static_cast<HANDLE>(sh->win_handle);
+    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) {
+        read_ok = false;
+    } else {
+        while (total_got < aligned_len) {
+            const uint64_t cur_off = aligned_off + static_cast<uint64_t>(total_got);
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(aligned_len - total_got, 16ULL << 20));
+            OVERLAPPED ov{};
+            ov.Offset     = static_cast<DWORD>(cur_off & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+            ov.hEvent     = ev;
+            ::ResetEvent(ev);
+            DWORD got = 0;
+            BOOL ok = ::ReadFile(h, bounce_ptr + total_got, chunk, &got, &ov);
+            if (!ok) {
+                const DWORD gle = ::GetLastError();
+                if (gle == ERROR_IO_PENDING) {
+                    if (!::GetOverlappedResult(h, &ov, &got, TRUE)) {
+                        if (::GetLastError() == ERROR_HANDLE_EOF) {
+                            break;
+                        }
+                        read_ok = false;
+                        break;
+                    }
+                } else if (gle == ERROR_HANDLE_EOF) {
+                    break;
+                } else {
+                    read_ok = false;
+                    break;
+                }
+            }
+            if (got == 0) break;
+            total_got += static_cast<size_t>(got);
+            if (aligned_off + total_got >= sh->file_size) break;
+        }
+        ::CloseHandle(ev);
+    }
+#else
+    while (total_got < aligned_len) {
+        const uint64_t cur_off = aligned_off + static_cast<uint64_t>(total_got);
+        const ssize_t r = ::pread(sh->fd,
+                                  bounce_ptr + total_got,
+                                  aligned_len - total_got,
+                                  static_cast<off_t>(cur_off));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            read_ok = false;
+            break;
+        }
+        if (r == 0) break;
+        total_got += static_cast<size_t>(r);
+    }
+#endif
+
+    const bool enough = read_ok && (total_got >= inner_off + byte_size);
+    if (enough) {
+        std::memcpy(dst, bounce_ptr + inner_off, byte_size);
+        telemetry_.tier2_reads.fetch_add(1, std::memory_order_relaxed);
+    } else if (err) {
+        *err = "Sector-aligned Tier 2 shard read failed or returned fewer bytes than requested";
+    }
+
+    if (acquired_idx >= 0) {
+        std::lock_guard<std::mutex> blk(bounce_mu_);
+        auto& b = bounce_pool_[static_cast<size_t>(acquired_idx)];
+        if (enough) {
+            b.shard_id = shard_id;
+            b.aligned_off = aligned_off;
+            b.aligned_len = aligned_len;
+            b.valid_bytes = total_got;
+            b.lru_stamp = ++bounce_lru_clock_;
+        } else {
+            b.shard_id = -1;
+            b.valid_bytes = 0;
+        }
+        b.in_use = false;
+    }
+
+    return enough;
+}
+
+// ============================================================================
+// Registration & Seeding
+// ============================================================================
+
+bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSliceSource& src, std::string* err) {
+    if (!initialized_) {
+        if (err) *err = "ExpertMemoryManager is not initialized";
+        return false;
+    }
+    if (!src.valid()) {
+        if (err) *err = "Invalid ExpertSliceSource";
+        return false;
+    }
+    if (src.byte_size > slot_size_bytes_) {
+        if (err) *err = "Expert slice byte_size exceeds configured slot_size_bytes";
+        return false;
+    }
+
+    bool need_seed_upload = false;
+    uint32_t seed_slot_idx = UINT32_MAX;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        sources_[key] = src;
+        auto it = key_to_tier0_.find(key);
+        if (it != key_to_tier0_.end()) {
+            Tier0Slot& slot = tier0_slots_[it->second];
+            if (slot.seeded_pending_load) {
+                need_seed_upload = true;
+                seed_slot_idx = it->second;
+            }
+        }
+    }
+
+    if (need_seed_upload) {
+        std::vector<uint8_t> tmp;
+        const uint8_t* ptr = src.host_ptr;
+        size_t sz = src.byte_size;
+        if (!ptr) {
+            tmp.resize(sz);
+            if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+                if (err) *err = "Failed reading seeded Tier 2 expert slice";
+                return false;
+            }
+            ptr = tmp.data();
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = key_to_tier0_.find(key);
+        if (it != key_to_tier0_.end() && it->second == seed_slot_idx) {
+            Tier0Slot& slot = tier0_slots_[seed_slot_idx];
+            if (slot.seeded_pending_load) {
+                if (!upload_tier0_slot_sync(slot, ptr, sz)) {
+                    if (err) *err = "Failed uploading seeded expert to Tier 0";
+                    return false;
+                }
+                slot.seeded_pending_load = false;
+                slot.tier = ExpertResidencyTier::Tier0Device;
+            }
+        }
+    }
+    return true;
+}
+
+bool ExpertMemoryManager::prewarm_expert(ExpertKey key, const void* host_ptr, size_t byte_size, std::string* err) {
+    if (!host_ptr || byte_size == 0) {
+        if (err) *err = "Null or empty prewarm buffer";
+        return false;
+    }
+    ExpertSliceSource src{};
+    src.host_ptr = static_cast<const uint8_t*>(host_ptr);
+    src.byte_size = byte_size;
+    if (!register_expert_slice(key, src, err)) {
+        return false;
+    }
+    if (is_layer_forced_cpu(key.layer())) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = key_to_tier0_.find(key);
+    if (it != key_to_tier0_.end()) {
+        Tier0Slot& s = tier0_slots_[it->second];
+        if (!s.seeded_pending_load) {
+            return true;
+        }
+        const bool ok = upload_tier0_slot_sync(s, host_ptr, byte_size);
+        if (ok) {
+            s.seeded_pending_load = false;
+            s.tier = ExpertResidencyTier::Tier0Device;
+        }
+        return ok;
+    }
+
+    if (tier0_slots_.empty()) {
+        return false;
+    }
+    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 2.0);
+    if (slot_idx == UINT32_MAX) {
+        return false;
+    }
+    Tier0Slot& slot = tier0_slots_[slot_idx];
+    if (!upload_tier0_slot_sync(slot, host_ptr, byte_size)) {
+        key_to_tier0_.erase(key);
+        slot.occupied = false;
+        slot.key = {};
+        return false;
+    }
+    slot.tier = ExpertResidencyTier::Tier0Device;
+    slot.seeded_pending_load = false;
+    return true;
+}
+
+// ============================================================================
+// Tier 0 Eviction & Allocation (LFU + Recency-Decay LRU, Pin/DMA-Safe)
+// ============================================================================
+
+double ExpertMemoryManager::compute_eviction_score(const Tier0Slot& slot) const noexcept {
+    const uint64_t dt = (current_step_ >= slot.last_step) ? (current_step_ - slot.last_step) : 0ULL;
+    const double tau = std::max(1.0, cfg_.lfu_decay_tau);
+    const double decay = std::exp2(-static_cast<double>(dt) / tau);
+    const double recency_bonus = 1.0 / (1.0 + static_cast<double>(dt));
+    return slot.freq * decay + recency_bonus;
+}
+
+uint32_t ExpertMemoryManager::select_tier0_victim_locked() const noexcept {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(tier0_slots_.size()); ++i) {
+        if (!tier0_slots_[i].occupied) {
+            return i;
+        }
+    }
+
+    uint32_t best_idx = UINT32_MAX;
+    double best_score = std::numeric_limits<double>::infinity();
+    uint64_t best_step = UINT64_MAX;
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(tier0_slots_.size()); ++i) {
+        const Tier0Slot& s = tier0_slots_[i];
+        if (s.pin_count > 0 || s.tier == ExpertResidencyTier::InFlightDma) {
+            continue;
+        }
+        const double sc = compute_eviction_score(s);
+        if (sc < best_score - 1e-12 ||
+            (std::fabs(sc - best_score) <= 1e-12 && s.last_step < best_step)) {
+            best_score = sc;
+            best_step = s.last_step;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+uint32_t ExpertMemoryManager::allocate_or_evict_tier0_locked(ExpertKey key, double init_freq, bool* out_was_eviction) {
+    if (out_was_eviction) *out_was_eviction = false;
+    auto existing = key_to_tier0_.find(key);
+    if (existing != key_to_tier0_.end()) {
+        return existing->second;
+    }
+
+    const uint32_t victim = select_tier0_victim_locked();
+    if (victim == UINT32_MAX) {
+        return UINT32_MAX;
+    }
+
+    Tier0Slot& slot = tier0_slots_[victim];
+    if (slot.occupied) {
+        key_to_tier0_.erase(slot.key);
+        telemetry_.evictions.fetch_add(1, std::memory_order_relaxed);
+        if (out_was_eviction) *out_was_eviction = true;
+    }
+
+    slot.key = key;
+    slot.occupied = true;
+    slot.pin_count = 0;
+    slot.inflight_ring_idx = UINT32_MAX;
+    slot.inflight_seq = 0;
+    slot.freq = init_freq;
+    slot.last_step = current_step_;
+    slot.seeded_pending_load = false;
+    key_to_tier0_[key] = victim;
+    return victim;
+}
+
+bool ExpertMemoryManager::load_source_bytes_unlocked(const ExpertSliceSource& src,
+                                                     void* dst,
+                                                     size_t max_bytes,
+                                                     size_t* out_bytes) {
+    if (!src.valid() || !dst || max_bytes < src.byte_size) return false;
+    if (src.host_ptr != nullptr) {
+        std::memcpy(dst, src.host_ptr, src.byte_size);
+        if (out_bytes) *out_bytes = src.byte_size;
+        return true;
+    }
+    if (!read_shard_aligned(src.shard_id, src.abs_offset, src.byte_size, dst, nullptr)) {
+        return false;
+    }
+    if (out_bytes) *out_bytes = src.byte_size;
+    return true;
+}
+
+bool ExpertMemoryManager::upload_tier0_slot_sync(Tier0Slot& slot, const void* src_bytes, size_t bytes) {
+    if (!src_bytes || bytes == 0 || bytes > slot_size_bytes_) return false;
+#if STRIX_HAS_VULKAN
+    if (vk_ && vk_->device() != VK_NULL_HANDLE && slot.slab_idx < tier0_slabs_.size()) {
+        std::lock_guard<std::mutex> xlk(vk_transfer_mu_);
+        return vk_->upload_to_buffer(tier0_slabs_[slot.slab_idx], src_bytes, bytes, slot.offset_in_slab);
+    }
+#endif
+    if (slot.host_ptr != nullptr) {
+        std::memcpy(slot.host_ptr, src_bytes, bytes);
+        return true;
+    }
+    return false;
+}
+
+void ExpertMemoryManager::retire_completed_staging_locked() {
+#if STRIX_HAS_VULKAN
+    if (!vk_ || vk_->device() == VK_NULL_HANDLE) return;
+    bool retired_any = false;
+    for (uint32_t ridx = 0; ridx < static_cast<uint32_t>(staging_ring_.size()); ++ridx) {
+        auto& rs = staging_ring_[ridx];
+        // Never poll or retire while Preparing (not yet submitted to GPU) or while a waiter owns wait_transfer_fence.
+        if (rs.state != StagingState::Submitted || rs.wait_in_progress || rs.waiters > 0) continue;
+        if (vk_->poll_transfer_fence(rs.xfer)) {
+            const uint64_t seq = rs.submission_seq;
+            for (const auto& [lay, slot_idx] : rs.pending_slots) {
+                (void)lay;
+                if (slot_idx < tier0_slots_.size()) {
+                    Tier0Slot& s = tier0_slots_[slot_idx];
+                    if (s.tier == ExpertResidencyTier::InFlightDma &&
+                        s.inflight_ring_idx == ridx &&
+                        s.inflight_seq == seq) {
+                        s.tier = ExpertResidencyTier::Tier0Device;
+                        s.seeded_pending_load = false;
+                        s.inflight_ring_idx = UINT32_MAX;
+                        s.inflight_seq = 0;
+                        telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            rs.pending_slots.clear();
+            rs.state = StagingState::Free;
+            retired_any = true;
+        }
+    }
+    if (retired_any) {
+        staging_cv_.notify_all();
+    }
+#endif
+}
+
+bool ExpertMemoryManager::wait_staging_slot_locked(uint32_t ring_idx, std::unique_lock<std::mutex>& lk) {
+    if (ring_idx >= staging_ring_.size()) return false;
+#if STRIX_HAS_VULKAN
+    auto& initial = staging_ring_[ring_idx];
+    if (initial.state == StagingState::Free) return true;
+    if (!vk_ || vk_->device() == VK_NULL_HANDLE) return true;
+
+    const uint64_t target_seq = initial.submission_seq;
+    for (;;) {
+        auto& rs = staging_ring_[ring_idx];
+        if (rs.state == StagingState::Free || rs.submission_seq != target_seq) {
+            return true;
+        }
+        if (rs.state == StagingState::Preparing || rs.wait_in_progress) {
+            ++rs.waiters;
+            staging_cv_.wait(lk);
+            auto& rs_after = staging_ring_[ring_idx];
+            if (rs_after.waiters > 0) {
+                --rs_after.waiters;
+            }
+            if (rs_after.waiters == 0) {
+                staging_cv_.notify_all();
+            }
+            continue;
+        }
+
+        // Sole waiter allowed to invoke vk_->wait_transfer_fence on rs.xfer for target_seq.
+        rs.wait_in_progress = true;
+        ++rs.waiters;
+        TransferStagingBuffer* xfer_ptr = &rs.xfer;
+        lk.unlock();
+        const bool ok = vk_->wait_transfer_fence(*xfer_ptr, UINT64_MAX);
+        lk.lock();
+
+        auto& rs_now = staging_ring_[ring_idx];
+        if (rs_now.waiters > 0) {
+            --rs_now.waiters;
+        }
+        rs_now.wait_in_progress = false;
+
+        if (rs_now.submission_seq == target_seq && rs_now.state == StagingState::Submitted) {
+            for (const auto& [lay, slot_idx] : rs_now.pending_slots) {
+                (void)lay;
+                if (slot_idx < tier0_slots_.size()) {
+                    Tier0Slot& s = tier0_slots_[slot_idx];
+                    if (s.tier == ExpertResidencyTier::InFlightDma &&
+                        s.inflight_ring_idx == ring_idx &&
+                        s.inflight_seq == target_seq) {
+                        s.inflight_ring_idx = UINT32_MAX;
+                        s.inflight_seq = 0;
+                        if (ok) {
+                            s.tier = ExpertResidencyTier::Tier0Device;
+                            s.seeded_pending_load = false;
+                            telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            key_to_tier0_.erase(s.key);
+                            s.occupied = false;
+                            s.key = {};
+                            s.tier = ExpertResidencyTier::Tier2Disk;
+                        }
+                    }
+                }
+            }
+            rs_now.pending_slots.clear();
+            rs_now.state = StagingState::Free;
+        }
+        staging_cv_.notify_all();
+        return ok;
+    }
+#else
+    (void)lk;
+    return true;
+#endif
+}
+
+uint8_t* ExpertMemoryManager::ensure_tier1_cached_locked(ExpertKey key, const ExpertSliceSource& src, size_t* out_bytes) {
+    if (out_bytes) *out_bytes = src.byte_size;
+    if (budgets_.uma_alias_active) {
+        // In UMA zero-copy alias mode, Tier 0 host_ptr IS the physical shared allocation.
+        auto it0 = key_to_tier0_.find(key);
+        if (it0 != key_to_tier0_.end() && tier0_slots_[it0->second].host_ptr != nullptr &&
+            !tier0_slots_[it0->second].seeded_pending_load) {
+            return static_cast<uint8_t*>(tier0_slots_[it0->second].host_ptr);
+        }
+        return nullptr;
+    }
+    if (!tier1_base_ptr_ || tier1_slots_.empty()) {
+        return nullptr;
+    }
+    auto it1 = key_to_tier1_.find(key);
+    if (it1 != key_to_tier1_.end()) {
+        Tier1Entry& e = tier1_slots_[it1->second];
+        e.last_step = current_step_;
+        e.freq += 1.0;
+        if (out_bytes) *out_bytes = e.byte_size;
+        return tier1_base_ptr_ + e.offset_bytes;
+    }
+    return nullptr;
+}
+
+// ============================================================================
+// Prefetch / Wait-and-Resolve / Pin Release / CPU Fallback
+// ============================================================================
+
+void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t k) {
+    if (!initialized_ || !expert_ids || k == 0 || tier0_slots_.empty()) return;
+    if (is_layer_forced_cpu(layer)) return;
+
+    struct PendingCopy {
+        ExpertKey         key;
+        uint32_t          slot_idx;
+        ExpertSliceSource src;
+    };
+    std::vector<PendingCopy> to_copy;
+
+    std::unique_lock<std::mutex> lk(mu_);
+    retire_completed_staging_locked();
+
+    to_copy.reserve(k);
+    for (uint32_t i = 0; i < k; ++i) {
+        const ExpertKey key = ExpertKey::make(layer, expert_ids[i]);
+        auto it = key_to_tier0_.find(key);
+        if (it != key_to_tier0_.end()) {
+            Tier0Slot& s = tier0_slots_[it->second];
+            if (!s.seeded_pending_load) {
+                s.last_step = current_step_;
+                continue;
+            }
+            auto sit = sources_.find(key);
+            if (sit != sources_.end()) {
+                to_copy.push_back({key, it->second, sit->second});
+            }
+            continue;
+        }
+        auto sit = sources_.find(key);
+        if (sit == sources_.end()) continue;
+
+        bool duplicate = false;
+        for (const auto& pc : to_copy) {
+            if (pc.key == key) { duplicate = true; break; }
+        }
+        if (duplicate) continue;
+
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0);
+        if (slot_idx == UINT32_MAX) break;
+
+        tier0_slots_[slot_idx].tier = ExpertResidencyTier::InFlightDma;
+        to_copy.push_back({key, slot_idx, sit->second});
+    }
+
+    if (to_copy.empty()) return;
+
+#if STRIX_HAS_VULKAN
+    const bool use_async = (vk_ && vk_->device() != VK_NULL_HANDLE &&
+                            cfg_.enable_async_prefetch != 0 && !staging_ring_.empty());
+    if (use_async) {
+        uint32_t ring_idx = UINT32_MAX;
+        for (uint32_t r = 0; r < static_cast<uint32_t>(staging_ring_.size()); ++r) {
+            if (staging_ring_[r].state == StagingState::Free && staging_ring_[r].waiters == 0) {
+                ring_idx = r;
+                break;
+            }
+        }
+        if (ring_idx != UINT32_MAX) {
+            StagingRingSlot& rs = staging_ring_[ring_idx];
+            const size_t ring_cap = rs.xfer.capacity_bytes();
+            const uint32_t max_in_ring = static_cast<uint32_t>(ring_cap / slot_size_bytes_);
+            const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(to_copy.size()), max_in_ring);
+
+            if (count > 0) {
+                uint8_t* stage_ptr = static_cast<uint8_t*>(rs.xfer.mapped_ptr());
+                TransferStagingBuffer* xfer_ptr = &rs.xfer;
+                std::vector<PendingCopy> batch(to_copy.begin(), to_copy.begin() + count);
+                // Release any surplus slots we didn't fit in this ring slot.
+                for (size_t j = count; j < to_copy.size(); ++j) {
+                    Tier0Slot& s = tier0_slots_[to_copy[j].slot_idx];
+                    if (s.tier == ExpertResidencyTier::InFlightDma) {
+                        key_to_tier0_.erase(s.key);
+                        s.occupied = false;
+                        s.key = {};
+                        s.inflight_ring_idx = UINT32_MAX;
+                        s.inflight_seq = 0;
+                        s.tier = ExpertResidencyTier::Tier2Disk;
+                    }
+                }
+
+                const uint64_t my_seq = next_submission_seq_++;
+                const uint64_t tl = next_timeline_val_.fetch_add(1, std::memory_order_relaxed);
+                rs.state = StagingState::Preparing;
+                rs.submission_seq = my_seq;
+                rs.timeline_val = tl;
+                rs.wait_in_progress = false;
+                rs.pending_slots.clear();
+
+                // Capture all Tier 0 slot + slab metadata under mu_ so nothing is read unlocked.
+                const uint32_t first_slab = tier0_slots_[batch[0].slot_idx].slab_idx;
+                const VkBufferRef first_slab_ref = tier0_slabs_[first_slab];
+                std::vector<size_t> src_offs, dst_offs, sizes;
+                struct SecondaryCopy {
+                    VkBufferRef slab_ref;
+                    size_t      stage_off;
+                    size_t      dst_off;
+                    size_t      bytes;
+                };
+                std::vector<SecondaryCopy> secondary_copies;
+
+                for (uint32_t j = 0; j < count; ++j) {
+                    Tier0Slot& ts = tier0_slots_[batch[j].slot_idx];
+                    ts.inflight_ring_idx = ring_idx;
+                    ts.inflight_seq = my_seq;
+                    rs.pending_slots.push_back({layer, batch[j].slot_idx});
+                    const size_t st_off = static_cast<size_t>(j) * slot_size_bytes_;
+                    if (ts.slab_idx == first_slab) {
+                        src_offs.push_back(st_off);
+                        dst_offs.push_back(ts.offset_in_slab);
+                        sizes.push_back(batch[j].src.byte_size);
+                    } else {
+                        secondary_copies.push_back(
+                            {tier0_slabs_[ts.slab_idx], st_off, ts.offset_in_slab, batch[j].src.byte_size});
+                    }
+                }
+                lk.unlock();
+
+                bool all_loaded = true;
+                for (uint32_t j = 0; j < count; ++j) {
+                    size_t got = 0;
+                    if (!load_source_bytes_unlocked(batch[j].src,
+                                                    stage_ptr + static_cast<size_t>(j) * slot_size_bytes_,
+                                                    slot_size_bytes_,
+                                                    &got)) {
+                        all_loaded = false;
+                        break;
+                    }
+                }
+
+                bool submitted = false;
+                if (all_loaded) {
+                    std::lock_guard<std::mutex> xlk(vk_transfer_mu_);
+                    submitted = vk_->submit_async_copy_regions(
+                        *xfer_ptr,
+                        first_slab_ref,
+                        src_offs.data(),
+                        dst_offs.data(),
+                        sizes.data(),
+                        static_cast<uint32_t>(sizes.size()),
+                        tl);
+                    if (submitted) {
+                        for (const auto& sc : secondary_copies) {
+                            if (!vk_->upload_to_buffer(sc.slab_ref,
+                                                       stage_ptr + sc.stage_off,
+                                                       sc.bytes,
+                                                       sc.dst_off)) {
+                                // Ensure primary async copy also completes before surfacing error or leave primary OK.
+                            }
+                        }
+                    }
+                }
+
+                lk.lock();
+                auto& rs_now = staging_ring_[ring_idx];
+                if (submitted && rs_now.submission_seq == my_seq && rs_now.state == StagingState::Preparing) {
+                    rs_now.state = StagingState::Submitted;
+                } else {
+                    if (rs_now.submission_seq == my_seq && rs_now.state == StagingState::Preparing) {
+                        rs_now.state = StagingState::Free;
+                        rs_now.pending_slots.clear();
+                    }
+                    for (const auto& pc : batch) {
+                        Tier0Slot& s = tier0_slots_[pc.slot_idx];
+                        if (s.tier == ExpertResidencyTier::InFlightDma &&
+                            s.inflight_ring_idx == ring_idx &&
+                            s.inflight_seq == my_seq) {
+                            key_to_tier0_.erase(s.key);
+                            s.occupied = false;
+                            s.key = {};
+                            s.inflight_ring_idx = UINT32_MAX;
+                            s.inflight_seq = 0;
+                            s.tier = ExpertResidencyTier::Tier2Disk;
+                        }
+                    }
+                }
+                staging_cv_.notify_all();
+                return;
+            }
+        }
+    }
+#endif
+
+    // Synchronous / CPU fallback upload path.
+    lk.unlock();
+    std::vector<uint8_t> tmp(slot_size_bytes_);
+    for (const auto& pc : to_copy) {
+        size_t got = 0;
+        const bool loaded = load_source_bytes_unlocked(pc.src, tmp.data(), slot_size_bytes_, &got);
+        std::lock_guard<std::mutex> relock(mu_);
+        auto it = key_to_tier0_.find(pc.key);
+        if (it != key_to_tier0_.end() && it->second == pc.slot_idx) {
+            Tier0Slot& s = tier0_slots_[pc.slot_idx];
+            if (loaded && upload_tier0_slot_sync(s, tmp.data(), got)) {
+                s.tier = ExpertResidencyTier::Tier0Device;
+                s.seeded_pending_load = false;
+                s.inflight_ring_idx = UINT32_MAX;
+                telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                key_to_tier0_.erase(pc.key);
+                s.occupied = false;
+                s.key = {};
+                s.tier = ExpertResidencyTier::Tier2Disk;
+            }
+        }
+    }
+}
+
+void ExpertMemoryManager::wait_and_resolve(uint32_t layer,
+                                           const uint32_t* expert_ids,
+                                           uint32_t k,
+                                           uint32_t* out_resolved_slots,
+                                           uint32_t* out_miss_indices,
+                                           uint32_t* out_miss_count,
+                                           uint64_t* out_slot_bdas) {
+    if (out_miss_count) *out_miss_count = 0;
+    if (!expert_ids || k == 0) return;
+
+    const bool forced_cpu = is_layer_forced_cpu(layer);
+    std::unique_lock<std::mutex> lk(mu_);
+    ++current_step_;
+
+    if (!forced_cpu) {
+        retire_completed_staging_locked();
+
+        // Wait ONLY for InFlightDma staging slots belonging to `layer`.
+        for (uint32_t i = 0; i < k; ++i) {
+            const ExpertKey key = ExpertKey::make(layer, expert_ids[i]);
+            auto it = key_to_tier0_.find(key);
+            if (it != key_to_tier0_.end()) {
+                const Tier0Slot& s = tier0_slots_[it->second];
+                if (s.tier == ExpertResidencyTier::InFlightDma && s.inflight_ring_idx != UINT32_MAX) {
+                    const uint32_t ridx = s.inflight_ring_idx;
+                    wait_staging_slot_locked(ridx, lk);
+                }
+            }
+        }
+    }
+
+    uint32_t misses = 0;
+    for (uint32_t i = 0; i < k; ++i) {
+        const ExpertKey key = ExpertKey::make(layer, expert_ids[i]);
+        if (!forced_cpu) {
+            auto it = key_to_tier0_.find(key);
+            if (it != key_to_tier0_.end()) {
+                Tier0Slot& s = tier0_slots_[it->second];
+                if (s.tier == ExpertResidencyTier::Tier0Device && !s.seeded_pending_load) {
+                    ++s.pin_count;
+                    s.freq += 1.0;
+                    s.last_step = current_step_;
+                    if (out_resolved_slots) out_resolved_slots[i] = it->second;
+                    if (out_slot_bdas) out_slot_bdas[i] = s.bda;
+                    telemetry_.tier0_hits.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+            }
+        }
+
+        if (out_resolved_slots) out_resolved_slots[i] = UINT32_MAX;
+        if (out_slot_bdas) out_slot_bdas[i] = 0;
+        if (out_miss_indices) out_miss_indices[misses] = i;
+        ++misses;
+
+        if (key_to_tier1_.find(key) != key_to_tier1_.end()) {
+            telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (out_miss_count) *out_miss_count = misses;
+}
+
+uint32_t ExpertMemoryManager::promote_to_tier0(ExpertKey key, uint64_t* out_bda) {
+    if (out_bda) *out_bda = 0;
+    if (!initialized_ || tier0_slots_.empty() || is_layer_forced_cpu(key.layer())) {
+        return UINT32_MAX;
+    }
+
+    ExpertSliceSource src{};
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it0 = key_to_tier0_.find(key);
+        if (it0 != key_to_tier0_.end()) {
+            Tier0Slot& s = tier0_slots_[it0->second];
+            if (s.tier == ExpertResidencyTier::InFlightDma && s.inflight_ring_idx != UINT32_MAX) {
+                const uint32_t ridx = s.inflight_ring_idx;
+                wait_staging_slot_locked(ridx, lk);
+                it0 = key_to_tier0_.find(key);
+            }
+            if (it0 != key_to_tier0_.end()) {
+                Tier0Slot& s2 = tier0_slots_[it0->second];
+                if (s2.tier == ExpertResidencyTier::Tier0Device && !s2.seeded_pending_load) {
+                    if (out_bda) *out_bda = s2.bda;
+                    return it0->second;
+                }
+            }
+        }
+        auto sit = sources_.find(key);
+        if (sit == sources_.end()) return UINT32_MAX;
+        src = sit->second;
+    }
+
+    std::vector<uint8_t> tmp;
+    const uint8_t* ptr = src.host_ptr;
+    size_t sz = src.byte_size;
+    if (!ptr) {
+        tmp.resize(sz);
+        if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+            return UINT32_MAX;
+        }
+        ptr = tmp.data();
+    }
+
+    std::unique_lock<std::mutex> lk(mu_);
+    // Re-check if another thread promoted or started DMA for `key` while we loaded bytes.
+    auto it_re = key_to_tier0_.find(key);
+    if (it_re != key_to_tier0_.end()) {
+        Tier0Slot& sr = tier0_slots_[it_re->second];
+        if (sr.tier == ExpertResidencyTier::InFlightDma && sr.inflight_ring_idx != UINT32_MAX) {
+            const uint32_t ridx = sr.inflight_ring_idx;
+            wait_staging_slot_locked(ridx, lk);
+            it_re = key_to_tier0_.find(key);
+        }
+        if (it_re != key_to_tier0_.end()) {
+            Tier0Slot& sr2 = tier0_slots_[it_re->second];
+            if (sr2.tier == ExpertResidencyTier::Tier0Device && !sr2.seeded_pending_load) {
+                if (out_bda) *out_bda = sr2.bda;
+                return it_re->second;
+            }
+        }
+    }
+    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0);
+    if (slot_idx == UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    Tier0Slot& s = tier0_slots_[slot_idx];
+    if (!upload_tier0_slot_sync(s, ptr, sz)) {
+        key_to_tier0_.erase(key);
+        s.occupied = false;
+        s.key = {};
+        return UINT32_MAX;
+    }
+    s.tier = ExpertResidencyTier::Tier0Device;
+    s.seeded_pending_load = false;
+    s.inflight_ring_idx = UINT32_MAX;
+    s.inflight_seq = 0;
+    s.last_step = current_step_;
+    if (out_bda) *out_bda = s.bda;
+    telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+    return slot_idx;
+}
+
+void ExpertMemoryManager::release_pins(uint32_t layer, const uint32_t* expert_ids, uint32_t k) {
+    if (!initialized_ || !expert_ids || k == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (uint32_t i = 0; i < k; ++i) {
+        const ExpertKey key = ExpertKey::make(layer, expert_ids[i]);
+        auto it = key_to_tier0_.find(key);
+        if (it != key_to_tier0_.end()) {
+            Tier0Slot& s = tier0_slots_[it->second];
+            if (s.pin_count > 0) {
+                --s.pin_count;
+            }
+        }
+    }
+}
+
+bool ExpertMemoryManager::read_expert_bytes(ExpertKey key, void* out_ptr, size_t max_bytes, size_t* out_bytes) {
+    if (!initialized_ || !out_ptr) return false;
+
+    ExpertSliceSource src{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // 1. UMA zero-copy Tier 0 host alias
+        auto it0 = key_to_tier0_.find(key);
+        if (it0 != key_to_tier0_.end()) {
+            const Tier0Slot& s = tier0_slots_[it0->second];
+            if (s.host_ptr != nullptr && !s.seeded_pending_load && s.tier == ExpertResidencyTier::Tier0Device) {
+                auto sit = sources_.find(key);
+                const size_t sz = (sit != sources_.end()) ? sit->second.byte_size : slot_size_bytes_;
+                if (sz <= max_bytes) {
+                    std::memcpy(out_ptr, s.host_ptr, sz);
+                    if (out_bytes) *out_bytes = sz;
+                    return true;
+                }
+            }
+        }
+
+        // 2. Tier 1 pinned host arena
+        auto it1 = key_to_tier1_.find(key);
+        if (it1 != key_to_tier1_.end() && tier1_base_ptr_ != nullptr) {
+            Tier1Entry& e = tier1_slots_[it1->second];
+            if (e.byte_size <= max_bytes) {
+                e.last_step = current_step_;
+                e.freq += 1.0;
+                std::memcpy(out_ptr, tier1_base_ptr_ + e.offset_bytes, e.byte_size);
+                if (out_bytes) *out_bytes = e.byte_size;
+                telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+
+        auto sit = sources_.find(key);
+        if (sit == sources_.end()) return false;
+        src = sit->second;
+    }
+
+    if (max_bytes < src.byte_size) return false;
+    if (!load_source_bytes_unlocked(src, out_ptr, max_bytes, out_bytes)) {
+        return false;
+    }
+
+    // Populate Tier 1 pinned host cache for future hits if Tier 1 capacity permits.
+    if (!budgets_.uma_alias_active && tier1_base_ptr_ != nullptr && !tier1_slots_.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (key_to_tier1_.find(key) == key_to_tier1_.end()) {
+            uint32_t victim = UINT32_MAX;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(tier1_slots_.size()); ++i) {
+                if (!tier1_slots_[i].occupied) {
+                    victim = i;
+                    break;
+                }
+            }
+            if (victim == UINT32_MAX) {
+                double best_sc = std::numeric_limits<double>::infinity();
+                for (uint32_t i = 0; i < static_cast<uint32_t>(tier1_slots_.size()); ++i) {
+                    const uint64_t dt = (current_step_ >= tier1_slots_[i].last_step)
+                        ? (current_step_ - tier1_slots_[i].last_step) : 0ULL;
+                    const double sc = tier1_slots_[i].freq * std::exp2(-static_cast<double>(dt) / std::max(1.0, cfg_.lfu_decay_tau));
+                    if (sc < best_sc) {
+                        best_sc = sc;
+                        victim = i;
+                    }
+                }
+            }
+            if (victim != UINT32_MAX) {
+                Tier1Entry& e = tier1_slots_[victim];
+                if (e.occupied) {
+                    key_to_tier1_.erase(e.key);
+                }
+                e.key = key;
+                e.byte_size = src.byte_size;
+                e.last_step = current_step_;
+                e.freq = 1.0;
+                e.occupied = true;
+                std::memcpy(tier1_base_ptr_ + e.offset_bytes, out_ptr, src.byte_size);
+                key_to_tier1_[key] = victim;
+            }
+        }
+    }
+    return true;
+}
+
+const uint8_t* ExpertMemoryManager::acquire_host_slice(ExpertKey key,
+                                                         std::vector<uint8_t>& scratch,
+                                                         size_t* out_bytes) {
+    if (!initialized_) return nullptr;
+    ExpertSliceSource src{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it1 = key_to_tier1_.find(key);
+        if (it1 != key_to_tier1_.end() && tier1_base_ptr_ != nullptr) {
+            Tier1Entry& e = tier1_slots_[it1->second];
+            e.last_step = current_step_;
+            e.freq += 1.0;
+            if (out_bytes) *out_bytes = e.byte_size;
+            telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
+            return tier1_base_ptr_ + e.offset_bytes;
+        }
+        auto sit = sources_.find(key);
+        if (sit == sources_.end()) return nullptr;
+        src = sit->second;
+        if (src.host_ptr != nullptr) {
+            if (out_bytes) *out_bytes = src.byte_size;
+            return src.host_ptr;
+        }
+    }
+
+    scratch.resize(src.byte_size);
+    size_t got = 0;
+    if (!read_expert_bytes(key, scratch.data(), scratch.size(), &got)) {
+        return nullptr;
+    }
+    if (out_bytes) *out_bytes = got;
+    return scratch.data();
+}
+
+bool ExpertMemoryManager::is_layer_forced_cpu(uint32_t layer) const noexcept {
+    if (cfg_.moe_cpu_layers <= 0 || cfg_.total_layers <= 0) return false;
+    const int32_t first_cpu = std::max<int32_t>(0, cfg_.total_layers - cfg_.moe_cpu_layers);
+    return layer >= static_cast<uint32_t>(first_cpu);
+}
+
+bool ExpertMemoryManager::invoke_cpu_fallback(const MoeCpuFallbackRequest& req) {
+    if (!cfg_.cpu_fallback) return false;
+    telemetry_.cpu_split_events.fetch_add(1, std::memory_order_relaxed);
+    cfg_.cpu_fallback(req);
+    return true;
+}
+
+void ExpertMemoryManager::record_cpu_split() noexcept {
+    telemetry_.cpu_split_events.fetch_add(1, std::memory_order_relaxed);
+}
+
+ExpertResidencyTier ExpertMemoryManager::query_tier(ExpertKey key) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it0 = key_to_tier0_.find(key);
+    if (it0 != key_to_tier0_.end()) {
+        const Tier0Slot& s = tier0_slots_[it0->second];
+        if (!s.seeded_pending_load) {
+            return s.tier;
+        }
+    }
+    if (key_to_tier1_.find(key) != key_to_tier1_.end()) {
+        return ExpertResidencyTier::Tier1PinnedHost;
+    }
+    auto sit = sources_.find(key);
+    if (sit != sources_.end() && sit->second.host_ptr != nullptr) {
+        return ExpertResidencyTier::Tier1PinnedHost;
+    }
+    return ExpertResidencyTier::Tier2Disk;
+}
+
+uint64_t ExpertMemoryManager::slot_bda(uint32_t slot_idx) const noexcept {
+    if (slot_idx >= tier0_slots_.size()) return 0;
+    return tier0_slots_[slot_idx].bda;
+}
+
+void* ExpertMemoryManager::slot_host_ptr(uint32_t slot_idx) const noexcept {
+    if (slot_idx >= tier0_slots_.size()) return nullptr;
+    return tier0_slots_[slot_idx].host_ptr;
+}
+
+ExpertMemoryTelemetry ExpertMemoryManager::telemetry() const noexcept {
+    ExpertMemoryTelemetry t{};
+    t.tier0_hits       = telemetry_.tier0_hits.load(std::memory_order_relaxed);
+    t.tier1_hits       = telemetry_.tier1_hits.load(std::memory_order_relaxed);
+    t.tier2_reads      = telemetry_.tier2_reads.load(std::memory_order_relaxed);
+    t.cpu_split_events = telemetry_.cpu_split_events.load(std::memory_order_relaxed);
+    t.evictions        = telemetry_.evictions.load(std::memory_order_relaxed);
+    t.dma_promotions   = telemetry_.dma_promotions.load(std::memory_order_relaxed);
+    t.profile_seeded   = telemetry_.profile_seeded.load(std::memory_order_relaxed);
+    return t;
+}
+
+void ExpertMemoryManager::reset_telemetry() noexcept {
+    telemetry_.tier0_hits.store(0, std::memory_order_relaxed);
+    telemetry_.tier1_hits.store(0, std::memory_order_relaxed);
+    telemetry_.tier2_reads.store(0, std::memory_order_relaxed);
+    telemetry_.cpu_split_events.store(0, std::memory_order_relaxed);
+    telemetry_.evictions.store(0, std::memory_order_relaxed);
+    telemetry_.dma_promotions.store(0, std::memory_order_relaxed);
+    telemetry_.profile_seeded.store(0, std::memory_order_relaxed);
+}
+
+} // namespace strix

@@ -1,4 +1,5 @@
 #include "engine_internal.h"
+#include "strix/gemma4_model.h"
 
 #include <algorithm>
 #include <chrono>
@@ -146,6 +147,12 @@ void print_usage(const char* prog) {
         "  --moe-spec <B>         Tier 2: MoE-Spec verify expert budget per layer (e.g. 16)\n"
         "  --moe-cpu-layers <N>   Tiered MoE: Keep tail N trunk routed MoE layers on CPU (default: 0)\n"
         "  --vram-budget-gb <GB>  Tiered MoE: Auto-pick tail CPU MoE layers to fit VRAM budget in GiB\n"
+        "  --arena-mb <N>         Tier 1/2 pinned host expert arena budget in MiB (0 = auto / env STRIX_ARENA_BUDGET_MB)\n"
+        "  --vram-expert-mb <N>   Tier 0 resident expert pool budget in MiB (0 = auto)\n"
+        "  --gmoe-profile <path>  Optional .gmoe.profile hot-expert warmup profile path\n"
+        "  --no-async-prefetch    Disable async Tier 1 -> Tier 0 DMA expert prefetch\n"
+        "  --thinking <0|1>       Enable reasoning/thinking output (default: 0)\n"
+        "  --max-think-tokens <N> Max reasoning tokens inside think block (0 = unlimited, <0 = auto)\n"
         "  --verify-golden <dir>  Verify Stage 0 parity against golden JSON dir (e.g. /tmp/strix_golden)\n"
         "  --bench                Run controlled pp715/pp2608 + tg128 benchmark\n"
         "  --needle-bench         Run 3-needle long-context verification benchmark (default: 32K,128K)\n"
@@ -186,6 +193,7 @@ int main(int argc, char** argv) {
     int32_t latent_steps = 0;
     bool    latent_rms_match = true;
     bool    enable_thinking  = false;
+    int32_t max_think_tokens = 0;
     bool    raw_prompt       = false;
     float   temperature      = 0.0f;
 
@@ -212,6 +220,10 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("STRIX_VRAM_BUDGET_GB")) {
         const float v = std::strtof(e, nullptr);
         if (v > 0.0f) opts.vram_budget_gb = v;
+    }
+    if (const char* e = std::getenv("STRIX_ARENA_BUDGET_MB")) {
+        const long long v = std::strtoll(e, nullptr, 10);
+        if (v > 0) opts.arena_budget_mb = static_cast<uint32_t>(std::min<long long>(v, UINT32_MAX));
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -265,6 +277,10 @@ int main(int argc, char** argv) {
         else if (a == "--moe-spec")                opts.moe_spec_budget = std::atoi(next_val().c_str());
         else if (a == "--moe-cpu-layers")          opts.moe_cpu_layers = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--vram-budget-gb")          opts.vram_budget_gb = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
+        else if (a == "--arena-mb")                opts.arena_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
+        else if (a == "--vram-expert-mb")          opts.vram_expert_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
+        else if (a == "--gmoe-profile")            opts.gmoe_profile_path = next_val();
+        else if (a == "--no-async-prefetch")       opts.enable_async_prefetch = false;
         else if (a == "--verify-golden")           golden_dir = next_val();
         else if (a == "--dump-nemochonk-lab")      dump_nemochonk_lab_path = next_val();
         else if (a == "--dump-logits")             dump_logits_path = next_val();
@@ -285,6 +301,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-file")             prompt_file = next_val();
         else if (a == "--max-tokens" || a == "-n") max_tokens = std::atoi(next_val().c_str());
         else if (a == "--thinking")                enable_thinking = (std::atoi(next_val().c_str()) != 0);
+        else if (a == "--max-think-tokens")        max_think_tokens = std::atoi(next_val().c_str());
         else if (a == "--temp")                    temperature = static_cast<float>(std::atof(next_val().c_str()));
         else if (a == "--raw")                     raw_prompt = true;
         else if (a == "--latent-steps")            latent_steps = std::max(0, std::atoi(next_val().c_str()));
@@ -309,11 +326,144 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool enable_prompt_lookup = (prompt_lookup_flag >= 0) ? (prompt_lookup_flag != 0) : opts.use_mtp;
+
+    // Probe GGUF architecture first so Gemma 4 routes cleanly to Gemma4Runner (CPU/Vulkan)
+    std::string probed_arch;
+    {
+        strix::GgufArchive probe;
+        std::string probe_err;
+        if (!probe.open(model_path, &probe_err)) {
+            std::fprintf(stderr, "[strix-bench] INIT FAILED: %s\n", probe_err.c_str());
+            return 1;
+        }
+        probed_arch = probe.get_str("general.architecture");
+        probe.close();
+    }
+
+    if (probed_arch == "gemma4") {
+        strix::Gemma4Runner gemma4;
+        strix::Gemma4LoadOptions gopts{};
+        gopts.device_ordinal        = opts.device_ordinal;
+        gopts.max_seq_len           = opts.max_seq_len;
+        gopts.max_batch             = opts.max_batch;
+        gopts.shader_dir            = opts.shader_dir;
+        gopts.arena_budget_mb       = opts.arena_budget_mb;
+        gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
+        gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
+        gopts.moe_cpu_layers        = opts.moe_cpu_layers;
+        gopts.gmoe_profile_path     = opts.gmoe_profile_path;
+
+        std::string err;
+        const auto t_load0 = std::chrono::steady_clock::now();
+        if (!gemma4.init(gopts, model_path, &err)) {
+            std::fprintf(stderr, "[strix-bench] Gemma4 INIT FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        strix::PromptLookupDrafter lookup_drafter;
+        if (enable_prompt_lookup) {
+            lookup_drafter.set_config(2, lookup_max, false, 3);
+            lookup_drafter.set_boundary_predicate([&gemma4](int32_t tok) {
+                return gemma4.tokenizer().is_stop_token(tok) || gemma4.tokenizer().is_special_token(tok);
+            });
+            gemma4.set_drafter(&lookup_drafter);
+        }
+        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+        std::printf("[strix-bench] Loaded %s in %.2fs | Arch=Gemma4 | Backend=%s | Batch=%d | Ctx=%d | Experts=%d(top_k=%d) | ArenaMB=%u | VramExpMB=%u | AsyncPrefetch=%s | PLE=%s | Lookup=%s(max=%d)\n",
+                    model_path.c_str(), load_s,
+                    gemma4.has_vulkan() ? "Vulkan+CPU" : "CPU",
+                    gemma4.config().max_batch,
+                    gemma4.config().max_seq_len,
+                    gemma4.config().n_experts,
+                    gemma4.config().top_k,
+                    gopts.arena_budget_mb,
+                    gopts.vram_expert_budget_mb,
+                    gopts.enable_async_prefetch ? "ON" : "OFF",
+                    gemma4.ple().is_direct_token_mode() ? "DIRECT" : "OFF",
+                    enable_prompt_lookup ? "ON" : "OFF",
+                    lookup_max);
+
+        if (run_bench) {
+            auto run_g4_case = [&](int32_t n_prompt, int32_t n_gen) {
+                std::vector<int32_t> toks(static_cast<size_t>(n_prompt));
+                const std::string seed_txt =
+                    "def fibonacci(n: int) -> int:\n"
+                    "    if n <= 1:\n        return n\n"
+                    "    a, b = 0, 1\n"
+                    "    for _ in range(2, n + 1):\n"
+                    "        a, b = b, a + b\n"
+                    "    return b\n\n";
+                auto base = gemma4.tokenizer().encode(seed_txt, false);
+                if (base.empty()) base = {1, 2, 3};
+                for (int32_t i = 0; i < n_prompt; ++i) toks[static_cast<size_t>(i)] = base[static_cast<size_t>(i) % base.size()];
+
+                strix_gen_params_t gp{};
+                gp.max_tokens  = n_gen;
+                gp.temperature = 0.0f;
+                gp.top_k       = 20;
+                gp.top_p       = 0.95f;
+                strix_metrics_t m{};
+                gemma4.generate(toks.data(), n_prompt, gp, nullptr, nullptr, &m);
+                std::printf("[bench] pp%d = %6.1f tok/s (%.1f ms) | tg%d = %6.2f tok/s (%.1f ms)\n",
+                            n_prompt, m.prefill_tok_per_sec, m.prefill_ms,
+                            m.generated_tokens, m.decode_tok_per_sec, m.decode_ms);
+            };
+            run_g4_case(715, max_tokens);
+            run_g4_case(2608, max_tokens);
+            return 0;
+        }
+
+        if (!prompt_file.empty()) {
+            prompt_text = read_file_str(prompt_file);
+            if (prompt_text.empty()) {
+                std::fprintf(stderr, "[strix-bench] Failed to read --prompt-file: %s\n", prompt_file.c_str());
+                return 2;
+            }
+        }
+        if (prompt_text.empty()) {
+            prompt_text = "Write a concise Python function to check if a number is prime.";
+        }
+        std::vector<strix::ChatMessage> msgs = {{"user", prompt_text}};
+        const std::string formatted = raw_prompt
+            ? prompt_text
+            : gemma4.tokenizer().apply_chat_template(msgs, true, enable_thinking, "");
+        const auto ids = gemma4.tokenizer().encode(formatted, true);
+
+        strix_gen_params_t gp{};
+        gp.max_tokens       = max_tokens;
+        gp.temperature      = temperature;
+        gp.top_k            = 20;
+        gp.top_p            = 0.95f;
+        gp.enable_thinking  = enable_thinking ? 1 : 0;
+        gp.max_think_tokens = max_think_tokens;
+        strix_metrics_t m{};
+        auto cb = [](int32_t /*id*/, const char* piece, void* /*ud*/) -> int {
+            std::fputs(piece, stdout);
+            std::fflush(stdout);
+            return 0;
+        };
+        gemma4.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, nullptr, &m);
+        std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s)\n",
+                    m.prompt_tokens, m.prefill_tok_per_sec,
+                    m.generated_tokens, m.decode_tok_per_sec);
+        return 0;
+    }
+
+#if !STRIX_HAS_VULKAN
+    (void)mtp_override_path; (void)steer_path; (void)golden_dir; (void)prompt_text; (void)prompt_file;
+    (void)dump_nemochonk_lab_path; (void)dump_logits_path; (void)eval_kl_path;
+    (void)run_bench; (void)run_needle_bench; (void)run_prefix_bench; (void)mtp_adaptive;
+    (void)hybrid_router_flag; (void)lookup_max; (void)lookup_max_set; (void)max_tokens;
+    (void)latent_steps; (void)latent_rms_match; (void)enable_thinking; (void)max_think_tokens;
+    (void)raw_prompt; (void)temperature; (void)enable_prompt_lookup;
+    std::fprintf(stderr, "[strix-bench] INIT FAILED: Vulkan backend disabled (STRIX_HAS_VULKAN=0) and architecture '%s' requires Vulkan.\n",
+                 probed_arch.c_str());
+    return 1;
+#else
     strix::StrixEngineImpl engine;
     if (!mtp_override_path.empty()) {
         engine.runner.set_mtp_override_path(mtp_override_path);
     }
-    const bool enable_prompt_lookup = (prompt_lookup_flag >= 0) ? (prompt_lookup_flag != 0) : opts.use_mtp;
     engine.speculator.set_adaptive_depth(mtp_adaptive, 4);
     engine.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
     std::string err;
@@ -1050,9 +1200,10 @@ int main(int argc, char** argv) {
     const auto ids = engine.runner.tokenizer().encode(formatted, true);
 
     strix_gen_params_t gp{};
-    gp.max_tokens      = max_tokens;
-    gp.temperature     = temperature;
-    gp.enable_thinking = enable_thinking ? 1 : 0;
+    gp.max_tokens       = max_tokens;
+    gp.temperature      = temperature;
+    gp.enable_thinking  = enable_thinking ? 1 : 0;
+    gp.max_think_tokens = max_think_tokens;
     strix_metrics_t m{};
 
     auto cb = [](int32_t /*id*/, const char* piece, void* /*ud*/) -> int {
@@ -1163,4 +1314,5 @@ int main(int argc, char** argv) {
                 st.rounds > 0 ? st.verify_ms / st.rounds : 0.0,
                 st.rounds > 0 ? st.commit_ms / st.rounds : 0.0);
     return 0;
+#endif
 }

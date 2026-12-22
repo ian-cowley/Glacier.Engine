@@ -1,4 +1,5 @@
 #include "engine_internal.h"
+#include "strix/gemma4_model.h"
 #include "strix/neuralese.h"
 #include "strix/strix_api.h"
 #include "strix/strix_link.h"
@@ -1341,7 +1342,13 @@ struct PrefillCoordState {
 };
 
 struct ServerContext {
-    strix::StrixEngineImpl& engine;
+#if STRIX_HAS_VULKAN
+    strix::StrixEngineImpl&             engine;
+#endif
+    std::unique_ptr<strix::Gemma4Runner> gemma4;
+    std::unique_ptr<strix::PromptLookupDrafter> gemma4_lookup;
+    bool                    is_gemma4 = false;
+    std::string             gemma4_model_name = "gemma4";
     std::mutex              local_gpu_mu;
     std::string             default_effort;
     bool                    steer_thinking_only = false;
@@ -1541,6 +1548,394 @@ ParsedQwen4Response parse_nemochonk_response(const std::string& raw_text, uint64
     return res;
 }
 
+std::string derive_gemma4_model_id(const strix::Gemma4Config& cfg) {
+    if (cfg.n_experts > 0) return "gemma4-26b-a4b";
+    if (cfg.ple_dim > 0) return "gemma4-e4b";
+    if (cfg.d_model >= 4096) return "gemma4-31b";
+    return "gemma4";
+}
+
+void append_json_as_gemma4(std::ostringstream& oss, const std::string& raw, size_t& i);
+
+void append_json_str_as_gemma4(std::ostringstream& oss, const std::string& raw, size_t& i) {
+    std::string s = parse_json_string(raw, i);
+    oss << "<|\"|>" << s << "<|\"|>";
+}
+
+void append_json_as_gemma4(std::ostringstream& oss, const std::string& raw, size_t& i) {
+    while (i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i]))) ++i;
+    if (i >= raw.size()) return;
+    if (raw[i] == '\"') {
+        append_json_str_as_gemma4(oss, raw, i);
+        return;
+    }
+    if (raw[i] == '{') {
+        oss << '{';
+        ++i;
+        bool first = true;
+        while (i < raw.size()) {
+            while (i < raw.size() && (std::isspace(static_cast<unsigned char>(raw[i])) || raw[i] == ',')) ++i;
+            if (i >= raw.size() || raw[i] == '}') {
+                if (i < raw.size()) ++i;
+                break;
+            }
+            if (raw[i] != '\"') {
+                i = skip_json_value(raw, i);
+                continue;
+            }
+            std::string key = parse_json_string(raw, i);
+            while (i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i]))) ++i;
+            if (i >= raw.size() || raw[i] != ':') break;
+            ++i;
+            if (!first) oss << ',';
+            first = false;
+            oss << key << ':';
+            append_json_as_gemma4(oss, raw, i);
+        }
+        oss << '}';
+        return;
+    }
+    if (raw[i] == '[') {
+        oss << '[';
+        ++i;
+        bool first = true;
+        while (i < raw.size()) {
+            while (i < raw.size() && (std::isspace(static_cast<unsigned char>(raw[i])) || raw[i] == ',')) ++i;
+            if (i >= raw.size() || raw[i] == ']') {
+                if (i < raw.size()) ++i;
+                break;
+            }
+            if (!first) oss << ',';
+            first = false;
+            append_json_as_gemma4(oss, raw, i);
+        }
+        oss << ']';
+        return;
+    }
+    const size_t end = skip_json_value(raw, i);
+    oss << raw.substr(i, end - i);
+    i = end;
+}
+
+std::string format_gemma4_chat_prompt(const strix::Qwen4Tokenizer&     tok,
+                                      const std::vector<RichMessage>& raw_msgs,
+                                      const ParsedTools&              tools,
+                                      const std::string&              effort,
+                                      bool                            add_generation_prompt = true) {
+    const bool enable_thinking = (effort != "off");
+    const bool has_think_tag   = (tok.piece_to_id("<|think|>") >= 0);
+    const bool has_ch_open     = (tok.piece_to_id("<|channel>") >= 0);
+    const bool has_ch_close    = (tok.piece_to_id("<channel|>") >= 0);
+    const bool use_pipe_tool   = (tok.piece_to_id("<|tool>") >= 0);
+    const bool use_pipe_call   = (tok.piece_to_id("<|tool_call>") >= 0);
+    const bool use_pipe_resp   = (tok.piece_to_id("<|tool_response>") >= 0);
+
+    const std::string open_decl  = use_pipe_tool ? "<|tool>declaration:" : "<|declaration>";
+    const std::string close_decl = use_pipe_tool ? "<tool|>" : "<declaration|>";
+    const std::string open_call  = use_pipe_call ? "<|tool_call>call:" : "<|call>call:";
+    const std::string close_call = use_pipe_call ? "<tool_call|>" : "<call|>";
+    const std::string open_resp  = use_pipe_resp ? "<|tool_response>response:" : "<|response>response:";
+    const std::string close_resp = use_pipe_resp ? "<tool_response|>" : "<response|>";
+
+    std::string tool_decl_block;
+    if (!tools.compact_defs.empty()) {
+        std::ostringstream tss;
+        for (const auto& td : tools.compact_defs) {
+            std::string fn_raw;
+            std::string fn_obj = td;
+            if (find_top_level_value(td, "function", fn_raw) && !fn_raw.empty() && fn_raw[0] == '{') {
+                fn_obj = fn_raw;
+            }
+            const std::string fn_name = get_json_str(fn_obj, "name");
+            if (fn_name.empty()) continue;
+            const std::string desc = get_json_str(fn_obj, "description");
+            std::string params_raw;
+            (void)find_top_level_value(fn_obj, "parameters", params_raw);
+            tss << open_decl << fn_name << '{';
+            bool need_comma = false;
+            if (!desc.empty()) {
+                tss << "description:<|\"|>" << desc << "<|\"|>";
+                need_comma = true;
+            }
+            if (!params_raw.empty() && params_raw != "{}") {
+                if (need_comma) tss << ',';
+                tss << "parameters:";
+                size_t idx = 0;
+                append_json_as_gemma4(tss, params_raw, idx);
+            }
+            tss << '}' << close_decl << '\n';
+        }
+        tss << "To call tools, output `" << open_call << "function_name{key:value}" << close_call
+            << "` blocks (you may emit multiple blocks in parallel).";
+        tool_decl_block = tss.str();
+    }
+
+    std::ostringstream oss;
+    oss << "<bos>";
+
+    std::string sys_combined;
+    for (const auto& m : raw_msgs) {
+        const std::string r = to_lower_ascii(trim_ws(m.role));
+        if (r == "system" || r == "developer") {
+            if (!m.content.empty()) {
+                if (!sys_combined.empty()) sys_combined += "\n\n";
+                sys_combined += m.content;
+            }
+        }
+    }
+    if (!tool_decl_block.empty()) {
+        if (!sys_combined.empty()) sys_combined += "\n\n";
+        sys_combined += tool_decl_block;
+    }
+
+    if ((enable_thinking && has_think_tag) || !sys_combined.empty()) {
+        oss << "<|turn>system\n";
+        if (enable_thinking && has_think_tag) {
+            oss << "<|think|>\n";
+        }
+        oss << sys_combined << "<turn|>\n";
+    }
+
+    for (const auto& m : raw_msgs) {
+        const std::string role = to_lower_ascii(trim_ws(m.role));
+        if (role == "system" || role == "developer") continue;
+        if (role == "user") {
+            oss << "<|turn>user\n" << m.content << "<turn|>\n";
+        } else if (role == "assistant") {
+            oss << "<|turn>model\n";
+            if (!m.reasoning.empty() && has_ch_open && has_ch_close) {
+                oss << "<|channel>thought\n" << trim_ws(m.reasoning) << "<channel|>";
+            }
+            oss << trim_ws(m.content);
+            for (const auto& tc : m.tool_calls) {
+                oss << open_call << tc.name;
+                std::string args = trim_ws(tc.arguments);
+                if (args.empty() || args[0] != '{') args = "{}";
+                size_t idx = 0;
+                append_json_as_gemma4(oss, args, idx);
+                oss << close_call;
+            }
+            oss << "<turn|>\n";
+        } else if (role == "tool") {
+            const std::string safe_name = !m.tool_call_id.empty() ? m.tool_call_id : "tool";
+            oss << "<|turn>user\n" << open_resp << safe_name << "{result:<|\"|>"
+                << m.content << "<|\"|>}" << close_resp << "<turn|>\n";
+        }
+    }
+
+    if (add_generation_prompt) {
+        oss << "<|turn>model\n";
+        if (has_ch_open && has_ch_close) {
+            if (enable_thinking) {
+                oss << "<|channel>thought\n";
+            } else {
+                oss << "<|channel>thought\n<channel|>";
+            }
+        }
+    }
+    return oss.str();
+}
+
+size_t find_gemma4_balanced_brace_end(const std::string& s, size_t open_brace) {
+    int depth = 0;
+    bool in_json_str = false;
+    bool in_gemma_str = false;
+    bool escaped = false;
+    static constexpr const char kQuote[] = "<|\"|>";
+    static constexpr size_t kQuoteLen = 5;
+
+    for (size_t i = open_brace; i < s.size(); ++i) {
+        if (in_gemma_str) {
+            if (i + kQuoteLen <= s.size() && s.compare(i, kQuoteLen, kQuote) == 0) {
+                in_gemma_str = false;
+                i += kQuoteLen - 1;
+            }
+            continue;
+        }
+        if (in_json_str) {
+            if (escaped) { escaped = false; continue; }
+            if (s[i] == '\\') { escaped = true; continue; }
+            if (s[i] == '\"') in_json_str = false;
+            continue;
+        }
+        if (i + kQuoteLen <= s.size() && s.compare(i, kQuoteLen, kQuote) == 0) {
+            in_gemma_str = true;
+            i += kQuoteLen - 1;
+            continue;
+        }
+        const char c = s[i];
+        if (c == '\"') { in_json_str = true; continue; }
+        if (c == '{') { ++depth; }
+        else if (c == '}') {
+            --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return std::string::npos;
+}
+
+std::string normalize_gemma4_args_to_json(const std::string& raw_args) {
+    static constexpr const char kQuote[] = "<|\"|>";
+    static constexpr size_t kQuoteLen = 5;
+    std::string replaced;
+    replaced.reserve(raw_args.size() + 16);
+    size_t pos = 0;
+    while (pos < raw_args.size()) {
+        size_t st = raw_args.find(kQuote, pos);
+        if (st == std::string::npos) {
+            replaced.append(raw_args, pos, std::string::npos);
+            break;
+        }
+        replaced.append(raw_args, pos, st - pos);
+        size_t cstart = st + kQuoteLen;
+        size_t en = raw_args.find(kQuote, cstart);
+        if (en == std::string::npos) {
+            replaced.append(raw_args, st, std::string::npos);
+            break;
+        }
+        replaced.push_back('\"');
+        replaced.append(json_escape(raw_args.substr(cstart, en - cstart)));
+        replaced.push_back('\"');
+        pos = en + kQuoteLen;
+    }
+
+    std::string out;
+    out.reserve(replaced.size() + 16);
+    bool in_str = false;
+    bool escaped = false;
+    bool expect_key = false;
+    for (size_t i = 0; i < replaced.size(); ++i) {
+        const char c = replaced[i];
+        if (in_str) {
+            out.push_back(c);
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '\"') in_str = false;
+            continue;
+        }
+        if (c == '\"') {
+            in_str = true;
+            expect_key = false;
+            out.push_back(c);
+            continue;
+        }
+        if (c == '{' || c == ',') {
+            expect_key = true;
+            out.push_back(c);
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            out.push_back(c);
+            continue;
+        }
+        if (expect_key && (std::isalpha(static_cast<unsigned char>(c)) || c == '_')) {
+            size_t end = i + 1;
+            while (end < replaced.size() &&
+                   (std::isalnum(static_cast<unsigned char>(replaced[end])) || replaced[end] == '_' || replaced[end] == '-')) {
+                ++end;
+            }
+            size_t ws = end;
+            while (ws < replaced.size() && std::isspace(static_cast<unsigned char>(replaced[ws]))) ++ws;
+            if (ws < replaced.size() && replaced[ws] == ':') {
+                out.push_back('\"');
+                out.append(replaced, i, end - i);
+                out.push_back('\"');
+                i = end - 1;
+                expect_key = false;
+                continue;
+            }
+        }
+        expect_key = false;
+        out.push_back(c);
+    }
+    return compact_json(out);
+}
+
+ParsedQwen4Response parse_gemma4_response(const std::string& raw_text, uint64_t req_seq = 1) {
+    ParsedQwen4Response res;
+    std::string body = raw_text;
+
+    for (const char* suffix : {"<turn|>", "<eos>"}) {
+        const size_t slen = std::strlen(suffix);
+        while (body.size() >= slen && body.compare(body.size() - slen, slen, suffix) == 0) {
+            body.erase(body.size() - slen);
+        }
+    }
+
+    const size_t close_ch = body.find("<channel|>");
+    if (close_ch != std::string::npos) {
+        const size_t open_ch = body.find("<|channel>thought");
+        if (open_ch != std::string::npos && open_ch < close_ch) {
+            size_t start = open_ch + 17;
+            if (start < close_ch && body[start] == '\r') ++start;
+            if (start < close_ch && body[start] == '\n') ++start;
+            res.reasoning_content = trim_ws(body.substr(start, close_ch - start));
+        } else {
+            res.reasoning_content = trim_ws(body.substr(0, close_ch));
+        }
+        body = body.substr(close_ch + 10);
+    } else {
+        const size_t open_ch = body.find("<|channel>thought");
+        if (open_ch != std::string::npos) {
+            size_t start = open_ch + 17;
+            if (start < body.size() && body[start] == '\r') ++start;
+            if (start < body.size() && body[start] == '\n') ++start;
+            res.reasoning_content = trim_ws(body.substr(start));
+            body = body.substr(0, open_ch);
+        }
+    }
+
+    std::string clean;
+    size_t pos = 0;
+    int idx = 0;
+    const std::string id_prefix = "call_" + std::to_string(req_seq) + "_";
+    while (pos < body.size()) {
+        const size_t p_pipe = body.find("<|tool_call>call:", pos);
+        const size_t p_call = body.find("<|call>call:", pos);
+        size_t start = std::string::npos;
+        const char* prefix = nullptr;
+        const char* close_tag = nullptr;
+        if (p_pipe != std::string::npos && (p_call == std::string::npos || p_pipe <= p_call)) {
+            start = p_pipe;
+            prefix = "<|tool_call>call:";
+            close_tag = "<tool_call|>";
+        } else if (p_call != std::string::npos) {
+            start = p_call;
+            prefix = "<|call>call:";
+            close_tag = "<call|>";
+        } else {
+            clean.append(body, pos, std::string::npos);
+            break;
+        }
+        clean.append(body, pos, start - pos);
+        const size_t name_start = start + std::strlen(prefix);
+        const size_t brace_open = body.find('{', name_start);
+        if (brace_open == std::string::npos) {
+            clean.append(body, start, std::string::npos);
+            break;
+        }
+        const std::string fn_name = trim_ws(body.substr(name_start, brace_open - name_start));
+        const size_t brace_end = find_gemma4_balanced_brace_end(body, brace_open);
+        if (fn_name.empty() || brace_end == std::string::npos) {
+            clean.append(body, start, std::strlen(prefix));
+            pos = name_start;
+            continue;
+        }
+        const std::string raw_args = body.substr(brace_open, brace_end - brace_open + 1);
+        res.tool_calls.push_back({id_prefix + std::to_string(++idx), fn_name, normalize_gemma4_args_to_json(raw_args)});
+
+        size_t after = brace_end + 1;
+        const size_t close_len = std::strlen(close_tag);
+        if (after + close_len <= body.size() && body.compare(after, close_len, close_tag) == 0) {
+            after += close_len;
+        }
+        pos = after;
+    }
+
+    res.content = trim_ws(clean);
+    return res;
+}
+
 inline constexpr const char* kVerifiedDraftDirective =
     "During internal reasoning, use ultra-concise symbolic steps or terse bullet points (<=8 words per step), "
     "end reasoning with a 1-line check of the exact requirement and arithmetic, and keep prose minimal.";
@@ -1733,9 +2128,17 @@ LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::str
     if (p.draft_mode && p.enable_thinking_eff) {
         apply_verified_draft_directive(msgs);
     }
-    p.prompt = ctx.engine.runner.is_nemochonk()
-        ? format_nemochonk_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true)
-        : format_qwen4_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
+    if (ctx.is_gemma4 && ctx.gemma4) {
+        p.prompt = format_gemma4_chat_prompt(ctx.gemma4->tokenizer(), msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
+    } else {
+#if STRIX_HAS_VULKAN
+        p.prompt = ctx.engine.runner.is_nemochonk()
+            ? format_nemochonk_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true)
+            : format_qwen4_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
+#else
+        p.prompt.clear();
+#endif
+    }
     return p;
 }
 
@@ -1760,6 +2163,29 @@ bool prepare_and_coalesce_local_req(ServerContext&          ctx,
                                     int32_t&                out_max_tok,
                                     bool&                   out_is_short,
                                     std::string&            out_err_json) {
+    if (ctx.is_gemma4 && ctx.gemma4) {
+        prompt_ids = ctx.gemma4->tokenizer().encode(p.prompt, true);
+        const int32_t max_ctx = ctx.gemma4->config().max_seq_len;
+        if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
+            const std::string msg = "Prompt exceeds server context length ("
+                                  + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx) + ")";
+            out_err_json = "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}";
+            return false;
+        }
+        const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
+        out_max_tok = (p.raw_max_tok <= 0.0)
+            ? std::min<int32_t>(32768, rem)
+            : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
+        out_is_short = (static_cast<int32_t>(prompt_ids.size()) <= 256 && out_max_tok <= 512);
+        return true;
+    }
+
+#if !STRIX_HAS_VULKAN
+    (void)out_max_tok; (void)out_is_short;
+    out_err_json = "{\"error\":{\"message\":\"Vulkan backend disabled (STRIX_HAS_VULKAN=0)\",\"type\":\"server_error\"}}";
+    return false;
+}
+#else
     prompt_ids = ctx.engine.runner.tokenizer().encode(p.prompt, true);
     const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
     if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
@@ -1843,6 +2269,7 @@ bool prepare_and_coalesce_local_req(ServerContext&          ctx,
     }
     return true;
 }
+#endif
 
 // Lock-order-safe RAII GPU lease (`local_gpu_mu` is ALWAYS locked outside `coord.mu`).
 struct LocalGpuLease {
@@ -1894,6 +2321,7 @@ struct LocalGpuLease {
     }
 };
 
+#if STRIX_HAS_VULKAN
 // Registers active prefill leader state & chunk-boundary yield/coalescing callbacks on StrixEngineImpl.
 struct ScopedPrefillCoordinator {
     ServerContext&           ctx;
@@ -2019,6 +2447,7 @@ struct ScopedPrefillCoordinator {
         ctx.coord.cv.notify_all();
     }
 };
+#endif
 
 // Run a buffered (non-streaming) local chat completion under local_gpu_mu (used by both HTTP and /v1/team/dispatch).
 strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
@@ -2040,11 +2469,16 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
     }
 
     LocalGpuLease lease(ctx, is_short);
-    try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
-                                 !p.enable_thinking_eff);
+#if STRIX_HAS_VULKAN
+    if (!ctx.is_gemma4) {
+        try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
+                                     !p.enable_thinking_eff);
+    }
 
-    const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
-    if (ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
+        ? ctx.gemma4->config().max_seq_len
+        : ctx.engine.runner.config().max_seq_len;
+    if (!ctx.is_gemma4 && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
         if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
             const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
             max_tok = (p.raw_max_tok <= 0.0)
@@ -2052,6 +2486,9 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
                 : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
         }
     }
+#else
+    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4) ? ctx.gemma4->config().max_seq_len : 0;
+#endif
 
     strix_gen_params_t gp{};
     gp.max_tokens       = max_tok;
@@ -2068,20 +2505,41 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         static_cast<std::string*>(ud)->append(piece);
         return 0;
     };
-    {
+    if (ctx.is_gemma4 && ctx.gemma4) {
+        ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+    } else {
+#if STRIX_HAS_VULKAN
         ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
         ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+#else
+        (void)lease;
+        out.ok = false;
+        out.status_code = 500;
+        out.error = "Vulkan backend disabled";
+        out.response_json = "{\"error\":{\"message\":\"Vulkan backend disabled\",\"type\":\"server_error\"}}";
+        return out;
+#endif
     }
     const size_t rem_utf8 = trailing_incomplete_utf8_len(full_text);
     if (rem_utf8 > 0 && rem_utf8 <= full_text.size()) {
         full_text.resize(full_text.size() - rem_utf8);
     }
-    const int32_t cache_n  = ctx.engine.last_cache_n;
+#if STRIX_HAS_VULKAN
+    const int32_t cache_n  = ctx.is_gemma4 ? 0 : ctx.engine.last_cache_n;
+#else
+    const int32_t cache_n  = 0;
+#endif
     const int32_t prompt_n = std::max<int32_t>(0, metrics.prompt_tokens - cache_n);
 
-    auto parsed = ctx.engine.runner.is_nemochonk()
-        ? parse_nemochonk_response(full_text, p.req_seq)
-        : parse_qwen4_response(full_text, p.tools.param_types, p.req_seq);
+#if STRIX_HAS_VULKAN
+    auto parsed = ctx.is_gemma4
+        ? parse_gemma4_response(full_text, p.req_seq)
+        : (ctx.engine.runner.is_nemochonk()
+            ? parse_nemochonk_response(full_text, p.req_seq)
+            : parse_qwen4_response(full_text, p.tools.param_types, p.req_seq));
+#else
+    auto parsed = parse_gemma4_response(full_text, p.req_seq);
+#endif
     if (const size_t rem_c = trailing_incomplete_utf8_len(parsed.content); rem_c > 0 && rem_c <= parsed.content.size()) {
         parsed.content.resize(parsed.content.size() - rem_c);
     }
@@ -2089,7 +2547,14 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         parsed.reasoning_content.resize(parsed.reasoning_content.size() - rem_r);
     }
 
-    const char* model_id = ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b";
+#if STRIX_HAS_VULKAN
+    const std::string model_id_str = ctx.is_gemma4
+        ? ctx.gemma4_model_name
+        : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b");
+#else
+    const std::string model_id_str = ctx.gemma4_model_name;
+#endif
+    const char* model_id = model_id_str.c_str();
     std::ostringstream js;
     js << "{\"id\":\"" << p.req_id << "\",\"object\":\"chat.completion\",\"created\":" << p.created_ts
        << ",\"model\":\"" << model_id << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
@@ -2126,7 +2591,19 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
        << ",\"predicted_per_second\":" << metrics.decode_tok_per_sec
        << ",\"cache_n\":" << cache_n << "}}";
 
-    log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_log);
+    if (ctx.is_gemma4) {
+        const std::string tag = member_id_log.empty() ? "" : (" [" + member_id_log + "]");
+        std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+                    tag.c_str(), static_cast<unsigned long long>(p.req_seq),
+                    metrics.prompt_tokens, metrics.prefill_tok_per_sec,
+                    metrics.generated_tokens, metrics.decode_tok_per_sec,
+                    metrics.prefill_ms, finish_reason.c_str());
+        std::fflush(stdout);
+    } else {
+#if STRIX_HAS_VULKAN
+        log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_log);
+#endif
+    }
 
     out.ok            = true;
     out.status_code   = 200;
@@ -2164,11 +2641,16 @@ bool handle_local_chat_http(ServerContext&      ctx,
     }
 
     LocalGpuLease lease(ctx, is_short);
-    try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
-                                 !p.enable_thinking_eff);
+#if STRIX_HAS_VULKAN
+    if (!ctx.is_gemma4) {
+        try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
+                                     !p.enable_thinking_eff);
+    }
 
-    const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
-    if (ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
+        ? ctx.gemma4->config().max_seq_len
+        : ctx.engine.runner.config().max_seq_len;
+    if (!ctx.is_gemma4 && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
         if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
             const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
             max_tok = (p.raw_max_tok <= 0.0)
@@ -2176,6 +2658,9 @@ bool handle_local_chat_http(ServerContext&      ctx,
                 : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
         }
     }
+#else
+    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4) ? ctx.gemma4->config().max_seq_len : 0;
+#endif
 
     strix_gen_params_t gp{};
     gp.max_tokens       = max_tok;
@@ -2191,8 +2676,17 @@ bool handle_local_chat_http(ServerContext&      ctx,
         return false;
     }
 
-    const bool is_nc = ctx.engine.runner.is_nemochonk();
-    const char* model_id = is_nc ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b";
+    const bool is_g4 = ctx.is_gemma4 && ctx.gemma4;
+#if STRIX_HAS_VULKAN
+    const bool is_nc = !is_g4 && ctx.engine.runner.is_nemochonk();
+    const std::string model_id_str = is_g4
+        ? ctx.gemma4_model_name
+        : std::string(is_nc ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b");
+#else
+    const bool is_nc = false;
+    const std::string model_id_str = ctx.gemma4_model_name;
+#endif
+    const char* model_id = model_id_str.c_str();
     const std::string chunk_pfx = "data: {\"id\":\"" + p.req_id
                                 + "\",\"object\":\"chat.completion.chunk\",\"created\":"
                                 + std::to_string(p.created_ts)
@@ -2202,6 +2696,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
 
     struct StreamCtx {
         const ResponseSink* sink;
+        bool                is_gemma4;
         bool                is_nemochonk;
         bool                filter_tool_xml;
         bool                in_tool_call;
@@ -2257,7 +2752,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
             flush_utf8_field("content", utf8_pending);
         }
     };
-    StreamCtx sctx{&sink, is_nc, !p.tools.compact_defs.empty(), false,
+    StreamCtx sctx{&sink, is_g4, is_nc, !p.tools.compact_defs.empty(), false,
                    is_nc ? false : p.enable_thinking_eff, chunk_pfx, "", "", "", "", ""};
     sctx.full_text.reserve(static_cast<size_t>(std::max<int32_t>(64, max_tok)) * 6);
     sctx.pending_sse.reserve(4096);
@@ -2265,6 +2760,72 @@ bool handle_local_chat_http(ServerContext&      ctx,
     auto cb = [](int32_t /*tok*/, const char* piece, void* ud) -> int {
         auto* s = static_cast<StreamCtx*>(ud);
         s->full_text.append(piece);
+        if (s->is_gemma4) {
+            if (s->in_tool_call) return 0;
+            s->hold_buf.append(piece);
+            while (!s->hold_buf.empty()) {
+                if (s->in_thinking) {
+                    const size_t end_ch = s->hold_buf.find("<channel|>");
+                    if (end_ch == std::string::npos) {
+                        const size_t keep = partial_tag_suffix_len(s->hold_buf, "<channel|>", 10);
+                        const size_t emit_len = s->hold_buf.size() - keep;
+                        if (emit_len > 0) {
+                            s->emit_reasoning(s->hold_buf.substr(0, emit_len));
+                            s->hold_buf.erase(0, emit_len);
+                        }
+                        break;
+                    }
+                    if (end_ch > 0) s->emit_reasoning(s->hold_buf.substr(0, end_ch));
+                    s->flush_utf8_field("reasoning_content", s->utf8_pending_r);
+                    s->hold_buf.erase(0, end_ch + 10);
+                    s->in_thinking = false;
+                } else {
+                    const size_t ch_pos   = s->hold_buf.find("<|channel>thought");
+                    const size_t tc_pipe  = s->filter_tool_xml ? s->hold_buf.find("<|tool_call>call:") : std::string::npos;
+                    const size_t tc_call  = s->filter_tool_xml ? s->hold_buf.find("<|call>call:") : std::string::npos;
+                    const size_t turn_pos = s->hold_buf.find("<turn|>");
+                    size_t earliest = std::string::npos;
+                    int kind = 0;
+                    if (ch_pos < earliest)   { earliest = ch_pos;   kind = 1; }
+                    if (tc_pipe < earliest)  { earliest = tc_pipe;  kind = 2; }
+                    if (tc_call < earliest)  { earliest = tc_call;  kind = 2; }
+                    if (turn_pos < earliest) { earliest = turn_pos; kind = 3; }
+                    if (kind != 0) {
+                        if (earliest > 0) s->emit_content(s->hold_buf.substr(0, earliest));
+                        if (kind == 1) {
+                            size_t skip = earliest + 17;
+                            if (skip < s->hold_buf.size() && s->hold_buf[skip] == '\n') ++skip;
+                            s->hold_buf.erase(0, skip);
+                            s->in_thinking = true;
+                        } else if (kind == 2) {
+                            s->hold_buf.clear();
+                            s->in_tool_call = true;
+                            break;
+                        } else {
+                            s->hold_buf.erase(0, earliest + 7);
+                        }
+                    } else {
+                        size_t keep = partial_tag_suffix_len(s->hold_buf, "<|channel>thought", 17);
+                        if (s->filter_tool_xml) {
+                            keep = std::max(keep, partial_tag_suffix_len(s->hold_buf, "<|tool_call>call:", 17));
+                            keep = std::max(keep, partial_tag_suffix_len(s->hold_buf, "<|call>call:", 12));
+                        }
+                        keep = std::max(keep, partial_tag_suffix_len(s->hold_buf, "<turn|>", 7));
+                        const size_t emit_len = s->hold_buf.size() - keep;
+                        if (emit_len > 0) {
+                            s->emit_content(s->hold_buf.substr(0, emit_len));
+                            s->hold_buf.erase(0, emit_len);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!s->pending_sse.empty()) {
+                s->sink->write_stream_chunk(s->pending_sse);
+                s->pending_sse.clear();
+            }
+            return 0;
+        }
         if (s->is_nemochonk) {
             if (s->in_tool_call) return 0;
             s->hold_buf.append(piece);
@@ -2394,14 +2955,22 @@ bool handle_local_chat_http(ServerContext&      ctx,
         }
     };
 
-    ctx.engine.round_flush_cb = flush_cb;
-    ctx.engine.round_flush_ud = &sctx;
-    {
-        ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
-        ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+    if (is_g4) {
+        ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+    } else {
+#if STRIX_HAS_VULKAN
+        ctx.engine.round_flush_cb = flush_cb;
+        ctx.engine.round_flush_ud = &sctx;
+        {
+            ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
+            ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+        }
+        ctx.engine.round_flush_cb = nullptr;
+        ctx.engine.round_flush_ud = nullptr;
+#else
+        (void)lease;
+#endif
     }
-    ctx.engine.round_flush_cb = nullptr;
-    ctx.engine.round_flush_ud = nullptr;
 
     if (sctx.in_thinking && !sctx.hold_buf.empty()) {
         sctx.emit_reasoning(sctx.hold_buf);
@@ -2413,16 +2982,27 @@ bool handle_local_chat_http(ServerContext&      ctx,
     sctx.flush_utf8_tail();
     flush_cb(&sctx);
 
-    const int32_t cache_n  = ctx.engine.last_cache_n;
+#if STRIX_HAS_VULKAN
+    const int32_t cache_n  = is_g4 ? 0 : ctx.engine.last_cache_n;
+#else
+    const int32_t cache_n  = 0;
+#endif
     const int32_t prompt_n = std::max<int32_t>(0, metrics.prompt_tokens - cache_n);
 
     const bool hit_limit = (metrics.generated_tokens >= gp.max_tokens)
                         || (static_cast<int32_t>(prompt_ids.size()) + metrics.generated_tokens >= max_ctx - 8);
     std::string finish_reason = hit_limit ? "length" : "stop";
     if (!p.tools.compact_defs.empty()) {
-        auto parsed = is_nc
-            ? parse_nemochonk_response(sctx.full_text, p.req_seq)
-            : parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq);
+#if STRIX_HAS_VULKAN
+        auto parsed = is_g4
+            ? parse_gemma4_response(sctx.full_text, p.req_seq)
+            : (is_nc
+                ? parse_nemochonk_response(sctx.full_text, p.req_seq)
+                : parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq));
+#else
+        (void)is_nc;
+        auto parsed = parse_gemma4_response(sctx.full_text, p.req_seq);
+#endif
         if (!parsed.tool_calls.empty()) {
             finish_reason = "tool_calls";
             std::ostringstream tcs;
@@ -2466,7 +3046,19 @@ bool handle_local_chat_http(ServerContext&      ctx,
     if (out_completion_tokens) {
         *out_completion_tokens = metrics.generated_tokens;
     }
-    log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_hdr);
+    if (is_g4) {
+        const std::string tag = member_id_hdr.empty() ? "" : (" [" + member_id_hdr + "]");
+        std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+                    tag.c_str(), static_cast<unsigned long long>(p.req_seq),
+                    metrics.prompt_tokens, metrics.prefill_tok_per_sec,
+                    metrics.generated_tokens, metrics.decode_tok_per_sec,
+                    metrics.prefill_ms, finish_reason.c_str());
+        std::fflush(stdout);
+    } else {
+#if STRIX_HAS_VULKAN
+        log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_hdr);
+#endif
+    }
     return true;
 }
 
@@ -2925,7 +3517,13 @@ void dispatch_http_request(ServerContext&           ctx,
     }
 
     if (req.path == "/v1/models" || req.path == "/models") {
-        const std::string mid = ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b";
+#if STRIX_HAS_VULKAN
+        const std::string mid = ctx.is_gemma4
+            ? ctx.gemma4_model_name
+            : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b");
+#else
+        const std::string mid = ctx.gemma4_model_name;
+#endif
         std::string json = ctx.team_router.enabled()
             ? ctx.team_router.build_models_json(mid)
             : ("{\"object\":\"list\",\"data\":[{\"id\":\"" + mid + "\",\"object\":\"model\",\"created\":1733356800,\"owned_by\":\"glacier-strix\"}]}");
@@ -3016,7 +3614,15 @@ void dispatch_http_request(ServerContext&           ctx,
     }
 
     if (req.method == "POST" && req.path == "/v1/neuralese/encode") {
+        if (ctx.is_gemma4) {
+            sink.send_json(501, "{\"ok\":false,\"error\":\"neuralese hidden-state capture is not enabled on Gemma4Runner\"}");
+            return;
+        }
+#if STRIX_HAS_VULKAN
         handle_neuralese_encode_endpoint(ctx, ctx.engine.runner, sink, req.body);
+#else
+        sink.send_json(501, "{\"ok\":false,\"error\":\"Vulkan backend disabled\"}");
+#endif
         return;
     }
 
@@ -3026,12 +3632,28 @@ void dispatch_http_request(ServerContext&           ctx,
     }
 
     if (req.method == "POST" && req.path == "/v1/debug/steer") {
+        if (ctx.is_gemma4) {
+            sink.send_json(501, "{\"ok\":false,\"error\":\"debug steering is not supported on Gemma4Runner\"}");
+            return;
+        }
+#if STRIX_HAS_VULKAN
         handle_debug_steer_endpoint(ctx, ctx.engine.runner, sink, req.body);
+#else
+        sink.send_json(501, "{\"ok\":false,\"error\":\"Vulkan backend disabled\"}");
+#endif
         return;
     }
 
     if (req.method == "POST" && req.path == "/v1/debug/probe") {
+        if (ctx.is_gemma4) {
+            sink.send_json(501, "{\"ok\":false,\"error\":\"debug hidden-state probe is not supported on Gemma4Runner\"}");
+            return;
+        }
+#if STRIX_HAS_VULKAN
         handle_debug_probe_endpoint(ctx, ctx.engine.runner, sink, req.body);
+#else
+        sink.send_json(501, "{\"ok\":false,\"error\":\"Vulkan backend disabled\"}");
+#endif
         return;
     }
 
@@ -3178,6 +3800,10 @@ int main(int argc, char** argv) {
         const float v = std::strtof(e, nullptr);
         if (v > 0.0f) opts.vram_budget_gb = v;
     }
+    if (const char* e = std::getenv("STRIX_ARENA_BUDGET_MB")) {
+        const long long v = std::strtoll(e, nullptr, 10);
+        if (v > 0) opts.arena_budget_mb = static_cast<uint32_t>(std::min<long long>(v, UINT32_MAX));
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -3185,7 +3811,16 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "Missing value for %s\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
-        if (a == "-m" || a == "--model")          model_path = next_val();
+        if (a == "-h" || a == "--help") {
+            std::printf(
+                "Usage: %s -m <trunk.gguf> [--engram <ple.gguf>] [--shortlist <bin>] [--team <team.json>] "
+                "[--host 127.0.0.1] [--port 8080] [--ctx 16384] [--batch 512] "
+                "[--arena-mb N] [--vram-expert-mb N] [--gmoe-profile <path>] [--no-async-prefetch] "
+                "[--moe-cpu-layers N] [--kv fp16|int8]\n",
+                argv[0]);
+            return 0;
+        }
+        else if (a == "-m" || a == "--model")          model_path = next_val();
         else if (a == "--engram" || a == "--ple") opts.engram_gguf_path = next_val();
         else if (a == "--engram-direct")          try_set_opt_engram_direct(opts, 1);
         else if (a == "--no-engram-direct")       try_set_opt_engram_direct(opts, 0);
@@ -3239,6 +3874,10 @@ int main(int argc, char** argv) {
         else if (a == "--moe-spec")               opts.moe_spec_budget = std::atoi(next_val().c_str());
         else if (a == "--moe-cpu-layers")         opts.moe_cpu_layers = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--vram-budget-gb")         opts.vram_budget_gb = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
+        else if (a == "--arena-mb")               opts.arena_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
+        else if (a == "--vram-expert-mb")         opts.vram_expert_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
+        else if (a == "--gmoe-profile")           opts.gmoe_profile_path = next_val();
+        else if (a == "--no-async-prefetch")      opts.enable_async_prefetch = false;
         else if (a == "--bf16-gdn")               opts.use_bf16_deltanet_state = true;
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
         else if (a == "--kv") {
@@ -3252,10 +3891,19 @@ int main(int argc, char** argv) {
         else if (a == "--cache-disk")             try_set_opt_cache_disk_dir(opts, next_val());
         else if (a == "--cache-disk-gb")          try_set_opt_cache_disk_gb(opts, std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--test-prefix-cache") {
+#if STRIX_HAS_VULKAN
             std::string report;
             const bool ok = strix::run_prefix_cache_selftest(&report);
             std::printf("[%s] prefix-cache selftest: %s\n", ok ? "PASS" : "FAIL", report.c_str());
             return ok ? 0 : 1;
+#else
+            std::fprintf(stderr, "[strix-serve] --test-prefix-cache requires Vulkan backend (STRIX_HAS_VULKAN=1)\n");
+            return 1;
+#endif
+        }
+        else {
+            std::fprintf(stderr, "[strix-serve] Unknown option: %s (run with --help)\n", a.c_str());
+            return 2;
         }
     }
 
@@ -3284,42 +3932,104 @@ int main(int argc, char** argv) {
     }
 
     struct ServerLifetime {
+#if STRIX_HAS_VULKAN
         strix::StrixEngineImpl engine;
         ServerContext          ctx;
         ServerLifetime() : ctx(engine) {}
+#else
+        ServerContext          ctx;
+        ServerLifetime() = default;
+#endif
     };
     auto lifetime = std::make_shared<ServerLifetime>();
-    strix::StrixEngineImpl& engine = lifetime->engine;
+#if STRIX_HAS_VULKAN
+    strix::StrixEngineImpl& engine  = lifetime->engine;
+#endif
+    ServerContext&          srv_ctx = lifetime->ctx;
     const bool enable_prompt_lookup = (prompt_lookup_flag >= 0) ? (prompt_lookup_flag != 0) : opts.use_mtp;
-    engine.enable_prefix_cache = prefix_cache;
-    engine.speculator.set_adaptive_depth(mtp_adaptive, 4);
-    engine.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
-    if (!mtp_override_path.empty()) {
-        engine.runner.set_mtp_override_path(mtp_override_path);
-    }
-    std::string err;
-    if (!engine.runner.init(opts, model_path, &err)) {
-        std::fprintf(stderr, "[strix-serve] INIT FAILED: %s\n", err.c_str());
-        return 1;
-    }
-    const bool both_drafters = engine.runner.dflash2().valid() && opts.use_mtp && engine.runner.weights().has_mtp_layer;
-    try_configure_hybrid_router(opts, engine.speculator, hybrid_router_flag, both_drafters);
-
-    if (!steer_path.empty()) {
-        int n_steer = try_load_steering_file(engine.runner, steer_path);
-        if (n_steer <= 0) {
-            std::fprintf(stderr, "[strix] WARNING: failed to load --steer %s\n", steer_path.c_str());
+    std::string probed_arch;
+    {
+        strix::GgufArchive probe;
+        std::string probe_err;
+        if (!probe.open(model_path, &probe_err)) {
+            std::fprintf(stderr, "[strix-serve] INIT FAILED: %s\n", probe_err.c_str());
+            return 1;
         }
+        probed_arch = probe.get_str("general.architecture");
+        probe.close();
     }
 
-    ServerContext& srv_ctx = lifetime->ctx;
+    if (probed_arch == "gemma4") {
+        srv_ctx.is_gemma4 = true;
+        srv_ctx.gemma4 = std::make_unique<strix::Gemma4Runner>();
+        strix::Gemma4LoadOptions gopts{};
+        gopts.device_ordinal        = opts.device_ordinal;
+        gopts.max_seq_len           = opts.max_seq_len;
+        gopts.max_batch             = opts.max_batch;
+        gopts.shader_dir            = opts.shader_dir;
+        gopts.arena_budget_mb       = opts.arena_budget_mb;
+        gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
+        gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
+        gopts.moe_cpu_layers        = opts.moe_cpu_layers;
+        gopts.gmoe_profile_path     = opts.gmoe_profile_path;
+
+        std::string err;
+        if (!srv_ctx.gemma4->init(gopts, model_path, &err)) {
+            std::fprintf(stderr, "[strix-serve] Gemma4 INIT FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        if (enable_prompt_lookup) {
+            srv_ctx.gemma4_lookup = std::make_unique<strix::PromptLookupDrafter>();
+            srv_ctx.gemma4_lookup->set_config(2, lookup_max, false, 3);
+            const auto* g4 = srv_ctx.gemma4.get();
+            srv_ctx.gemma4_lookup->set_boundary_predicate([g4](int32_t tok) {
+                return g4->tokenizer().is_stop_token(tok) || g4->tokenizer().is_special_token(tok);
+            });
+            srv_ctx.gemma4->set_drafter(srv_ctx.gemma4_lookup.get());
+        }
+        srv_ctx.gemma4_model_name = derive_gemma4_model_id(srv_ctx.gemma4->config());
+    } else {
+#if STRIX_HAS_VULKAN
+        engine.enable_prefix_cache = prefix_cache;
+        engine.speculator.set_adaptive_depth(mtp_adaptive, 4);
+        engine.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
+        if (!mtp_override_path.empty()) {
+            engine.runner.set_mtp_override_path(mtp_override_path);
+        }
+        std::string err;
+        if (!engine.runner.init(opts, model_path, &err)) {
+            std::fprintf(stderr, "[strix-serve] INIT FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        const bool both_drafters = engine.runner.dflash2().valid() && opts.use_mtp && engine.runner.weights().has_mtp_layer;
+        try_configure_hybrid_router(opts, engine.speculator, hybrid_router_flag, both_drafters);
+
+        if (!steer_path.empty()) {
+            int n_steer = try_load_steering_file(engine.runner, steer_path);
+            if (n_steer <= 0) {
+                std::fprintf(stderr, "[strix] WARNING: failed to load --steer %s\n", steer_path.c_str());
+            }
+        }
+#else
+        (void)prefix_cache; (void)mtp_adaptive; (void)hybrid_router_flag;
+        (void)mtp_override_path; (void)steer_path;
+        std::fprintf(stderr, "[strix-serve] INIT FAILED: Vulkan backend disabled (STRIX_HAS_VULKAN=0) and architecture '%s' requires Vulkan.\n",
+                     probed_arch.c_str());
+        return 1;
+#endif
+    }
+
     srv_ctx.default_effort       = default_effort;
     srv_ctx.steer_thinking_only  = steer_thinking_only;
     srv_ctx.require_secure_lan   = require_secure_lan;
     srv_ctx.api_key              = api_key;
     srv_ctx.debug_allowed_dir    = debug_allowed_dir;
     srv_ctx.allowed_cors_origins = allowed_cors_origins;
-    srv_ctx.steer_active.store(try_steering_enabled(engine.runner));
+#if STRIX_HAS_VULKAN
+    srv_ctx.steer_active.store(!srv_ctx.is_gemma4 && try_steering_enabled(engine.runner));
+#else
+    srv_ctx.steer_active.store(false);
+#endif
 
     if (!link_psk_file.empty()) {
         std::string perr;
@@ -3379,30 +4089,52 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::string hybrid_banner = format_hybrid_banner(engine.speculator);
-    const std::string disk_banner = opts.cache_disk_dir.empty()
-        ? std::string("OFF")
-        : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
-    const char* arch_label = engine.runner.is_nemochonk() ? "NemoChonk-95B-A7B" : "Qwen4-35B-A3B";
-    std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
-                host.c_str(), port,
-                arch_label,
-                opts.use_int8_kv ? "INT8" : "FP16",
-                engine.runner.config().max_batch,
-                engine.runner.config().moe_cpu_layers,
-                opts.use_mtp ? "ON" : "OFF",
-                mtp_adaptive ? "(adaptive)" : "",
-                engine.runner.dflash2().valid() ? (engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K)" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0)" : "ON(BF16)")) : "OFF",
-                engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF",
-                engine.speculator.lookup_max(),
-                hybrid_banner.c_str(),
-                prefix_cache ? "ON" : "OFF",
-                disk_banner.c_str(),
-                engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
-                try_steering_enabled(engine.runner) ? (steer_thinking_only ? "ON(thinking-only)" : "ON") : "OFF",
-                default_effort.empty() ? "auto" : default_effort.c_str(),
-                srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
-                srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
+    if (srv_ctx.is_gemma4 && srv_ctx.gemma4) {
+        std::printf("[strix-serve] Listening on http://%s:%d (%s, %s, Batch=%d, Ctx=%d, Experts=%d(top_k=%d), ArenaMB=%u, VramExpMB=%u, AsyncPrefetch=%s, PLE=%s, Lookup=%s(max=%d), DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+                    host.c_str(), port,
+                    srv_ctx.gemma4_model_name.c_str(),
+                    srv_ctx.gemma4->has_vulkan() ? "Vulkan+CPU" : "CPU",
+                    srv_ctx.gemma4->config().max_batch,
+                    srv_ctx.gemma4->config().max_seq_len,
+                    srv_ctx.gemma4->config().n_experts,
+                    srv_ctx.gemma4->config().top_k,
+                    opts.arena_budget_mb,
+                    opts.vram_expert_budget_mb,
+                    opts.enable_async_prefetch ? "ON" : "OFF",
+                    srv_ctx.gemma4->ple().is_direct_token_mode() ? "DIRECT" : "OFF",
+                    enable_prompt_lookup ? "ON" : "OFF",
+                    lookup_max,
+                    default_effort.empty() ? "auto" : default_effort.c_str(),
+                    srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
+                    srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
+    } else {
+#if STRIX_HAS_VULKAN
+        const std::string hybrid_banner = format_hybrid_banner(engine.speculator);
+        const std::string disk_banner = opts.cache_disk_dir.empty()
+            ? std::string("OFF")
+            : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
+        const char* arch_label = engine.runner.is_nemochonk() ? "NemoChonk-95B-A7B" : "Qwen4-35B-A3B";
+        std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+                    host.c_str(), port,
+                    arch_label,
+                    opts.use_int8_kv ? "INT8" : "FP16",
+                    engine.runner.config().max_batch,
+                    engine.runner.config().moe_cpu_layers,
+                    opts.use_mtp ? "ON" : "OFF",
+                    mtp_adaptive ? "(adaptive)" : "",
+                    engine.runner.dflash2().valid() ? (engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K)" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0)" : "ON(BF16)")) : "OFF",
+                    engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF",
+                    engine.speculator.lookup_max(),
+                    hybrid_banner.c_str(),
+                    prefix_cache ? "ON" : "OFF",
+                    disk_banner.c_str(),
+                    engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
+                    try_steering_enabled(engine.runner) ? (steer_thinking_only ? "ON(thinking-only)" : "ON") : "OFF",
+                    default_effort.empty() ? "auto" : default_effort.c_str(),
+                    srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
+                    srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
+#endif
+    }
 
     if (srv_ctx.team_router.enabled()) {
         const auto members = srv_ctx.team_router.status_snapshot();

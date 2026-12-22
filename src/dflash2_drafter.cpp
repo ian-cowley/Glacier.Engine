@@ -1,5 +1,10 @@
 #include "strix/dflash2.h"
+
+#if STRIX_HAS_VULKAN
 #include "engine_internal.h"
+#include "strix/avx512_kernels.h"
+#include "strix/qwen4_model.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -7,9 +12,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <immintrin.h>
 #include <limits>
 #include <thread>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace strix {
 
@@ -22,15 +30,95 @@ inline float bf16_to_f32(uint16_t b) {
     return f;
 }
 
+inline uint16_t f32_to_fp16_portable(float x) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+
+    if (abs_bits > 0x7F800000u) {
+        // NaN -> quiet NaN
+        return static_cast<uint16_t>(sign | 0x7E00u | ((abs_bits >> 13) & 0x01FFu) | 1u);
+    }
+    if (abs_bits >= 0x47800000u) {
+        // Overflow / Inf -> +/-Inf
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    if (abs_bits < 0x38800000u) {
+        // Subnormal or underflow to zero
+        if (abs_bits < 0x33000000u) {
+            return static_cast<uint16_t>(sign);
+        }
+        const uint32_t exp = (abs_bits >> 23) & 0xFFu;
+        const uint32_t mant = (abs_bits & 0x7FFFFFu) | 0x800000u;
+        const uint32_t shift = 126u - exp; // in [14..24]
+        const uint32_t half_mant = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        const uint32_t half_way = 1u << (shift - 1u);
+        uint32_t rounded = half_mant;
+        if (rem > half_way || (rem == half_way && (half_mant & 1u) != 0u)) {
+            ++rounded;
+        }
+        return static_cast<uint16_t>(sign | rounded);
+    }
+
+    const uint32_t exp = ((abs_bits >> 23) - 112u) << 10;
+    const uint32_t mant = (abs_bits & 0x7FFFFFu) >> 13;
+    const uint32_t rem = abs_bits & 0x1FFFu;
+    uint32_t result = sign | exp | mant;
+    if (rem > 0x1000u || (rem == 0x1000u && (mant & 1u) != 0u)) {
+        ++result;
+    }
+    return static_cast<uint16_t>(result);
+}
+
+inline float fp16_to_f32_portable(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127u - 14u;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            out = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
 inline uint16_t f32_to_fp16(float x) {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
     // Hardware F16C instruction: exact IEEE-754 FP16 with full subnormal support & RNE!
     return static_cast<uint16_t>(
         _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
+#else
+    return f32_to_fp16_portable(x);
+#endif
 }
 
 inline float fp16_to_f32(uint16_t h) {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+#else
+    return fp16_to_f32_portable(h);
+#endif
 }
+
+#if STRIX_HAS_VULKAN
 
 // Quantize a [rows, cols] BF16 matrix into canonical GGML Q4_K (144 bytes per 256 elements).
 void quantize_bf16_to_q4_k(const uint16_t* src, uint8_t* dst, uint32_t rows, uint32_t cols) {
@@ -157,15 +245,27 @@ void quantize_bf16_to_q8_0(const uint16_t* src, uint8_t* dst, uint32_t rows, uin
     for (auto& th : ts) th.join();
 }
 
-// Push-constant layouts are defined in strix/vk_runtime.h:
-//   strix::DFlashOpsPushConstants (72 B) & strix::DFlashAttnPushConstants (88 B)
-
 inline bool is_ggml_quant_type(GgmlType t) {
     return t == GgmlType::Q4_K || t == GgmlType::Q5_K || t == GgmlType::Q6_K ||
            t == GgmlType::Q8_0 || t == GgmlType::Q3_K;
 }
 
-inline bool dflash_can_wmma(const VkRuntime* rt, const TensorRef& w, uint32_t batch) {
+template <typename WRef>
+inline TensorRef to_tensor_ref(const WRef& w) {
+    TensorRef tr{};
+    tr.bda      = w.bda;
+    tr.host_ptr = w.host_ptr;
+    tr.type     = w.type;
+    tr.ne[0]    = w.ne[0];
+    tr.ne[1]    = w.ne[1];
+    tr.ne[2]    = w.ne[2];
+    tr.ne[3]    = w.ne[3];
+    tr.bytes    = w.bytes;
+    return tr;
+}
+
+template <typename WRef>
+inline bool dflash_can_wmma(const VkRuntime* rt, const WRef& w, uint32_t batch) {
     if (!rt || !rt->caps().has_coop_matrix_f16) return false;
     const uint32_t K = w.in_dim();
     const uint32_t N = w.out_dim();
@@ -178,7 +278,8 @@ inline bool dflash_can_wmma(const VkRuntime* rt, const TensorRef& w, uint32_t ba
     return k_ok && (batch >= 16u || small_b);
 }
 
-inline bool dflash_supports_dp4a(const TensorRef& w, uint32_t batch) {
+template <typename WRef>
+inline bool dflash_supports_dp4a(const WRef& w, uint32_t batch) {
     if (!is_ggml_quant_type(w.type)) return false;
     const uint32_t K = w.in_dim();
     if ((K & 31u) != 0u) return false;
@@ -302,6 +403,8 @@ int32_t parse_rescore_env() {
     return 1; // auto
 }
 
+#endif // STRIX_HAS_VULKAN
+
 } // namespace
 
 DFlash2Drafter::~DFlash2Drafter() {
@@ -309,6 +412,7 @@ DFlash2Drafter::~DFlash2Drafter() {
 }
 
 void DFlash2Drafter::destroy() {
+#if STRIX_HAS_VULKAN
     if (rt_) {
         if (rt_->device() != VK_NULL_HANDLE) {
             for (auto& row : draft_cb_cache_) {
@@ -339,6 +443,11 @@ void DFlash2Drafter::destroy() {
         }
     }
     arena_.destroy();
+#else
+    for (auto& row : draft_cb_cache_) {
+        for (auto& s : row) s = {};
+    }
+#endif
     archive_.close();
     layers_.clear();
     kv_k_.clear();
@@ -358,6 +467,7 @@ void DFlash2Drafter::destroy() {
     rescore_248k_window_  = 0;
     last_draft_start_pos_ = -1;
     last_target_out_bda_  = 0;
+    active_batch_         = 1;
     sel_hidden_bf16_ = nullptr;
     sel_prev_bf16_   = nullptr;
     sel_next_bf16_   = nullptr;
@@ -368,13 +478,100 @@ void DFlash2Drafter::destroy() {
     loaded_ = false;
 }
 
-TensorRef DFlash2Drafter::upload_weight(const std::string& name, int32_t target_quant, std::string* err) {
+void DFlash2Drafter::reset() {
+    rescore_248k_window_  = 0;
+    last_draft_start_pos_ = -1;
+    last_target_out_bda_  = 0;
+    active_batch_         = 1;
+#if STRIX_HAS_VULKAN
+    if (loaded_ && rt_ && rt_->device() != VK_NULL_HANDLE) {
+        if (!kv_k_.empty()) rt_->zero_buffers(kv_k_.data(), kv_k_.size());
+        if (!kv_v_.empty()) rt_->zero_buffers(kv_v_.data(), kv_v_.size());
+    }
+#endif
+}
+
+void DFlash2Drafter::record_tap(void* cmd_buf, uint64_t hidden_bda, int32_t layer_idx, uint32_t batch) {
+    if (!loaded_ || !cmd_buf || hidden_bda == 0) return;
+    const int32_t tap_slot = target_layer_slot(layer_idx);
+    if (tap_slot < 0) return;
+    active_batch_ = std::max<uint32_t>(1u, batch);
+    cmd_record_tap(static_cast<VkCommandBuffer>(cmd_buf), hidden_bda, tap_slot, batch);
+}
+
+void DFlash2Drafter::inject_context(void* cmd_buf, uint32_t start_pos, uint32_t n_tokens) {
+    if (!loaded_ || !cmd_buf || n_tokens == 0) return;
+    cmd_inject_context(static_cast<VkCommandBuffer>(cmd_buf), start_pos, n_tokens);
+}
+
+bool DFlash2Drafter::draft_tree(void* cmd_buf,
+                                const SpeculativeTargetView& view,
+                                int32_t anchor_tok,
+                                int32_t start_pos,
+                                int32_t max_nodes,
+                                DraftTree* out_tree) {
+    if (!out_tree) return false;
+    const int32_t target_nodes = std::clamp<int32_t>(max_nodes, 1, DraftTree::kMaxNodes);
+    if (target_nodes == 1) {
+        out_tree->num_nodes     = 1;
+        out_tree->token_ids[0]  = anchor_tok;
+        out_tree->parent_idx[0] = -1;
+        out_tree->draft_probs[0]= 1.0f;
+        return out_tree->rebuild_masks();
+    }
+    if (!loaded_) return false;
+    const int32_t n_draft_req = std::min<int32_t>(block_size_ - 1, target_nodes - 1);
+    const bool use_full = (view.shortlist_lm_head == 0 && view.shortlist_lm_head_ptr == nullptr && rescore_mode_ == 0);
+    return draft_block_core(static_cast<VkCommandBuffer>(cmd_buf),
+                            view,
+                            anchor_tok,
+                            start_pos,
+                            n_draft_req,
+                            use_full,
+                            /*out_draft=*/nullptr,
+                            out_tree,
+                            target_nodes);
+}
+
+void DFlash2Drafter::commit_accepted(void* cmd_buf, int32_t accepted_len, const int32_t* path_indices) {
+    if (!loaded_ || accepted_len <= 0) return;
+    bool contiguous = true;
+    if (path_indices) {
+        for (int32_t i = 0; i < accepted_len; ++i) {
+            if (path_indices[i] != i) {
+                contiguous = false;
+                break;
+            }
+        }
+    }
+    if (cmd_buf && contiguous && last_draft_start_pos_ >= 0) {
+        cmd_inject_context(static_cast<VkCommandBuffer>(cmd_buf),
+                           static_cast<uint32_t>(last_draft_start_pos_),
+                           static_cast<uint32_t>(accepted_len));
+    }
+    if (last_draft_start_pos_ >= 0) {
+        last_draft_start_pos_ += accepted_len;
+    }
+}
+
+void DFlash2Drafter::rollback_state(uint32_t new_pos) {
+    last_draft_start_pos_ = static_cast<int32_t>(new_pos) - 1;
+    rescore_248k_window_  = 0;
+}
+
+DFlash2Drafter::WeightRef DFlash2Drafter::upload_weight(const std::string& name, int32_t target_quant, std::string* err) {
+#if !STRIX_HAS_VULKAN
+    (void)name;
+    (void)target_quant;
+    if (err) *err = "Vulkan backend disabled (STRIX_HAS_VULKAN=0)";
+    return {};
+#else
     const GgufTensorInfo* ti = archive_.find_tensor(name);
     if (!ti) {
         if (err) *err = "DFlash2 missing tensor: " + name;
         return {};
     }
-    TensorRef ref{};
+    WeightRef ref{};
     for (int d = 0; d < 4; ++d) ref.ne[d] = static_cast<uint32_t>(ti->ne[d]);
 
     const int32_t eff_q = std::min(target_quant, quant_mode_);
@@ -444,6 +641,7 @@ TensorRef DFlash2Drafter::upload_weight(const std::string& name, int32_t target_
     ref.type     = ti->type;
     ref.bytes    = ti->byte_size;
     return ref;
+#endif
 }
 
 bool DFlash2Drafter::init(VkRuntime* rt,
@@ -453,12 +651,27 @@ bool DFlash2Drafter::init(VkRuntime* rt,
                           int32_t max_target_batch,
                           int32_t quant_mode,
                           std::string* err) {
+#if !STRIX_HAS_VULKAN
+    (void)rt;
+    (void)vk;
+    (void)gguf_path;
+    (void)shader_dir;
+    (void)max_target_batch;
+    (void)quant_mode;
+    destroy();
+    if (err) *err = "DFlash2Drafter requires Vulkan backend (STRIX_HAS_VULKAN=0)";
+    return false;
+#else
     destroy();
     rt_               = rt;
     vk_               = vk;
     quant_mode_       = quant_mode;
     max_target_batch_ = std::max<int32_t>(8, max_target_batch);
 
+    if (!rt_ || !vk_) {
+        if (err) *err = "DFlash2Drafter::init null VkRuntime/VkKernelDispatch";
+        return false;
+    }
     if (!archive_.open(gguf_path, err)) return false;
 
     n_layers_       = static_cast<int32_t>(archive_.get_u32("dflash.block_count", 5));
@@ -627,6 +840,7 @@ bool DFlash2Drafter::init(VkRuntime* rt,
                  quant_mode_ == 2 ? "Q4_K+Q8_0" : (quant_mode_ == 1 ? "Q8_0" : "BF16"),
                  static_cast<double>(arena_.total_allocated_bytes()) / (1024.0 * 1024.0));
     return true;
+#endif
 }
 
 int32_t DFlash2Drafter::target_layer_slot(int32_t layer_idx) const {
@@ -638,6 +852,9 @@ int32_t DFlash2Drafter::target_layer_slot(int32_t layer_idx) const {
 }
 
 void DFlash2Drafter::cmd_record_tap(VkCommandBuffer cb, uint64_t mixed_bda, int32_t tap_slot, uint32_t batch) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)mixed_bda; (void)tap_slot; (void)batch;
+#else
     if (!loaded_ || tap_slot < 0) return;
     DFlashOpsPushConstants pc{};
     pc.a_addr = mixed_bda;
@@ -649,17 +866,22 @@ void DFlash2Drafter::cmd_record_tap(VkCommandBuffer cb, uint64_t mixed_bda, int3
     pc.f0     = static_cast<float>(batch);
     const uint32_t total = batch * static_cast<uint32_t>(d_model_);
     rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (total + 255u) / 256u);
+#endif
 }
 
 void DFlash2Drafter::cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, uint32_t n_tokens) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)start_pos; (void)n_tokens;
+#else
     if (!loaded_ || n_tokens == 0) return;
     // 1. inp_g = RMSNorm(taps @ fc^T, enc_norm)
+    const TensorRef fc_ref = to_tensor_ref(fc_);
     if (!dflash_can_wmma(rt_, fc_, n_tokens) && dflash_supports_dp4a(fc_, n_tokens)) {
         vk_->cmd_quantize_q8_1(cb, taps_.bda, q8_q_.bda, q8_ds_.bda, fc_.in_dim(), n_tokens);
         rt_->cmd_barrier_compute(cb);
-        vk_->cmd_linear(cb, fc_, 0ul, q8_q_.bda, q8_ds_.bda, inj_h_.bda, n_tokens, true);
+        vk_->cmd_linear(cb, fc_ref, 0ul, q8_q_.bda, q8_ds_.bda, inj_h_.bda, n_tokens, true);
     } else {
-        vk_->cmd_linear(cb, fc_, taps_.bda, 0ul, 0ul, inj_h_.bda, n_tokens, false);
+        vk_->cmd_linear(cb, fc_ref, taps_.bda, 0ul, 0ul, inj_h_.bda, n_tokens, false);
     }
     rt_->cmd_barrier_compute(cb);
 
@@ -690,8 +912,8 @@ void DFlash2Drafter::cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, 
         const auto& lw = layers_[il];
         const bool k_dp4a = inj_q8_ready && !dflash_can_wmma(rt_, lw.attn_k, n_tokens) && dflash_supports_dp4a(lw.attn_k, n_tokens);
         const bool v_dp4a = inj_q8_ready && !dflash_can_wmma(rt_, lw.attn_v, n_tokens) && dflash_supports_dp4a(lw.attn_v, n_tokens);
-        vk_->cmd_linear(cb, lw.attn_k, k_dp4a ? 0ul : inj_h_.bda, k_dp4a ? q8_q_.bda : 0ul, k_dp4a ? q8_ds_.bda : 0ul, inj_k_.bda, n_tokens, k_dp4a);
-        vk_->cmd_linear(cb, lw.attn_v, v_dp4a ? 0ul : inj_h_.bda, v_dp4a ? q8_q_.bda : 0ul, v_dp4a ? q8_ds_.bda : 0ul, inj_v_.bda, n_tokens, v_dp4a);
+        vk_->cmd_linear(cb, to_tensor_ref(lw.attn_k), k_dp4a ? 0ul : inj_h_.bda, k_dp4a ? q8_q_.bda : 0ul, k_dp4a ? q8_ds_.bda : 0ul, inj_k_.bda, n_tokens, k_dp4a);
+        vk_->cmd_linear(cb, to_tensor_ref(lw.attn_v), v_dp4a ? 0ul : inj_h_.bda, v_dp4a ? q8_q_.bda : 0ul, v_dp4a ? q8_ds_.bda : 0ul, inj_v_.bda, n_tokens, v_dp4a);
         rt_->cmd_barrier_compute(cb);
 
         DFlashOpsPushConstants pc{};
@@ -708,6 +930,19 @@ void DFlash2Drafter::cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, 
         rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), static_cast<uint32_t>(n_kv_heads_), n_tokens);
         rt_->cmd_barrier_compute(cb);
     }
+#endif
+}
+
+bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
+                                 const SpeculativeTargetView& view,
+                                 int32_t anchor_tok,
+                                 int32_t start_pos,
+                                 int32_t* out_draft,
+                                 int32_t max_draft,
+                                 bool use_full_lmhead) {
+    if (!out_draft) return false;
+    return draft_block_core(cb, view, anchor_tok, start_pos, max_draft, use_full_lmhead,
+                            out_draft, /*out_tree=*/nullptr, 0);
 }
 
 bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
@@ -719,27 +954,88 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                                  int32_t* out_draft,
                                  int32_t max_draft,
                                  bool use_full_lmhead) {
-    if (!loaded_ || !out_draft) return false;
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)target_w; (void)target_sc; (void)shortlist;
+    (void)anchor_tok; (void)start_pos; (void)out_draft; (void)max_draft; (void)use_full_lmhead;
+    return false;
+#else
+    if (!out_draft) return false;
+    SpeculativeTargetView view{};
+    view.embed_bda             = target_w.tok_embd_gpu.bda;
+    view.lm_head_bda           = target_w.output.bda;
+    view.logits_bda            = target_sc.logits.bda;
+    view.logits_bytes          = target_sc.logits.size;
+    view.argmax_bda            = target_sc.argmax_out.bda;
+    view.tok_embd_host_ptr     = target_w.tok_embd_host_ptr;
+    view.tok_embd_type         = static_cast<int32_t>(target_w.tok_embd_type);
+    view.lm_head_type          = static_cast<int32_t>(target_w.output.type);
+    view.d_model               = target_w.output.valid() ? static_cast<int32_t>(target_w.output.in_dim())
+                                                         : target_w.cfg.d_model;
+    view.vocab_size            = target_w.output.valid() ? static_cast<int32_t>(target_w.output.out_dim())
+                                                         : target_w.cfg.vocab_size;
+    view.n_layers              = target_w.cfg.n_layers;
+    view.shortlist_lm_head     = (shortlist && shortlist->valid()) ? 1 : 0;
+    view.shortlist_lm_head_ptr = shortlist;
+    for (size_t i = 0; i < target_layers_.size() && i < 8; ++i) {
+        view.tap_layer_slots[i] = target_layers_[i];
+    }
+    return draft_block_core(cb, view, anchor_tok, start_pos, max_draft, use_full_lmhead,
+                            out_draft, /*out_tree=*/nullptr, 0);
+#endif
+}
+
+bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
+                                      const SpeculativeTargetView& view,
+                                      int32_t anchor_tok,
+                                      int32_t start_pos,
+                                      int32_t max_draft,
+                                      bool use_full_lmhead,
+                                      int32_t* out_draft,
+                                      DraftTree* out_tree,
+                                      int32_t max_tree_nodes) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)view; (void)anchor_tok; (void)start_pos; (void)max_draft;
+    (void)use_full_lmhead; (void)out_draft; (void)out_tree; (void)max_tree_nodes;
+    return false;
+#else
+    if (!loaded_ || (!out_draft && !out_tree)) return false;
+    if (!view.tok_embd_host_ptr) return false;
+    if (view.d_model > 0 && view.d_model != d_model_) return false;
+
     const uint32_t B = static_cast<uint32_t>(block_size_);
     const uint32_t D = static_cast<uint32_t>(d_model_);
     const uint32_t n_draft = static_cast<uint32_t>(std::clamp<int32_t>(max_draft, 1, block_size_ - 1));
     const int32_t  K = std::clamp<int32_t>(selector_top_k_, 1, 32);
 
     // 1. Write [anchor_tok, MASK, MASK, ..., MASK] target embeddings into blk_h_ (write-only to WC VRAM!)
-    if (mask_emb_src_ != target_w.tok_embd_host_ptr) {
-        avx512::extract_embedding_row(target_w.tok_embd_type, target_w.tok_embd_host_ptr,
+    const GgmlType emb_type = static_cast<GgmlType>(view.tok_embd_type);
+    if (mask_emb_src_ != view.tok_embd_host_ptr) {
+        avx512::extract_embedding_row(emb_type, view.tok_embd_host_ptr,
                                       mask_token_id_, d_model_, mask_emb_f32_.data());
-        mask_emb_src_ = target_w.tok_embd_host_ptr;
+        mask_emb_src_ = view.tok_embd_host_ptr;
     }
     float* h_host = static_cast<float*>(blk_h_.host_ptr);
-    avx512::extract_embedding_row(target_w.tok_embd_type, target_w.tok_embd_host_ptr,
+    avx512::extract_embedding_row(emb_type, view.tok_embd_host_ptr,
                                   anchor_tok, d_model_, h_host);
     for (uint32_t b = 1; b < B; ++b) {
         std::memcpy(h_host + b * D, mask_emb_f32_.data(), static_cast<size_t>(D) * sizeof(float));
     }
 
-    const uint32_t full_vocab = target_w.output.valid() ? target_w.output.out_dim()
-                                                      : static_cast<uint32_t>(target_w.cfg.vocab_size);
+    const uint32_t full_vocab = (view.vocab_size > 0) ? static_cast<uint32_t>(view.vocab_size)
+                                                      : static_cast<uint32_t>(vocab_size_);
+    const GgmlType lm_type = static_cast<GgmlType>(view.lm_head_type);
+    TensorRef target_output_ref{};
+    target_output_ref.bda   = view.lm_head_bda;
+    target_output_ref.type  = lm_type;
+    target_output_ref.ne[0] = D;
+    target_output_ref.ne[1] = full_vocab;
+
+    ShortlistLmHead* shortlist = static_cast<ShortlistLmHead*>(view.shortlist_lm_head_ptr);
+    const bool has_valid_shortlist = (shortlist != nullptr && shortlist->valid());
+    const bool has_logits_buf = (view.logits_bda != 0) &&
+                                (view.logits_bytes == 0 ||
+                                 view.logits_bytes >= static_cast<size_t>(n_draft) * full_vocab * sizeof(float));
+
     const bool rescore_pipes_ready = p_q6k_to_q2k_.valid() && p_gemv_q2k_[0].valid() &&
                                      p_gemv_q2k_[1].valid() && p_gemv_q2k_[2].valid() &&
                                      p_gemv_q2k_[3].valid() && p_topk_s1_.valid() &&
@@ -750,17 +1046,15 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
     bool use_rescore = (!use_full_lmhead &&
                         rescore_mode_ != 0 &&
                         rescore_pipes_ready &&
-                        target_w.output.valid() &&
-                        target_w.output.type == GgmlType::Q6_K &&
-                        (target_w.output.in_dim() == D) &&
+                        target_output_ref.valid() &&
+                        target_output_ref.type == GgmlType::Q6_K &&
                         (D % 256u == 0u) &&
                         full_vocab >= kRescoreK &&
-                        target_sc.logits.valid() &&
-                        target_sc.logits.size >= static_cast<size_t>(n_draft) * full_vocab * sizeof(float));
+                        has_logits_buf);
 
     // Lazy on-GPU Q6_K -> canonical GGML Q2_K quantization (0 host staging, non-ReBAR safe!)
     if (use_rescore &&
-        (!q2k_ready_ || q2k_src_bda_ != target_w.output.bda ||
+        (!q2k_ready_ || q2k_src_bda_ != target_output_ref.bda ||
          q2k_src_rows_ != full_vocab || q2k_src_cols_ != D)) {
         const uint32_t nb = D >> 8;
         const size_t q2k_bytes = static_cast<size_t>(full_vocab) * nb * 84ull;
@@ -787,7 +1081,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                 const uint32_t n_wg = (total_blks + 3u) >> 2u;
                 const uint32_t gx = std::min<uint32_t>(n_wg, 32768u);
                 const uint32_t gy = (n_wg + 32767u) / 32768u;
-                PcQ6KToQ2K pc_q{target_w.output.bda, q2k_head_.bda, D, full_vocab};
+                PcQ6KToQ2K pc_q{target_output_ref.bda, q2k_head_.bda, D, full_vocab};
                 rt_->begin_cmd(qcb, /*one_time_submit=*/true);
                 rt_->cmd_dispatch(qcb, p_q6k_to_q2k_, &pc_q, sizeof(pc_q), gx, gy, 1u);
                 rt_->cmd_barrier_compute(qcb);
@@ -796,7 +1090,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                 rt_->free_command_buffer(qcb);
 
                 q2k_ready_    = true;
-                q2k_src_bda_  = target_w.output.bda;
+                q2k_src_bda_  = target_output_ref.bda;
                 q2k_src_rows_ = full_vocab;
                 q2k_src_cols_ = D;
                 std::fprintf(stderr,
@@ -809,9 +1103,9 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
     }
 
     // Adaptive 98K vs 248K DraftVocab gate (window=32 steps on non-special token >= 98304)
-    if (last_target_out_bda_ != target_w.output.bda || start_pos <= last_draft_start_pos_) {
+    if (last_target_out_bda_ != target_output_ref.bda || start_pos <= last_draft_start_pos_) {
         rescore_248k_window_ = 0;
-        last_target_out_bda_ = target_w.output.bda;
+        last_target_out_bda_ = target_output_ref.bda;
     }
     last_draft_start_pos_ = start_pos;
 
@@ -830,14 +1124,18 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         }
     }
 
-    const bool use_shortlist = (!use_full_lmhead && !use_rescore && shortlist && shortlist->valid());
+    const bool use_shortlist = (!use_full_lmhead && !use_rescore && has_valid_shortlist);
+    if (!use_rescore && !use_shortlist && (!target_output_ref.valid() || !has_logits_buf)) {
+        return false;
+    }
+
     // vocab_mode: 0=16K shortlist, 1=98K Q2_K->Q6_K, 2=248K Q2_K->Q6_K, 3=full lmhead
     const uint32_t vocab_mode = use_rescore ? (use_248k ? 2u : 1u) : (use_shortlist ? 0u : 3u);
     const uint32_t lm_vocab = use_rescore
         ? (use_248k ? full_vocab : std::min<uint32_t>(kDraftPrefixVocab, full_vocab))
-        : (use_shortlist ? shortlist->active_count() : static_cast<uint32_t>(target_w.cfg.vocab_size));
-    const uint64_t target_out_bda = use_rescore ? target_w.output.bda
-                                                : (use_shortlist ? shortlist->weights_bda() : target_w.output.bda);
+        : (use_shortlist ? shortlist->active_count() : full_vocab);
+    const uint64_t target_out_bda = use_rescore ? target_output_ref.bda
+                                                : (use_shortlist ? shortlist->weights_bda() : target_output_ref.bda);
 
     // 2. Update host-visible DFlashControlBlock for pre-recorded CB execution
     const bool use_prerecorded = ctrl_buf_.valid() && ctrl_buf_.host_ptr != nullptr &&
@@ -882,7 +1180,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             }
 
             // 2b. Dynamic conv projection + pre-attn conv (side=0): blk_norm_ -> blk_conv_
-            linear_q8(lw.attn_conv_proj, blk_norm_.bda, blk_dyn_.bda, B);
+            linear_q8(to_tensor_ref(lw.attn_conv_proj), blk_norm_.bda, blk_dyn_.bda, B);
             rt_->cmd_barrier_compute(rec_cb);
             {
                 DFlashOpsPushConstants pc{};
@@ -909,9 +1207,9 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                     vk_->cmd_quantize_q8_1(rec_cb, blk_conv_.bda, q8_q_.bda, q8_ds_.bda, D, B);
                     rt_->cmd_barrier_compute(rec_cb);
                 }
-                vk_->cmd_linear(rec_cb, lw.attn_q, q_dp4a ? 0ul : blk_conv_.bda, q_dp4a ? q8_q_.bda : 0ul, q_dp4a ? q8_ds_.bda : 0ul, blk_q_.bda, B, q_dp4a);
-                vk_->cmd_linear(rec_cb, lw.attn_k, k_dp4a ? 0ul : blk_conv_.bda, k_dp4a ? q8_q_.bda : 0ul, k_dp4a ? q8_ds_.bda : 0ul, blk_k_.bda, B, k_dp4a);
-                vk_->cmd_linear(rec_cb, lw.attn_v, v_dp4a ? 0ul : blk_conv_.bda, v_dp4a ? q8_q_.bda : 0ul, v_dp4a ? q8_ds_.bda : 0ul, blk_v_.bda, B, v_dp4a);
+                vk_->cmd_linear(rec_cb, to_tensor_ref(lw.attn_q), q_dp4a ? 0ul : blk_conv_.bda, q_dp4a ? q8_q_.bda : 0ul, q_dp4a ? q8_ds_.bda : 0ul, blk_q_.bda, B, q_dp4a);
+                vk_->cmd_linear(rec_cb, to_tensor_ref(lw.attn_k), k_dp4a ? 0ul : blk_conv_.bda, k_dp4a ? q8_q_.bda : 0ul, k_dp4a ? q8_ds_.bda : 0ul, blk_k_.bda, B, k_dp4a);
+                vk_->cmd_linear(rec_cb, to_tensor_ref(lw.attn_v), v_dp4a ? 0ul : blk_conv_.bda, v_dp4a ? q8_q_.bda : 0ul, v_dp4a ? q8_ds_.bda : 0ul, blk_v_.bda, B, v_dp4a);
                 rt_->cmd_barrier_compute(rec_cb);
             }
 
@@ -957,7 +1255,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             }
 
             // 2f. O projection + post-attn conv (side=1) + residual add into blk_h_
-            linear_q8(lw.attn_output, blk_attn_.bda, blk_out_.bda, B);
+            linear_q8(to_tensor_ref(lw.attn_output), blk_attn_.bda, blk_out_.bda, B);
             rt_->cmd_barrier_compute(rec_cb);
             {
                 DFlashOpsPushConstants pc{};
@@ -994,7 +1292,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                 rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), B);
                 rt_->cmd_barrier_compute(rec_cb);
             }
-            linear_q8(lw.ffn_conv_proj, blk_norm_.bda, blk_dyn_.bda, B);
+            linear_q8(to_tensor_ref(lw.ffn_conv_proj), blk_norm_.bda, blk_dyn_.bda, B);
             rt_->cmd_barrier_compute(rec_cb);
             {
                 DFlashOpsPushConstants pc{};
@@ -1018,8 +1316,8 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                     vk_->cmd_quantize_q8_1(rec_cb, blk_conv_.bda, q8_q_.bda, q8_ds_.bda, D, B);
                     rt_->cmd_barrier_compute(rec_cb);
                 }
-                vk_->cmd_linear(rec_cb, lw.ffn_gate, g_dp4a ? 0ul : blk_conv_.bda, g_dp4a ? q8_q_.bda : 0ul, g_dp4a ? q8_ds_.bda : 0ul, blk_gate_.bda, B, g_dp4a);
-                vk_->cmd_linear(rec_cb, lw.ffn_up,   u_dp4a ? 0ul : blk_conv_.bda, u_dp4a ? q8_q_.bda : 0ul, u_dp4a ? q8_ds_.bda : 0ul, blk_up_.bda,   B, u_dp4a);
+                vk_->cmd_linear(rec_cb, to_tensor_ref(lw.ffn_gate), g_dp4a ? 0ul : blk_conv_.bda, g_dp4a ? q8_q_.bda : 0ul, g_dp4a ? q8_ds_.bda : 0ul, blk_gate_.bda, B, g_dp4a);
+                vk_->cmd_linear(rec_cb, to_tensor_ref(lw.ffn_up),   u_dp4a ? 0ul : blk_conv_.bda, u_dp4a ? q8_q_.bda : 0ul, u_dp4a ? q8_ds_.bda : 0ul, blk_up_.bda,   B, u_dp4a);
                 rt_->cmd_barrier_compute(rec_cb);
             }
             {
@@ -1032,7 +1330,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                 rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), (pc.p0 + 255u) / 256u);
                 rt_->cmd_barrier_compute(rec_cb);
             }
-            linear_q8(lw.ffn_down, blk_act_.bda, blk_out_.bda, B);
+            linear_q8(to_tensor_ref(lw.ffn_down), blk_act_.bda, blk_out_.bda, B);
             rt_->cmd_barrier_compute(rec_cb);
             {
                 DFlashOpsPushConstants pc{};
@@ -1083,14 +1381,14 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             const uint32_t n_wg = (lm_vocab + 3u) >> 2u;
             const uint32_t gx = std::min<uint32_t>(n_wg, 32768u);
             const uint32_t gy = (n_wg + 32767u) / 32768u;
-            PcGemvQ2K pc_q2{q2k_head_.bda, q8_q_.bda, q8_ds_.bda, target_sc.logits.bda, D, lm_vocab, n_draft, 0u};
+            PcGemvQ2K pc_q2{q2k_head_.bda, q8_q_.bda, q8_ds_.bda, view.logits_bda, D, lm_vocab, n_draft, 0u};
             rt_->cmd_dispatch(rec_cb, p_gemv_q2k_[b_idx], &pc_q2, sizeof(pc_q2), gx, gy, 1u);
             rt_->cmd_barrier_compute(rec_cb);
 
             // 4c. 2-Stage Radix Top-64 -> coarse_ids_ [n_draft, 64]
             const uint32_t n_chunks = std::min<uint32_t>(2048u / kRescoreK, std::max<uint32_t>(1u, lm_vocab / 1024u));
             PcTopkRadix pc_tk{
-                target_sc.logits.bda, topk_scratch_vals_.bda, topk_scratch_ids_.bda,
+                view.logits_bda, topk_scratch_vals_.bda, topk_scratch_ids_.bda,
                 coarse_ids_.bda, coarse_vals_.bda, ctrl_bda,
                 lm_vocab, kRescoreK, n_chunks, n_draft
             };
@@ -1100,7 +1398,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             rt_->cmd_barrier_compute(rec_cb);
 
             // 4d. Exact Q6_K Direct-FP32 rescore on ONLY the 64 candidate rows per draft token
-            vk_->cmd_lm_head_indexed(rec_cb, target_w.output, masked_h_bda, 0ul, 0ul,
+            vk_->cmd_lm_head_indexed(rec_cb, target_output_ref, masked_h_bda, 0ul, 0ul,
                                      coarse_ids_.bda, kRescoreK, rescore_logits_.bda, D, n_draft);
             rt_->cmd_barrier_compute(rec_cb);
 
@@ -1125,8 +1423,8 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                 linear_q8(sl_w, masked_h_bda, blk_logits_.bda, n_draft);
                 lm_logits_bda = blk_logits_.bda;
             } else {
-                linear_q8(target_w.output, masked_h_bda, target_sc.logits.bda, n_draft);
-                lm_logits_bda = target_sc.logits.bda;
+                linear_q8(target_output_ref, masked_h_bda, view.logits_bda, n_draft);
+                lm_logits_bda = view.logits_bda;
             }
             rt_->cmd_barrier_compute(rec_cb);
             {
@@ -1162,8 +1460,11 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         }
         rt_->submit_and_wait(slot.cb);
     } else {
-        record_draft_cb(cb, /*one_time=*/true, 0ul);
-        rt_->submit_and_wait(cb);
+        VkCommandBuffer run_cb = cb ? cb : rt_->alloc_command_buffer();
+        if (run_cb == VK_NULL_HANDLE) return false;
+        record_draft_cb(run_cb, /*one_time=*/true, 0ul);
+        rt_->submit_and_wait(run_cb);
+        if (!cb) rt_->free_command_buffer(run_cb);
     }
 
     // 5. CPU Candidate Selector (reads ONLY n_draft*K top-K entries + masked rows 1..n_draft of blk_norm_!)
@@ -1212,36 +1513,121 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         }
     }
 
-    // Greedy walk over positions 0..n_draft-1 (corresponding to block positions 1..7)
-    int32_t prev_tok = anchor_tok;
     if (cond_cache_.size() < static_cast<size_t>(R)) {
         cond_cache_.resize(static_cast<size_t>(R));
     }
     float* cond = cond_cache_.data();
-    for (uint32_t i = 0; i < n_draft; ++i) {
-        const float* gate = gate_cache_.data() + static_cast<size_t>(i) * R;
-        const uint16_t* prev_row = sel_prev_bf16_ + static_cast<size_t>(prev_tok) * R;
+
+    auto score_step = [&](uint32_t pos_idx, int32_t parent_tok,
+                          std::pair<int32_t, float>* out_ranked, int32_t& out_cnt) {
+        out_cnt = 0;
+        const float* gate = gate_cache_.data() + static_cast<size_t>(pos_idx) * R;
+        const uint16_t* prev_row = sel_prev_bf16_ + static_cast<size_t>(parent_tok) * R;
         for (int32_t r = 0; r < R; ++r) {
             cond[r] = bf16_to_f32(prev_row[r]) * gate[r];
         }
-
-        int32_t best_tok = cand_ids[i * K];
-        float   best_sc  = -1e30f;
+        float max_sc = -1e30f;
         for (int32_t k = 0; k < K; ++k) {
-            const int32_t cid = cand_ids[i * K + k];
+            const int32_t cid = cand_ids[pos_idx * K + k];
             if (cid < 0 || cid >= vocab_size_) continue;
             const uint16_t* next_row = sel_next_bf16_ + static_cast<size_t>(cid) * R;
             const float dot = dot_f32_bf16_simd(cond, next_row, R);
-            const float sc = cand_unary[i * K + k] + dot;
-            if (sc > best_sc) {
-                best_sc  = sc;
-                best_tok = cid;
+            const float sc  = cand_unary[pos_idx * K + k] + dot;
+            out_ranked[out_cnt++] = {cid, sc};
+            if (sc > max_sc) max_sc = sc;
+        }
+        if (out_cnt <= 0) return;
+        std::sort(out_ranked, out_ranked + out_cnt,
+                  [](const auto& a, const auto& b) { return a.second > b.second; });
+        double z = 0.0;
+        for (int32_t j = 0; j < out_cnt; ++j) {
+            out_ranked[j].second = std::exp(out_ranked[j].second - max_sc);
+            z += static_cast<double>(out_ranked[j].second);
+        }
+        if (z > 0.0) {
+            const float inv_z = static_cast<float>(1.0 / z);
+            for (int32_t j = 0; j < out_cnt; ++j) out_ranked[j].second *= inv_z;
+        }
+    };
+
+    // Primary greedy walk over positions 0..n_draft-1
+    std::pair<int32_t, float> ranked[8][32];
+    int32_t ranked_cnt[8] = {};
+    int32_t primary_toks[8] = {};
+    float   primary_probs[8] = {};
+    int32_t prev_tok = anchor_tok;
+    for (uint32_t i = 0; i < n_draft; ++i) {
+        score_step(i, prev_tok, ranked[i], ranked_cnt[i]);
+        const int32_t best_tok  = (ranked_cnt[i] > 0) ? ranked[i][0].first : cand_ids[i * K];
+        const float   best_prob = (ranked_cnt[i] > 0) ? ranked[i][0].second : 1.0f;
+        primary_toks[i]  = best_tok;
+        primary_probs[i] = best_prob;
+        if (out_draft) out_draft[i] = best_tok;
+        prev_tok = best_tok;
+    }
+
+    if (out_tree) {
+        const int32_t cap_nodes = std::clamp<int32_t>(max_tree_nodes, 1, DraftTree::kMaxNodes);
+        out_tree->num_nodes      = 1;
+        out_tree->token_ids[0]   = anchor_tok;
+        out_tree->parent_idx[0]  = -1;
+        out_tree->draft_probs[0] = 1.0f;
+
+        // Emit primary chain [1..n_draft]
+        for (uint32_t i = 0; i < n_draft && out_tree->num_nodes < cap_nodes; ++i) {
+            const int32_t idx = out_tree->num_nodes++;
+            out_tree->token_ids[idx]   = primary_toks[i];
+            out_tree->parent_idx[idx]  = static_cast<int32_t>(i); // node 0..n_draft-1
+            out_tree->draft_probs[idx] = primary_probs[i];
+        }
+
+        // Expand multi-branch Top-K alternatives when cap_nodes > n_draft + 1 (up to 16 nodes)
+        if (cap_nodes > static_cast<int32_t>(n_draft) + 1) {
+            struct BranchSeed {
+                int32_t node_idx;
+                uint32_t depth_pos; // index into cand_ids (0..n_draft-1)
+            };
+            std::vector<BranchSeed> added_branches;
+
+            // Pass 1: Add runner-up alternatives along the primary path (depth 0..n_draft-1)
+            for (uint32_t i = 0; i < n_draft && out_tree->num_nodes < cap_nodes; ++i) {
+                for (int32_t r_idx = 1; r_idx < ranked_cnt[i] && r_idx <= 2 && out_tree->num_nodes < cap_nodes; ++r_idx) {
+                    if (ranked[i][r_idx].second < 0.05f && r_idx > 1) break;
+                    const int32_t b_idx = out_tree->num_nodes++;
+                    out_tree->token_ids[b_idx]   = ranked[i][r_idx].first;
+                    out_tree->parent_idx[b_idx]  = static_cast<int32_t>(i);
+                    out_tree->draft_probs[b_idx] = ranked[i][r_idx].second;
+                    if (i + 1u < n_draft) {
+                        added_branches.push_back({b_idx, i + 1u});
+                    }
+                }
+            }
+
+            // Pass 2: Extend promising secondary branches using already-computed gate_cache_
+            std::pair<int32_t, float> sub_ranked[32];
+            int32_t sub_cnt = 0;
+            for (size_t bi = 0; bi < added_branches.size() && out_tree->num_nodes < cap_nodes; ++bi) {
+                int32_t cur_node = added_branches[bi].node_idx;
+                uint32_t d_pos   = added_branches[bi].depth_pos;
+                for (int32_t ext = 0; ext < 2 && d_pos < n_draft && out_tree->num_nodes < cap_nodes; ++ext, ++d_pos) {
+                    score_step(d_pos, out_tree->token_ids[cur_node], sub_ranked, sub_cnt);
+                    if (sub_cnt <= 0) break;
+                    const int32_t c_idx = out_tree->num_nodes++;
+                    out_tree->token_ids[c_idx]   = sub_ranked[0].first;
+                    out_tree->parent_idx[c_idx]  = cur_node;
+                    out_tree->draft_probs[c_idx] = sub_ranked[0].second;
+                    cur_node = c_idx;
+                }
             }
         }
-        out_draft[i] = best_tok;
-        prev_tok     = best_tok;
+
+        if (!out_tree->rebuild_masks()) {
+            return false;
+        }
     }
+
     return true;
+#endif
 }
 
 size_t DFlash2Drafter::kv_backup_bytes() const {
@@ -1251,6 +1637,9 @@ size_t DFlash2Drafter::kv_backup_bytes() const {
 }
 
 void DFlash2Drafter::cmd_backup_kv(VkCommandBuffer cb, uint64_t dst_bda) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)dst_bda;
+#else
     if (!loaded_) return;
     const uint32_t layer_floats = static_cast<uint32_t>(sliding_window_ * n_kv_heads_ * head_dim_);
     uint64_t off = 0;
@@ -1260,9 +1649,13 @@ void DFlash2Drafter::cmd_backup_kv(VkCommandBuffer cb, uint64_t dst_bda) {
         vk_->cmd_copy_f32(cb, kv_v_[i].bda, dst_bda + off, layer_floats);
         off += static_cast<uint64_t>(layer_floats) * sizeof(float);
     }
+#endif
 }
 
 void DFlash2Drafter::cmd_restore_kv(VkCommandBuffer cb, uint64_t src_bda) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)src_bda;
+#else
     if (!loaded_) return;
     const uint32_t layer_floats = static_cast<uint32_t>(sliding_window_ * n_kv_heads_ * head_dim_);
     uint64_t off = 0;
@@ -1272,6 +1665,7 @@ void DFlash2Drafter::cmd_restore_kv(VkCommandBuffer cb, uint64_t src_bda) {
         vk_->cmd_copy_f32(cb, src_bda + off, kv_v_[i].bda, layer_floats);
         off += static_cast<uint64_t>(layer_floats) * sizeof(float);
     }
+#endif
 }
 
 } // namespace strix

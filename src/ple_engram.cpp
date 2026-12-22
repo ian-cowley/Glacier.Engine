@@ -225,6 +225,131 @@ inline void dequant_iq4_nl_row(const uint8_t* src, float* dst, int32_t head_dim,
 #endif
 }
 
+inline void get_scale_min_k4_ple(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+inline void dequant_q4_0_row(const uint8_t* src, float* dst, int32_t dim, float extra_scale) {
+    const int32_t nb = dim / 32;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        const float d = fp16_to_fp32(dh) * extra_scale;
+        const uint8_t* qs = blk + 2;
+        float* out = dst + static_cast<size_t>(b) * 32;
+        for (int l = 0; l < 16; ++l) {
+            out[l +  0] = static_cast<float>(static_cast<int>(qs[l] & 0x0F) - 8) * d;
+            out[l + 16] = static_cast<float>(static_cast<int>(qs[l] >> 4)   - 8) * d;
+        }
+    }
+}
+
+inline void dequant_q4_k_row(const uint8_t* src, float* dst, int32_t dim, float extra_scale) {
+    const int32_t nb = dim / 256;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 144;
+        uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&dmh, blk + 2, 2);
+        const float d    = fp16_to_fp32(dh)  * extra_scale;
+        const float dmin = fp16_to_fp32(dmh) * extra_scale;
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qs     = blk + 16;
+        float* out = dst + static_cast<size_t>(b) * 256;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+            get_scale_min_k4_ple(is + 0, scales, sc0, m0);
+            get_scale_min_k4_ple(is + 1, scales, sc1, m1);
+            const float d1 = d * static_cast<float>(sc0);
+            const float m_1 = dmin * static_cast<float>(m0);
+            const float d2 = d * static_cast<float>(sc1);
+            const float m_2 = dmin * static_cast<float>(m1);
+            const uint8_t* q = qs + (j / 2);
+            for (int l = 0; l < 32; ++l) {
+                out[j + l +  0] = d1 * static_cast<float>(q[l] & 0x0Fu) - m_1;
+                out[j + l + 32] = d2 * static_cast<float>(q[l] >> 4)    - m_2;
+            }
+            is += 2;
+        }
+    }
+}
+
+inline void dequant_q5_k_row(const uint8_t* src, float* dst, int32_t dim, float extra_scale) {
+    const int32_t nb = dim / 256;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 176;
+        uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&dmh, blk + 2, 2);
+        const float d    = fp16_to_fp32(dh)  * extra_scale;
+        const float dmin = fp16_to_fp32(dmh) * extra_scale;
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qh     = blk + 16;
+        const uint8_t* qs     = blk + 48;
+        float* out = dst + static_cast<size_t>(b) * 256;
+        int is = 0;
+        uint8_t u1 = 1u, u2 = 2u;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+            get_scale_min_k4_ple(is + 0, scales, sc0, m0);
+            get_scale_min_k4_ple(is + 1, scales, sc1, m1);
+            const float d1 = d * static_cast<float>(sc0);
+            const float m_1 = dmin * static_cast<float>(m0);
+            const float d2 = d * static_cast<float>(sc1);
+            const float m_2 = dmin * static_cast<float>(m1);
+            const uint8_t* q = qs + (j / 2);
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t h0 = (qh[l] & u1) ? 16u : 0u;
+                const uint8_t h1 = (qh[l] & u2) ? 16u : 0u;
+                out[j + l +  0] = d1 * static_cast<float>((q[l] & 0x0Fu) + h0) - m_1;
+                out[j + l + 32] = d2 * static_cast<float>((q[l] >> 4)    + h1) - m_2;
+            }
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+inline void dequant_q6_k_row(const uint8_t* src, float* dst, int32_t dim, float extra_scale) {
+    const int32_t nb = dim / 256;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 210;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk + 208, 2);
+        const float d = fp16_to_fp32(dh) * extra_scale;
+        float* out = dst + static_cast<size_t>(b) * 256;
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* ql_n = ql + n * 64;
+            const uint8_t* qh_n = qh + n * 32;
+            const int8_t*  sc_n = sc + n * 8;
+            float* out_n = out + n * 128;
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q1 = static_cast<int>((ql_n[l +  0] & 0x0Fu) | (((qh_n[l] >> 0) & 3u) << 4)) - 32;
+                const int q2 = static_cast<int>((ql_n[l + 32] & 0x0Fu) | (((qh_n[l] >> 2) & 3u) << 4)) - 32;
+                const int q3 = static_cast<int>((ql_n[l +  0] >> 4)    | (((qh_n[l] >> 4) & 3u) << 4)) - 32;
+                const int q4 = static_cast<int>((ql_n[l + 32] >> 4)    | (((qh_n[l] >> 6) & 3u) << 4)) - 32;
+                out_n[l +  0] = d * static_cast<float>(sc_n[is + 0]) * static_cast<float>(q1);
+                out_n[l + 32] = d * static_cast<float>(sc_n[is + 2]) * static_cast<float>(q2);
+                out_n[l + 64] = d * static_cast<float>(sc_n[is + 4]) * static_cast<float>(q3);
+                out_n[l + 96] = d * static_cast<float>(sc_n[is + 6]) * static_cast<float>(q4);
+            }
+        }
+    }
+}
+
 inline void dequant_row_any(GgmlType table_type,
                             const uint8_t* src,
                             float* out,
@@ -233,8 +358,20 @@ inline void dequant_row_any(GgmlType table_type,
                             const float* fp8_lut) {
     if (table_type == GgmlType::Q8_0) {
         dequant_q8_0_row(src, out, hdim, table_scale);
+    } else if (table_type == GgmlType::Q4_0) {
+        dequant_q4_0_row(src, out, hdim, table_scale);
+    } else if (table_type == GgmlType::Q4_K) {
+        dequant_q4_k_row(src, out, hdim, table_scale);
+    } else if (table_type == GgmlType::Q5_K) {
+        dequant_q5_k_row(src, out, hdim, table_scale);
+    } else if (table_type == GgmlType::Q6_K) {
+        dequant_q6_k_row(src, out, hdim, table_scale);
     } else if (table_type == GgmlType::I8) {
-        dequant_fp8_e4m3_row(src, out, hdim, table_scale, fp8_lut);
+        if (fp8_lut) {
+            dequant_fp8_e4m3_row(src, out, hdim, table_scale, fp8_lut);
+        } else {
+            for (int32_t d = 0; d < hdim; ++d) out[d] = fp8_e4m3fn_to_fp32(src[d]) * table_scale;
+        }
     } else if (table_type == GgmlType::IQ4_NL) {
         dequant_iq4_nl_row(src, out, hdim, table_scale);
     } else if (table_type == GgmlType::BF16) {
@@ -249,6 +386,134 @@ inline void dequant_row_any(GgmlType table_type,
     } else {
         std::memset(out, 0, static_cast<size_t>(hdim) * sizeof(float));
     }
+}
+
+inline float dot_f32_row(const float* a, const float* b, int32_t n) {
+    float sum = 0.0f;
+#if defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+#if defined(__FMA__) || defined(_MSC_VER)
+        acc = _mm256_fmadd_ps(va, vb, acc);
+#else
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(va, vb));
+#endif
+    }
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, acc);
+    sum = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    for (; i < n; ++i) sum += a[i] * b[i];
+#else
+    for (int32_t i = 0; i < n; ++i) sum += a[i] * b[i];
+#endif
+    return sum;
+}
+
+inline float dot_quant_row(GgmlType t, const uint8_t* w_row, const float* x, int32_t k, std::vector<float>& tmp) {
+    if (t == GgmlType::F32) {
+        return dot_f32_row(reinterpret_cast<const float*>(w_row), x, k);
+    }
+    if (t == GgmlType::BF16) {
+        const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w_row);
+        float sum = 0.0f;
+        for (int32_t i = 0; i < k; ++i) sum += bf16_to_fp32(w16[i]) * x[i];
+        return sum;
+    }
+    if (t == GgmlType::F16) {
+        const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w_row);
+        float sum = 0.0f;
+        for (int32_t i = 0; i < k; ++i) sum += fp16_to_fp32(w16[i]) * x[i];
+        return sum;
+    }
+    if (t == GgmlType::Q8_0) {
+        const int32_t nb = k / 32;
+        float sum = 0.0f;
+        for (int32_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = w_row + static_cast<size_t>(b) * 34;
+            uint16_t dh = 0;
+            std::memcpy(&dh, blk, 2);
+            const float d = fp16_to_fp32(dh);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+            const float* xb = x + static_cast<size_t>(b) * 32;
+            float bsum = 0.0f;
+            for (int l = 0; l < 32; ++l) bsum += static_cast<float>(qs[l]) * xb[l];
+            sum += d * bsum;
+        }
+        return sum;
+    }
+    if (static_cast<int32_t>(tmp.size()) < k) tmp.resize(static_cast<size_t>(k));
+    dequant_row_any(t, w_row, tmp.data(), k, 1.0f, nullptr);
+    return dot_f32_row(tmp.data(), x, k);
+}
+
+inline void matvec_direct_ple(const DirectPleTensorDesc& w,
+                              const float* x,
+                              float* y,
+                              int32_t k,
+                              int32_t n) {
+    const size_t rb = ggml_row_bytes(w.type, static_cast<uint64_t>(k));
+    std::vector<float> tmp;
+    for (int32_t r = 0; r < n; ++r) {
+        const uint8_t* row = w.host_ptr + static_cast<size_t>(r) * rb;
+        y[r] = dot_quant_row(w.type, row, x, k, tmp);
+    }
+}
+
+inline void rms_norm_ple(const float* x, const float* weight, float* dst, int32_t dim, float eps) {
+    float ss = dot_f32_row(x, x, dim);
+    const float inv = 1.0f / std::sqrt(ss / static_cast<float>(dim) + eps);
+    if (weight) {
+        for (int32_t i = 0; i < dim; ++i) dst[i] = x[i] * inv * weight[i];
+    } else {
+        for (int32_t i = 0; i < dim; ++i) dst[i] = x[i] * inv;
+    }
+}
+
+inline float gelu_tanh_ple(float x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+}
+
+inline bool load_f32_vector_from_tensor(const GgufTensorInfo* ti, std::vector<float>& out, std::string* err) {
+    if (!ti) return false;
+    if (!ti->host_ptr) {
+        if (err) *err = "DirectToken PLE norm/scale tensor '" + ti->name + "' has no host mmap pointer";
+        return false;
+    }
+    const size_t n = static_cast<size_t>(ti->ne[0]) * static_cast<size_t>(ti->ne[1]);
+    out.resize(n);
+    if (ti->type == GgmlType::F32) {
+        std::memcpy(out.data(), ti->host_ptr, n * sizeof(float));
+        return true;
+    }
+    if (ti->type == GgmlType::BF16) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(ti->host_ptr);
+        for (size_t i = 0; i < n; ++i) out[i] = bf16_to_fp32(s[i]);
+        return true;
+    }
+    if (ti->type == GgmlType::F16) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(ti->host_ptr);
+        for (size_t i = 0; i < n; ++i) out[i] = fp16_to_fp32(s[i]);
+        return true;
+    }
+    if (err) *err = "Unsupported norm/scale tensor type for '" + ti->name + "'";
+    return false;
+}
+
+inline DirectPleTensorDesc make_direct_desc(const GgufTensorInfo* ti) {
+    DirectPleTensorDesc d{};
+    if (!ti) return d;
+    d.host_ptr  = ti->host_ptr;
+    d.type      = ti->type;
+    d.ne[0]     = ti->ne[0];
+    d.ne[1]     = ti->ne[1];
+    d.ne[2]     = ti->ne[2];
+    d.ne[3]     = ti->ne[3];
+    d.byte_size = ti->byte_size;
+    return d;
 }
 
 inline uint64_t hash_row_idx(int64_t row) {
@@ -902,9 +1167,17 @@ void PleEngramEngine::destroy() {
         delete impl_;
         impl_ = nullptr;
     }
-    table_ptr_      = nullptr;
-    direct_enabled_ = false;
-    total_rows_     = 0;
+    mode_                 = PleMode::NgramHash;
+    table_ptr_            = nullptr;
+    direct_enabled_       = false;
+    total_rows_           = 0;
+    direct_token_enabled_ = false;
+    direct_cfg_           = {};
+    direct_model_proj_    = {};
+    direct_proj_norm_.clear();
+    direct_tok_embd_      = {};
+    direct_tok_embd_scale_ = 1.0f;
+    direct_layers_.clear();
 }
 
 void ple_compute_ngram_rows(const PleConfig& cfg,
@@ -947,6 +1220,7 @@ void ple_compute_ngram_rows(const PleConfig& cfg,
 
 bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std::string* err) {
     destroy();
+    mode_ = PleMode::NgramHash;
     cfg_ = cfg;
     prev_ = {-1, -1};
     table_ptr_ = nullptr;
@@ -1514,6 +1788,281 @@ void PleEngramEngine::gather_tree(const int32_t* tokens, const int32_t* parent_i
             }
         }
     }
+}
+
+bool PleEngramEngine::init_direct(const GgufArchive& archive, const DirectPleConfig& cfg, std::string* err) {
+    destroy();
+    mode_ = PleMode::DirectToken;
+    direct_cfg_ = cfg;
+
+    if (direct_cfg_.n_layers <= 0) {
+        direct_cfg_.n_layers = archive.get_i32("gemma4.block_count", 0);
+    }
+    if (direct_cfg_.d_model <= 0) {
+        direct_cfg_.d_model = archive.get_i32("gemma4.embedding_length", 0);
+    }
+    if (direct_cfg_.ple_dim <= 0) {
+        direct_cfg_.ple_dim = archive.get_i32("gemma4.embedding_length_per_layer_input",
+                                              archive.get_i32("embedding_length_per_layer_input", 0));
+    }
+    if (direct_cfg_.rms_eps <= 0.0f) {
+        direct_cfg_.rms_eps = archive.get_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+    }
+
+    const GgufTensorInfo* proj_ti = archive.find_tensor("per_layer_model_proj.weight");
+    if (!proj_ti) {
+        // Not a DirectToken PLE model (e.g. Gemma 4 12B / 26B-A4B / 31B): cleanly disabled.
+        if (direct_cfg_.ple_dim <= 0) {
+            return true;
+        }
+        if (err) *err = "Gemma 4 Direct PLE missing required tensor 'per_layer_model_proj.weight'";
+        return false;
+    }
+
+    if (direct_cfg_.n_layers <= 0 || direct_cfg_.d_model <= 0) {
+        if (err) *err = "DirectToken PLE requires valid n_layers and d_model";
+        return false;
+    }
+    if (direct_cfg_.ple_dim <= 0 && proj_ti->ne[1] > 0 &&
+        (proj_ti->ne[1] % static_cast<uint64_t>(direct_cfg_.n_layers)) == 0) {
+        direct_cfg_.ple_dim = static_cast<int32_t>(proj_ti->ne[1] / static_cast<uint64_t>(direct_cfg_.n_layers));
+    }
+    if (direct_cfg_.ple_dim <= 0) {
+        if (err) *err = "DirectToken PLE could not determine ple_dim";
+        return false;
+    }
+
+    auto is_supported_ple_type = [](GgmlType t) noexcept {
+        return t == GgmlType::F32 || t == GgmlType::BF16 || t == GgmlType::F16 ||
+               t == GgmlType::Q8_0 || t == GgmlType::Q4_0 ||
+               t == GgmlType::Q4_K || t == GgmlType::Q5_K || t == GgmlType::Q6_K ||
+               t == GgmlType::I8 || t == GgmlType::IQ4_NL;
+    };
+
+    if (!proj_ti->host_ptr || !is_supported_ple_type(proj_ti->type)) {
+        if (err) *err = "Unsupported or non-mapped 'per_layer_model_proj.weight'";
+        return false;
+    }
+    const uint64_t expected_total_ple = static_cast<uint64_t>(direct_cfg_.n_layers) * static_cast<uint64_t>(direct_cfg_.ple_dim);
+    if (proj_ti->ne[0] != static_cast<uint64_t>(direct_cfg_.d_model) || proj_ti->ne[1] != expected_total_ple) {
+        if (err) {
+            *err = "per_layer_model_proj.weight shape mismatch: expected [" +
+                   std::to_string(direct_cfg_.d_model) + ", " + std::to_string(expected_total_ple) +
+                   "], got [" + std::to_string(proj_ti->ne[0]) + ", " + std::to_string(proj_ti->ne[1]) + "]";
+        }
+        return false;
+    }
+    direct_model_proj_ = make_direct_desc(proj_ti);
+
+    if (const GgufTensorInfo* pnorm_ti = archive.find_tensor("per_layer_proj_norm.weight")) {
+        if (!load_f32_vector_from_tensor(pnorm_ti, direct_proj_norm_, err)) return false;
+        if (static_cast<int32_t>(direct_proj_norm_.size()) != direct_cfg_.ple_dim) {
+            if (err) *err = "per_layer_proj_norm.weight length mismatch with ple_dim";
+            return false;
+        }
+    }
+
+    if (const GgufTensorInfo* tok_ti = archive.find_tensor("per_layer_token_embd.weight")) {
+        if (!tok_ti->host_ptr || !is_supported_ple_type(tok_ti->type)) {
+            if (err) *err = "Unsupported or non-mapped 'per_layer_token_embd.weight'";
+            return false;
+        }
+        if (tok_ti->ne[0] != expected_total_ple) {
+            if (err) *err = "per_layer_token_embd.weight ne[0] mismatch with n_layers * ple_dim";
+            return false;
+        }
+        direct_tok_embd_ = make_direct_desc(tok_ti);
+        direct_tok_embd_scale_ = 1.0f;
+        if (const GgufTensorInfo* sc_ti = archive.find_tensor("per_layer_token_embd.scale")) {
+            std::vector<float> sc;
+            if (load_f32_vector_from_tensor(sc_ti, sc, err) && !sc.empty()) {
+                direct_tok_embd_scale_ = sc[0];
+            }
+        }
+    }
+
+    direct_layers_.resize(static_cast<size_t>(direct_cfg_.n_layers));
+    for (int32_t l = 0; l < direct_cfg_.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        DirectPleLayerWeights& lw = direct_layers_[static_cast<size_t>(l)];
+
+        const GgufTensorInfo* gate_ti = archive.find_tensor(p + "inp_gate.weight");
+        const GgufTensorInfo* p_ti    = archive.find_tensor(p + "proj.weight");
+        if (!gate_ti || !p_ti || !gate_ti->host_ptr || !p_ti->host_ptr) {
+            if (err) *err = "Missing Direct PLE layer tensor at " + p + "inp_gate.weight / proj.weight";
+            destroy();
+            return false;
+        }
+        if (!is_supported_ple_type(gate_ti->type) || !is_supported_ple_type(p_ti->type)) {
+            if (err) *err = "Unsupported Direct PLE layer weight type at layer " + std::to_string(l);
+            destroy();
+            return false;
+        }
+        lw.inp_gate = make_direct_desc(gate_ti);
+        lw.proj     = make_direct_desc(p_ti);
+
+        const GgufTensorInfo* pn_ti = archive.find_tensor(p + "post_norm.weight");
+        if (!pn_ti) pn_ti = archive.find_tensor(p + "per_layer_post_norm.weight");
+        if (pn_ti) {
+            if (!load_f32_vector_from_tensor(pn_ti, lw.post_norm, err)) {
+                destroy();
+                return false;
+            }
+        }
+
+        if (const GgufTensorInfo* os_ti = archive.find_tensor(p + "layer_output_scale.weight")) {
+            std::vector<float> os;
+            if (!load_f32_vector_from_tensor(os_ti, os, err) || os.empty()) {
+                destroy();
+                return false;
+            }
+            lw.has_output_scale = true;
+            lw.output_scale     = os[0];
+        }
+    }
+
+    direct_gate_scratch_.assign(static_cast<size_t>(cfg.ple_dim), 0.0f);
+    direct_proj_scratch_.assign(static_cast<size_t>(cfg.d_model), 0.0f);
+    direct_tok_scratch_.assign(static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(cfg.ple_dim), 0.0f);
+    direct_token_enabled_ = true;
+    return true;
+}
+
+bool PleEngramEngine::compute_direct_token_inputs(int32_t token_id,
+                                                  const float* x0,
+                                                  float* out_ple_all,
+                                                  float* scratch_tok_ple) const {
+    if (!is_direct_token_mode() || !x0 || !out_ple_all || !direct_model_proj_.valid()) {
+        return false;
+    }
+
+    const int32_t n_layers  = direct_cfg_.n_layers;
+    const int32_t d_model   = direct_cfg_.d_model;
+    const int32_t ple_dim   = direct_cfg_.ple_dim;
+    const int32_t total_ple = n_layers * ple_dim;
+    const float   inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d_model));
+
+    // 1. proj_ple = per_layer_model_proj(x0)
+    matvec_direct_ple(direct_model_proj_, x0, out_ple_all, d_model, total_ple);
+
+    // 2. Per-layer divide by sqrt(d_model) and RMSNorm with per_layer_proj_norm
+    const float* norm_w = direct_proj_norm_.empty() ? nullptr : direct_proj_norm_.data();
+    for (int32_t l = 0; l < n_layers; ++l) {
+        float* slice = out_ple_all + static_cast<size_t>(l) * ple_dim;
+        for (int32_t p = 0; p < ple_dim; ++p) {
+            slice[p] *= inv_sqrt_d;
+        }
+        if (norm_w) {
+            rms_norm_ple(slice, norm_w, slice, ple_dim, direct_cfg_.rms_eps);
+        }
+    }
+
+    // 3. Optional token-indexed per_layer_token_embd combine:
+    //    tok_ple = per_layer_token_embd[token_id] * sqrt(ple_dim)
+    //    ple = (tok_ple + proj_ple) / sqrt(2.0f)
+    if (direct_tok_embd_.valid()) {
+        const int64_t vocab = static_cast<int64_t>(direct_tok_embd_.ne[1]);
+        float* tok_buf = scratch_tok_ple;
+        if (!tok_buf) {
+            if (direct_tok_scratch_.size() < static_cast<size_t>(total_ple)) {
+                direct_tok_scratch_.resize(static_cast<size_t>(total_ple));
+            }
+            tok_buf = direct_tok_scratch_.data();
+        }
+        if (token_id < 0 || static_cast<int64_t>(token_id) >= vocab) {
+            std::memset(tok_buf, 0, static_cast<size_t>(total_ple) * sizeof(float));
+        } else {
+            const size_t row_bytes = ggml_row_bytes(direct_tok_embd_.type, static_cast<uint64_t>(total_ple));
+            const uint8_t* src = direct_tok_embd_.host_ptr + static_cast<size_t>(token_id) * row_bytes;
+            const float sqrt_ple = std::sqrt(static_cast<float>(ple_dim)) * direct_tok_embd_scale_;
+            dequant_row_any(direct_tok_embd_.type, src, tok_buf, total_ple, sqrt_ple, nullptr);
+        }
+        constexpr float kInvSqrt2 = 0.70710678118654752440f;
+        for (int32_t i = 0; i < total_ple; ++i) {
+            out_ple_all[i] = (tok_buf[i] + out_ple_all[i]) * kInvSqrt2;
+        }
+    }
+    return true;
+}
+
+bool PleEngramEngine::compute_direct_token_inputs_batch(const int32_t* tokens,
+                                                        int32_t n_tokens,
+                                                        const float* x0_batch,
+                                                        float* out_ple_batch) const {
+    if (!is_direct_token_mode() || n_tokens <= 0 || !tokens || !x0_batch || !out_ple_batch) {
+        return false;
+    }
+    const int32_t d_model   = direct_cfg_.d_model;
+    const int32_t total_ple = direct_cfg_.n_layers * direct_cfg_.ple_dim;
+    if (direct_tok_scratch_.size() < static_cast<size_t>(total_ple)) {
+        direct_tok_scratch_.resize(static_cast<size_t>(total_ple));
+    }
+    for (int32_t b = 0; b < n_tokens; ++b) {
+        if (!compute_direct_token_inputs(tokens[b],
+                                         x0_batch + static_cast<size_t>(b) * d_model,
+                                         out_ple_batch + static_cast<size_t>(b) * total_ple,
+                                         direct_tok_scratch_.data())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PleEngramEngine::apply_direct_ple_layer(int32_t layer_idx,
+                                             const float* ple_layer,
+                                             float* x_inout,
+                                             bool apply_output_scale) const {
+    if (!is_direct_token_mode() || !ple_layer || !x_inout) return false;
+    if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= direct_layers_.size()) return false;
+
+    const DirectPleLayerWeights& lw = direct_layers_[static_cast<size_t>(layer_idx)];
+    const int32_t d_model = direct_cfg_.d_model;
+    const int32_t ple_dim = direct_cfg_.ple_dim;
+
+    if (direct_gate_scratch_.size() < static_cast<size_t>(ple_dim)) {
+        direct_gate_scratch_.resize(static_cast<size_t>(ple_dim));
+    }
+    if (direct_proj_scratch_.size() < static_cast<size_t>(d_model)) {
+        direct_proj_scratch_.resize(static_cast<size_t>(d_model));
+    }
+    float* gate     = direct_gate_scratch_.data();
+    float* proj_out = direct_proj_scratch_.data();
+
+    // gate = gelu_tanh(inp_gate_l(x)) * ple[l]
+    matvec_direct_ple(lw.inp_gate, x_inout, gate, d_model, ple_dim);
+    for (int32_t p = 0; p < ple_dim; ++p) {
+        gate[p] = gelu_tanh_ple(gate[p]) * ple_layer[p];
+    }
+
+    // proj_out = proj_l(gate)
+    matvec_direct_ple(lw.proj, gate, proj_out, ple_dim, d_model);
+    if (!lw.post_norm.empty()) {
+        rms_norm_ple(proj_out, lw.post_norm.data(), proj_out, d_model, direct_cfg_.rms_eps);
+    }
+
+    for (int32_t i = 0; i < d_model; ++i) {
+        x_inout[i] += proj_out[i];
+    }
+    if (apply_output_scale && lw.has_output_scale) {
+        const float s = lw.output_scale;
+        for (int32_t i = 0; i < d_model; ++i) {
+            x_inout[i] *= s;
+        }
+    }
+    return true;
+}
+
+bool PleEngramEngine::stage_direct_ple_host(const int32_t* tokens,
+                                            int32_t n_tokens,
+                                            const float* x0_batch,
+                                            void* staging_host_ptr,
+                                            size_t staging_bytes) const {
+    if (!is_direct_token_mode() || !staging_host_ptr || n_tokens <= 0) return false;
+    const size_t need_bytes = static_cast<size_t>(n_tokens) *
+                              static_cast<size_t>(direct_cfg_.n_layers) *
+                              static_cast<size_t>(direct_cfg_.ple_dim) * sizeof(float);
+    if (staging_bytes < need_bytes) return false;
+    return compute_direct_token_inputs_batch(tokens, n_tokens, x0_batch, static_cast<float*>(staging_host_ptr));
 }
 
 } // namespace strix

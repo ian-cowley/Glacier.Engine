@@ -20,6 +20,7 @@ layout(constant_id = 0) const uint SPEC_MODE = 99u; // 99 = dynamic pc.mode; 0..
 layout(constant_id = 1) const uint SPEC_B1   = 0u;  // 1=B1, 2=Verify(max_cnt=2), 8=Prefill(max_cnt=8)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Uvec2Buf { uvec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer U32Buf { uint d[]; };
@@ -394,21 +395,21 @@ void main() {
                         uint wIdx = grpIn8 >> 1u;
                         uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
                         uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
-                        wA0 = lut2_4(pkA & 0xFFu) * wscA;
-                        wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
-                        wB0 = lut2_4(pkB & 0xFFu) * wscB;
-                        wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                        wA0 = lut2_4(pkA & 0xFFu);
+                        wA1 = lut2_4((pkA >> 8u) & 0xFFu);
+                        wB0 = lut2_4(pkB & 0xFFu);
+                        wB1 = lut2_4((pkB >> 8u) & 0xFFu);
                     } else {
                         uint qOff = blk * 24u + grpIn8 * 3u;
                         uint pkA  = read_24bits(addrA, qOff);
                         uint pkB  = read_24bits(addrB, qOff);
-                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
-                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
-                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
-                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]);
+                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]);
+                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]);
+                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]);
                     }
-                    accA += dot(wA0, x0) + dot(wA1, x1);
-                    accB += dot(wB0, x0) + dot(wB1, x1);
+                    accA += wscA * (dot(wA0, x0) + dot(wA1, x1));
+                    accB += wscB * (dot(wB0, x0) + dot(wB1, x1));
                 }
 
                 float uA = subgroupAdd(accA);
@@ -493,21 +494,21 @@ void main() {
                         uint wIdx = grpIn8 >> 1u;
                         uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
                         uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
-                        wA0 = lut2_4(pkA & 0xFFu) * wscA;
-                        wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
-                        wB0 = lut2_4(pkB & 0xFFu) * wscB;
-                        wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                        wA0 = lut2_4(pkA & 0xFFu);
+                        wA1 = lut2_4((pkA >> 8u) & 0xFFu);
+                        wB0 = lut2_4(pkB & 0xFFu);
+                        wB1 = lut2_4((pkB >> 8u) & 0xFFu);
                     } else {
                         uint qOff  = blk * 24u + grpIn8 * 3u;
                         uint pkA   = read_24bits(addrA, qOff);
                         uint pkB   = read_24bits(addrB, qOff);
-                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
-                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
-                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
-                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]);
+                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]);
+                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]);
+                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]);
                     }
-                    accA += dot(wA0, x0) + dot(wA1, x1);
-                    accB += dot(wB0, x0) + dot(wB1, x1);
+                    accA += wscA * (dot(wA0, x0) + dot(wA1, x1));
+                    accB += wscB * (dot(wB0, x0) + dot(wB1, x1));
                 }
 
                 float uA = subgroupAdd(accA);
@@ -559,27 +560,27 @@ void main() {
                         uint wIdx = grpIn8 >> 1u;
                         uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
                         uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
-                        wA0 = lut2_4(pkA & 0xFFu) * wscA;
-                        wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
-                        wB0 = lut2_4(pkB & 0xFFu) * wscB;
-                        wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                        wA0 = lut2_4(pkA & 0xFFu);
+                        wA1 = lut2_4((pkA >> 8u) & 0xFFu);
+                        wB0 = lut2_4(pkB & 0xFFu);
+                        wB1 = lut2_4((pkB >> 8u) & 0xFFu);
                     } else {
                         uint qOff  = blk * 24u + grpIn8 * 3u;
                         uint pkA   = read_24bits(addrA, qOff);
                         uint pkB   = read_24bits(addrB, qOff);
-                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
-                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
-                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
-                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                        wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]);
+                        wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]);
+                        wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]);
+                        wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]);
                     }
 
                     uint xOff = blk * 16u + grpIn8 * 2u;
                     vec4 x00 = X4.d[tb0 + xOff + 0u], x01 = X4.d[tb0 + xOff + 1u];
                     vec4 x10 = X4.d[tb1 + xOff + 0u], x11 = X4.d[tb1 + xOff + 1u];
-                    a0  += dot(wA0, x00) + dot(wA1, x01);
-                    b0v += dot(wB0, x00) + dot(wB1, x01);
-                    a1  += dot(wA0, x10) + dot(wA1, x11);
-                    b1v += dot(wB0, x10) + dot(wB1, x11);
+                    a0  += wscA * (dot(wA0, x00) + dot(wA1, x01));
+                    b0v += wscB * (dot(wB0, x00) + dot(wB1, x01));
+                    a1  += wscA * (dot(wA0, x10) + dot(wA1, x11));
+                    b1v += wscB * (dot(wB0, x10) + dot(wB1, x11));
                 }
                 float uA0 = subgroupAdd(a0),  uA1 = subgroupAdd(a1);
                 float uB0 = subgroupAdd(b0v), uB1 = subgroupAdd(b1v);
@@ -620,29 +621,29 @@ void main() {
                     uint wIdx = grpIn8 >> 1u;
                     uint pkA = (U32Buf(addrA + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
                     uint pkB = (U32Buf(addrB + uint64_t(blk * 16u)).d[wIdx] >> sh) & 0xFFFFu;
-                    wA0 = lut2_4(pkA & 0xFFu) * wscA;
-                    wA1 = lut2_4((pkA >> 8u) & 0xFFu) * wscA;
-                    wB0 = lut2_4(pkB & 0xFFu) * wscB;
-                    wB1 = lut2_4((pkB >> 8u) & 0xFFu) * wscB;
+                    wA0 = lut2_4(pkA & 0xFFu);
+                    wA1 = lut2_4((pkA >> 8u) & 0xFFu);
+                    wB0 = lut2_4(pkB & 0xFFu);
+                    wB1 = lut2_4((pkB >> 8u) & 0xFFu);
                 } else {
                     uint qOff  = blk * 24u + grpIn8 * 3u;
                     uint pkA   = read_24bits(addrA, qOff);
                     uint pkB   = read_24bits(addrB, qOff);
-                    wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]) * wscA;
-                    wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]) * wscA;
-                    wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]) * wscB;
-                    wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]) * wscB;
+                    wA0 = vec4(HTQ3_LUT[(pkA >>  0u) & 7u], HTQ3_LUT[(pkA >>  3u) & 7u], HTQ3_LUT[(pkA >>  6u) & 7u], HTQ3_LUT[(pkA >>  9u) & 7u]);
+                    wA1 = vec4(HTQ3_LUT[(pkA >> 12u) & 7u], HTQ3_LUT[(pkA >> 15u) & 7u], HTQ3_LUT[(pkA >> 18u) & 7u], HTQ3_LUT[(pkA >> 21u) & 7u]);
+                    wB0 = vec4(HTQ3_LUT[(pkB >>  0u) & 7u], HTQ3_LUT[(pkB >>  3u) & 7u], HTQ3_LUT[(pkB >>  6u) & 7u], HTQ3_LUT[(pkB >>  9u) & 7u]);
+                    wB1 = vec4(HTQ3_LUT[(pkB >> 12u) & 7u], HTQ3_LUT[(pkB >> 15u) & 7u], HTQ3_LUT[(pkB >> 18u) & 7u], HTQ3_LUT[(pkB >> 21u) & 7u]);
                 }
                 uint xOff = blk * 16u + grpIn8 * 2u;
 
-                { vec4 x0=X4.d[tb0+xOff], x1=X4.d[tb0+xOff+1u]; a0+=dot(wA0,x0)+dot(wA1,x1); b0v+=dot(wB0,x0)+dot(wB1,x1); }
-                { vec4 x0=X4.d[tb1+xOff], x1=X4.d[tb1+xOff+1u]; a1+=dot(wA0,x0)+dot(wA1,x1); b1v+=dot(wB0,x0)+dot(wB1,x1); }
-                { vec4 x0=X4.d[tb2+xOff], x1=X4.d[tb2+xOff+1u]; a2+=dot(wA0,x0)+dot(wA1,x1); b2v+=dot(wB0,x0)+dot(wB1,x1); }
-                if (cnt > 3u) { vec4 x0=X4.d[tb3+xOff], x1=X4.d[tb3+xOff+1u]; a3+=dot(wA0,x0)+dot(wA1,x1); b3v+=dot(wB0,x0)+dot(wB1,x1); }
-                if (cnt > 4u) { vec4 x0=X4.d[tb4+xOff], x1=X4.d[tb4+xOff+1u]; a4+=dot(wA0,x0)+dot(wA1,x1); b4v+=dot(wB0,x0)+dot(wB1,x1); }
-                if (cnt > 5u) { vec4 x0=X4.d[tb5+xOff], x1=X4.d[tb5+xOff+1u]; a5+=dot(wA0,x0)+dot(wA1,x1); b5v+=dot(wB0,x0)+dot(wB1,x1); }
-                if (cnt > 6u) { vec4 x0=X4.d[tb6+xOff], x1=X4.d[tb6+xOff+1u]; a6+=dot(wA0,x0)+dot(wA1,x1); b6v+=dot(wB0,x0)+dot(wB1,x1); }
-                if (cnt > 7u) { vec4 x0=X4.d[tb7+xOff], x1=X4.d[tb7+xOff+1u]; a7+=dot(wA0,x0)+dot(wA1,x1); b7v+=dot(wB0,x0)+dot(wB1,x1); }
+                { vec4 x0=X4.d[tb0+xOff], x1=X4.d[tb0+xOff+1u]; a0+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b0v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
+                { vec4 x0=X4.d[tb1+xOff], x1=X4.d[tb1+xOff+1u]; a1+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b1v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
+                { vec4 x0=X4.d[tb2+xOff], x1=X4.d[tb2+xOff+1u]; a2+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b2v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
+                if (cnt > 3u) { vec4 x0=X4.d[tb3+xOff], x1=X4.d[tb3+xOff+1u]; a3+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b3v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
+                if (cnt > 4u) { vec4 x0=X4.d[tb4+xOff], x1=X4.d[tb4+xOff+1u]; a4+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b4v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
+                if (cnt > 5u) { vec4 x0=X4.d[tb5+xOff], x1=X4.d[tb5+xOff+1u]; a5+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b5v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
+                if (cnt > 6u) { vec4 x0=X4.d[tb6+xOff], x1=X4.d[tb6+xOff+1u]; a6+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b6v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
+                if (cnt > 7u) { vec4 x0=X4.d[tb7+xOff], x1=X4.d[tb7+xOff+1u]; a7+=wscA*(dot(wA0,x0)+dot(wA1,x1)); b7v+=wscB*(dot(wB0,x0)+dot(wB1,x1)); }
             }
 
             float uA0=subgroupAdd(a0), uB0=subgroupAdd(b0v), uA1=subgroupAdd(a1), uB1=subgroupAdd(b1v), uA2=subgroupAdd(a2), uB2=subgroupAdd(b2v);
@@ -694,29 +695,33 @@ void main() {
                 return;
             }
             uint64_t expBase  = pc.a_addr + uint64_t(eid) * uint64_t(strideBytes);
-            Uvec2Buf WA_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowA) * 1024ul);
-            U16Buf   WA_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowA) * 128ul);
-            Uvec2Buf WB_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowB) * 1024ul);
-            U16Buf   WB_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowB) * 128ul);
+            Uvec4Buf WA_q2 = Uvec4Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowA) * 1024ul);
+            U16Buf   WA_sc = U16Buf  (expBase + uint64_t(dnScOff) + uint64_t(rowA) * 128ul);
+            Uvec4Buf WB_q2 = Uvec4Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowB) * 1024ul);
+            U16Buf   WB_sc = U16Buf  (expBase + uint64_t(dnScOff) + uint64_t(rowB) * 128ul);
             uint midBase = grpIdx * mid4Stride;
 
             float dA = 0.0, dB = 0.0;
-            [[unroll]] for (uint u = lane; u < 128u; u += 32u) {
-                uvec2 dpA = WA_q2.d[u];
-                uvec2 dpB = WB_q2.d[u];
-                float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
-                float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
-                uint x_off = midBase + u * 8u;
+            [[unroll]] for (uint u = lane; u < 64u; u += 32u) {
+                uvec4 dpA = WA_q2.d[u];
+                uvec4 dpB = WB_q2.d[u];
+                float scA = unpackHalf2x16(uint(WA_sc.d[u])).x;
+                float scB = unpackHalf2x16(uint(WB_sc.d[u])).x;
+                uint x_off = midBase + u * 16u;
                 float dsA = 0.0, dsB = 0.0;
                 [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    vec4 mv = MID4.d[x_off + j];
-                    dsA += dot(lut2_4((dpA.x >> (j * 8u)) & 0xFFu), mv);
-                    dsB += dot(lut2_4((dpB.x >> (j * 8u)) & 0xFFu), mv);
-                }
-                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    vec4 mv = MID4.d[x_off + 4u + j];
-                    dsA += dot(lut2_4((dpA.y >> (j * 8u)) & 0xFFu), mv);
-                    dsB += dot(lut2_4((dpB.y >> (j * 8u)) & 0xFFu), mv);
+                    vec4 mv0 = MID4.d[x_off + j];
+                    dsA += dot(lut2_4((dpA.x >> (j * 8u)) & 0xFFu), mv0);
+                    dsB += dot(lut2_4((dpB.x >> (j * 8u)) & 0xFFu), mv0);
+                    vec4 mv1 = MID4.d[x_off + 4u + j];
+                    dsA += dot(lut2_4((dpA.y >> (j * 8u)) & 0xFFu), mv1);
+                    dsB += dot(lut2_4((dpB.y >> (j * 8u)) & 0xFFu), mv1);
+                    vec4 mv2 = MID4.d[x_off + 8u + j];
+                    dsA += dot(lut2_4((dpA.z >> (j * 8u)) & 0xFFu), mv2);
+                    dsB += dot(lut2_4((dpB.z >> (j * 8u)) & 0xFFu), mv2);
+                    vec4 mv3 = MID4.d[x_off + 12u + j];
+                    dsA += dot(lut2_4((dpA.w >> (j * 8u)) & 0xFFu), mv3);
+                    dsB += dot(lut2_4((dpB.w >> (j * 8u)) & 0xFFu), mv3);
                 }
                 dA += scA * dsA;
                 dB += scB * dsB;
@@ -746,29 +751,33 @@ void main() {
 
         if (eid >= N_EXP) return;
         uint64_t expBase = pc.a_addr + uint64_t(eid) * uint64_t(strideBytes);
-        Uvec2Buf WA_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowA) * 1024ul);
-        U16Buf   WA_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowA) * 128ul);
-        Uvec2Buf WB_q2 = Uvec2Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowB) * 1024ul);
-        U16Buf   WB_sc = U16Buf (expBase + uint64_t(dnScOff) + uint64_t(rowB) * 128ul);
+        Uvec4Buf WA_q2 = Uvec4Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowA) * 1024ul);
+        U16Buf   WA_sc = U16Buf  (expBase + uint64_t(dnScOff) + uint64_t(rowA) * 128ul);
+        Uvec4Buf WB_q2 = Uvec4Buf(expBase + uint64_t(dnQ2Off) + uint64_t(rowB) * 1024ul);
+        U16Buf   WB_sc = U16Buf  (expBase + uint64_t(dnScOff) + uint64_t(rowB) * 128ul);
 
         if (cnt == 1u) {
             uint mb0 = p0 * mid4Stride;
             float dA = 0.0, dB = 0.0;
-            [[unroll]] for (uint u = lane; u < 128u; u += 32u) {
-                uvec2 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
-                float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
-                float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
-                uint x_off = mb0 + u * 8u;
+            [[unroll]] for (uint u = lane; u < 64u; u += 32u) {
+                uvec4 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
+                float scA = unpackHalf2x16(uint(WA_sc.d[u])).x;
+                float scB = unpackHalf2x16(uint(WB_sc.d[u])).x;
+                uint x_off = mb0 + u * 16u;
                 float dsA = 0.0, dsB = 0.0;
                 [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    vec4 mv = MID4.d[x_off + j];
-                    dsA += dot(lut2_4((dpA.x >> (j * 8u)) & 0xFFu), mv);
-                    dsB += dot(lut2_4((dpB.x >> (j * 8u)) & 0xFFu), mv);
-                }
-                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    vec4 mv = MID4.d[x_off + 4u + j];
-                    dsA += dot(lut2_4((dpA.y >> (j * 8u)) & 0xFFu), mv);
-                    dsB += dot(lut2_4((dpB.y >> (j * 8u)) & 0xFFu), mv);
+                    vec4 mv0 = MID4.d[x_off + j];
+                    dsA += dot(lut2_4((dpA.x >> (j * 8u)) & 0xFFu), mv0);
+                    dsB += dot(lut2_4((dpB.x >> (j * 8u)) & 0xFFu), mv0);
+                    vec4 mv1 = MID4.d[x_off + 4u + j];
+                    dsA += dot(lut2_4((dpA.y >> (j * 8u)) & 0xFFu), mv1);
+                    dsB += dot(lut2_4((dpB.y >> (j * 8u)) & 0xFFu), mv1);
+                    vec4 mv2 = MID4.d[x_off + 8u + j];
+                    dsA += dot(lut2_4((dpA.z >> (j * 8u)) & 0xFFu), mv2);
+                    dsB += dot(lut2_4((dpB.z >> (j * 8u)) & 0xFFu), mv2);
+                    vec4 mv3 = MID4.d[x_off + 12u + j];
+                    dsA += dot(lut2_4((dpA.w >> (j * 8u)) & 0xFFu), mv3);
+                    dsB += dot(lut2_4((dpB.w >> (j * 8u)) & 0xFFu), mv3);
                 }
                 dA += scA * dsA;
                 dB += scB * dsB;
@@ -784,27 +793,24 @@ void main() {
         if (cnt == 2u) {
             uint mb0 = p0 * mid4Stride, mb1 = p1 * mid4Stride;
             float a0 = 0.0, a1 = 0.0, b0v = 0.0, b1v = 0.0;
-            [[unroll]] for (uint u = lane; u < 128u; u += 32u) {
-                uvec2 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
-                float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
-                float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
-                uint xo = u * 8u;
+            [[unroll]] for (uint u = lane; u < 64u; u += 32u) {
+                uvec4 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
+                float scA = unpackHalf2x16(uint(WA_sc.d[u])).x;
+                float scB = unpackHalf2x16(uint(WB_sc.d[u])).x;
+                uint xo = u * 16u;
                 float sA0=0,sA1=0,sB0=0,sB1=0;
-                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    vec4 wA = lut2_4((dpA.x >> (j * 8u)) & 0xFFu);
-                    vec4 wB = lut2_4((dpB.x >> (j * 8u)) & 0xFFu);
-                    vec4 m0 = MID4.d[mb0 + xo + j];
-                    vec4 m1 = MID4.d[mb1 + xo + j];
-                    sA0 += dot(wA, m0); sA1 += dot(wA, m1);
-                    sB0 += dot(wB, m0); sB1 += dot(wB, m1);
-                }
-                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    vec4 wA = lut2_4((dpA.y >> (j * 8u)) & 0xFFu);
-                    vec4 wB = lut2_4((dpB.y >> (j * 8u)) & 0xFFu);
-                    vec4 m0 = MID4.d[mb0 + xo + 4u + j];
-                    vec4 m1 = MID4.d[mb1 + xo + 4u + j];
-                    sA0 += dot(wA, m0); sA1 += dot(wA, m1);
-                    sB0 += dot(wB, m0); sB1 += dot(wB, m1);
+                for (uint h = 0u; h < 4u; ++h) {
+                    uint wdA = (h == 0u) ? dpA.x : ((h == 1u) ? dpA.y : ((h == 2u) ? dpA.z : dpA.w));
+                    uint wdB = (h == 0u) ? dpB.x : ((h == 1u) ? dpB.y : ((h == 2u) ? dpB.z : dpB.w));
+                    uint hb = xo + h * 4u;
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        vec4 wA = lut2_4((wdA >> (j * 8u)) & 0xFFu);
+                        vec4 wB = lut2_4((wdB >> (j * 8u)) & 0xFFu);
+                        vec4 m0 = MID4.d[mb0 + hb + j];
+                        vec4 m1 = MID4.d[mb1 + hb + j];
+                        sA0 += dot(wA, m0); sA1 += dot(wA, m1);
+                        sB0 += dot(wB, m0); sB1 += dot(wB, m1);
+                    }
                 }
                 a0 += scA * sA0; a1 += scA * sA1;
                 b0v += scB * sB0; b1v += scB * sB1;
@@ -824,17 +830,17 @@ void main() {
         float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
         float b0v=0,b1v=0,b2v=0,b3v=0,b4v=0,b5v=0,b6v=0,b7v=0;
 
-        for (uint u = lane; u < 128u; u += 32u) {
-            uvec2 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
-            float scA = unpackHalf2x16(uint(WA_sc.d[u >> 1u])).x;
-            float scB = unpackHalf2x16(uint(WB_sc.d[u >> 1u])).x;
-            uint xo = u * 8u;
+        for (uint u = lane; u < 64u; u += 32u) {
+            uvec4 dpA = WA_q2.d[u], dpB = WB_q2.d[u];
+            float scA = unpackHalf2x16(uint(WA_sc.d[u])).x;
+            float scB = unpackHalf2x16(uint(WB_sc.d[u])).x;
+            uint xo = u * 16u;
             float sA0=0,sA1=0,sA2=0,sA3=0,sA4=0,sA5=0,sA6=0,sA7=0;
             float sB0=0,sB1=0,sB2=0,sB3=0,sB4=0,sB5=0,sB6=0,sB7=0;
 
-            for (uint h = 0u; h < 2u; ++h) {
-                uint wdA = (h == 0u) ? dpA.x : dpA.y;
-                uint wdB = (h == 0u) ? dpB.x : dpB.y;
+            for (uint h = 0u; h < 4u; ++h) {
+                uint wdA = (h == 0u) ? dpA.x : ((h == 1u) ? dpA.y : ((h == 2u) ? dpA.z : dpA.w));
+                uint wdB = (h == 0u) ? dpB.x : ((h == 1u) ? dpB.y : ((h == 2u) ? dpB.z : dpB.w));
                 uint hb  = xo + h * 4u;
                 for (uint j = 0u; j < 4u; ++j) {
                     vec4 wA = lut2_4((wdA >> (j * 8u)) & 0xFFu);

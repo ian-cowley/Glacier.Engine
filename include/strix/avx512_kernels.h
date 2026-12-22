@@ -138,15 +138,22 @@ void tmac_vbmi_gemv_2bit(const uint8_t* packed_weights,
 
 // ============================================================================
 // Tiered CPU-MoE Routed Forward (AVX-512 VNNI / AVX2+FMA+F16C / Scalar)
-// Supports Q4_K, Q5_K, Q6_K, Q3_K, Q8_0 across B=1 decode, B=2..8 verify, B=1..512 prefill,
-// plus optional H_512 FWHT before down (has_had_down) and GPU/CPU shared-expert combine.
+// Supports Q4_K, Q5_K, Q6_K, Q3_K, Q8_0, F32, BF16 across B=1 decode, B=2..16 verify,
+// B=1..512 prefill, SiLU-GLU (Qwen4/Nemochonk) and GeLU-GLU (Gemma 4),
+// optional H_512 FWHT before down (has_had_down), optional per-expert down_exps_scale,
+// fused gate_up_exps (when up_exps == nullptr), and GPU/CPU shared-expert combine.
 // ============================================================================
+enum class MoeActivation : uint8_t {
+    SiluGlu = 0, // Qwen4 / Nemochonk: silu(gate) * up
+    GeluGlu = 1, // Gemma 4: gelu_tanh(gate) * up
+};
+
 struct MoeCpuLayerParams {
     GgmlType       gate_type        = GgmlType::Q4_K;
     GgmlType       up_type          = GgmlType::Q4_K;
     GgmlType       down_type        = GgmlType::Q5_K;
     const uint8_t* gate_exps        = nullptr;
-    const uint8_t* up_exps          = nullptr;
+    const uint8_t* up_exps          = nullptr; // Optional: nullptr = fused [gate; up] inside gate_exps
     const uint8_t* down_exps        = nullptr;
     uint64_t       gate_exp_stride  = 0;
     uint64_t       up_exp_stride    = 0;
@@ -166,6 +173,10 @@ struct MoeCpuLayerParams {
     int32_t        n_experts        = 256;
     int32_t        top_k            = 8;
     bool           has_had_down     = false;
+
+    // Workstream A / Gemma 4 extensions
+    MoeActivation  activation       = MoeActivation::SiluGlu;
+    const float*   down_exps_scale  = nullptr; // optional [n_experts] per-expert scalar multiplier
 };
 
 void moe_routed_forward(const MoeCpuLayerParams& params,

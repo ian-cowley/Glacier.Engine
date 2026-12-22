@@ -1,0 +1,373 @@
+#pragma once
+
+#include "strix/expert_memory_manager.h"
+#include "strix/gguf.h"
+#include "strix/ple_engram.h"
+#include "strix/qwen4_model.h"
+#include "strix/speculative_drafter.h"
+#include "strix/strix_api.h"
+#include "strix/tokenizer.h"
+#include "strix/vk_runtime.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strix {
+
+// ============================================================================
+// Gemma 4 Architecture Configuration (E2B, E4B, 12B, 26B-A4B, 31B)
+// Parsed from `gemma4.*` GGUF metadata keys.
+// ============================================================================
+struct Gemma4Config {
+    int32_t n_layers                   = 0;
+    int32_t d_model                    = 0;
+    int32_t ffn_dim                    = 0;
+    int32_t vocab_size                 = 0;
+    int32_t context_length             = 131072;
+
+    // Attention & Alternating SWA / Global schedule
+    int32_t n_heads                    = 0;
+    int32_t n_kv_heads                 = 0;
+    int32_t head_dim_global            = 512;
+    int32_t head_dim_swa               = 256;
+    int32_t value_dim                  = 0;     // 0 -> equals layer head_dim
+    int32_t sliding_window             = 1024;
+    int32_t shared_kv_layers           = 0;
+    float   rms_eps                    = 1e-6f;
+    float   attn_logit_softcapping     = 0.0f;  // e.g. 50.0f when present
+    float   final_logit_softcapping    = 0.0f;  // e.g. 30.0f when present
+
+    // RoPE (SWA vs Global + optional p-RoPE frequencies)
+    float   rope_freq_base             = 1000000.0f;
+    float   rope_freq_base_swa         = 10000.0f;
+    int32_t rope_dim                   = 0;     // 0 -> head_dim_global
+    int32_t rope_dim_swa               = 0;     // 0 -> head_dim_swa
+
+    // Direct Token-Indexed PLE (E2B / E4B)
+    int32_t ple_dim                    = 0;
+
+    // Sparse MoE FFN (e.g. 26B-A4B: Dual Dense + 128-expert Top-8 MoE)
+    int32_t n_experts                  = 0;
+    int32_t top_k                      = 0;
+    int32_t moe_ffn                    = 0;
+
+    // Per-layer schedules (size = n_layers)
+    std::vector<bool>    is_swa_layer;
+    std::vector<int32_t> layer_head_dims;
+    std::vector<int32_t> layer_kv_heads;
+
+    // Runtime allocation sizing
+    int32_t max_seq_len                = 8192;
+    int32_t max_batch                  = 512;
+    int32_t max_verify_k               = DraftTree::kMaxNodes;
+    bool    kv_fp16                    = false;
+
+    static bool from_archive(const GgufArchive& archive,
+                             int32_t max_seq_len,
+                             int32_t max_batch,
+                             Gemma4Config& out_cfg,
+                             std::string* err = nullptr);
+};
+
+// Host/GPU tensor descriptor for Gemma 4 weights
+struct Gemma4TensorView {
+    const uint8_t* host_ptr  = nullptr;
+    GgmlType       type      = GgmlType::F32;
+    uint64_t       ne[4]     = {1, 1, 1, 1};
+    size_t         byte_size = 0;
+    uint64_t       bda       = 0; // Optional GPU BDA when resident in Vulkan memory
+
+    bool valid() const noexcept { return host_ptr != nullptr && byte_size > 0; }
+};
+
+struct Gemma4LayerWeights {
+    int32_t layer_idx                  = 0;
+    bool    is_swa                     = true;
+    int32_t head_dim                   = 256;
+    int32_t n_kv_heads                 = 8;
+    bool    is_intra_kv_shared         = false; // KWeight != null && VWeight == null (K=V before K/V-norm)
+    bool    is_cross_kv_shared         = false; // KWeight == null && VWeight == null
+    int32_t shared_kv_source_layer     = -1;    // Source layer index when is_cross_kv_shared == true
+
+    // Attention
+    std::vector<float> attn_norm;             // [d_model]
+    Gemma4TensorView   attn_q;                // [d_model, n_heads * head_dim]
+    Gemma4TensorView   attn_k;                // [d_model, n_kv_heads * head_dim] (empty if cross-shared)
+    Gemma4TensorView   attn_v;                // [d_model, n_kv_heads * head_dim] (empty if K=V or cross-shared)
+    Gemma4TensorView   attn_output;           // [n_heads * head_dim, d_model]
+    std::vector<float> attn_q_norm;           // [head_dim]
+    std::vector<float> attn_k_norm;           // [head_dim]
+    std::vector<float> attn_post_norm;        // [d_model] (optional post_attention_norm / attn_post_norm)
+
+    // Dense FFN
+    std::vector<float> ffn_norm;              // [d_model]
+    Gemma4TensorView   ffn_gate;              // [d_model, ffn_dim]
+    Gemma4TensorView   ffn_up;                // [d_model, ffn_dim]
+    Gemma4TensorView   ffn_down;              // [ffn_dim, d_model]
+    std::vector<float> ffn_post_norm_1;       // [d_model] (optional post_ffw_norm_1 / ffn_post_norm_1)
+
+    // Optional Sparse MoE FFN (Dual Dense + MoE)
+    bool               has_moe = false;
+    std::vector<float> ffn_pre_norm_2;        // [d_model] (optional pre_ffw_norm_2 / ffn_pre_norm_2)
+    std::vector<float> ffn_gate_inp;          // [n_experts * d_model] F32 router
+    std::vector<float> ffn_gate_inp_bias;     // [n_experts] (optional)
+    std::vector<float> ffn_gate_inp_scale;    // [d_model] (optional ffn_gate_inp.scale)
+    Gemma4TensorView   ffn_gate_up_exps;      // [d_model, 2*moe_ffn, n_experts] fused
+    Gemma4TensorView   ffn_gate_exps;         // [d_model, moe_ffn, n_experts] split
+    Gemma4TensorView   ffn_up_exps;           // [d_model, moe_ffn, n_experts] split
+    Gemma4TensorView   ffn_down_exps;         // [moe_ffn, d_model, n_experts]
+    uint64_t           gate_up_exp_stride = 0;
+    uint64_t           gate_exp_stride    = 0;
+    uint64_t           up_exp_stride      = 0;
+    uint64_t           down_exp_stride    = 0;
+    std::vector<float> ffn_down_exps_scale;   // [n_experts] (optional ffn_down_exps.scale)
+    std::vector<float> ffn_post_norm_2;       // [d_model] (optional post_ffw_norm_2 / ffn_post_norm_2)
+
+    std::vector<float> ffn_post_norm;         // [d_model] (optional post_ffw_norm / ffn_post_norm)
+
+    // Optional per-layer output scalar
+    bool               has_output_scale = false;
+    float              output_scale     = 1.0f;
+};
+
+struct Gemma4Weights {
+    Gemma4Config                    cfg;
+    GgufArchive                     archive;
+    Gemma4TensorView                tok_embd;      // [d_model, vocab_size]
+    std::vector<float>              output_norm;   // [d_model]
+    Gemma4TensorView                output;        // [d_model, vocab_size] (tied to tok_embd if absent)
+    bool                            tied_output = false;
+    std::vector<float>              rope_freqs;    // optional [rope_dim / 2] p-RoPE frequencies (global layers)
+    std::vector<Gemma4LayerWeights> layers;
+};
+
+// ============================================================================
+// Gemma 4 KV Cache (Alternating SWA Ring Buffer + Global Cache + Tree Verify)
+// ============================================================================
+struct Gemma4LayerKvState {
+    bool               owns_cache     = true;
+    int32_t            source_layer   = -1;
+    int32_t            kv_capacity    = 0; // sliding_window for SWA, max_seq_len for global
+    int32_t            n_kv_heads     = 0;
+    int32_t            head_dim       = 0;
+    std::vector<float> k_cache;          // [kv_capacity, n_kv_heads, head_dim]
+    std::vector<float> v_cache;          // [kv_capacity, n_kv_heads, head_dim]
+    std::vector<float> k_verify;         // [DraftTree::kMaxNodes, n_kv_heads, head_dim]
+    std::vector<float> v_verify;         // [DraftTree::kMaxNodes, n_kv_heads, head_dim]
+};
+
+// Extended runtime options for Gemma4Runner (compatible with RuntimeOptions + ABI v3 fields)
+struct Gemma4LoadOptions {
+    int32_t     device_ordinal        = -1; // -1 = auto (Vulkan if available & shaders found, else CPU)
+    int32_t     max_seq_len           = 8192;
+    int32_t     max_batch             = 512;
+    std::string shader_dir;
+    uint32_t    arena_budget_mb       = 0;
+    uint32_t    vram_expert_budget_mb = 0;
+    uint32_t    enable_async_prefetch = 1;
+    int32_t     moe_cpu_layers        = 0;
+    std::string gmoe_profile_path;
+    bool        force_cpu             = false;
+};
+
+// ============================================================================
+// Gemma4Runner: Full Text / Reasoning / Speculative-Tree / Tiered-MoE Engine
+// Supports all 5 Gemma 4 variants (E2B, E4B, 12B, 26B-A4B, 31B) on CPU and Vulkan.
+// ============================================================================
+class Gemma4Runner {
+public:
+    Gemma4Runner() = default;
+    ~Gemma4Runner();
+
+    Gemma4Runner(const Gemma4Runner&) = delete;
+    Gemma4Runner& operator=(const Gemma4Runner&) = delete;
+
+    bool init(const Gemma4LoadOptions& opts, const std::string& gguf_path, std::string* err = nullptr);
+    bool init(const RuntimeOptions& opts,
+              const std::string& gguf_path,
+              uint32_t arena_budget_mb = 0,
+              uint32_t vram_expert_budget_mb = 0,
+              uint32_t enable_async_prefetch = 1,
+              const std::string& gmoe_profile_path = "",
+              std::string* err = nullptr);
+    bool init_from_buffer(const Gemma4LoadOptions& opts, const uint8_t* data, size_t size, std::string* err = nullptr);
+    void destroy();
+    void reset();
+
+    bool is_initialized() const noexcept { return initialized_; }
+    bool has_vulkan() const noexcept { return vk_active_; }
+    bool has_vulkan_verify_shaders() const noexcept { return vk_shaders_ready_; }
+    const char* execution_backend() const noexcept {
+        return vk_active_ ? "Vulkan" : (vk_shaders_ready_ ? "CPU (Vulkan verify shaders ready)" : "CPU");
+    }
+    const Gemma4Config& config() const noexcept { return weights_.cfg; }
+    const Gemma4Weights& weights() const noexcept { return weights_; }
+    const Qwen4Tokenizer& tokenizer() const noexcept { return tokenizer_; }
+    PleEngramEngine& ple() noexcept { return ple_; }
+    const PleEngramEngine& ple() const noexcept { return ple_; }
+    ExpertMemoryManager& expert_memory() noexcept { return expert_mem_; }
+    const ExpertMemoryManager& expert_memory() const noexcept { return expert_mem_; }
+
+    int32_t current_pos() const noexcept { return cur_pos_; }
+    void    set_current_pos(int32_t pos) noexcept { cur_pos_ = pos; }
+    void    rollback_to(int32_t new_pos);
+
+    // Batched prompt prefill; writes final token logits if out_logits != nullptr (length >= vocab_size).
+    bool prefill(const int32_t* tokens,
+                 int32_t n_tokens,
+                 int32_t start_pos,
+                 float* out_logits = nullptr,
+                 bool compute_logits = true);
+
+    // Single-token decode step at `pos`. Writes logits if out_logits != nullptr; returns greedy argmax token (or -1 on error).
+    int32_t forward_single(int32_t token_id,
+                           int32_t pos,
+                           float* out_logits = nullptr,
+                           bool compute_logits = true);
+
+    // Speculative DraftTree verification (`DraftTree::kMaxNodes = 16`, SWA + Global + Direct PLE).
+    bool forward_verify_tree(const DraftTree& tree,
+                             int32_t start_pos,
+                             bool compute_logits = true);
+
+    // Commit accepted nodes `accept_nodes[0..n_accept-1]` from the last forward_verify_tree() into KV cache.
+    bool commit_verify_path(const int32_t* accept_nodes,
+                            int32_t n_accept,
+                            int32_t start_pos);
+
+    // Speculative Drafter Integration (`PromptLookupDrafter` / `DFlash2Drafter` via `SpeculativeTargetView`)
+    void set_drafter(ISpeculativeDrafter* drafter) noexcept { drafter_ = drafter; }
+    ISpeculativeDrafter* drafter() const noexcept { return drafter_; }
+    SpeculativeTargetView target_view() const noexcept;
+
+    // Single step (uses attached ISpeculativeDrafter when max_out > 1, else single-token decode).
+    // Returns number of emitted tokens (>=1) or <0 on error.
+    int32_t step(int32_t token_id,
+                 int32_t pos,
+                 const strix_gen_params_t& gen_params,
+                 int32_t* out_tokens,
+                 int32_t max_out,
+                 float* out_logits = nullptr);
+
+    // Full prompt -> streamed generation loop with ReasoningBudget (`enable_thinking` & `max_think_tokens`).
+    // Returns total generated tokens (>=0) or <0 on error.
+    int32_t generate(const int32_t* prompt_tokens,
+                     int32_t n_prompt,
+                     const strix_gen_params_t& gen_params,
+                     strix_token_cb_t callback,
+                     void* user_data,
+                     strix_metrics_t* out_metrics = nullptr);
+
+    // Phase 4 Multimodal Hook (SigLIP Vision / Audio towers deferred to Phase 4).
+    // Returns false and sets `err` until Phase 4 image token encoding is wired.
+    bool encode_image_tokens(const float* image_embeds,
+                             int32_t n_tokens,
+                             int32_t start_pos,
+                             std::string* err = nullptr);
+
+    // Access last computed logits [num_nodes, vocab_size]
+    const std::vector<float>& logits_buffer() const noexcept { return logits_buf_; }
+
+private:
+    bool init_loaded_archive(const Gemma4LoadOptions& opts, std::string* err);
+    bool forward_token_internal(int32_t token_id,
+                                int32_t q_pos,
+                                bool is_verify_node,
+                                int32_t verify_node_idx,
+                                int32_t verify_base_pos,
+                                uint32_t verify_anc_mask,
+                                const int32_t* verify_node_pos,
+                                float* out_logits,
+                                bool compute_logits);
+    void run_attention_cpu(int32_t layer_idx,
+                           int32_t q_pos,
+                           bool is_verify_node,
+                           int32_t verify_node_idx,
+                           int32_t verify_base_pos,
+                           uint32_t verify_anc_mask,
+                           const int32_t* verify_node_pos);
+    void run_ffn_cpu(int32_t layer_idx);
+    void run_moe_cpu(int32_t layer_idx);
+    bool init_vulkan_resources(const Gemma4LoadOptions& opts);
+    void destroy_vulkan_resources();
+
+    Gemma4LoadOptions            opts_{};
+    Gemma4Weights                weights_{};
+    Qwen4Tokenizer               tokenizer_{};
+    PleEngramEngine              ple_{};
+    ExpertMemoryManager          expert_mem_{};
+    ISpeculativeDrafter*         drafter_         = nullptr;
+    std::vector<Gemma4LayerKvState> kv_states_;
+
+    // Preallocated host scratch buffers (zero heap allocation on hot decode path)
+    std::vector<float> x_;
+    std::vector<float> x0_;
+    std::vector<float> ple_all_;
+    std::vector<float> ple_tok_scratch_;
+    std::vector<float> attn_in_;
+    std::vector<float> q_buf_;
+    std::vector<float> k_buf_;
+    std::vector<float> v_buf_;
+    std::vector<float> attn_out_;
+    std::vector<float> attn_proj_;
+    std::vector<float> attn_res_;
+    std::vector<float> head_scores_;
+    std::vector<float> ffn_in_;
+    std::vector<float> ffn_gate_;
+    std::vector<float> ffn_up_;
+    std::vector<float> ffn_act_;
+    std::vector<float> ffn_out_;
+    std::vector<float> moe_in_;
+    std::vector<float> router_in_;
+    std::vector<float> router_logits_;
+    std::vector<float> moe_out_;
+    std::vector<float> ffn_combined_;
+    std::vector<float> out_norm_;
+    std::vector<float> logits_buf_;
+    std::vector<float>   dequant_tmp_;
+    std::vector<float>   rope_cos_;
+    std::vector<float>   rope_sin_;
+    std::vector<float>   router_probs_;
+    std::vector<int32_t> router_idx_;
+    std::vector<uint32_t> moe_topk_ids_;
+    std::vector<float>    moe_topk_wts_;
+    std::vector<uint32_t> moe_slice_ids_;
+    std::vector<uint32_t> moe_resolved_slots_;
+    std::vector<uint32_t> moe_miss_indices_;
+    std::vector<uint32_t> moe_miss_expert_indices_;
+    std::vector<const uint8_t*> moe_miss_ptrs_;
+    std::vector<size_t>   moe_miss_bytes_;
+    std::vector<float>    moe_sg_;
+    std::vector<float>    moe_su_;
+    std::vector<float>    moe_fb_sg_;
+    std::vector<float>    moe_fb_su_;
+    std::vector<float>    moe_fb_tmp_;
+    std::vector<uint8_t>  moe_scr_g_;
+    std::vector<uint8_t>  moe_scr_u_;
+    std::vector<uint8_t>  moe_scr_d_;
+    std::vector<uint8_t>  expert_slice_scratch_;
+
+    // Verify state
+    DraftTree last_verify_tree_{};
+    int32_t   last_verify_start_pos_ = 0;
+    bool      has_last_verify_       = false;
+    bool      last_step_committed_tree_ = false;
+
+    // Optional Vulkan compute pipelines & staging (when STRIX_HAS_VULKAN == 1)
+    VkRuntime         rt_{};
+    VkComputePipeline p_geglu_{};
+    VkComputePipeline p_ple_direct_{};
+    VkComputePipeline p_gemma4_attn_{};
+    VkBufferRef       vk_ple_staging_{};
+    bool              vk_active_        = false;
+    bool              vk_shaders_ready_ = false;
+
+    int32_t  cur_pos_     = 0;
+    uint64_t rng_state_   = 0x9E3779B97F4A7C15ULL;
+    bool     initialized_ = false;
+};
+
+} // namespace strix

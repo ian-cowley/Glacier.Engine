@@ -45,8 +45,38 @@ void ple_compute_ngram_rows(const PleConfig& cfg,
                             int32_t n_prev,
                             int64_t* out_rows_16);
 
+enum class PleMode : uint8_t {
+    NgramHash   = 0, // Qwen4 3-gram rolling hash -> 16 heads + HC + conv1d
+    DirectToken = 1, // Gemma 4 Direct Token-Indexed PLE (per_layer_model_proj + optional per_layer_token_embd)
+};
+
+struct DirectPleConfig {
+    int32_t n_layers = 0;
+    int32_t d_model  = 0;
+    int32_t ple_dim  = 0;
+    float   rms_eps  = 1e-6f;
+};
+
+struct DirectPleTensorDesc {
+    const uint8_t* host_ptr  = nullptr;
+    GgmlType       type      = GgmlType::F32;
+    uint64_t       ne[4]     = {1, 1, 1, 1};
+    size_t         byte_size = 0;
+    uint64_t       bda       = 0; // Optional GPU buffer device address (Vulkan/Metal staging)
+
+    bool valid() const noexcept { return host_ptr != nullptr && byte_size > 0; }
+};
+
+struct DirectPleLayerWeights {
+    DirectPleTensorDesc inp_gate;          // [d_model, ple_dim]
+    DirectPleTensorDesc proj;              // [ple_dim, d_model]
+    std::vector<float>  post_norm;         // [d_model] (empty if absent)
+    bool                has_output_scale = false;
+    float               output_scale     = 1.0f;
+};
+
 // Zero-copy mmap PLE Engram table manager with rolling predecessor state, speculative snapshot/restore,
-// MADV_WILLNEED async prefetching, and AVX-512 Q8_0 / FP8 E4M3FN dequant directly into Vulkan UMA staging memory.
+// MADV_WILLNEED async prefetching, AVX-512 Q8_0 / FP8 E4M3FN dequant, and Gemma 4 DirectToken PLE.
 class PleEngramEngine {
 public:
     // Qwen4-35B-A3B official fixed BF16 scalar for FP8 E4M3FN PLE Engram tables (0x3C0F = 143 / 16384).
@@ -58,18 +88,85 @@ public:
     PleEngramEngine(const PleEngramEngine&) = delete;
     PleEngramEngine& operator=(const PleEngramEngine&) = delete;
 
-    // Bind to the loaded GgufArchive containing `per_layer_token_embd.weight`.
+    // Bind to the loaded GgufArchive containing `per_layer_token_embd.weight` (NgramHash mode, default).
     // Supports Q8_0 (136 B/row), FP8 E4M3FN stored as GgmlType::I8 (128 B/row), IQ4_NL (72 B/row), BF16, F16, and F32.
     bool init(const GgufArchive& archive, const PleConfig& cfg, std::string* err = nullptr);
+
+    // Initialize Gemma 4 DirectToken PLE mode from GgufArchive:
+    //   - per_layer_model_proj.weight ([d_model, n_layers * ple_dim])
+    //   - per_layer_proj_norm.weight ([ple_dim])
+    //   - optional per_layer_token_embd.weight ([n_layers * ple_dim, vocab])
+    //   - per-layer blk.{l}.inp_gate.weight, blk.{l}.proj.weight, blk.{l}.post_norm.weight, blk.{l}.layer_output_scale.weight
+    bool init_direct(const GgufArchive& archive, const DirectPleConfig& cfg, std::string* err = nullptr);
+
     void destroy();
 
-    bool is_enabled() const { return table_ptr_ != nullptr || direct_enabled_; }
+    PleMode mode() const noexcept { return mode_; }
+    bool is_direct_token_mode() const noexcept { return mode_ == PleMode::DirectToken && direct_token_enabled_; }
+    bool is_enabled() const { return table_ptr_ != nullptr || direct_enabled_ || direct_token_enabled_; }
     bool is_direct() const { return direct_enabled_; }
     bool is_fp8_e4m3() const { return table_type_ == GgmlType::I8; }
     const PleConfig& config() const { return cfg_; }
+    const DirectPleConfig& direct_config() const noexcept { return direct_cfg_; }
     const uint8_t* table_base() const { return table_ptr_; }
     GgmlType table_type() const { return table_type_; }
     float table_scale() const { return table_scale_; }
+
+    // DirectToken accessors (for CPU execution & Vulkan/Metal buffer staging)
+    bool has_direct_token_embd() const noexcept { return direct_tok_embd_.valid(); }
+    const DirectPleTensorDesc& direct_model_proj() const noexcept { return direct_model_proj_; }
+    const std::vector<float>&  direct_proj_norm() const noexcept { return direct_proj_norm_; }
+    const DirectPleTensorDesc& direct_tok_embd() const noexcept { return direct_tok_embd_; }
+    float direct_tok_embd_scale() const noexcept { return direct_tok_embd_scale_; }
+    const DirectPleLayerWeights* direct_layer(int32_t layer_idx) const noexcept {
+        return (layer_idx >= 0 && static_cast<size_t>(layer_idx) < direct_layers_.size())
+            ? &direct_layers_[static_cast<size_t>(layer_idx)]
+            : nullptr;
+    }
+    void set_direct_gpu_bdas(uint64_t model_proj_bda, uint64_t tok_embd_bda) noexcept {
+        direct_model_proj_.bda = model_proj_bda;
+        direct_tok_embd_.bda   = tok_embd_bda;
+    }
+    void set_direct_layer_gpu_bdas(int32_t layer_idx, uint64_t inp_gate_bda, uint64_t proj_bda) noexcept {
+        if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < direct_layers_.size()) {
+            direct_layers_[static_cast<size_t>(layer_idx)].inp_gate.bda = inp_gate_bda;
+            direct_layers_[static_cast<size_t>(layer_idx)].proj.bda     = proj_bda;
+        }
+    }
+
+    // Exact Gemma 4 Direct PLE input computation for token `token_id` and initial scaled embedding `x0[d_model]`:
+    //   proj_ple[l] = RMSNorm((per_layer_model_proj(x0)[l*ple_dim .. (l+1)*ple_dim] / sqrt(d_model)), per_layer_proj_norm)
+    //   if per_layer_token_embd present:
+    //     tok_ple[l] = per_layer_token_embd[token_id][l] * sqrt(ple_dim)
+    //     out_ple_all[l] = (tok_ple[l] + proj_ple[l]) * (1.0f / sqrt(2.0f))
+    //   else:
+    //     out_ple_all[l] = proj_ple[l]
+    // Writes [n_layers * ple_dim] floats into `out_ple_all`.
+    bool compute_direct_token_inputs(int32_t token_id,
+                                     const float* x0,
+                                     float* out_ple_all,
+                                     float* scratch_tok_ple = nullptr) const;
+
+    // Batched Direct PLE input computation for `n_tokens` tokens (`x0_batch[n_tokens, d_model]`, `out_ple_batch[n_tokens, n_layers * ple_dim]`).
+    bool compute_direct_token_inputs_batch(const int32_t* tokens,
+                                           int32_t n_tokens,
+                                           const float* x0_batch,
+                                           float* out_ple_batch) const;
+
+    // Apply per-layer Direct PLE gate & residual injection on host `x_inout[d_model]`:
+    //   x += RMSNorm(proj_l(gelu_tanh(inp_gate_l(x)) * ple_layer), post_norm_l)
+    //   if apply_output_scale && layer has layer_output_scale: x *= layer_output_scale
+    bool apply_direct_ple_layer(int32_t layer_idx,
+                                const float* ple_layer,
+                                float* x_inout,
+                                bool apply_output_scale = true) const;
+
+    // Stage Direct PLE inputs [n_tokens, n_layers * ple_dim] directly into persistently mapped Vulkan/Metal host staging buffer.
+    bool stage_direct_ple_host(const int32_t* tokens,
+                               int32_t n_tokens,
+                               const float* x0_batch,
+                               void* staging_host_ptr,
+                               size_t staging_bytes) const;
 
     // Reset rolling predecessor window to [-1, -1] (start of conversation).
     void reset();
@@ -128,15 +225,28 @@ public:
 private:
     struct Impl;
 
+    PleMode                  mode_                 = PleMode::NgramHash;
     PleConfig                cfg_{};
-    const uint8_t*           table_ptr_      = nullptr;
-    bool                     direct_enabled_ = false;
-    GgmlType                 table_type_     = GgmlType::Q8_0;
-    int64_t                  total_rows_  = 0;
-    float                    table_scale_ = 1.0f;
-    std::array<int32_t, 2>   prev_        = {-1, -1};
+    const uint8_t*           table_ptr_            = nullptr;
+    bool                     direct_enabled_       = false;
+    GgmlType                 table_type_           = GgmlType::Q8_0;
+    int64_t                  total_rows_           = 0;
+    float                    table_scale_          = 1.0f;
+    std::array<int32_t, 2>   prev_                 = {-1, -1};
     alignas(64) std::array<float, 256> fp8_lut_{};
-    Impl*                    impl_        = nullptr;
+    Impl*                    impl_                 = nullptr;
+
+    // Gemma 4 DirectToken PLE state
+    bool                               direct_token_enabled_ = false;
+    DirectPleConfig                    direct_cfg_{};
+    DirectPleTensorDesc                direct_model_proj_{};
+    std::vector<float>                 direct_proj_norm_;
+    DirectPleTensorDesc                direct_tok_embd_{};
+    float                              direct_tok_embd_scale_ = 1.0f;
+    std::vector<DirectPleLayerWeights> direct_layers_;
+    mutable std::vector<float>         direct_gate_scratch_;
+    mutable std::vector<float>         direct_proj_scratch_;
+    mutable std::vector<float>         direct_tok_scratch_;
 };
 
 } // namespace strix

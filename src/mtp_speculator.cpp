@@ -1,4 +1,5 @@
 #include "engine_internal.h"
+#include "strix/speculative_drafter.h"
 
 #include <algorithm>
 #include <chrono>
@@ -201,8 +202,8 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         }
         const bool allow_3gram = (lookup_hit_streak_ >= 1 && lookup_miss_streak_ == 0);
         if (cap >= lookup_min_) {
-            int32_t draft_toks[8] = {};
-            int32_t match_ngram   = 0;
+            int32_t draft_toks[DraftTree::kMaxNodes] = {};
+            int32_t match_ngram                      = 0;
             const double tl0 = now_ms();
             int32_t n_draft = lookup_idx_.lookup(runner_->tokenizer(), lookup_min_, cap,
                                                  allow_3gram, draft_toks, &match_ngram);
@@ -212,7 +213,8 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                 if (match_ngram < 5 && lookup_hit_streak_ == 0) {
                     n_draft = std::min<int32_t>(n_draft, 4);
                 }
-                const float ones[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+                float ones[DraftTree::kMaxNodes];
+                std::fill_n(ones, DraftTree::kMaxNodes, 1.0f);
                 return verify_chain(cur_token, pos, draft_toks, ones, n_draft,
                                     /*is_lookup=*/true, /*is_dflash2=*/false, tl1 - tl0, gen, rng_state,
                                     out_tokens, out_first_logits);
@@ -263,23 +265,90 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             depth = std::min<int32_t>(depth, max_d);
         }
         if (depth >= 1) {
-            int32_t draft_toks[8] = {};
+            DraftTree tree{};
+            ISpeculativeDrafter& drafter = runner_->dflash2();
+            const SpeculativeTargetView target_view = runner_->target_view(
+                !opts.dflash2_full_lmhead && opts.use_shortlist_lmhead);
             const double t0 = now_ms();
-            const bool ok = runner_->dflash2().draft_block(
+            const bool ok = drafter.draft_tree(
                 runner_->work_cb(),
-                runner_->weights(),
-                runner_->scratch(),
-                (opts.use_shortlist_lmhead && runner_->shortlist().valid()) ? &runner_->shortlist() : nullptr,
+                target_view,
                 cur_token,
                 pos,
-                draft_toks,
-                depth,
-                opts.dflash2_full_lmhead);
+                depth + 1,
+                &tree);
             const double t1 = now_ms();
-            if (ok) {
-                return verify_chain(cur_token, pos, draft_toks, /*draft_probs=*/nullptr, depth,
-                                    /*is_lookup=*/false, /*is_dflash2=*/true, t1 - t0, gen, rng_state,
-                                    out_tokens, out_first_logits);
+            if (ok && tree.num_nodes > 1) {
+                int32_t draft_toks[DraftTree::kMaxNodes] = {};
+                const int32_t n_draft = std::min<int32_t>(depth, tree.num_nodes - 1);
+                bool is_linear = true;
+                for (int32_t j = 0; j < n_draft; ++j) {
+                    if (tree.parent_idx[j + 1] != j) {
+                        is_linear = false;
+                        break;
+                    }
+                    draft_toks[j] = tree.token_ids[j + 1];
+                }
+                if (is_linear) {
+                    return verify_chain(cur_token, pos, draft_toks, /*draft_probs=*/nullptr, n_draft,
+                                        /*is_lookup=*/false, /*is_dflash2=*/true, t1 - t0, gen, rng_state,
+                                        out_tokens, out_first_logits);
+                }
+
+                // General branching DraftTree verification path
+                const double tv0 = now_ms();
+                std::vector<int32_t> node_argmax;
+                if (!runner_->verify_draft_tree(tree, pos, &node_argmax, /*compute_full_lmhead=*/true)) {
+                    return -1;
+                }
+                const double tv1 = now_ms();
+
+                const float* all_logits = static_cast<const float*>(runner_->scratch().logits.host_ptr);
+                if (out_first_logits) {
+                    std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                }
+
+                int32_t target_toks[DraftTree::kMaxNodes] = {};
+                for (int32_t ni = 0; ni < tree.num_nodes; ++ni) {
+                    if (gen.temperature <= 0.0f) {
+                        target_toks[ni] = node_argmax[static_cast<size_t>(ni)];
+                    } else {
+                        target_toks[ni] = sample_from_logits(
+                            all_logits + static_cast<size_t>(ni) * cfg.vocab_size,
+                            cfg.vocab_size, gen, rng_state);
+                    }
+                }
+
+                const TreeVerifyPathResult path_res = find_longest_accepted_path(
+                    tree, target_toks, max_out,
+                    [&](int32_t tok) { return runner_->tokenizer().is_stop_token(tok); });
+                if (!runner_->commit_draft_tree_path(tree, path_res, pos)) {
+                    return -1;
+                }
+                const double tv2 = now_ms();
+
+                runner_->set_mtp_kv_pos(pos + path_res.path_len);
+                for (int32_t i = 0; i < path_res.emitted_len; ++i) {
+                    out_tokens[i] = path_res.emitted_tokens[i];
+                }
+
+                const int32_t n_acc_draft = path_res.accepted_draft_count;
+                stats_.rounds          += 1;
+                stats_.drafted_tokens  += n_draft;
+                stats_.accepted_tokens += n_acc_draft;
+                stats_.emitted_tokens  += path_res.emitted_len;
+                stats_.draft_ms        += (t1 - t0);
+                stats_.verify_ms       += (tv1 - tv0);
+                stats_.commit_ms       += (tv2 - tv1);
+                stats_.mtp_rounds      += 1;
+                stats_.mtp_drafted     += n_draft;
+                stats_.mtp_accepted    += n_acc_draft;
+                stats_.dflash_rounds   += 1;
+                stats_.dflash_drafted  += n_draft;
+                stats_.dflash_accepted += n_acc_draft;
+                stats_.dflash_emitted  += path_res.emitted_len;
+                hybrid_router_.record_dflash2_pass(path_res.emitted_len, can_mtp, n_acc_draft, n_draft);
+                return path_res.emitted_len;
             }
         }
     }
@@ -319,23 +388,27 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
                                     int32_t* out_tokens,
                                     float* out_first_logits) {
     const auto& cfg = runner_->config();
-    const int32_t k_verify = depth + 1;
+    const int32_t clamped_depth = std::clamp<int32_t>(depth, 1, DraftTree::kMaxNodes - 1);
+    const int32_t k_verify = clamped_depth + 1;
 
-    int32_t tokens[8]   = {};
-    int32_t parents[8]  = {};
-    int32_t node_pos[8] = {};
-    tokens[0]   = cur_token;
-    parents[0]  = -1;
-    node_pos[0] = pos;
-    for (int32_t j = 0; j < depth; ++j) {
-        tokens[j + 1]   = draft_tokens[j];
-        parents[j + 1]  = j;
-        node_pos[j + 1] = pos + j + 1;
+    DraftTree tree{};
+    tree.num_nodes      = k_verify;
+    tree.token_ids[0]   = cur_token;
+    tree.parent_idx[0]  = -1;
+    tree.draft_probs[0] = 1.0f;
+    for (int32_t j = 0; j < clamped_depth; ++j) {
+        tree.token_ids[j + 1]   = draft_tokens[j];
+        tree.parent_idx[j + 1]  = j;
+        tree.draft_probs[j + 1] = draft_probs ? draft_probs[j] : 1.0f;
     }
+    tree.rebuild_masks();
 
-    // 1. Single K-token TreeWY verify pass (K=2..8 pre-recorded BDA CB!)
+    int32_t node_pos[DraftTree::kMaxNodes] = {};
+    tree.fill_node_positions(pos, node_pos);
+
+    // 1. Single K-token TreeWY verify pass (K=2..16 pre-recorded BDA CB!)
     const double t1 = now_ms();
-    if (!runner_->forward_verify_tree(tokens, parents, node_pos, k_verify, pos, /*compute_full_lmhead=*/true)) {
+    if (!runner_->forward_verify_tree(tree.token_ids, tree.parent_idx, node_pos, k_verify, pos, /*compute_full_lmhead=*/true)) {
         return -1;
     }
     const double t2 = now_ms();
@@ -347,11 +420,11 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
     }
 
     // 2. Strictly lossless verification (greedy bit-exact OR Leviathan stochastic acceptance!)
-    int32_t accept_nodes[8] = {};
+    int32_t accept_nodes[DraftTree::kMaxNodes] = {};
     int32_t n_emitted = 0;
     int32_t n_draft_accepted = 0;
 
-    for (int32_t j = 0; j < depth; ++j) {
+    for (int32_t j = 0; j < clamped_depth; ++j) {
         accept_nodes[j] = j;
         const float* row_logits = all_logits + static_cast<size_t>(j) * cfg.vocab_size;
 
@@ -361,18 +434,18 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
             if (runner_->tokenizer().is_stop_token(target_tok)) {
                 break;
             }
-            if (target_tok == tokens[j + 1]) {
+            if (target_tok == tree.token_ids[j + 1]) {
                 ++n_draft_accepted;
             } else {
                 break;
             }
         } else {
-            const float p_t = token_prob_from_logits(row_logits, cfg.vocab_size, tokens[j + 1], gen.temperature);
+            const float p_t = token_prob_from_logits(row_logits, cfg.vocab_size, tree.token_ids[j + 1], gen.temperature);
             const float q_t = draft_probs ? std::max(draft_probs[j], 1e-6f) : 1.0f;
             const double u  = rand_uniform01(rng_state);
             if (u <= static_cast<double>(p_t / q_t)) {
-                out_tokens[n_emitted++] = tokens[j + 1];
-                if (runner_->tokenizer().is_stop_token(tokens[j + 1])) {
+                out_tokens[n_emitted++] = tree.token_ids[j + 1];
+                if (runner_->tokenizer().is_stop_token(tree.token_ids[j + 1])) {
                     break;
                 }
                 ++n_draft_accepted;
@@ -380,7 +453,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
                 int32_t corr = sample_from_logits(row_logits, cfg.vocab_size, gen, rng_state);
                 if (is_lookup || !draft_probs) {
                     // Exact residual p(x | x != d) for one-hot deterministic proposer q(d) = 1
-                    for (int tries = 0; tries < 8 && corr == tokens[j + 1]; ++tries) {
+                    for (int tries = 0; tries < 8 && corr == tree.token_ids[j + 1]; ++tries) {
                         corr = sample_from_logits(row_logits, cfg.vocab_size, gen, rng_state);
                     }
                 }
@@ -390,19 +463,19 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
         }
     }
 
-    // If all `depth` draft tokens were accepted, emit the bonus token from node `depth`!
-    if (n_draft_accepted == depth) {
-        accept_nodes[depth] = depth;
-        const float* last_logits = all_logits + static_cast<size_t>(depth) * cfg.vocab_size;
+    // If all `clamped_depth` draft tokens were accepted, emit the bonus token from node `clamped_depth`!
+    if (n_draft_accepted == clamped_depth) {
+        accept_nodes[clamped_depth] = clamped_depth;
+        const float* last_logits = all_logits + static_cast<size_t>(clamped_depth) * cfg.vocab_size;
         const int32_t bonus_tok = (gen.temperature <= 0.0f)
-            ? static_cast<int32_t>(gpu_argmax[depth])
+            ? static_cast<int32_t>(gpu_argmax[clamped_depth])
             : sample_from_logits(last_logits, cfg.vocab_size, gen, rng_state);
         out_tokens[n_emitted++] = bonus_tok;
     }
 
     // 3. Commit ONLY the accepted prefix (n_commit = n_draft_accepted + 1 = n_emitted) into DeltaNet S_0 & caches!
     const int32_t n_commit = n_draft_accepted + 1;
-    if (!runner_->commit_verify_path(tokens, accept_nodes, n_commit, pos)) {
+    if (!runner_->commit_verify_path(tree.token_ids, accept_nodes, n_commit, pos)) {
         return -1;
     }
     const double t3 = now_ms();
@@ -525,10 +598,11 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
         cur_depth_ = std::clamp<int32_t>(opts.mtp_depth, 1, max_depth_);
     }
     const int32_t req_depth = adaptive_depth_ ? std::clamp<int32_t>(cur_depth_, 1, max_depth_) : opts.mtp_depth;
-    const int32_t depth = std::clamp<int32_t>(req_depth, 1, std::min<int32_t>(cfg.max_verify_k - 1, max_out - 1));
+    const int32_t depth = std::clamp<int32_t>(
+        req_depth, 1, std::min<int32_t>({cfg.max_verify_k - 1, DraftTree::kMaxNodes - 1, max_out - 1}));
 
-    int32_t draft_toks[8] = {};
-    float   draft_p[8]    = {};
+    int32_t draft_toks[DraftTree::kMaxNodes] = {};
+    float   draft_p[DraftTree::kMaxNodes]    = {};
 
     // Draft `depth` tokens sequentially using embedded/override blk.40 + 16K shortlisted lm_head!
     const double t0 = now_ms();
@@ -711,11 +785,25 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
 
     const double t1 = now_ms();
 
-    const int32_t tokens[5]   = {cur_token, d1a, d1b, d2a, d2b};
-    const int32_t parents[5]  = {-1, 0, 0, 1, 2};
-    const int32_t node_pos[5] = {pos, pos + 1, pos + 1, pos + 2, pos + 2};
+    DraftTree tree{};
+    tree.num_nodes      = 5;
+    tree.token_ids[0]   = cur_token;
+    tree.token_ids[1]   = d1a;
+    tree.token_ids[2]   = d1b;
+    tree.token_ids[3]   = d2a;
+    tree.token_ids[4]   = d2b;
+    tree.parent_idx[0]  = -1;
+    tree.parent_idx[1]  = 0;
+    tree.parent_idx[2]  = 0;
+    tree.parent_idx[3]  = 1;
+    tree.parent_idx[4]  = 2;
+    std::fill_n(tree.draft_probs, 5, 1.0f);
+    tree.rebuild_masks();
 
-    if (!runner_->forward_verify_tree(tokens, parents, node_pos, 5, pos, /*compute_full_lmhead=*/true)) {
+    int32_t node_pos[DraftTree::kMaxNodes] = {};
+    tree.fill_node_positions(pos, node_pos);
+
+    if (!runner_->forward_verify_tree(tree.token_ids, tree.parent_idx, node_pos, tree.num_nodes, pos, /*compute_full_lmhead=*/true)) {
         return -1;
     }
     const double t2 = now_ms();
@@ -726,42 +814,26 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
         std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
     }
 
-    auto pick_tok = [&](int32_t node_idx) -> int32_t {
+    int32_t target_toks[DraftTree::kMaxNodes] = {};
+    for (int32_t ni = 0; ni < tree.num_nodes; ++ni) {
         if (gen.temperature <= 0.0f) {
-            return static_cast<int32_t>(gpu_argmax[node_idx]);
-        }
-        return sample_from_logits(all_logits + static_cast<size_t>(node_idx) * cfg.vocab_size,
-                                  cfg.vocab_size, gen, rng_state);
-    };
-
-    int32_t accept_nodes[3] = {0, 0, 0};
-    int32_t n_commit = 1;
-    int32_t n_emitted = 0;
-
-    // Exact lossless tree walk (never descend past EOS/stop token!):
-    const int32_t t1_tok = pick_tok(0);
-    out_tokens[n_emitted++] = t1_tok;
-
-    if (!runner_->tokenizer().is_stop_token(t1_tok) && t1_tok == d1a && n_emitted < max_out) {
-        accept_nodes[n_commit++] = 1;
-        const int32_t t2_tok = pick_tok(1);
-        out_tokens[n_emitted++] = t2_tok;
-        if (!runner_->tokenizer().is_stop_token(t2_tok) && t2_tok == d2a && n_emitted < max_out) {
-            accept_nodes[n_commit++] = 3;
-            out_tokens[n_emitted++] = pick_tok(3);
-        }
-    } else if (!runner_->tokenizer().is_stop_token(t1_tok) && t1_tok == d1b && n_emitted < max_out) {
-        // Branch-2 bonus hit!
-        accept_nodes[n_commit++] = 2;
-        const int32_t t2_tok = pick_tok(2);
-        out_tokens[n_emitted++] = t2_tok;
-        if (!runner_->tokenizer().is_stop_token(t2_tok) && t2_tok == d2b && n_emitted < max_out) {
-            accept_nodes[n_commit++] = 4;
-            out_tokens[n_emitted++] = pick_tok(4);
+            target_toks[ni] = static_cast<int32_t>(gpu_argmax[ni]);
+        } else {
+            target_toks[ni] = sample_from_logits(all_logits + static_cast<size_t>(ni) * cfg.vocab_size,
+                                                 cfg.vocab_size, gen, rng_state);
         }
     }
 
-    if (!runner_->commit_verify_path(tokens, accept_nodes, n_commit, pos)) {
+    const TreeVerifyPathResult path_res = find_longest_accepted_path(
+        tree, target_toks, max_out,
+        [&](int32_t tok) { return runner_->tokenizer().is_stop_token(tok); });
+    const int32_t n_commit  = path_res.path_len;
+    const int32_t n_emitted = path_res.emitted_len;
+    for (int32_t i = 0; i < n_emitted; ++i) {
+        out_tokens[i] = path_res.emitted_tokens[i];
+    }
+
+    if (!runner_->commit_verify_path(tree.token_ids, path_res.path_indices, n_commit, pos)) {
         return -1;
     }
     const double t3 = now_ms();
@@ -1017,7 +1089,7 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     speculator.push_context_token(cur_tok);
     if (round_flush_cb) round_flush_cb(round_flush_ud);
     int32_t pos = n_prompt;
-    int32_t emitted_buf[8] = {};
+    int32_t emitted_buf[DraftTree::kMaxNodes] = {};
 
     auto maybe_force_close_think = [&]() {
         if (!keep_going || forced_think_close || !in_think || resolved_think_budget <= 0 ||
@@ -1089,7 +1161,7 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
     while (keep_going && pos < cfg.max_seq_len - 8) {
         const int32_t rem = max_tokens - generated;
-        int32_t step_max_out = std::min<int32_t>(8, rem + 1);
+        int32_t step_max_out = std::min<int32_t>(DraftTree::kMaxNodes, rem + 1);
         if (in_think && !forced_think_close && resolved_think_budget > 0) {
             step_max_out = std::min<int32_t>(step_max_out, std::max<int32_t>(1, resolved_think_budget - think_toks));
         }
@@ -1142,6 +1214,120 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     }
 
     return generated;
+}
+
+// ============================================================================
+// MtpDrafterAdapter — ISpeculativeDrafter over Qwen4Runner::mtp_draft_step
+// Supports linear chains and branching DraftTrees up to DraftTree::kMaxNodes = 16.
+// ============================================================================
+void MtpDrafterAdapter::reset() {
+    last_pos_ = runner_ ? runner_->current_pos() : 0;
+}
+
+bool MtpDrafterAdapter::draft_tree(void* /*cmd_buf*/,
+                                   const SpeculativeTargetView& /*view*/,
+                                   int32_t anchor_tok,
+                                   int32_t start_pos,
+                                   int32_t max_nodes,
+                                   DraftTree* out_tree) {
+    if (!out_tree) return false;
+    const int32_t cap_nodes = std::clamp<int32_t>(max_nodes, 1, DraftTree::kMaxNodes);
+    out_tree->num_nodes      = 1;
+    out_tree->token_ids[0]   = anchor_tok;
+    out_tree->parent_idx[0]  = -1;
+    out_tree->draft_probs[0] = 1.0f;
+    out_tree->rebuild_masks();
+    last_pos_ = start_pos;
+
+    if (cap_nodes == 1) return true;
+    if (!runner_ || !runner_->weights().has_mtp_layer) return false;
+
+    const int32_t h_slots = std::max<int32_t>(4, runner_->config().max_verify_k);
+    if (branch_width_ <= 1 || cap_nodes == 2) {
+        int32_t prev_tok = anchor_tok;
+        for (int32_t d = 0; d < cap_nodes - 1; ++d) {
+            int32_t top1 = 0;
+            float   p1   = 1.0f;
+            if (!runner_->mtp_draft_step(prev_tok, start_pos + d,
+                                         /*h_in_slot=*/0, /*h_out_slot=*/0,
+                                         &top1, nullptr, &p1, nullptr)) {
+                break;
+            }
+            const int32_t idx = out_tree->num_nodes++;
+            out_tree->token_ids[idx]   = top1;
+            out_tree->parent_idx[idx]  = idx - 1;
+            out_tree->draft_probs[idx] = std::max(p1, 1e-6f);
+            prev_tok = top1;
+        }
+        return out_tree->rebuild_masks() && out_tree->num_nodes > 1;
+    }
+
+    // BFS multi-branch tree expansion up to cap_nodes (<= 16)
+    struct QueueNode {
+        int32_t node_idx;
+        int32_t depth;
+        int32_t h_slot;
+    };
+    QueueNode queue[DraftTree::kMaxNodes]{};
+    int32_t q_head = 0;
+    int32_t q_tail = 0;
+    queue[q_tail++] = {0, 0, 0};
+    int32_t next_h_slot = 1;
+
+    while (q_head < q_tail && out_tree->num_nodes < cap_nodes) {
+        const QueueNode cur = queue[q_head++];
+        const int32_t step_pos = start_pos + cur.depth;
+        if (step_pos >= runner_->config().max_seq_len) continue;
+
+        const int32_t rem_slots = cap_nodes - out_tree->num_nodes;
+        const bool want_two = (branch_width_ >= 2) && (rem_slots >= 2) && (cur.depth <= 2);
+        int32_t d1 = 0, d2 = 0;
+        float   p1 = 1.0f, p2 = 0.0f;
+        const int32_t out_slot = (next_h_slot < h_slots) ? next_h_slot : (h_slots - 1);
+        if (!runner_->mtp_draft_step(out_tree->token_ids[cur.node_idx],
+                                     step_pos,
+                                     cur.h_slot,
+                                     out_slot,
+                                     &d1,
+                                     want_two ? &d2 : nullptr,
+                                     &p1,
+                                     want_two ? &p2 : nullptr)) {
+            continue;
+        }
+        if (next_h_slot < h_slots) ++next_h_slot;
+
+        const int32_t idx1 = out_tree->num_nodes++;
+        out_tree->token_ids[idx1]   = d1;
+        out_tree->parent_idx[idx1]  = cur.node_idx;
+        out_tree->draft_probs[idx1] = std::max(p1, 1e-6f);
+        if (out_tree->num_nodes < cap_nodes && out_slot != 0) {
+            queue[q_tail++] = {idx1, cur.depth + 1, out_slot};
+        }
+
+        if (want_two && d2 != d1 && p2 >= 0.15f && out_tree->num_nodes < cap_nodes) {
+            const int32_t idx2 = out_tree->num_nodes++;
+            out_tree->token_ids[idx2]   = d2;
+            out_tree->parent_idx[idx2]  = cur.node_idx;
+            out_tree->draft_probs[idx2] = std::max(p2, 1e-6f);
+            if (out_tree->num_nodes < cap_nodes && out_slot != 0) {
+                queue[q_tail++] = {idx2, cur.depth + 1, out_slot};
+            }
+        }
+    }
+
+    return out_tree->rebuild_masks() && out_tree->num_nodes > 1;
+}
+
+void MtpDrafterAdapter::commit_accepted(void* /*cmd_buf*/, int32_t accepted_len, const int32_t* /*path_indices*/) {
+    if (!runner_ || accepted_len <= 0) return;
+    runner_->set_mtp_kv_pos(std::max(runner_->mtp_kv_pos(), last_pos_ + accepted_len));
+}
+
+void MtpDrafterAdapter::rollback_state(uint32_t new_pos) {
+    last_pos_ = static_cast<int32_t>(new_pos);
+    if (runner_) {
+        runner_->set_mtp_kv_pos(static_cast<int32_t>(new_pos));
+    }
 }
 
 } // namespace strix

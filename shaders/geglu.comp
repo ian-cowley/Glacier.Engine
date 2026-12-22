@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Gemma 4 GeLU-GLU activation:
+//   mode == 0 (split): out[i] = gelu_tanh(gate[i]) * up[i]
+//   mode == 1 (fused): out[b * dim + d] = gelu_tanh(fused[b * 2 * dim + d]) * fused[b * 2 * dim + dim + d]
+// Dispatch: gx = (batch * dim + 255) / 256, local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32InBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32OutBuf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t gate_addr; // mode0: gate[batch, dim] | mode1: fused[batch, 2 * dim]
+    uint64_t up_addr;   // mode0: up[batch, dim]   | mode1: unused
+    uint64_t out_addr;  // out[batch, dim]
+    uint     mode;
+    uint     dim;
+    uint     batch;
+    uint     _pad;
+} pc;
+
+float gelu_tanh(float x) {
+    if (x > 10.0) return x;
+    if (x < -10.0) return 0.0;
+    const float kSqrt2OverPi = 0.7978845608028654;
+    float arg = kSqrt2OverPi * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(arg));
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = pc.batch * pc.dim;
+    if (gid >= total) return;
+
+    F32InBuf  G = F32InBuf(pc.gate_addr);
+    F32OutBuf Y = F32OutBuf(pc.out_addr);
+
+    if (pc.mode == 0u) {
+        F32InBuf U = F32InBuf(pc.up_addr);
+        Y.d[gid] = gelu_tanh(G.d[gid]) * U.d[gid];
+    } else {
+        uint b = gid / pc.dim;
+        uint f = gid - b * pc.dim;
+        uint row = b * (pc.dim * 2u);
+        float g = G.d[row + f];
+        float u = G.d[row + pc.dim + f];
+        Y.d[gid] = gelu_tanh(g) * u;
+    }
+}

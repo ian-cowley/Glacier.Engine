@@ -12,6 +12,13 @@
 #include <fstream>
 #include <sstream>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define STRIX_MOE_CPU_NS strix::avx512
+#else
+#include "../backends/apple/arm64_neon_kernels.h"
+#define STRIX_MOE_CPU_NS strix::neon
+#endif
+
 #if defined(_WIN32)
   #ifndef NOMINMAX
     #define NOMINMAX
@@ -31,6 +38,14 @@
 namespace strix {
 
 namespace {
+
+struct NemochonkCpuFallbackCtx {
+    const float* bias_ptr      = nullptr;
+    int32_t      d_latent      = 768;
+    int32_t      moe_ffn       = 4096;
+    int32_t      n_experts     = 512;
+    uint32_t     expert_stride = 0u;
+};
 
 #pragma pack(push, 1)
 struct PcNemochonkOps {
@@ -339,8 +354,10 @@ bool stream_strixm5_layer(VkRuntime& rt,
         return false;
     }
 #endif
-    lw.up_bits   = hdr.up_bits;
-    lw.down_bits = hdr.down_bits;
+    lw.up_bits               = hdr.up_bits;
+    lw.down_bits             = hdr.down_bits;
+    lw.strixm5_data_offset   = hdr.data_offset;
+    lw.strixm5_expert_stride = hdr.expert_stride_bytes;
 
     if ((hdr.flags & kMistral5FlagHasUpInvS) != 0u) {
         std::vector<float> inv_s(kMistral5LatentDim);
@@ -548,9 +565,15 @@ bool NemochonkRunner::init(const RuntimeOptions& opts,
     (void)preloaded_tokenizer;
     destroy();
     opts_ = opts;
+    core_gguf_path_ = core_gguf_path;
     rt_ = &shared_rt;
     vk_ = &shared_vk;
 
+#if !STRIX_HAS_VULKAN
+    (void)core_gguf_path; (void)mirror_scratch; (void)mirror_cfg;
+    if (err) *err = "Vulkan backend disabled (STRIX_HAS_VULKAN=0)";
+    return false;
+#else
     if (!gguf_.open(core_gguf_path, err)) {
         destroy();
         return false;
@@ -585,7 +608,8 @@ bool NemochonkRunner::init(const RuntimeOptions& opts,
     cfg_.max_seq_len  = std::max(512, opts_.max_seq_len);
     // Allow prefill chunks up to 256; prefill() slices chunks > 64 into <=10-layer submits (<0.5s/submit) to avoid TDR!
     cfg_.max_batch    = std::clamp(opts_.max_batch, 16, 256);
-    cfg_.max_verify_k = 8;
+    snap_verify_k_    = (opts_.use_tree_mtp || !opts_.dflash2_gguf_path.empty()) ? 16 : 8;
+    cfg_.max_verify_k = snap_verify_k_;
 
     const std::string sdir = opts_.shader_dir.empty() ? std::string(STRIX_DEFAULT_SHADER_DIR) : opts_.shader_dir;
     if (!init_pipelines(sdir, err)) {
@@ -634,12 +658,19 @@ bool NemochonkRunner::init(const RuntimeOptions& opts,
 
     sync_mirror_scratch(mirror_scratch);
 
-    if (opts_.use_prerecorded_cb && !has_cpu_moe_) {
+    if (!init_expert_memory(err)) {
+        destroy();
+        return false;
+    }
+
+    if (opts_.use_prerecorded_cb && !has_cpu_moe_ && !expert_mgr_.is_initialized()) {
         if (!record_single_cb(err)) {
             destroy();
             return false;
         }
     }
+
+    active_drafter_ = &lookup_drafter_;
 
     // Drop Core GGUF page cache and release staging buffer so UMA memory stays tight
     rt_->release_staging_buffer();
@@ -648,9 +679,13 @@ bool NemochonkRunner::init(const RuntimeOptions& opts,
     initialized_ = true;
     reset();
     return true;
+#endif
 }
 
 void NemochonkRunner::destroy() {
+    expert_mgr_.shutdown();
+    active_drafter_ = nullptr;
+    lookup_drafter_.reset();
     if (rt_ && rt_->device() != VK_NULL_HANDLE) {
         rt_->wait_idle();
     }
@@ -684,6 +719,7 @@ void NemochonkRunner::destroy() {
     state_arena_.destroy();
     weight_arena_.destroy();
     gguf_.close();
+    core_gguf_path_.clear();
     tok_embd_host_.clear();
     tok_embd_host_.shrink_to_fit();
     layers_.clear();
@@ -709,6 +745,8 @@ void NemochonkRunner::reset() {
     zero_list.push_back(sc_.mtp_h_in);
     zero_list.push_back(sc_.mtp_last_h);
     rt_->zero_buffers(zero_list.data(), zero_list.size());
+    lookup_drafter_.reset();
+    if (active_drafter_) active_drafter_->reset();
     cur_pos_ = 0;
     mtp_kv_pos_ = 0;
     active_kv_tokens_.clear();
@@ -902,12 +940,16 @@ bool NemochonkRunner::load_weights_and_strixm5(const std::string& core_gguf_path
             if (!load_tensor_to_arena(*rt_, weight_arena_, gguf_, pfx + "ffn_up_shexp.weight", lw.ffn_up_shexp, err)) return false;
             if (!load_tensor_to_arena(*rt_, weight_arena_, gguf_, pfx + "ffn_down_shexp.weight", lw.ffn_down_shexp, err)) return false;
 
+            const bool keep_bias_host = (opts_.moe_cpu_layers > 0 ||
+                                         opts_.arena_budget_mb > 0 ||
+                                         opts_.vram_expert_budget_mb > 0 ||
+                                         !opts_.gmoe_profile_path.empty());
             std::vector<float> exp_b_host;
             if (!load_f32_to_arena(weight_arena_, gguf_, pfx + "exp_probs_b.bias", lw.exp_probs_b, err,
-                                   opts_.moe_cpu_layers > 0 ? &exp_b_host : nullptr)) {
+                                   keep_bias_host ? &exp_b_host : nullptr)) {
                 return false;
             }
-            if (opts_.moe_cpu_layers > 0) {
+            if (keep_bias_host) {
                 lw.exp_probs_b_host = std::move(exp_b_host);
             }
             moe_layer_ids.push_back(i);
@@ -926,6 +968,10 @@ bool NemochonkRunner::load_weights_and_strixm5(const std::string& core_gguf_path
 
     int32_t trunk_seen = 0;
     bool opened_cpu_m5 = false;
+    const bool enable_cpu_m5_fallback = (opts_.moe_cpu_layers > 0 ||
+                                         opts_.arena_budget_mb > 0 ||
+                                         opts_.vram_expert_budget_mb > 0 ||
+                                         !opts_.gmoe_profile_path.empty());
     for (int32_t idx = 0; idx < total_moe; ++idx) {
         const int32_t il = moe_layer_ids[static_cast<size_t>(idx)];
         NemochonkLayerWeights& lw = layers_[static_cast<size_t>(il)];
@@ -944,15 +990,16 @@ bool NemochonkRunner::load_weights_and_strixm5(const std::string& core_gguf_path
         }
         if (!on_gpu) {
             has_cpu_moe_ = true;
-            if (!opened_cpu_m5) {
-                char err_buf[512]{};
-                if (strix_m5_open_dir(m5_dir.c_str(), err_buf, sizeof(err_buf)) <= 0) {
-                    if (err) *err = std::string("strix_m5_open_dir failed: ") + err_buf;
-                    return false;
-                }
+        }
+        if ((!on_gpu || enable_cpu_m5_fallback) && !opened_cpu_m5) {
+            char err_buf[512]{};
+            if (strix_m5_open_dir(m5_dir.c_str(), err_buf, sizeof(err_buf)) > 0) {
                 opened_cpu_m5 = true;
                 cpu_m5_opened_ = true;
                 (void)strix_m5_has_layer(il); // pin all 4 strix_m5_* symbols into libglacier_strix.so
+            } else if (!on_gpu) {
+                if (err) *err = std::string("strix_m5_open_dir failed: ") + err_buf;
+                return false;
             }
         }
     }
@@ -971,7 +1018,7 @@ bool NemochonkRunner::allocate_scratch(std::string* err) {
     }
 
     const size_t max_b = static_cast<size_t>(cfg_.max_batch);
-    const size_t vk_max = static_cast<size_t>(cfg_.max_verify_k);
+    const size_t vk_max = static_cast<size_t>(std::max<int32_t>(1, snap_verify_k_));
     const size_t seq_max = static_cast<size_t>(cfg_.max_seq_len);
     const size_t d_mod = static_cast<size_t>(cfg_.d_model);
 
@@ -1039,13 +1086,13 @@ bool NemochonkRunner::allocate_scratch(std::string* err) {
     sc_.act_q8_b_ds      = state_arena_.alloc(max_b * static_cast<size_t>(cfg_.n_ff_dense / 32) * sizeof(float), 256);
 
     sc_.mqa_split_out    = state_arena_.alloc(vk_max * 16ULL * 16ULL * 260ULL * sizeof(float), 256);
-    sc_.verify_tree_meta = state_arena_.alloc_host_zeroed(32ULL * sizeof(uint32_t), 256);
+    sc_.verify_tree_meta = state_arena_.alloc_host_zeroed(48ULL * sizeof(uint32_t), 256);
 
     sc_.final_hidden     = state_arena_.alloc_host(max_b * d_mod * sizeof(float), 256);
     if (!prefix_stage_.valid()) {
         prefix_stage_ = rt_->alloc_buffer(32ULL << 20, /*host_cached=*/true, /*device_only=*/false);
     }
-    sc_.mtp_h_in         = state_arena_.alloc(16ULL * d_mod * sizeof(float), 256);
+    sc_.mtp_h_in         = state_arena_.alloc(32ULL * d_mod * sizeof(float), 256);
     sc_.mtp_emb_cat      = state_arena_.alloc(max_b * 2ULL * d_mod * sizeof(float), 256);
     sc_.mtp_res          = state_arena_.alloc(max_b * d_mod * sizeof(float), 256);
     sc_.mtp_out          = state_arena_.alloc(max_b * d_mod * sizeof(float), 256);
@@ -1059,7 +1106,11 @@ bool NemochonkRunner::allocate_scratch(std::string* err) {
 
     sc_.step_ctrl     = state_arena_.alloc_host_zeroed(16ULL * sizeof(uint32_t), 256);
 
-    if (has_cpu_moe_) {
+    const bool alloc_cpu_moe_xfer = (has_cpu_moe_ ||
+                                     opts_.arena_budget_mb > 0 ||
+                                     opts_.vram_expert_budget_mb > 0 ||
+                                     !opts_.gmoe_profile_path.empty());
+    if (alloc_cpu_moe_xfer) {
         host_cpu_moe_in_  = rt_->alloc_buffer(max_b * static_cast<size_t>(cfg_.d_latent) * sizeof(float), true, false);
         host_cpu_moe_log_ = rt_->alloc_buffer(max_b * static_cast<size_t>(cfg_.n_experts) * sizeof(float), true, false);
         host_cpu_moe_out_ = rt_->alloc_buffer(max_b * static_cast<size_t>(cfg_.d_latent) * sizeof(float), true, false);
@@ -1094,9 +1145,13 @@ void NemochonkRunner::sync_mirror_scratch(Qwen4Scratch& mirror_scratch) {
 // ============================================================================
 
 void NemochonkRunner::cmd_barrier(VkCommandBuffer cb, bool host_visible) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)host_visible;
+#else
     if (vk_) vk_->invalidate_q8();
     if (host_visible) rt_->cmd_barrier_host_read(cb);
     else rt_->cmd_barrier_compute(cb);
+#endif
 }
 
 void NemochonkRunner::cmd_ops_strided_copy(VkCommandBuffer cb, uint64_t src_bda, uint64_t dst_bda,
@@ -1112,6 +1167,9 @@ void NemochonkRunner::dispatch_grouped_linear(VkCommandBuffer cb,
                                               uint32_t total_stride,
                                               uint64_t in_bda,
                                               uint32_t batch) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)single_ref; (void)sub_projs; (void)total_stride; (void)in_bda; (void)batch;
+#else
     if (single_ref.valid()) {
         vk_->cmd_linear(cb, single_ref, in_bda, sc_.act_q8_q.bda, sc_.act_q8_ds.bda, sc_.qkvgba.bda, batch, false);
         return;
@@ -1127,6 +1185,7 @@ void NemochonkRunner::dispatch_grouped_linear(VkCommandBuffer cb,
             cmd_barrier(cb);
         }
     }
+#endif
 }
 
 void NemochonkRunner::cmd_ops_hc_broadcast(VkCommandBuffer cb, uint64_t emb_bda, uint64_t streams_bda, uint32_t batch) {
@@ -1201,6 +1260,11 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
                                            bool use_verify_snap,
                                            bool use_ctrl_block,
                                            bool is_tree_verify) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)layer_idx; (void)batch; (void)base_pos;
+    (void)commit_state; (void)use_verify_snap; (void)use_ctrl_block; (void)is_tree_verify;
+    return;
+#else
     const NemochonkLayerWeights& lw = layers_[static_cast<size_t>(layer_idx)];
     const uint32_t ub = static_cast<uint32_t>(batch);
     const uint32_t d_mod = static_cast<uint32_t>(cfg_.d_model);
@@ -1398,7 +1462,24 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
 
         cmd_ops_clamped_relu2(cb, sc_.shexp_mid.bda, ub * static_cast<uint32_t>(cfg_.n_ff_shexp));
 
-        if (lw.moe_on_gpu) {
+        bool run_gpu_moe = lw.moe_on_gpu;
+        bool cpu_split_ran = false;
+        if (lw.moe_on_gpu && expert_mgr_.is_initialized() && host_cpu_moe_in_.valid()) {
+            cmd_barrier(cb, /*host_visible=*/true);
+            vk_->cmd_copy_f32(cb, sc_.moe_lat.bda, host_cpu_moe_in_.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
+            vk_->cmd_copy_f32(cb, sc_.moe_logits.bda, host_cpu_moe_log_.bda, ub * static_cast<uint32_t>(cfg_.n_experts));
+            cmd_barrier(cb, true);
+            rt_->end_cmd(cb);
+            rt_->submit_and_wait(cb);
+
+            cpu_split_ran = resolve_or_cpu_split_moe(layer_idx, batch);
+            run_gpu_moe = !cpu_split_ran;
+
+            if (vk_) vk_->invalidate_q8();
+            rt_->begin_cmd(cb, true);
+        }
+
+        if (run_gpu_moe) {
             const bool adk_on = (opts_.adaptive_k_threshold > 0.0f && opts_.adaptive_k_threshold < 0.999f);
             const uint32_t min_k_flag = adk_on
                 ? ((static_cast<uint32_t>(std::clamp(opts_.adaptive_k_min, 1, cfg_.n_experts_used)) & 0xFFu) << 16u)
@@ -1477,6 +1558,17 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
 
             vk_->cmd_linear(cb, lw.ffn_latent_up, sc_.moe_lat.bda, sc_.act_q8_q.bda, sc_.act_q8_ds.bda, sc_.moe_post_out.bda, ub, false);
             cmd_barrier(cb);
+        } else if (cpu_split_ran) {
+            vk_->cmd_copy_f32(cb, host_cpu_moe_out_.bda, sc_.moe_lat_out.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
+            cmd_barrier(cb);
+
+            cmd_ops_rmsnorm(cb, sc_.moe_lat_out.bda, lw.ffn_routed_norm.bda, sc_.moe_lat.bda,
+                            static_cast<uint32_t>(cfg_.d_latent), ub);
+            cmd_barrier(cb);
+
+            vk_->cmd_linear(cb, lw.ffn_latent_up, sc_.moe_lat.bda, sc_.act_q8_q.bda, sc_.act_q8_ds.bda, sc_.moe_post_out.bda, ub, false);
+            vk_->cmd_linear(cb, lw.ffn_down_shexp, sc_.shexp_mid.bda, sc_.act_q8_b_q.bda, sc_.act_q8_b_ds.bda, sc_.shexp_out.bda, ub, false);
+            cmd_barrier(cb);
         } else {
             cmd_barrier(cb, /*host_visible=*/true);
             vk_->cmd_copy_f32(cb, sc_.moe_lat.bda, host_cpu_moe_in_.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
@@ -1506,6 +1598,7 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
 
     cmd_ops_hc_write(cb, sc_.streams.bda, lw.hc_ffn_mix.bda, lw.hc_ffn_write.bda, sc_.proj_out.bda, ub);
     cmd_barrier(cb);
+#endif
 }
 
 void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
@@ -1515,6 +1608,10 @@ void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
                                          bool use_ctrl_block,
                                          uint64_t h_in_bda,
                                          int32_t draft_topk) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)batch; (void)mtp_pos; (void)kv_only; (void)use_ctrl_block; (void)h_in_bda; (void)draft_topk;
+    return;
+#else
     const NemochonkLayerWeights& lw = layers_[static_cast<size_t>(cfg_.n_layers)];
     const uint32_t ub = static_cast<uint32_t>(batch);
     const uint32_t d_mod = static_cast<uint32_t>(cfg_.d_model);
@@ -1625,7 +1722,24 @@ void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
 
         cmd_ops_clamped_relu2(cb, sc_.shexp_mid.bda, ub * static_cast<uint32_t>(cfg_.n_ff_shexp));
 
-        if (lw.moe_on_gpu) {
+        bool run_gpu_moe = lw.moe_on_gpu;
+        bool cpu_split_ran = false;
+        if (lw.moe_on_gpu && expert_mgr_.is_initialized() && host_cpu_moe_in_.valid()) {
+            cmd_barrier(cb, true);
+            vk_->cmd_copy_f32(cb, sc_.moe_lat.bda, host_cpu_moe_in_.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
+            vk_->cmd_copy_f32(cb, sc_.moe_logits.bda, host_cpu_moe_log_.bda, ub * static_cast<uint32_t>(cfg_.n_experts));
+            cmd_barrier(cb, true);
+            rt_->end_cmd(cb);
+            rt_->submit_and_wait(cb);
+
+            cpu_split_ran = resolve_or_cpu_split_moe(cfg_.n_layers, batch);
+            run_gpu_moe = !cpu_split_ran;
+
+            if (vk_) vk_->invalidate_q8();
+            rt_->begin_cmd(cb, true);
+        }
+
+        if (run_gpu_moe) {
             const bool adk_on = (opts_.adaptive_k_threshold > 0.0f && opts_.adaptive_k_threshold < 0.999f);
             const uint32_t min_k_flag = adk_on
                 ? ((static_cast<uint32_t>(std::clamp(opts_.adaptive_k_min, 1, cfg_.n_experts_used)) & 0xFFu) << 16u)
@@ -1673,6 +1787,16 @@ void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
             cmd_barrier(cb);
             vk_->cmd_linear(cb, lw.ffn_latent_up, sc_.moe_lat.bda, sc_.act_q8_q.bda, sc_.act_q8_ds.bda, sc_.moe_post_out.bda, ub, false);
             cmd_barrier(cb);
+        } else if (cpu_split_ran) {
+            vk_->cmd_copy_f32(cb, host_cpu_moe_out_.bda, sc_.moe_lat_out.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
+            cmd_barrier(cb);
+
+            cmd_ops_rmsnorm(cb, sc_.moe_lat_out.bda, lw.ffn_routed_norm.bda, sc_.moe_lat.bda,
+                            static_cast<uint32_t>(cfg_.d_latent), ub);
+            cmd_barrier(cb);
+            vk_->cmd_linear(cb, lw.ffn_latent_up, sc_.moe_lat.bda, sc_.act_q8_q.bda, sc_.act_q8_ds.bda, sc_.moe_post_out.bda, ub, false);
+            vk_->cmd_linear(cb, lw.ffn_down_shexp, sc_.shexp_mid.bda, sc_.act_q8_b_q.bda, sc_.act_q8_b_ds.bda, sc_.shexp_out.bda, ub, false);
+            cmd_barrier(cb);
         } else {
             cmd_barrier(cb, true);
             vk_->cmd_copy_f32(cb, sc_.moe_lat.bda, host_cpu_moe_in_.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
@@ -1698,19 +1822,117 @@ void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
         cmd_barrier(cb);
         cmd_ops_rmsnorm(cb, sc_.mtp_res.bda, lw.nextn_shared_head_norm.bda, sc_.final_hidden.bda, d_mod, ub);
         cmd_barrier(cb);
+#endif
+}
+
+bool NemochonkRunner::resolve_or_cpu_split_moe(int32_t layer_idx, int32_t batch) {
+    const NemochonkLayerWeights& lw = layers_[static_cast<size_t>(layer_idx)];
+    const float* in_ptr   = static_cast<const float*>(host_cpu_moe_in_.host_ptr);
+    const float* log_ptr  = static_cast<const float*>(host_cpu_moe_log_.host_ptr);
+    const float* bias_ptr = lw.exp_probs_b_host.empty() ? nullptr : lw.exp_probs_b_host.data();
+    float* out_ptr        = static_cast<float*>(host_cpu_moe_out_.host_ptr);
+
+    if (!expert_mgr_.is_initialized() || layer_idx < 0) {
+        if (!lw.moe_on_gpu) {
+            strix_m5_forward_moe_task(layer_idx, in_ptr, log_ptr, bias_ptr, batch, out_ptr, 0, 1);
+            return true;
+        }
+        return false;
     }
 
+    const int32_t top_k = std::min<int32_t>(cfg_.n_experts_used, 16);
+    const int32_t n_exp = cfg_.n_experts;
+    std::vector<uint32_t> topk_ids(static_cast<size_t>(batch) * static_cast<size_t>(top_k), 0u);
+    std::vector<uint32_t> unique_exps;
+    unique_exps.reserve(std::min<size_t>(64, static_cast<size_t>(batch) * static_cast<size_t>(top_k)));
+
+    for (int32_t b = 0; b < batch; ++b) {
+        const float* row_log = log_ptr + static_cast<size_t>(b) * static_cast<size_t>(n_exp);
+        std::array<std::pair<float, uint32_t>, 16> best{};
+        for (int32_t k = 0; k < top_k; ++k) {
+            best[static_cast<size_t>(k)] = {-1e30f, 0u};
+        }
+        for (int32_t e = 0; e < n_exp; ++e) {
+            const float score = row_log[e] + (bias_ptr ? bias_ptr[e] : 0.0f);
+            if (score > best[static_cast<size_t>(top_k - 1)].first) {
+                int32_t pos = top_k - 1;
+                while (pos > 0 && score > best[static_cast<size_t>(pos - 1)].first) {
+                    best[static_cast<size_t>(pos)] = best[static_cast<size_t>(pos - 1)];
+                    --pos;
+                }
+                best[static_cast<size_t>(pos)] = {score, static_cast<uint32_t>(e)};
+            }
+        }
+        for (int32_t k = 0; k < top_k; ++k) {
+            const uint32_t eid = best[static_cast<size_t>(k)].second;
+            topk_ids[static_cast<size_t>(b) * static_cast<size_t>(top_k) + static_cast<size_t>(k)] = eid;
+            if (std::find(unique_exps.begin(), unique_exps.end(), eid) == unique_exps.end()) {
+                unique_exps.push_back(eid);
+            }
+        }
+    }
+
+    const uint32_t u_layer = static_cast<uint32_t>(layer_idx);
+    const uint32_t uk = static_cast<uint32_t>(unique_exps.size());
+    std::vector<uint32_t> resolved_slots(uk, UINT32_MAX);
+    std::vector<uint32_t> miss_indices(uk, 0u);
+    uint32_t miss_count = 0u;
+    if (uk > 0u) {
+        if (opts_.enable_async_prefetch) {
+            expert_mgr_.prefetch_experts(u_layer, unique_exps.data(), uk);
+        }
+        expert_mgr_.wait_and_resolve(u_layer, unique_exps.data(), uk,
+                                     resolved_slots.data(), miss_indices.data(), &miss_count);
+    }
+
+    const bool forced_cpu = !lw.moe_on_gpu || expert_mgr_.is_layer_forced_cpu(u_layer);
+    const bool hit_miss_split = ExpertMemoryManager::should_cpu_split(miss_count, uk);
+    const bool cpu_split = forced_cpu || hit_miss_split;
+
+    if (!cpu_split) {
+        for (uint32_t mi = 0; mi < miss_count; ++mi) {
+            expert_mgr_.promote_to_tier0(ExpertKey::make(u_layer, unique_exps[miss_indices[mi]]));
+        }
+        if (uk > 0u) {
+            expert_mgr_.release_pins(u_layer, unique_exps.data(), uk);
+        }
+        return false;
+    }
+
+    if (hit_miss_split) {
+        expert_mgr_.record_cpu_split();
+    }
+
+    NemochonkCpuFallbackCtx fb_ctx{bias_ptr, cfg_.d_latent, cfg_.n_ff_exp, n_exp, lw.strixm5_expert_stride};
+    MoeCpuFallbackRequest req{};
+    req.layer_idx      = u_layer;
+    req.batch          = static_cast<uint32_t>(batch);
+    req.top_k          = static_cast<uint32_t>(top_k);
+    req.expert_ids     = topk_ids.data();
+    req.miss_indices   = miss_indices.empty() ? nullptr : miss_indices.data();
+    req.miss_count     = miss_count;
+    req.x_in           = in_ptr;
+    req.expert_weights = log_ptr;
+    req.y_out          = out_ptr;
+    req.user_ctx       = &fb_ctx;
+    if (!expert_mgr_.invoke_cpu_fallback(req)) {
+        strix_m5_forward_moe_task(layer_idx, in_ptr, log_ptr, bias_ptr, batch, out_ptr, 0, 1);
+    }
+    if (uk > 0u) {
+        expert_mgr_.release_pins(u_layer, unique_exps.data(), uk);
+    }
+    return true;
+}
+
 void NemochonkRunner::run_cpu_moe_fallback(int32_t layer_idx, int32_t batch) {
-    const NemochonkLayerWeights& lw = layers_[static_cast<size_t>(layer_idx)];
-    const float* in_ptr  = static_cast<const float*>(host_cpu_moe_in_.host_ptr);
-    const float* log_ptr = static_cast<const float*>(host_cpu_moe_log_.host_ptr);
-    const float* bias_ptr = lw.exp_probs_b_host.empty() ? nullptr : lw.exp_probs_b_host.data();
-    float* out_ptr       = static_cast<float*>(host_cpu_moe_out_.host_ptr);
-    strix_m5_forward_moe_task(layer_idx, in_ptr, log_ptr, bias_ptr, batch, out_ptr, 0, 1);
+    (void)resolve_or_cpu_split_moe(layer_idx, batch);
 }
 
 bool NemochonkRunner::record_single_cb(std::string* err) {
     (void)err;
+#if !STRIX_HAS_VULKAN
+    return false;
+#else
     Qwen4Config mir{};
     mir.d_model = cfg_.d_model;
     mir.vocab_size = cfg_.vocab_size;
@@ -1734,6 +1956,7 @@ bool NemochonkRunner::record_single_cb(std::string* err) {
     rt_->end_cmd(single_cb_);
     single_cb_ready_ = true;
     return true;
+#endif
 }
 
 // ============================================================================
@@ -1743,6 +1966,10 @@ bool NemochonkRunner::record_single_cb(std::string* err) {
 bool NemochonkRunner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos,
                               float* out_logits, bool compute_logits) {
     if (!initialized_ || !tokens || n_tokens <= 0) return false;
+#if !STRIX_HAS_VULKAN
+    (void)start_pos; (void)out_logits; (void)compute_logits;
+    return false;
+#else
     if (start_pos == 0) reset();
 
     Qwen4Config mir{};
@@ -1761,9 +1988,9 @@ bool NemochonkRunner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t s
         const bool is_last_chunk = (off + chunk == n_tokens);
 
         for (int32_t b = 0; b < chunk; ++b) {
-            avx512::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(),
-                                          tokens[off + b], cfg_.d_model,
-                                          emb_host + static_cast<size_t>(b) * cfg_.d_model);
+            STRIX_MOE_CPU_NS::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(),
+                                                    tokens[off + b], cfg_.d_model,
+                                                    emb_host + static_cast<size_t>(b) * cfg_.d_model);
             active_kv_tokens_.push_back(tokens[off + b]);
             if (shortlist_.valid()) shortlist_.ensure_token(tokens[off + b], output_w_);
         }
@@ -1841,13 +2068,17 @@ bool NemochonkRunner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t s
         std::memcpy(out_logits, sc_.logits.host_ptr, static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
     }
     return true;
+#endif
 }
 
 int32_t NemochonkRunner::forward_single(int32_t token_id, int32_t pos, float* out_logits, bool compute_full_lmhead) {
     if (!initialized_) return 0;
-
-    avx512::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(), token_id, cfg_.d_model,
-                                  static_cast<float*>(sc_.emb_in.host_ptr));
+#if !STRIX_HAS_VULKAN
+    (void)token_id; (void)pos; (void)out_logits; (void)compute_full_lmhead;
+    return 0;
+#else
+    STRIX_MOE_CPU_NS::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(), token_id, cfg_.d_model,
+                                            static_cast<float*>(sc_.emb_in.host_ptr));
     active_kv_tokens_.push_back(token_id);
     if (shortlist_.valid()) shortlist_.ensure_token(token_id, output_w_);
 
@@ -1901,6 +2132,7 @@ int32_t NemochonkRunner::forward_single(int32_t token_id, int32_t pos, float* ou
         std::memcpy(out_logits, sc_.logits.host_ptr, static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
     }
     return static_cast<int32_t>(*static_cast<const uint32_t*>(sc_.argmax_out.host_ptr));
+#endif
 }
 
 bool NemochonkRunner::forward_verify_tree(const int32_t* tokens,
@@ -1910,31 +2142,34 @@ bool NemochonkRunner::forward_verify_tree(const int32_t* tokens,
                                           int32_t start_pos,
                                           bool compute_full_lmhead) {
     if (!initialized_ || !tokens || n_nodes <= 0 || n_nodes > cfg_.max_verify_k) return false;
-
+#if !STRIX_HAS_VULKAN
+    (void)parents; (void)node_pos; (void)start_pos; (void)compute_full_lmhead;
+    return false;
+#else
     bool is_tree = false;
     auto* meta = static_cast<uint32_t*>(sc_.verify_tree_meta.host_ptr);
     if (meta) {
-        std::memset(meta, 0, 32u * sizeof(uint32_t));
+        std::memset(meta, 0, 48u * sizeof(uint32_t));
         for (int32_t i = 0; i < n_nodes; ++i) {
             const int32_t p = parents ? parents[i] : (i - 1);
             if (p != i - 1) is_tree = true;
             meta[i] = (p < 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(p);
-            uint32_t mask = (1u << i);
+            uint32_t mask = (1u << static_cast<uint32_t>(i));
             if (p >= 0 && p < i) {
-                mask |= meta[8 + p];
+                mask |= meta[16 + p];
             }
-            meta[8 + i] = mask;
+            meta[16 + i] = mask;
             const int32_t np = node_pos ? node_pos[i] : (start_pos + i);
             if (np != start_pos + i) is_tree = true;
-            meta[16 + i] = static_cast<uint32_t>(np);
+            meta[32 + i] = static_cast<uint32_t>(np);
         }
     }
 
     float* emb_host = static_cast<float*>(sc_.emb_in.host_ptr);
     for (int32_t i = 0; i < n_nodes; ++i) {
-        avx512::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(),
-                                      tokens[i], cfg_.d_model,
-                                      emb_host + static_cast<size_t>(i) * cfg_.d_model);
+        STRIX_MOE_CPU_NS::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(),
+                                                tokens[i], cfg_.d_model,
+                                                emb_host + static_cast<size_t>(i) * cfg_.d_model);
     }
 
     Qwen4Config mir{};
@@ -1971,6 +2206,7 @@ bool NemochonkRunner::forward_verify_tree(const int32_t* tokens,
     rt_->end_cmd(work_cb_);
     rt_->submit_and_wait(work_cb_);
     return true;
+#endif
 }
 
 bool NemochonkRunner::commit_verify_path(const int32_t* tokens,
@@ -1978,6 +2214,10 @@ bool NemochonkRunner::commit_verify_path(const int32_t* tokens,
                                          int32_t n_accept,
                                          int32_t start_pos) {
     if (!initialized_ || !tokens || !accept_nodes || n_accept <= 0) return false;
+#if !STRIX_HAS_VULKAN
+    (void)start_pos;
+    return false;
+#else
     const int32_t win_last = accept_nodes[n_accept - 1];
     const uint32_t d_mod = static_cast<uint32_t>(cfg_.d_model);
     const uint32_t conv_floats = 3u * static_cast<uint32_t>(cfg_.gdp_conv_ch);
@@ -1990,7 +2230,7 @@ bool NemochonkRunner::commit_verify_path(const int32_t* tokens,
 
     bool need_mqa_compact = false;
     if (auto* meta = static_cast<uint32_t*>(sc_.verify_tree_meta.host_ptr)) {
-        for (int32_t i = 0; i < n_accept && i < 8; ++i) {
+        for (int32_t i = 0; i < n_accept && i < 16; ++i) {
             meta[i] = static_cast<uint32_t>(accept_nodes[i]);
             if (accept_nodes[i] != i) need_mqa_compact = true;
         }
@@ -2027,10 +2267,10 @@ bool NemochonkRunner::commit_verify_path(const int32_t* tokens,
 
     // 2. blk.40 MTP KV catchup for any newly accepted positions not yet in blk.40 KV cache
     // Before this verify batch, mtp_last_h holds trunk_h[start_pos - 1], and mtp_h_in[j] holds trunk_h[start_pos + j].
-    // Save verify trunk hiddens mtp_h_in[0..7] -> mtp_h_in[8..15] and emb_in[0..k-1] -> ffn_mid before overwriting slot 0.
+    // Save verify trunk hiddens mtp_h_in[0..15] -> mtp_h_in[16..31] and emb_in[0..k-1] -> ffn_mid before overwriting slot 0.
     const int32_t end_pos = start_pos + n_accept;
-    const uint32_t copy_slots = static_cast<uint32_t>(std::min<int32_t>(8, std::max(n_accept, win_last + 1)));
-    vk_->cmd_copy_f32(work_cb_, sc_.mtp_h_in.bda, sc_.mtp_h_in.bda + 8ULL * d_mod * 4ULL, copy_slots * d_mod);
+    const uint32_t copy_slots = static_cast<uint32_t>(std::min<int32_t>(16, std::max(n_accept, win_last + 1)));
+    vk_->cmd_copy_f32(work_cb_, sc_.mtp_h_in.bda, sc_.mtp_h_in.bda + 16ULL * d_mod * 4ULL, copy_slots * d_mod);
     vk_->cmd_copy_f32(work_cb_, sc_.emb_in.bda, sc_.ffn_mid.bda, static_cast<uint32_t>(cfg_.max_verify_k) * d_mod);
     cmd_barrier(work_cb_);
 
@@ -2043,7 +2283,7 @@ bool NemochonkRunner::commit_verify_path(const int32_t* tokens,
             vk_->cmd_copy_f32(work_cb_, sc_.mtp_last_h.bda, sc_.mtp_h_in.bda, d_mod);
         } else {
             const int32_t prev_acc = accept_nodes[idx - 1];
-            vk_->cmd_copy_f32(work_cb_, sc_.mtp_h_in.bda + static_cast<uint64_t>(8 + prev_acc) * d_mod * 4ULL,
+            vk_->cmd_copy_f32(work_cb_, sc_.mtp_h_in.bda + static_cast<uint64_t>(16 + prev_acc) * d_mod * 4ULL,
                               sc_.mtp_h_in.bda, d_mod);
         }
         cmd_barrier(work_cb_);
@@ -2052,9 +2292,12 @@ bool NemochonkRunner::commit_verify_path(const int32_t* tokens,
     }
 
     // Set mtp_h_in[0] and final_hidden[0] to win_last's trunk hidden for the next MTP step!
-    const uint64_t win_h_bda = sc_.mtp_h_in.bda + static_cast<uint64_t>(8 + win_last) * d_mod * 4ULL;
+    const uint64_t win_h_bda = sc_.mtp_h_in.bda + static_cast<uint64_t>(16 + win_last) * d_mod * 4ULL;
     vk_->cmd_copy_f32(work_cb_, win_h_bda, sc_.mtp_h_in.bda, d_mod);
     vk_->cmd_copy_f32(work_cb_, win_h_bda, sc_.final_hidden.bda, d_mod);
+    if (active_drafter_) {
+        active_drafter_->commit_accepted(work_cb_, n_accept, accept_nodes);
+    }
     cmd_barrier(work_cb_, true);
 
     rt_->end_cmd(work_cb_);
@@ -2063,6 +2306,7 @@ bool NemochonkRunner::commit_verify_path(const int32_t* tokens,
     cur_pos_ = end_pos;
     mtp_kv_pos_ = std::max(mtp_kv_pos_, end_pos);
     return true;
+#endif
 }
 
 bool NemochonkRunner::mtp_draft_step(int32_t token_id,
@@ -2074,9 +2318,13 @@ bool NemochonkRunner::mtp_draft_step(int32_t token_id,
                                      float* out_top1_prob,
                                      float* out_top2_prob) {
     if (!initialized_ || !out_top1 || mtp_pos < 1) return false;
-
-    avx512::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(), token_id, cfg_.d_model,
-                                  static_cast<float*>(sc_.emb_in.host_ptr));
+#if !STRIX_HAS_VULKAN
+    (void)token_id; (void)h_in_slot; (void)h_out_slot;
+    (void)out_top2; (void)out_top1_prob; (void)out_top2_prob;
+    return false;
+#else
+    STRIX_MOE_CPU_NS::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(), token_id, cfg_.d_model,
+                                            static_cast<float*>(sc_.emb_in.host_ptr));
     if (shortlist_.valid()) shortlist_.ensure_token(token_id, output_w_);
 
     const uint32_t d_mod = static_cast<uint32_t>(cfg_.d_model);
@@ -2150,10 +2398,15 @@ bool NemochonkRunner::mtp_draft_step(int32_t token_id,
     }
 
     return true;
+#endif
 }
 
 bool NemochonkRunner::eval_lm_head_from_final_hidden(float* out_logits) {
     if (!initialized_) return false;
+#if !STRIX_HAS_VULKAN
+    (void)out_logits;
+    return false;
+#else
     Qwen4Config mir{};
     mir.d_model = cfg_.d_model;
     mir.vocab_size = cfg_.vocab_size;
@@ -2171,6 +2424,7 @@ bool NemochonkRunner::eval_lm_head_from_final_hidden(float* out_logits) {
         std::memcpy(out_logits, sc_.logits.host_ptr, static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
     }
     return true;
+#endif
 }
 
 void NemochonkRunner::clear_prefix_cache() {
@@ -2182,6 +2436,10 @@ void NemochonkRunner::save_prefix_checkpoint(bool is_boundary, bool has_end_stat
         static_cast<int32_t>(active_kv_tokens_.size()) != cur_pos_) {
         return;
     }
+#if !STRIX_HAS_VULKAN
+    (void)is_boundary; (void)has_end_state; (void)steer_tag;
+    return;
+#else
 
     int32_t slot_idx = -1;
     for (size_t i = 0; i < prefix_slots_.size(); ++i) {
@@ -2306,6 +2564,7 @@ void NemochonkRunner::save_prefix_checkpoint(bool is_boundary, bool has_end_stat
                     static_cast<size_t>(cfg_.d_model) * sizeof(float));
         slot.argmax_tok = *static_cast<const uint32_t*>(sc_.argmax_out.host_ptr);
     }
+#endif
 }
 
 int32_t NemochonkRunner::estimate_cached_prefix_len(const int32_t* prompt_tokens,
@@ -2353,6 +2612,10 @@ int32_t NemochonkRunner::try_restore_prefix(const int32_t* prompt_tokens,
                                             int32_t n_prompt,
                                             int32_t steer_tag) {
     if (!prefix_cache_ready() || !prompt_tokens || n_prompt <= 1) return 0;
+#if !STRIX_HAS_VULKAN
+    (void)steer_tag;
+    return 0;
+#else
 
     int32_t best_idx = -1;
     int32_t best_len = 0;
@@ -2459,6 +2722,7 @@ int32_t NemochonkRunner::try_restore_prefix(const int32_t* prompt_tokens,
     active_kv_tokens_ = slot.tokens;
     active_steer_tag_ = slot.steer_tag;
     return slot.len;
+#endif
 }
 
 bool NemochonkRunner::profile_lab_stages(const int32_t* sample_tokens,
@@ -2471,6 +2735,11 @@ bool NemochonkRunner::profile_lab_stages(const int32_t* sample_tokens,
                                            double& out_mqa_ctx1536_ms,
                                            double& out_mqa_ctx3072_ms) {
     if (!initialized_ || !sample_tokens || n_sample <= 0) return false;
+#if !STRIX_HAS_VULKAN
+    (void)out_batch_profiles; (void)out_router_top10_norm; (void)out_single_cb_ms;
+    (void)out_mtp_draft_k10_ms; (void)out_mqa_ctx256_ms; (void)out_mqa_ctx1536_ms; (void)out_mqa_ctx3072_ms;
+    return false;
+#else
     out_batch_profiles.clear();
     out_router_top10_norm.assign(cfg_.n_experts_used, 0.0);
 
@@ -2490,9 +2759,9 @@ bool NemochonkRunner::profile_lab_stages(const int32_t* sample_tokens,
     const int32_t probe_b = std::min<int32_t>(cfg_.max_batch, 256);
     float* emb_host = static_cast<float*>(sc_.emb_in.host_ptr);
     for (int32_t b = 0; b < probe_b; ++b) {
-        avx512::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(),
-                                      sample_tokens[b % n_sample], cfg_.d_model,
-                                      emb_host + static_cast<size_t>(b) * cfg_.d_model);
+        STRIX_MOE_CPU_NS::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(),
+                                                sample_tokens[b % n_sample], cfg_.d_model,
+                                                emb_host + static_cast<size_t>(b) * cfg_.d_model);
     }
 
     std::vector<std::vector<uint32_t>> sampled_ids;
@@ -2754,6 +3023,150 @@ bool NemochonkRunner::profile_lab_stages(const int32_t* sample_tokens,
 
     reset();
     return true;
+#endif
+}
+
+bool NemochonkRunner::init_expert_memory(std::string* err) {
+    const bool need_expert_mgr = (has_cpu_moe_ ||
+                                  opts_.moe_cpu_layers > 0 ||
+                                  opts_.arena_budget_mb > 0 ||
+                                  opts_.vram_expert_budget_mb > 0 ||
+                                  !opts_.gmoe_profile_path.empty());
+    if (!need_expert_mgr) {
+        return true;
+    }
+
+    size_t max_exp_bytes = 0;
+    for (const auto& lw : layers_) {
+        if (lw.is_moe && lw.strixm5_expert_stride > 0u) {
+            max_exp_bytes = std::max(max_exp_bytes, static_cast<size_t>(lw.strixm5_expert_stride));
+        }
+    }
+    if (max_exp_bytes == 0) {
+        max_exp_bytes = strix::nemochonk::kMistral5ExpertStrideBytes;
+    }
+
+    ExpertMemoryConfig emc{};
+    emc.arena_budget_mb           = opts_.arena_budget_mb;
+    emc.vram_expert_budget_mb     = opts_.vram_expert_budget_mb;
+    emc.enable_async_prefetch     = opts_.enable_async_prefetch ? 1u : 0u;
+    emc.gmoe_profile_path         = opts_.gmoe_profile_path;
+    emc.moe_cpu_layers            = opts_.moe_cpu_layers;
+    emc.total_layers              = cfg_.n_layers + cfg_.nextn_predict_layers;
+    emc.experts_per_layer         = cfg_.n_experts;
+    emc.slot_size_bytes           = (max_exp_bytes + 255ULL) & ~255ULL;
+    emc.is_unified_memory         = rt_ ? rt_->caps().is_unified_memory : false;
+    emc.uma_shared_alias          = rt_ ? rt_->caps().has_large_rebar_uma : false;
+    emc.allow_host_tier0_fallback = true;
+    emc.cpu_fallback = [](const MoeCpuFallbackRequest& req) {
+        const auto* ctx = static_cast<const NemochonkCpuFallbackCtx*>(req.user_ctx);
+        const float* bias_ptr = ctx ? ctx->bias_ptr : nullptr;
+        if (strix_m5_has_layer(static_cast<int32_t>(req.layer_idx))) {
+            strix_m5_forward_moe_task(static_cast<int32_t>(req.layer_idx),
+                                      req.x_in,
+                                      req.expert_weights,
+                                      bias_ptr,
+                                      static_cast<int32_t>(req.batch),
+                                      req.y_out,
+                                      0,
+                                      1);
+        } else if (ctx && req.x_in && req.y_out) {
+            std::memset(req.y_out, 0, static_cast<size_t>(req.batch) * static_cast<size_t>(ctx->d_latent) * sizeof(float));
+        }
+    };
+
+    if (!expert_mgr_.init(emc, rt_, err)) {
+        return false;
+    }
+
+    // Register .strixm5 layer files as Tier 2 shard sources with real hdr.data_offset & hdr.expert_stride_bytes
+    const std::string m5_dir = resolve_strixm5_dir(core_gguf_path_);
+    for (const auto& lw : layers_) {
+        if (!lw.is_moe) continue;
+        const size_t exp_stride = lw.strixm5_expert_stride > 0u
+            ? static_cast<size_t>(lw.strixm5_expert_stride)
+            : max_exp_bytes;
+        const std::string shard_path = strixm5_layer_file_path(m5_dir, lw.layer_idx);
+        const int32_t shard_id = expert_mgr_.register_shard_file(shard_path);
+        if (shard_id >= 0 && cfg_.n_experts > 0) {
+            for (int32_t e = 0; e < cfg_.n_experts; ++e) {
+                ExpertSliceSource src{};
+                src.shard_id   = shard_id;
+                src.abs_offset = lw.strixm5_data_offset + static_cast<uint64_t>(e) * static_cast<uint64_t>(exp_stride);
+                src.byte_size  = exp_stride;
+                (void)expert_mgr_.register_expert_slice(
+                    ExpertKey::make(static_cast<uint32_t>(lw.layer_idx), static_cast<uint32_t>(e)), src);
+            }
+        }
+    }
+    return true;
+}
+
+SpeculativeTargetView NemochonkRunner::target_view(bool use_shortlist) const {
+    SpeculativeTargetView view{};
+    view.embed_bda             = 0;
+    view.lm_head_bda           = output_w_.bda;
+    view.logits_bda            = sc_.logits.bda;
+    view.argmax_bda            = sc_.argmax_out.bda;
+    view.tok_embd_host_ptr     = tok_embd_host_.empty() ? nullptr : tok_embd_host_.data();
+    view.tok_embd_type         = static_cast<int32_t>(GgmlType::Q8_0);
+    view.lm_head_type          = static_cast<int32_t>(output_w_.type);
+    view.d_model               = cfg_.d_model;
+    view.vocab_size            = cfg_.vocab_size;
+    view.n_layers              = cfg_.n_layers;
+    view.shortlist_lm_head     = (use_shortlist && shortlist_.valid()) ? 1 : 0;
+    view.shortlist_lm_head_ptr = (use_shortlist && shortlist_.valid())
+        ? const_cast<NemochonkVocabShortlist*>(&shortlist_)
+        : nullptr;
+    view.logits_bytes          = sc_.logits.size;
+    return view;
+}
+
+bool NemochonkRunner::verify_draft_tree(const DraftTree& tree,
+                                        int32_t start_pos,
+                                        std::vector<int32_t>* out_node_argmax,
+                                        bool compute_full_lmhead) {
+    if (!initialized_ || !tree.is_valid()) return false;
+    if (tree.num_nodes > cfg_.max_verify_k) return false;
+    int32_t node_pos[DraftTree::kMaxNodes]{};
+    tree.fill_node_positions(start_pos, node_pos);
+    if (!forward_verify_tree(tree.token_ids, tree.parent_idx, node_pos, tree.num_nodes,
+                             start_pos, compute_full_lmhead)) {
+        return false;
+    }
+    if (out_node_argmax) {
+        out_node_argmax->resize(static_cast<size_t>(tree.num_nodes));
+        if (sc_.argmax_out.host_ptr) {
+            const auto* am = static_cast<const uint32_t*>(sc_.argmax_out.host_ptr);
+            for (int32_t i = 0; i < tree.num_nodes; ++i) {
+                (*out_node_argmax)[static_cast<size_t>(i)] = static_cast<int32_t>(am[i]);
+            }
+        }
+    }
+    return true;
+}
+
+bool NemochonkRunner::commit_draft_tree_path(const DraftTree& tree,
+                                             const TreeVerifyPathResult& path,
+                                             int32_t start_pos) {
+    if (!initialized_ || !tree.is_valid() || path.path_len <= 0 || path.path_len > tree.num_nodes) {
+        return false;
+    }
+    return commit_verify_path(tree.token_ids, path.path_indices, path.path_len, start_pos);
+}
+
+void NemochonkRunner::rollback_to_pos(int32_t new_pos) {
+    if (!initialized_) return;
+    const int32_t clamped = std::clamp<int32_t>(new_pos, 0, cur_pos_);
+    cur_pos_    = clamped;
+    mtp_kv_pos_ = std::min(mtp_kv_pos_, clamped);
+    if (static_cast<int32_t>(active_kv_tokens_.size()) > clamped) {
+        active_kv_tokens_.resize(static_cast<size_t>(clamped));
+    }
+    if (active_drafter_) {
+        active_drafter_->rollback_state(static_cast<uint32_t>(clamped));
+    }
+    lookup_drafter_.rollback_state(static_cast<uint32_t>(clamped));
 }
 
 } // namespace strix

@@ -1044,7 +1044,7 @@ bool test_nemochonk_mqa_shared_kv_and_tree_parity(strix::VkRuntime& rt, const st
     auto b_spl   = arena.alloc(16u * 16u * 260u * sizeof(float), 256);
     auto b_ya    = arena.alloc_host(4096u * sizeof(float), 256);
     auto b_yb    = arena.alloc_host(4096u * sizeof(float), 256);
-    auto b_tree  = arena.alloc_host_zeroed(32u * sizeof(uint32_t), 256);
+    auto b_tree  = arena.alloc_host_zeroed(48u * sizeof(uint32_t), 256);
 
     VkCommandBuffer cb = rt.alloc_command_buffer();
     rt.begin_cmd(cb, true);
@@ -1076,8 +1076,8 @@ bool test_nemochonk_mqa_shared_kv_and_tree_parity(strix::VkRuntime& rt, const st
     // Tree-3 verify [root=170, branchA=171, branchB=172] where parents=[-1, 0, 0] + Mode 4 compact [0, 2]!
     auto* tm = static_cast<uint32_t*>(b_tree.host_ptr);
     tm[0] = 0xFFFFFFFFu; tm[1] = 0u; tm[2] = 0u;
-    tm[8] = 1u; tm[9] = 3u; tm[10] = 5u; // anc_mask: 0b001, 0b011, 0b101
-    tm[16] = 170u; tm[17] = 171u; tm[18] = 171u;
+    tm[16] = 1u; tm[17] = 3u; tm[18] = 5u; // anc_mask: 0b001, 0b011, 0b101
+    tm[32] = 170u; tm[33] = 171u; tm[34] = 171u;
     auto b_ytree = arena.alloc_host(3u * 4096u * sizeof(float), 256);
 
     rt.begin_cmd(cb, true);

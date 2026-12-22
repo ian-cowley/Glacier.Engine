@@ -7,7 +7,7 @@
 #define STRIX_VERSION_MINOR 1
 #define STRIX_VERSION_PATCH 0
 #define STRIX_VERSION_STRING "0.1.0"
-#define STRIX_ABI_VERSION 2
+#define STRIX_ABI_VERSION 3
 
 #if defined(_WIN32)
 #  if defined(STRIX_BUILD_SHARED)
@@ -66,6 +66,12 @@ typedef struct strix_load_params_t {
     int32_t     cache_disk_gb;        // NVMe disk cache budget in GiB (0 = auto min(free/2, 64 GiB), default 64)
     int32_t     steer_thinking_only;  // 0 = always active when steer_path loaded, 1 = active only when enable_thinking != 0
     int32_t     moe_cpu_layers;       // Tail trunk layers keeping routed MoE experts on CPU (0 = all GPU, default 0)
+    // --- ABI v3 Workstream A (Tiered MoE Memory Hierarchy) additions (offsets 168..191) ---
+    uint32_t    arena_budget_mb;      // Tier 1/2 host arena budget in MiB (0 = auto via OS headroom floor)
+    uint32_t    vram_expert_budget_mb;// Tier 0 resident expert pool budget in MiB (0 = auto)
+    uint32_t    enable_async_prefetch;// 1 = async DMA prefetch (default), 0 = synchronous/off
+    uint32_t    reserved_tier_flags;  // Reserved for future tier flags (must be 0)
+    const char* gmoe_profile_path;    // Optional .gmoe.profile hot-expert seed path (NULL = none)
 } strix_load_params_t;
 
 typedef struct strix_gen_params_t {

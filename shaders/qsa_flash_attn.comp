@@ -36,7 +36,7 @@ layout(push_constant) uniform PC {
     uint64_t sel_count_addr;   // [B] uint32
     uint64_t attn_out_addr;    // [B, 16, 256] F32
     uint64_t ctrl_addr;        // StepControlBlock (when flags bit 0 == 1)
-    uint64_t tree_parents_addr;// [K] int32 (when flags bit 2 == 1)
+    uint64_t tree_parents_addr;// [K] uint32 anc_mask[0..15] (or legacy int32 parents[0..15] when [0] < 0)
     uint start_pos;
     uint batch;
     uint flags;                // bit 0: use_ctrl, bit 1: is_mtp_ctrl, bit 2: is_tree_verify
@@ -54,6 +54,24 @@ shared uvec2 sKi[(GQA_SHARED != 0u && KV_INT8 != 0u) ? 256u : 1u];
 shared uvec2 sVi[(GQA_SHARED != 0u && KV_INT8 != 0u) ? 256u : 1u];
 shared float sKScF[(GQA_SHARED != 0u && KV_INT8 != 0u) ? 32u : 1u];
 shared float sVScF[(GQA_SHARED != 0u && KV_INT8 != 0u) ? 32u : 1u];
+shared uint  sTreeValid[(GQA_SHARED != 0u) ? 8u : 1u];
+
+uint resolveTreeMask(uint q) {
+    if (pc.tree_parents_addr == 0ul || q >= 16u) return 0xFFFFu;
+    I32Buf TP = I32Buf(pc.tree_parents_addr);
+    if (TP.d[0] >= 0) {
+        return U32Buf(pc.tree_parents_addr).d[q];
+    }
+    uint mask = (1u << q);
+    int anc = TP.d[q];
+    for (uint step = 0u; step < 16u && anc >= 0; ++step) {
+        uint uanc = uint(anc);
+        if (uanc >= 16u) break;
+        mask |= (1u << uanc);
+        anc = TP.d[uanc];
+    }
+    return mask;
+}
 
 void unpackF16x8(uvec4 p, out vec4 a, out vec4 b) {
     vec2 h0 = unpackHalf2x16(p.x);
@@ -99,10 +117,12 @@ void main() {
 
         uint qh = kvH * 8u + sg; // 0..7 or 8..15
         uint kvLen = basePos + tok + 1u;
+        bool isTree = (pc.flags & 4u) != 0u;
+        uint treeMask = isTree ? resolveTreeMask(tok) : 0xFFFFu;
 
         U32Buf SCNT = U32Buf(pc.sel_count_addr);
         U32Buf CELLS = U32Buf(pc.sel_cells_addr);
-        uint selCount = SCNT.d[tok];
+        uint selCount = (pc.sel_count_addr != 0ul) ? SCNT.d[tok] : 0u;
         bool isSparse = (selCount > 0u);
         uint nSteps = isSparse ? selCount : kvLen;
         uint cOff = tok * 2051u;
@@ -126,37 +146,46 @@ void main() {
             // Each of the 8 subgroups cooperatively loads 1 KV cell!
             if (sg < tileLen) {
                 uint cell = isSparse ? CELLS.d[cOff + s0 + sg] : (s0 + sg);
-                if (KV_INT8 == 0u) {
-                    uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
-                    sK[sg * 32u + lane] = KC4.d[kvBase4];
-                    sV[sg * 32u + lane] = VC4.d[kvBase4];
-                } else {
-                    uint kvBase2 = (cell * 66u + kvH * 32u) + lane;
-                    sKi[sg * 32u + lane] = KC2.d[kvBase2];
-                    sVi[sg * 32u + lane] = VC2.d[kvBase2];
-                    if (lane == 0u) {
-                        uint scIdx = cell * 66u + 64u + kvH;
-                        uvec2 ksc = KC2.d[scIdx];
-                        uvec2 vsc = VC2.d[scIdx];
-                        vec2 k01 = unpackHalf2x16(ksc.x);
-                        vec2 k23 = unpackHalf2x16(ksc.y);
-                        vec2 v01 = unpackHalf2x16(vsc.x);
-                        vec2 v23 = unpackHalf2x16(vsc.y);
-                        uint scBase = sg * 4u;
-                        sKScF[scBase + 0u] = k01.x;
-                        sKScF[scBase + 1u] = k01.y;
-                        sKScF[scBase + 2u] = k23.x;
-                        sKScF[scBase + 3u] = k23.y;
-                        sVScF[scBase + 0u] = v01.x;
-                        sVScF[scBase + 1u] = v01.y;
-                        sVScF[scBase + 2u] = v23.x;
-                        sVScF[scBase + 3u] = v23.y;
+                bool cellOk = true;
+                if (isTree && cell >= basePos) {
+                    uint rel = cell - basePos;
+                    cellOk = (rel < 16u) && (((treeMask >> rel) & 1u) != 0u);
+                }
+                if (lane == 0u) sTreeValid[sg] = cellOk ? 1u : 0u;
+                if (cellOk) {
+                    if (KV_INT8 == 0u) {
+                        uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
+                        sK[sg * 32u + lane] = KC4.d[kvBase4];
+                        sV[sg * 32u + lane] = VC4.d[kvBase4];
+                    } else {
+                        uint kvBase2 = (cell * 66u + kvH * 32u) + lane;
+                        sKi[sg * 32u + lane] = KC2.d[kvBase2];
+                        sVi[sg * 32u + lane] = VC2.d[kvBase2];
+                        if (lane == 0u) {
+                            uint scIdx = cell * 66u + 64u + kvH;
+                            uvec2 ksc = KC2.d[scIdx];
+                            uvec2 vsc = VC2.d[scIdx];
+                            vec2 k01 = unpackHalf2x16(ksc.x);
+                            vec2 k23 = unpackHalf2x16(ksc.y);
+                            vec2 v01 = unpackHalf2x16(vsc.x);
+                            vec2 v23 = unpackHalf2x16(vsc.y);
+                            uint scBase = sg * 4u;
+                            sKScF[scBase + 0u] = k01.x;
+                            sKScF[scBase + 1u] = k01.y;
+                            sKScF[scBase + 2u] = k23.x;
+                            sKScF[scBase + 3u] = k23.y;
+                            sVScF[scBase + 0u] = v01.x;
+                            sVScF[scBase + 1u] = v01.y;
+                            sVScF[scBase + 2u] = v23.x;
+                            sVScF[scBase + 3u] = v23.y;
+                        }
                     }
                 }
             }
             barrier();
 
             for (uint ts = 0u; ts < tileLen; ts++) {
+                if (isTree && sTreeValid[ts] == 0u) continue;
                 vec4 k0, k1, v0, v1;
                 float score;
                 if (KV_INT8 == 0u) {
@@ -206,21 +235,12 @@ void main() {
     uint kvH = qh >> 3;
     uint kvLen = basePos + tok + 1u;
 
-    uint treeMask = 0xFFu;
     bool isTree = (pc.flags & 4u) != 0u;
-    if (isTree) {
-        I32Buf TP = I32Buf(pc.tree_parents_addr);
-        treeMask = (1u << tok);
-        int anc = TP.d[tok];
-        while (anc >= 0) {
-            treeMask |= (1u << uint(anc));
-            anc = TP.d[uint(anc)];
-        }
-    }
+    uint treeMask = isTree ? resolveTreeMask(tok) : 0xFFFFu;
 
     U32Buf SCNT = U32Buf(pc.sel_count_addr);
     U32Buf CELLS = U32Buf(pc.sel_cells_addr);
-    uint selCount = SCNT.d[tok];
+    uint selCount = (pc.sel_count_addr != 0ul) ? SCNT.d[tok] : 0u;
     bool isSparse = (selCount > 0u);
     uint nSteps = isSparse ? selCount : kvLen;
     uint cOff = tok * 2051u;
@@ -244,7 +264,7 @@ void main() {
         uint cell = isSparse ? CELLS.d[cOff + s] : s;
         if (isTree && cell >= basePos) {
             uint rel = cell - basePos;
-            if (rel >= 8u || ((treeMask & (1u << rel)) == 0u)) continue;
+            if (rel >= 16u || ((treeMask >> rel) & 1u) == 0u) continue;
         }
         vec4 k0, k1, v0, v1;
         if (KV_INT8 == 0u) {

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/gguf.h"
-#include "strix/qwen4_model.h"
+#include "strix/speculative_drafter.h"
 #include "strix/vk_runtime.h"
 
 #include <array>
@@ -11,20 +11,23 @@
 
 namespace strix {
 
+struct Qwen4Weights;
+struct Qwen4Scratch;
 class ShortlistLmHead;
+class VkKernelDispatch;
 
 // Native Vulkan 1.4 RADV + Zen 5 DFlash2 Block-Diffusion Speculative Drafter.
 // Loads dflash2-Qwen4-35B-A3B-BF16.gguf (81 tensors, 5 GQA layers + dynamic conv + rank-256 selector).
-// Generates 7 parallel draft tokens in ONE forward pass (block_size = 8) to feed Glacier.Strix's
-// pre-recorded B=8 WMMA + GDN TreeWY verify path.
-class DFlash2Drafter {
+// Implements ISpeculativeDrafter (model-agnostic SpeculativeTargetView + DraftTree up to kMaxNodes = 16),
+// while keeping the legacy draft_block(cb, Qwen4Weights&, Qwen4Scratch&, ...) shim until callers migrate.
+class DFlash2Drafter : public ISpeculativeDrafter {
 public:
     static constexpr int32_t kMaxLayers     = 8;
     static constexpr int32_t kMaxTaps       = 8;
     static constexpr int32_t kDefaultWindow = 2048;
 
     DFlash2Drafter() = default;
-    ~DFlash2Drafter();
+    ~DFlash2Drafter() override;
 
     bool init(VkRuntime* rt,
               VkKernelDispatch* vk,
@@ -46,6 +49,21 @@ public:
     // Returns 0..n_taps-1 if `layer_idx` is a tapped target layer (e.g. 20,24,28,32,36), else -1.
     int32_t target_layer_slot(int32_t layer_idx) const;
 
+    // ISpeculativeDrafter interface
+    const char* name() const noexcept override { return "dflash2"; }
+    bool supports_tree() const noexcept override { return true; }
+    void reset() override;
+    void record_tap(void* cmd_buf, uint64_t hidden_bda, int32_t layer_idx, uint32_t batch) override;
+    void inject_context(void* cmd_buf, uint32_t start_pos, uint32_t n_tokens) override;
+    bool draft_tree(void* cmd_buf,
+                    const SpeculativeTargetView& view,
+                    int32_t anchor_tok,
+                    int32_t start_pos,
+                    int32_t max_nodes,
+                    DraftTree* out_tree) override;
+    void commit_accepted(void* cmd_buf, int32_t accepted_len, const int32_t* path_indices) override;
+    void rollback_state(uint32_t new_pos) override;
+
     // Record GPU copy of target's pre-attention mixed vector `mixed_bda [batch, 2048]`
     // into interleaved tap buffer `taps_ [batch, n_taps * 2048]`.
     void cmd_record_tap(VkCommandBuffer cb, uint64_t mixed_bda, int32_t tap_slot, uint32_t batch);
@@ -54,9 +72,16 @@ public:
     // sliding-window KV ring buffer at positions `[start_pos .. start_pos + n_tokens - 1]`.
     void cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, uint32_t n_tokens);
 
-    // Execute ONE parallel block-diffusion draft pass (`block_size = 8`: [anchor_tok, MASK x 7])
-    // at sequence position `start_pos` and emit `out_draft[0..6]` (7 tokens) via the DFlash2
-    // candidate selector. Uses `shortlist` (16K Q4_K, ~0.25 ms) when non-null & valid, else full `output_w`.
+    // Model-agnostic linear block draft over SpeculativeTargetView.
+    bool draft_block(VkCommandBuffer cb,
+                     const SpeculativeTargetView& view,
+                     int32_t anchor_tok,
+                     int32_t start_pos,
+                     int32_t* out_draft,
+                     int32_t max_draft = 7,
+                     bool use_full_lmhead = false);
+
+    // Deprecated transition shim for existing Qwen4Runner/MtpSpeculator callers (removed in M3-Runner).
     bool draft_block(VkCommandBuffer cb,
                      const Qwen4Weights& target_w,
                      Qwen4Scratch& target_sc,
@@ -73,25 +98,48 @@ public:
     void   cmd_restore_kv(VkCommandBuffer cb, uint64_t src_bda);
 
 private:
-    struct LayerWeights {
-        TensorRef attn_norm;       // [2048] F32
-        TensorRef attn_conv_base;  // [2048, 2, 2] F32
-        TensorRef attn_conv_proj;  // [2048, 512] BF16 or Q8_0
-        TensorRef attn_q;          // [2048, 2048] BF16 or Q8_0
-        TensorRef attn_k;          // [2048, 256] BF16 or Q8_0
-        TensorRef attn_v;          // [2048, 256] BF16 or Q8_0
-        TensorRef attn_output;     // [2048, 2048] BF16 or Q8_0
-        TensorRef attn_q_norm;     // [128] F32
-        TensorRef attn_k_norm;     // [128] F32
-        TensorRef ffn_norm;        // [2048] F32
-        TensorRef ffn_conv_base;   // [2048, 2, 2] F32
-        TensorRef ffn_conv_proj;   // [2048, 512] BF16 or Q8_0
-        TensorRef ffn_gate;        // [2048, 6144] BF16 or Q8_0
-        TensorRef ffn_up;          // [2048, 6144] BF16 or Q8_0
-        TensorRef ffn_down;        // [6144, 2048] BF16 or Q8_0
+    struct WeightRef {
+        uint64_t bda      = 0;
+        void*    host_ptr = nullptr;
+        GgmlType type     = GgmlType::F32;
+        uint32_t ne[4]    = {1, 1, 1, 1};
+        size_t   bytes    = 0;
+
+        bool valid() const { return bda != 0; }
+        uint32_t in_dim() const { return ne[0]; }
+        uint32_t out_dim() const { return ne[1]; }
+        uint32_t count() const { return ne[2]; }
     };
 
-    TensorRef upload_weight(const std::string& name, int32_t target_quant, std::string* err);
+    struct LayerWeights {
+        WeightRef attn_norm;       // [2048] F32
+        WeightRef attn_conv_base;  // [2048, 2, 2] F32
+        WeightRef attn_conv_proj;  // [2048, 512] BF16 or Q8_0
+        WeightRef attn_q;          // [2048, 2048] BF16 or Q8_0
+        WeightRef attn_k;          // [2048, 256] BF16 or Q8_0
+        WeightRef attn_v;          // [2048, 256] BF16 or Q8_0
+        WeightRef attn_output;     // [2048, 2048] BF16 or Q8_0
+        WeightRef attn_q_norm;     // [128] F32
+        WeightRef attn_k_norm;     // [128] F32
+        WeightRef ffn_norm;        // [2048] F32
+        WeightRef ffn_conv_base;   // [2048, 2, 2] F32
+        WeightRef ffn_conv_proj;   // [2048, 512] BF16 or Q8_0
+        WeightRef ffn_gate;        // [2048, 6144] BF16 or Q8_0
+        WeightRef ffn_up;          // [2048, 6144] BF16 or Q8_0
+        WeightRef ffn_down;        // [6144, 2048] BF16 or Q8_0
+    };
+
+    bool draft_block_core(VkCommandBuffer cb,
+                          const SpeculativeTargetView& view,
+                          int32_t anchor_tok,
+                          int32_t start_pos,
+                          int32_t max_draft,
+                          bool use_full_lmhead,
+                          int32_t* out_draft,
+                          DraftTree* out_tree,
+                          int32_t max_tree_nodes);
+
+    WeightRef upload_weight(const std::string& name, int32_t target_quant, std::string* err);
 
     VkRuntime*        rt_ = nullptr;
     VkKernelDispatch* vk_ = nullptr;
@@ -127,9 +175,9 @@ private:
     float   rope_theta_      = 10000000.0f;
 
     std::vector<int32_t>      target_layers_; // e.g. [20, 24, 28, 32, 36]
-    TensorRef                 fc_{};          // [10240, 2048]
-    TensorRef                 enc_norm_{};    // [2048] F32
-    TensorRef                 out_norm_{};    // [2048] F32
+    WeightRef                 fc_{};          // [10240, 2048]
+    WeightRef                 enc_norm_{};    // [2048] F32
+    WeightRef                 out_norm_{};    // [2048] F32
     std::vector<LayerWeights> layers_;
 
     // Host mmap pointers for CPU selector (zero GPU upload for 254 MB codebooks!)
@@ -163,8 +211,8 @@ private:
     VkBufferRef q8_ds_{};      // [max_target_batch, 10240/32] vec2
 
     // Q2_K coarse LM head + 2-stage radix Top-K -> exact Q6_K rescore buffers
-    static constexpr uint32_t kRescoreK          = 64u;
-    static constexpr uint32_t kDraftPrefixVocab  = 98304u;
+    static constexpr uint32_t kRescoreK           = 64u;
+    static constexpr uint32_t kDraftPrefixVocab   = 98304u;
     static constexpr int32_t  kRescoreWindowSteps = 32;
     VkBufferRef q2k_head_{};          // [vocab_size, d_model] Q2_K (~166.87 MB, lazy on-GPU quant)
     VkBufferRef topk_scratch_vals_{}; // [7, 2048] F32
@@ -181,6 +229,7 @@ private:
     int32_t  rescore_248k_window_  = 0;
     int32_t  last_draft_start_pos_ = -1;
     uint64_t last_target_out_bda_  = 0;
+    uint32_t active_batch_         = 1;
 
     std::vector<float> sel_hidden_f32_; // [rank, D] F32 cached in system RAM
     std::vector<float> h_norm_cache_;   // [B, D] F32 cached copy per draft_block

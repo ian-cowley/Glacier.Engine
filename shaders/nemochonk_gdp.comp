@@ -15,6 +15,7 @@
 //   0: Causal Conv1d(k=4) + SiLU (gx = 132, local_size_x = 128)
 //      flags bit 0 == 1: commit mode (roll conv_state in-place for all batch tokens)
 //      flags bit 0 == 0: verify mode (keep conv_state untouched, save post-conv snapshots in conv_snap_addr)
+//      flags bit 1 == 1: tree verify mode (K <= 16; aux_b_addr = verify_tree_meta[48]: parents[0..15], anc_mask[16..31], pos[32..47])
 //   1: Per-Head L2 Norm (eps=1e-6) on Q(24) + K(72) & Beta/Decay Gate Transform -> ba_addr [B, 96]
 //      (gx = (B*97 + 3)/4, local_size_x = 128)
 //   2: Householder-3 DeltaNet Recurrence (gx = 384, local_size_x = 128 = 4 Wave32 subgroups)
@@ -79,11 +80,12 @@ void main() {
         bool tree_mode = ((pc.flags & 2u) != 0u) && (pc.aux_b_addr != 0ul);
         F32Buf SNAP = F32Buf(pc.aux_a_addr);
         U32Buf META = U32Buf(pc.aux_b_addr);
+        uint nBatch = tree_mode ? min(pc.batch, 16u) : pc.batch;
 
-        for (uint b = 0u; b < pc.batch; b++) {
+        for (uint b = 0u; b < nBatch; b++) {
             if (tree_mode) {
                 uint parent = META.d[b];
-                if (parent == 0xFFFFFFFFu) {
+                if (parent == 0xFFFFFFFFu || parent >= b) {
                     h0 = ST.d[0u * C_CONV + ch];
                     h1 = ST.d[1u * C_CONV + ch];
                     h2 = ST.d[2u * C_CONV + ch];
@@ -175,11 +177,12 @@ void main() {
         bool tree_mode   = ((pc.flags & 2u) != 0u) && (pc.aux_b_addr != 0ul);
         Vec4Buf SNAP4 = Vec4Buf(pc.aux_a_addr);
         U32Buf  META  = U32Buf(pc.aux_b_addr);
+        uint nBatch = tree_mode ? min(pc.batch, 16u) : pc.batch;
 
-        for (uint b = 0u; b < pc.batch; b++) {
+        for (uint b = 0u; b < nBatch; b++) {
             if (tree_mode) {
                 uint parent = META.d[b];
-                s = (parent == 0xFFFFFFFFu)
+                s = (parent == 0xFFFFFFFFu || parent >= b)
                     ? S4.d[stateIdx]
                     : SNAP4.d[parent * (1536u * 32u) + stateIdx];
             }

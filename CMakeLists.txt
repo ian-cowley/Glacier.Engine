@@ -10,39 +10,53 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-if(WIN32)
+if(APPLE)
+    option(STRIX_ENABLE_VULKAN "Enable Vulkan backend" OFF)
+    option(STRIX_ENABLE_METAL "Enable Apple Metal 4 backend" ON)
+else()
+    option(STRIX_ENABLE_VULKAN "Enable Vulkan backend" ON)
+    option(STRIX_ENABLE_METAL "Enable Apple Metal 4 backend" OFF)
+endif()
+
+if(WIN32 OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     option(STRIX_NATIVE_ZNVER5 "Compile CPU kernels with Zen 5 AVX-512" OFF)
 else()
     option(STRIX_NATIVE_ZNVER5 "Compile CPU kernels with -march=znver5 (AMD Zen 5 AVX-512)" ON)
 endif()
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(STRIX_NATIVE_ZNVER5 OFF CACHE BOOL "Compile CPU kernels with Zen 5 AVX-512" FORCE)
+endif()
 
 set(STRIX_PRECOMPILED_SHADER_DIR "" CACHE PATH "Optional directory with precompiled *.spv shaders (fallback when glslc is unavailable)")
 
-find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenMP)
 
-# Locate glslc: explicit GLSLC_EXECUTABLE > Vulkan::glslc > VULKAN_SDK / PATH
 set(STRIX_GLSLC "")
-if(GLSLC_EXECUTABLE AND EXISTS "${GLSLC_EXECUTABLE}")
-    set(STRIX_GLSLC "${GLSLC_EXECUTABLE}")
-elseif(TARGET Vulkan::glslc)
-    get_target_property(_vk_glslc Vulkan::glslc IMPORTED_LOCATION)
-    if(_vk_glslc AND EXISTS "${_vk_glslc}")
-        set(STRIX_GLSLC "${_vk_glslc}")
-    endif()
-endif()
-if(NOT STRIX_GLSLC)
-    find_program(GLSLC_EXECUTABLE
-        NAMES glslc glslc.exe
-        HINTS
-            "$ENV{VULKAN_SDK}/Bin"
-            "$ENV{VULKAN_SDK}/bin"
-            "${Vulkan_INCLUDE_DIR}/../Bin"
-            "${Vulkan_INCLUDE_DIR}/../bin"
-    )
-    if(GLSLC_EXECUTABLE)
+if(STRIX_ENABLE_VULKAN)
+    find_package(Vulkan REQUIRED)
+
+    # Locate glslc: explicit GLSLC_EXECUTABLE > Vulkan::glslc > VULKAN_SDK / PATH
+    if(GLSLC_EXECUTABLE AND EXISTS "${GLSLC_EXECUTABLE}")
         set(STRIX_GLSLC "${GLSLC_EXECUTABLE}")
+    elseif(TARGET Vulkan::glslc)
+        get_target_property(_vk_glslc Vulkan::glslc IMPORTED_LOCATION)
+        if(_vk_glslc AND EXISTS "${_vk_glslc}")
+            set(STRIX_GLSLC "${_vk_glslc}")
+        endif()
+    endif()
+    if(NOT STRIX_GLSLC)
+        find_program(GLSLC_EXECUTABLE
+            NAMES glslc glslc.exe
+            HINTS
+                "$ENV{VULKAN_SDK}/Bin"
+                "$ENV{VULKAN_SDK}/bin"
+                "${Vulkan_INCLUDE_DIR}/../Bin"
+                "${Vulkan_INCLUDE_DIR}/../bin"
+        )
+        if(GLSLC_EXECUTABLE)
+            set(STRIX_GLSLC "${GLSLC_EXECUTABLE}")
+        endif()
     endif()
 endif()
 
@@ -50,17 +64,25 @@ endif()
 set(STRIX_SIMD_EXTRA_FLAGS "")
 if(MSVC)
     set(STRIX_CXX_FLAGS $<$<NOT:$<CONFIG:Debug>>:/O2> /W3 /bigobj /EHsc)
-    if(STRIX_NATIVE_ZNVER5)
-        list(APPEND STRIX_CXX_FLAGS /arch:AVX512)
-    else()
-        list(APPEND STRIX_CXX_FLAGS /arch:AVX2)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        if(STRIX_NATIVE_ZNVER5)
+            list(APPEND STRIX_CXX_FLAGS /arch:AVX512)
+        else()
+            list(APPEND STRIX_CXX_FLAGS /arch:AVX2)
+        endif()
     endif()
 else()
     set(STRIX_CXX_FLAGS -O3 -Wall -Wextra -Wno-unused-parameter -fPIC)
-    if(STRIX_NATIVE_ZNVER5)
-        list(APPEND STRIX_CXX_FLAGS -march=znver5 -mtune=znver5)
-    else()
-        list(APPEND STRIX_CXX_FLAGS -march=native)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        if(STRIX_NATIVE_ZNVER5)
+            list(APPEND STRIX_CXX_FLAGS -march=znver5 -mtune=znver5)
+        else()
+            list(APPEND STRIX_CXX_FLAGS -march=native)
+        endif()
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
+        if(NOT APPLE)
+            list(APPEND STRIX_CXX_FLAGS -mcpu=native)
+        endif()
     endif()
     set(STRIX_SIMD_EXTRA_FLAGS -funroll-loops)
 endif()
@@ -68,81 +90,83 @@ endif()
 # ---------------------------------------------------------------------------
 # Shader compilation (GLSL 460 -> SPIR-V 1.6 / Vulkan 1.3)
 # ---------------------------------------------------------------------------
-file(GLOB STRIX_SHADER_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.comp")
 set(STRIX_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-file(MAKE_DIRECTORY "${STRIX_SPV_DIR}")
+if(STRIX_ENABLE_VULKAN)
+    file(GLOB STRIX_SHADER_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.comp")
+    file(MAKE_DIRECTORY "${STRIX_SPV_DIR}")
 
-set(STRIX_NOCOOP_SHADERS
-    moe_fused_down_combine
-    moe_fused_gate_up_swiglu
-)
+    set(STRIX_NOCOOP_SHADERS
+        moe_fused_down_combine
+        moe_fused_gate_up_swiglu
+    )
 
-set(STRIX_SPV_OUTPUTS "")
-if(STRIX_GLSLC)
-    message(STATUS "Glacier.Engine: compiling shaders with ${STRIX_GLSLC}")
-    foreach(SHADER_SRC ${STRIX_SHADER_SOURCES})
-        get_filename_component(SHADER_NAME "${SHADER_SRC}" NAME_WE)
-        set(SPV_OUT "${STRIX_SPV_DIR}/${SHADER_NAME}.spv")
-        add_custom_command(
-            OUTPUT "${SPV_OUT}"
-            COMMAND "${STRIX_GLSLC}" --target-env=vulkan1.3 -O "${SHADER_SRC}" -o "${SPV_OUT}"
-            DEPENDS "${SHADER_SRC}"
-            COMMENT "Compiling GLSL shader ${SHADER_NAME}.comp -> ${SHADER_NAME}.spv"
-            VERBATIM
-        )
-        list(APPEND STRIX_SPV_OUTPUTS "${SPV_OUT}")
-    endforeach()
-    foreach(NOCOOP_NAME ${STRIX_NOCOOP_SHADERS})
-        set(SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${NOCOOP_NAME}.comp")
-        if(EXISTS "${SHADER_SRC}")
-            set(SPV_OUT "${STRIX_SPV_DIR}/${NOCOOP_NAME}_nocoop.spv")
+    set(STRIX_SPV_OUTPUTS "")
+    if(STRIX_GLSLC)
+        message(STATUS "Glacier.Engine: compiling shaders with ${STRIX_GLSLC}")
+        foreach(SHADER_SRC ${STRIX_SHADER_SOURCES})
+            get_filename_component(SHADER_NAME "${SHADER_SRC}" NAME_WE)
+            set(SPV_OUT "${STRIX_SPV_DIR}/${SHADER_NAME}.spv")
             add_custom_command(
                 OUTPUT "${SPV_OUT}"
-                COMMAND "${STRIX_GLSLC}" --target-env=vulkan1.3 -O -DSTRIX_NO_COOPMAT=1 "${SHADER_SRC}" -o "${SPV_OUT}"
+                COMMAND "${STRIX_GLSLC}" --target-env=vulkan1.3 -O "${SHADER_SRC}" -o "${SPV_OUT}"
                 DEPENDS "${SHADER_SRC}"
-                COMMENT "Compiling non-coopmat GLSL shader ${NOCOOP_NAME}.comp -> ${NOCOOP_NAME}_nocoop.spv"
+                COMMENT "Compiling GLSL shader ${SHADER_NAME}.comp -> ${SHADER_NAME}.spv"
                 VERBATIM
             )
             list(APPEND STRIX_SPV_OUTPUTS "${SPV_OUT}")
-        endif()
-    endforeach()
-elseif(STRIX_PRECOMPILED_SHADER_DIR AND EXISTS "${STRIX_PRECOMPILED_SHADER_DIR}")
-    message(STATUS "Glacier.Engine: glslc not found; copying precompiled shaders from ${STRIX_PRECOMPILED_SHADER_DIR}")
-    foreach(SHADER_SRC ${STRIX_SHADER_SOURCES})
-        get_filename_component(SHADER_NAME "${SHADER_SRC}" NAME_WE)
-        set(SPV_SRC "${STRIX_PRECOMPILED_SHADER_DIR}/${SHADER_NAME}.spv")
-        set(SPV_OUT "${STRIX_SPV_DIR}/${SHADER_NAME}.spv")
-        if(NOT EXISTS "${SPV_SRC}")
-            message(FATAL_ERROR "Missing precompiled shader ${SPV_SRC} for ${SHADER_NAME}.comp")
-        endif()
-        add_custom_command(
-            OUTPUT "${SPV_OUT}"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SPV_SRC}" "${SPV_OUT}"
-            DEPENDS "${SPV_SRC}"
-            COMMENT "Copying precompiled shader ${SHADER_NAME}.spv"
-            VERBATIM
-        )
-        list(APPEND STRIX_SPV_OUTPUTS "${SPV_OUT}")
-    endforeach()
-    foreach(NOCOOP_NAME ${STRIX_NOCOOP_SHADERS})
-        set(SPV_SRC "${STRIX_PRECOMPILED_SHADER_DIR}/${NOCOOP_NAME}_nocoop.spv")
-        set(SPV_OUT "${STRIX_SPV_DIR}/${NOCOOP_NAME}_nocoop.spv")
-        if(EXISTS "${SPV_SRC}")
+        endforeach()
+        foreach(NOCOOP_NAME ${STRIX_NOCOOP_SHADERS})
+            set(SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${NOCOOP_NAME}.comp")
+            if(EXISTS "${SHADER_SRC}")
+                set(SPV_OUT "${STRIX_SPV_DIR}/${NOCOOP_NAME}_nocoop.spv")
+                add_custom_command(
+                    OUTPUT "${SPV_OUT}"
+                    COMMAND "${STRIX_GLSLC}" --target-env=vulkan1.3 -O -DSTRIX_NO_COOPMAT=1 "${SHADER_SRC}" -o "${SPV_OUT}"
+                    DEPENDS "${SHADER_SRC}"
+                    COMMENT "Compiling non-coopmat GLSL shader ${NOCOOP_NAME}.comp -> ${NOCOOP_NAME}_nocoop.spv"
+                    VERBATIM
+                )
+                list(APPEND STRIX_SPV_OUTPUTS "${SPV_OUT}")
+            endif()
+        endforeach()
+    elseif(STRIX_PRECOMPILED_SHADER_DIR AND EXISTS "${STRIX_PRECOMPILED_SHADER_DIR}")
+        message(STATUS "Glacier.Engine: glslc not found; copying precompiled shaders from ${STRIX_PRECOMPILED_SHADER_DIR}")
+        foreach(SHADER_SRC ${STRIX_SHADER_SOURCES})
+            get_filename_component(SHADER_NAME "${SHADER_SRC}" NAME_WE)
+            set(SPV_SRC "${STRIX_PRECOMPILED_SHADER_DIR}/${SHADER_NAME}.spv")
+            set(SPV_OUT "${STRIX_SPV_DIR}/${SHADER_NAME}.spv")
+            if(NOT EXISTS "${SPV_SRC}")
+                message(FATAL_ERROR "Missing precompiled shader ${SPV_SRC} for ${SHADER_NAME}.comp")
+            endif()
             add_custom_command(
                 OUTPUT "${SPV_OUT}"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SPV_SRC}" "${SPV_OUT}"
                 DEPENDS "${SPV_SRC}"
-                COMMENT "Copying precompiled shader ${NOCOOP_NAME}_nocoop.spv"
+                COMMENT "Copying precompiled shader ${SHADER_NAME}.spv"
                 VERBATIM
             )
             list(APPEND STRIX_SPV_OUTPUTS "${SPV_OUT}")
-        endif()
-    endforeach()
-else()
-    message(FATAL_ERROR "glslc not found! Install Vulkan SDK (glslc) or pass -DSTRIX_PRECOMPILED_SHADER_DIR=<dir>.")
-endif()
+        endforeach()
+        foreach(NOCOOP_NAME ${STRIX_NOCOOP_SHADERS})
+            set(SPV_SRC "${STRIX_PRECOMPILED_SHADER_DIR}/${NOCOOP_NAME}_nocoop.spv")
+            set(SPV_OUT "${STRIX_SPV_DIR}/${NOCOOP_NAME}_nocoop.spv")
+            if(EXISTS "${SPV_SRC}")
+                add_custom_command(
+                    OUTPUT "${SPV_OUT}"
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SPV_SRC}" "${SPV_OUT}"
+                    DEPENDS "${SPV_SRC}"
+                    COMMENT "Copying precompiled shader ${NOCOOP_NAME}_nocoop.spv"
+                    VERBATIM
+                )
+                list(APPEND STRIX_SPV_OUTPUTS "${SPV_OUT}")
+            endif()
+        endforeach()
+    else()
+        message(FATAL_ERROR "glslc not found! Install Vulkan SDK (glslc) or pass -DSTRIX_PRECOMPILED_SHADER_DIR=<dir>.")
+    endif()
 
-add_custom_target(strix_shaders ALL DEPENDS ${STRIX_SPV_OUTPUTS})
+    add_custom_target(strix_shaders ALL DEPENDS ${STRIX_SPV_OUTPUTS})
+endif()
 
 # ---------------------------------------------------------------------------
 # Core runtime library (owned by core-arch: gguf, vk_runtime, ple_engram, tokenizer)
@@ -152,21 +176,32 @@ set(STRIX_CORE_SOURCES
     src/vk_runtime.cpp
     src/ple_engram.cpp
     src/tokenizer.cpp
+    src/expert_memory_manager.cpp
 )
 
 add_library(strix_core STATIC ${STRIX_CORE_SOURCES})
 target_include_directories(strix_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(strix_core PRIVATE ${STRIX_CXX_FLAGS})
-target_compile_definitions(strix_core PUBLIC STRIX_DEFAULT_SHADER_DIR="${STRIX_SPV_DIR}")
 if(WIN32)
     target_compile_definitions(strix_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 endif()
-target_link_libraries(strix_core PUBLIC Vulkan::Vulkan Threads::Threads)
+if(STRIX_ENABLE_VULKAN)
+    target_compile_definitions(strix_core PUBLIC STRIX_HAS_VULKAN=1 STRIX_DEFAULT_SHADER_DIR="${STRIX_SPV_DIR}")
+    target_link_libraries(strix_core PUBLIC Vulkan::Vulkan Threads::Threads)
+else()
+    target_compile_definitions(strix_core PUBLIC STRIX_HAS_VULKAN=0 STRIX_DEFAULT_SHADER_DIR="")
+    target_link_libraries(strix_core PUBLIC Threads::Threads)
+endif()
+if(STRIX_ENABLE_METAL)
+    target_compile_definitions(strix_core PUBLIC STRIX_HAS_METAL=1)
+else()
+    target_compile_definitions(strix_core PUBLIC STRIX_HAS_METAL=0)
+endif()
 
 # ---------------------------------------------------------------------------
 # AVX-512 / AVX2 SIMD kernels library (owned by cpu-avx512-bridge)
 # ---------------------------------------------------------------------------
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/avx512_kernels.cpp")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/avx512_kernels.cpp")
     add_library(strix_avx512 STATIC src/avx512_kernels.cpp)
     target_include_directories(strix_avx512 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_options(strix_avx512 PRIVATE ${STRIX_CXX_FLAGS} ${STRIX_SIMD_EXTRA_FLAGS})
@@ -183,9 +218,19 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# Apple Silicon (ARM64 NEON / scalar parity + Metal 4 backend)
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/backends/apple/CMakeLists.apple.cmake")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/backends/apple/CMakeLists.apple.cmake")
+endif()
+if(STRIX_HAS_AVX512 AND TARGET strix_neon)
+    target_compile_definitions(strix_neon PRIVATE STRIX_DISABLE_AVX512_NEON_BRIDGE=1)
+endif()
+
+# ---------------------------------------------------------------------------
 # Vulkan kernel dispatch library (owned by vk-kernels)
 # ---------------------------------------------------------------------------
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_kernels.cpp")
+if(STRIX_ENABLE_VULKAN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_kernels.cpp")
     add_library(strix_vk_kernels STATIC src/vk_kernels.cpp)
     target_include_directories(strix_vk_kernels PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_options(strix_vk_kernels PRIVATE ${STRIX_CXX_FLAGS})
@@ -206,18 +251,32 @@ foreach(ENG_SRC
     src/nemochonk_moe.cpp
     src/mtp_speculator.cpp
     src/csv_svd_lmhead.cpp
-    src/dflash2_drafter.cpp)
+    src/dflash2_drafter.cpp
+    src/speculative_drafter.cpp
+    src/gemma4_runner.cpp)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${ENG_SRC}")
         list(APPEND STRIX_ENGINE_SOURCES "${ENG_SRC}")
     endif()
 endforeach()
 
-if(STRIX_ENGINE_SOURCES AND STRIX_HAS_VK_KERNELS AND STRIX_HAS_AVX512)
+if(STRIX_ENGINE_SOURCES AND (STRIX_HAS_AVX512 OR STRIX_HAS_NEON))
     add_library(strix_engine STATIC ${STRIX_ENGINE_SOURCES})
     add_library(Glacier::Engine ALIAS strix_engine)
     target_include_directories(strix_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_options(strix_engine PRIVATE ${STRIX_CXX_FLAGS})
-    target_link_libraries(strix_engine PUBLIC strix_core strix_vk_kernels strix_avx512)
+    target_link_libraries(strix_engine PUBLIC strix_core)
+    if(STRIX_HAS_AVX512)
+        target_link_libraries(strix_engine PUBLIC strix_avx512)
+    endif()
+    if(STRIX_HAS_NEON)
+        target_link_libraries(strix_engine PUBLIC strix_neon)
+    endif()
+    if(STRIX_HAS_METAL_BACKEND)
+        target_link_libraries(strix_engine PUBLIC strix_metal)
+    endif()
+    if(STRIX_HAS_VK_KERNELS)
+        target_link_libraries(strix_engine PUBLIC strix_vk_kernels)
+    endif()
 
     # Shared library C ABI (libglacier_strix.so / glacier_strix.dll) for Glacier.Inference P/Invoke
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_c_api.cpp")
@@ -336,7 +395,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_team_router.cpp")
     add_test(NAME test_team_router COMMAND test_team_router)
 endif()
 
-if(STRIX_HAS_AVX512 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hybrid_router.cpp")
+if((STRIX_HAS_AVX512 OR STRIX_HAS_NEON) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hybrid_router.cpp")
     enable_testing()
     add_executable(strix-hybrid-router-tests tests/test_hybrid_router.cpp)
     target_compile_options(strix-hybrid-router-tests PRIVATE ${STRIX_CXX_FLAGS})
@@ -374,24 +433,87 @@ if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemoch
         target_compile_definitions(test_nemochonk_runner PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
     endif()
     target_link_libraries(test_nemochonk_runner PRIVATE strix_engine Threads::Threads)
-    add_dependencies(test_nemochonk_runner strix_shaders)
+    if(TARGET strix_shaders)
+        add_dependencies(test_nemochonk_runner strix_shaders)
+    endif()
     add_test(NAME test_nemochonk_runner COMMAND test_nemochonk_runner)
 endif()
 
-if(STRIX_HAS_AVX512 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simd_parity.cpp")
+if((STRIX_HAS_AVX512 OR STRIX_HAS_NEON) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simd_parity.cpp")
     enable_testing()
     add_executable(test_simd_parity tests/test_simd_parity.cpp)
     target_compile_options(test_simd_parity PRIVATE ${STRIX_CXX_FLAGS})
-    target_link_libraries(test_simd_parity PRIVATE strix_avx512)
+    if(STRIX_HAS_AVX512)
+        target_link_libraries(test_simd_parity PRIVATE strix_avx512)
+    endif()
+    if(STRIX_HAS_NEON)
+        target_link_libraries(test_simd_parity PRIVATE strix_neon)
+    endif()
     add_test(NAME test_simd_parity COMMAND test_simd_parity)
 endif()
 
+if((STRIX_HAS_AVX512 OR STRIX_HAS_NEON) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expert_memory_manager.cpp")
+    enable_testing()
+    add_executable(test_expert_memory_manager tests/test_expert_memory_manager.cpp)
+    target_include_directories(test_expert_memory_manager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_expert_memory_manager PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_expert_memory_manager PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_expert_memory_manager PRIVATE strix_core Threads::Threads)
+    if(STRIX_HAS_AVX512)
+        target_link_libraries(test_expert_memory_manager PRIVATE strix_avx512)
+    endif()
+    if(STRIX_HAS_NEON)
+        target_link_libraries(test_expert_memory_manager PRIVATE strix_neon)
+    endif()
+    add_test(NAME test_expert_memory_manager COMMAND test_expert_memory_manager)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_draft_tree_speculation.cpp")
+    enable_testing()
+    add_executable(test_draft_tree_speculation tests/test_draft_tree_speculation.cpp)
+    target_include_directories(test_draft_tree_speculation PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_draft_tree_speculation PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_draft_tree_speculation PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_draft_tree_speculation PRIVATE strix_engine Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_draft_tree_speculation strix_shaders)
+    endif()
+    add_test(NAME test_draft_tree_speculation COMMAND test_draft_tree_speculation)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gemma4_runner.cpp")
+    enable_testing()
+    add_executable(test_gemma4_runner tests/test_gemma4_runner.cpp)
+    target_include_directories(test_gemma4_runner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_gemma4_runner PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_gemma4_runner PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_gemma4_runner PRIVATE strix_engine Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_gemma4_runner strix_shaders)
+    endif()
+    add_test(NAME test_gemma4_runner COMMAND test_gemma4_runner)
+endif()
+
 # Stage 2A HTQ2 Vulkan benchmark & 3-node StrixLink-PQ pipeline ring benchmark
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_htq2_vk_bench.cpp")
+if(STRIX_ENABLE_VULKAN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_htq2_vk_bench.cpp")
     add_executable(strix-htq2-vk-bench src/strix_htq2_vk_bench.cpp)
     target_compile_options(strix-htq2-vk-bench PRIVATE ${STRIX_CXX_FLAGS})
     target_link_libraries(strix-htq2-vk-bench PRIVATE strix_core)
     add_dependencies(strix-htq2-vk-bench strix_shaders)
+endif()
+
+if(STRIX_ENABLE_VULKAN AND STRIX_HAS_AVX512 AND TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_nemochonk_shader_probe.cpp")
+    add_executable(strix-nemochonk-shader-probe src/strix_nemochonk_shader_probe.cpp)
+    target_include_directories(strix-nemochonk-shader-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(strix-nemochonk-shader-probe PRIVATE ${STRIX_CXX_FLAGS})
+    target_link_libraries(strix-nemochonk-shader-probe PRIVATE strix_core strix_avx512 strix_engine Threads::Threads)
+    add_dependencies(strix-nemochonk-shader-probe strix_shaders)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_pipe_bench.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link.cpp")
@@ -422,7 +544,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ds41_loader.cpp" AND
         src/ds41_vk_moe.cpp
         src/strix_link.cpp
     )
-    if(MSVC)
+    if(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         set_source_files_properties(src/ds41_ops_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     elseif(NOT STRIX_NATIVE_ZNVER5 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
         set_source_files_properties(src/ds41_ops_avx512.cpp PROPERTIES
@@ -431,7 +553,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ds41_loader.cpp" AND
     target_include_directories(strix_ds41 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_options(strix_ds41 PRIVATE ${STRIX_CXX_FLAGS} ${STRIX_SIMD_EXTRA_FLAGS})
     target_link_libraries(strix_ds41 PUBLIC strix_core Threads::Threads)
-    add_dependencies(strix_ds41 strix_shaders)
+    if(TARGET strix_shaders)
+        add_dependencies(strix_ds41 strix_shaders)
+    endif()
     if(OpenMP_CXX_FOUND)
         if(MSVC)
             target_compile_options(strix_ds41 PRIVATE /openmp:llvm)
