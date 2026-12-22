@@ -475,11 +475,18 @@ void test_dense_ple_iswa_and_c_api() {
                 "layer 3 is cross-layer KV shared from layer 1");
     EXPECT_TRUE(runner.ple().is_direct_token_mode(), "DirectToken PLE active");
 
-    // 1a. Phase 4 multimodal boundary hook fails gracefully
+    // 1a. Phase 4 multimodal soft-token embedding prefill validates inputs & advances KV position
     std::string img_err;
-    const float dummy_img[16]{};
-    EXPECT_TRUE(!runner.encode_image_tokens(dummy_img, 1, 0, &img_err) && !img_err.empty(),
-                "encode_image_tokens cleanly defers Phase 4");
+    std::vector<float> dummy_img(static_cast<size_t>(cfg.d_model), 0.1f);
+    EXPECT_TRUE(!runner.encode_image_tokens(nullptr, 1, 0, &img_err) && !img_err.empty(),
+                "encode_image_tokens rejects null embeds");
+    img_err.clear();
+    EXPECT_TRUE(!runner.encode_image_tokens(dummy_img.data(), 0, 0, &img_err) && !img_err.empty(),
+                "encode_image_tokens rejects zero n_tokens");
+    img_err.clear();
+    EXPECT_TRUE(runner.encode_image_tokens(dummy_img.data(), 1, 0, &img_err) && runner.current_pos() == 1,
+                "encode_image_tokens prefills soft token and advances position");
+    runner.reset();
 
     // 1b. Tokenizer turn/channel/tool round-trip
     const auto& tok = runner.tokenizer();
@@ -851,6 +858,106 @@ void test_vulkan_vs_cpu_parity() {
 }
 #endif
 
+#if STRIX_HAS_METAL && defined(__APPLE__)
+// ============================================================================
+// 4. Apple Metal 4 GPU vs CPU Forward Parity (Dense+PLE & Dual Dense+MoE)
+// ============================================================================
+void test_metal_vs_cpu_parity() {
+    std::printf("[test] 4. Gemma4Runner Metal 4 GPU vs CPU Parity (Dense+PLE & Dual Dense+MoE)...\n");
+    if (!strix::MetalRuntime::is_available()) {
+        std::printf("[skip] 4. Metal runtime unavailable.\n");
+        return;
+    }
+
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    auto check_case = [&](const char* label, const std::vector<uint8_t>& gguf_bytes) {
+        strix::Gemma4LoadOptions opts_cpu{};
+        opts_cpu.force_cpu             = true;
+        opts_cpu.max_seq_len           = 64;
+        opts_cpu.max_batch             = 16;
+        opts_cpu.vram_expert_budget_mb = 64u;
+        opts_cpu.arena_budget_mb       = 64u;
+
+        strix::Gemma4LoadOptions opts_mtl = opts_cpu;
+        opts_mtl.force_cpu = false;
+
+        strix::Gemma4Runner cpu, mtl;
+        std::string err;
+        EXPECT_TRUE(cpu.init_from_buffer(opts_cpu, gguf_bytes.data(), gguf_bytes.size(), &err),
+                    (std::string(label) + " CPU init").c_str());
+        EXPECT_TRUE(mtl.init_from_buffer(opts_mtl, gguf_bytes.data(), gguf_bytes.size(), &err),
+                    (std::string(label) + " Metal init").c_str());
+        EXPECT_TRUE(mtl.has_metal(), (std::string(label) + " mtl.has_metal() == true").c_str());
+        EXPECT_TRUE(std::strcmp(mtl.execution_backend(), "Metal") == 0,
+                    (std::string(label) + " execution_backend() == \"Metal\"").c_str());
+        if (!mtl.has_metal()) return;
+
+        const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+        const int32_t vocab = cpu.config().vocab_size;
+        std::vector<float> lc(vocab), lm(vocab);
+        EXPECT_TRUE(cpu.prefill(prompt, 6, 0, lc.data(), true), (std::string(label) + " CPU prefill").c_str());
+        EXPECT_TRUE(mtl.prefill(prompt, 6, 0, lm.data(), true), (std::string(label) + " Metal prefill").c_str());
+
+        float max_diff = 0.0f;
+        for (int32_t v = 0; v < vocab; ++v) max_diff = std::max(max_diff, std::fabs(lc[v] - lm[v]));
+        const double cos = cosine_sim(lc.data(), lm.data(), static_cast<size_t>(vocab));
+        std::printf("  [%s] prefill max_diff=%.3e cos=%.6f\n", label, max_diff, cos);
+        EXPECT_TRUE(max_diff <= 1e-3f && cos >= 0.9999,
+                    (std::string(label) + " prefill Metal vs CPU parity").c_str());
+
+        strix::DraftTree tree{};
+        tree.num_nodes = 5;
+        tree.token_ids[0] = vf.tok_model; tree.parent_idx[0] = -1; tree.depth[0] = 0;
+        tree.token_ids[1] = 20;           tree.parent_idx[1] = 0;  tree.depth[1] = 1;
+        tree.token_ids[2] = 21;           tree.parent_idx[2] = 0;  tree.depth[2] = 1;
+        tree.token_ids[3] = 22;           tree.parent_idx[3] = 1;  tree.depth[3] = 2;
+        tree.token_ids[4] = 23;           tree.parent_idx[4] = 2;  tree.depth[4] = 2;
+        tree.rebuild_masks();
+
+        EXPECT_TRUE(cpu.forward_verify_tree(tree, 6, true), (std::string(label) + " CPU verify_tree").c_str());
+        EXPECT_TRUE(mtl.forward_verify_tree(tree, 6, true), (std::string(label) + " Metal verify_tree").c_str());
+        float tree_max_diff = 0.0f;
+        for (int32_t n = 0; n < tree.num_nodes; ++n) {
+            for (int32_t v = 0; v < vocab; ++v) {
+                const size_t idx = static_cast<size_t>(n) * vocab + v;
+                tree_max_diff = std::max(tree_max_diff, std::fabs(cpu.logits_buffer()[idx] - mtl.logits_buffer()[idx]));
+            }
+        }
+        std::printf("  [%s] DraftTree verify max_diff=%.3e\n", label, tree_max_diff);
+        EXPECT_TRUE(tree_max_diff <= 1e-3f, (std::string(label) + " DraftTree verify Metal vs CPU parity").c_str());
+
+        const int32_t accept[3] = {0, 2, 4};
+        EXPECT_TRUE(cpu.commit_verify_path(accept, 3, 6), (std::string(label) + " CPU commit").c_str());
+        EXPECT_TRUE(mtl.commit_verify_path(accept, 3, 6), (std::string(label) + " Metal commit").c_str());
+
+        const int32_t gc = cpu.forward_single(24, 9, lc.data(), true);
+        const int32_t gm = mtl.forward_single(24, 9, lm.data(), true);
+        float post_diff = 0.0f;
+        for (int32_t v = 0; v < vocab; ++v) post_diff = std::max(post_diff, std::fabs(lc[v] - lm[v]));
+        std::printf("  [%s] post-commit decode max_diff=%.3e greedy cpu=%d mtl=%d\n", label, post_diff, gc, gm);
+        EXPECT_TRUE(post_diff <= 1e-3f && gc == gm,
+                    (std::string(label) + " post-commit decode Metal vs CPU parity").c_str());
+
+        strix_gen_params_t gp{};
+        gp.max_tokens = 8;
+        gp.temperature = 0.0f;
+        gp.top_k = 1;
+        std::vector<int32_t> tc, tm;
+        auto cb = [](int32_t tok, const char*, void* ud) -> int {
+            static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+            return 0;
+        };
+        cpu.generate(prompt, 6, gp, cb, &tc, nullptr);
+        mtl.generate(prompt, 6, gp, cb, &tm, nullptr);
+        EXPECT_TRUE(tc == tm && !tc.empty(),
+                    (std::string(label) + " 8-token greedy decode Metal == CPU").c_str());
+    };
+
+    check_case("Dense+PLE+SWA/Global+K=V+shared_kv", build_dense_ple_gemma4_gguf(vf));
+    check_case("MoE-26B-A4B-DualFFN", build_moe_26b_style_gemma4_gguf(vf));
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -859,6 +966,9 @@ int main() {
     test_moe_dual_ffn_and_eviction_parity();
 #if STRIX_HAS_VULKAN
     test_vulkan_vs_cpu_parity();
+#endif
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    test_metal_vs_cpu_parity();
 #endif
 
     if (g_failures == 0) {

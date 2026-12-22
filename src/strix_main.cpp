@@ -371,7 +371,7 @@ int main(int argc, char** argv) {
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
         std::printf("[strix-bench] Loaded %s in %.2fs | Arch=Gemma4 | Backend=%s | Batch=%d | Ctx=%d | Experts=%d(top_k=%d) | ArenaMB=%u | VramExpMB=%u | AsyncPrefetch=%s | PLE=%s | Lookup=%s(max=%d)\n",
                     model_path.c_str(), load_s,
-                    gemma4.has_vulkan() ? "Vulkan+CPU" : "CPU",
+                    gemma4.execution_backend(),
                     gemma4.config().max_batch,
                     gemma4.config().max_seq_len,
                     gemma4.config().n_experts,
@@ -446,6 +446,15 @@ int main(int argc, char** argv) {
         std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s)\n",
                     m.prompt_tokens, m.prefill_tok_per_sec,
                     m.generated_tokens, m.decode_tok_per_sec);
+        if (!opts.gmoe_profile_path.empty() && gemma4.config().n_experts > 0) {
+            std::string perr;
+            if (gemma4.save_gmoe_profile(opts.gmoe_profile_path, &perr)) {
+                std::printf("[strix-bench] Saved .gmoe.profile to %s\n", opts.gmoe_profile_path.c_str());
+            } else {
+                std::fprintf(stderr, "[strix-bench] WARNING: failed saving .gmoe.profile '%s': %s\n",
+                             opts.gmoe_profile_path.c_str(), perr.c_str());
+            }
+        }
         return 0;
     }
 

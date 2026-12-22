@@ -253,7 +253,8 @@ foreach(ENG_SRC
     src/csv_svd_lmhead.cpp
     src/dflash2_drafter.cpp
     src/speculative_drafter.cpp
-    src/gemma4_runner.cpp)
+    src/gemma4_runner.cpp
+    src/gemma4_multimodal.cpp)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${ENG_SRC}")
         list(APPEND STRIX_ENGINE_SOURCES "${ENG_SRC}")
     endif()
@@ -498,6 +499,21 @@ if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gemma4
         add_dependencies(test_gemma4_runner strix_shaders)
     endif()
     add_test(NAME test_gemma4_runner COMMAND test_gemma4_runner)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gemma4_multimodal.cpp")
+    enable_testing()
+    add_executable(test_gemma4_multimodal tests/test_gemma4_multimodal.cpp)
+    target_include_directories(test_gemma4_multimodal PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_gemma4_multimodal PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_gemma4_multimodal PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_gemma4_multimodal PRIVATE strix_engine Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_gemma4_multimodal strix_shaders)
+    endif()
+    add_test(NAME test_gemma4_multimodal COMMAND test_gemma4_multimodal)
 endif()
 
 # Stage 2A HTQ2 Vulkan benchmark & 3-node StrixLink-PQ pipeline ring benchmark

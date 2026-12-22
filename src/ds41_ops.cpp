@@ -2125,15 +2125,10 @@ void ds41_fp8_grouped_matvec_batch(const uint8_t* w_e4m3,
             }
         }
 #else
-        for (uint32_t g2 = 0u; g2 < 1u; ++g2) {
-            (void)g2;
-            const uint32_t r_in_g = static_cast<uint32_t>(abs_r) - g * group_out_rows;
-            ds41_fp8_e4m3_ue8m0_matvec_batch(
-                w_e4m3, sc_e8m0, scale_cols, x, x_stride, x_col_offset + g * group_in_dim,
-                y, y_stride, y_col_offset + g * group_out_rows, 1u, group_in_dim,
-                static_cast<uint32_t>(abs_r), B);
-            (void)r_in_g;
-        }
+        ds41_fp8_e4m3_ue8m0_matvec_batch(
+            w_e4m3, sc_e8m0, scale_cols, x, x_stride, x_col_offset + g * group_in_dim,
+            y, y_stride, y_col_offset + static_cast<uint32_t>(abs_r), 1u, group_in_dim,
+            static_cast<uint32_t>(abs_r), B);
 #endif
     }
 }

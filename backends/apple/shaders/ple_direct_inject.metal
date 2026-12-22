@@ -90,18 +90,31 @@ kernel void ple_direct_inject(
             float g   = gelu_tanh_clamped(buf_d[base + i]);
             buf_out[base + i] = g * ple;
         }
-    } else {
-        float ss = 0.0f;
-        for (uint i = t; i < D; i += 256u) {
-            float v = buf_a[base + i];
-            ss += v * v;
+    } else if (pc.mode == 1u) {
+        bool skip_norm = (pc.flags & 2u) != 0u;
+        float inv = 1.0f;
+        if (!skip_norm) {
+            float ss = 0.0f;
+            for (uint i = t; i < D; i += 256u) {
+                float v = buf_a[base + i];
+                ss += v * v;
+            }
+            inv = rsqrt(wg_sum(ss, t, sg, lane, sRed) / float(D) + pc.eps);
         }
-        float inv = rsqrt(wg_sum(ss, t, sg, lane, sRed) / float(D) + pc.eps);
         float out_scale = ((pc.flags & 1u) != 0u) ? pc.layer_output_scale : 1.0f;
 
         for (uint i = t; i < D; i += 256u) {
-            float normed = buf_a[base + i] * inv * buf_b[i];
+            float normed = skip_norm ? buf_a[base + i] : (buf_a[base + i] * inv * buf_b[i]);
             buf_out[base + i] = (buf_out[base + i] + normed) * out_scale;
+        }
+    } else {
+        // Mode 2: Precomputed ple_all[batch, n_layers, ple_dim] * gelu_tanh(inp_gate[batch, ple_dim])
+        //   flags = layer_idx, _pad = n_layers, buf_b = ple_all, buf_d = inp_gate, buf_out = gate_out
+        uint layer    = pc.flags;
+        uint n_layers = pc._pad;
+        uint ple_base = (b * n_layers + layer) * D;
+        for (uint i = t; i < D; i += 256u) {
+            buf_out[base + i] = gelu_tanh_clamped(buf_d[base + i]) * buf_b[ple_base + i];
         }
     }
 }

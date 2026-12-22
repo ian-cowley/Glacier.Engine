@@ -92,6 +92,8 @@ struct GmoeProfile {
 // Fail-safe GPRF v1 loader: rejects truncated files, bad magic/version, non-positive dims,
 // or non-finite scores without throwing/crashing.
 bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::string* err = nullptr);
+// Atomic GPRF v1 writer (writes path + ".tmp" then renames into place).
+bool save_gmoe_profile(const std::string& path, const GmoeProfile& profile, std::string* err = nullptr);
 
 // ============================================================================
 // Injected CPU Fallback Delegate (zero link dependency on strix_avx512)
@@ -275,6 +277,7 @@ public:
     void*    slot_host_ptr(uint32_t slot_idx) const noexcept;
     ExpertMemoryTelemetry telemetry() const noexcept;
     void reset_telemetry() noexcept;
+    bool save_profile(const std::string& path, std::string* err = nullptr) const;
 
 private:
     struct Tier0Slot {
@@ -392,6 +395,12 @@ private:
     std::mutex bounce_mu_;
     std::vector<BounceBuffer> bounce_pool_;
     uint64_t bounce_lru_clock_ = 1;
+
+    // Running .gmoe.profile EMA tracking (seeded on load, updated on prefetch_experts)
+    double               profile_decay_ = 0.995;
+    int64_t              profile_step_count_ = 0;
+    std::vector<double>  profile_scores_;
+    std::vector<int64_t> profile_activations_;
 
     // Telemetry
     struct AtomicTelemetry {

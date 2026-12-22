@@ -8,6 +8,9 @@
 #include "strix/strix_api.h"
 #include "strix/tokenizer.h"
 #include "strix/vk_runtime.h"
+#if STRIX_HAS_METAL
+#include "metal_runtime.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -162,6 +165,12 @@ struct Gemma4LayerKvState {
     VkBufferRef        vk_v_cache{};
     VkBufferRef        vk_k_verify{};
     VkBufferRef        vk_v_verify{};
+#if STRIX_HAS_METAL
+    MetalBufferRef     mtl_k_cache{};
+    MetalBufferRef     mtl_v_cache{};
+    MetalBufferRef     mtl_k_verify{};
+    MetalBufferRef     mtl_v_verify{};
+#endif
 };
 
 // Extended runtime options for Gemma4Runner (compatible with RuntimeOptions + ABI v3 fields)
@@ -204,9 +213,14 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool has_vulkan() const noexcept { return vk_active_; }
+    bool has_metal() const noexcept { return mtl_active_; }
     bool has_vulkan_verify_shaders() const noexcept { return vk_shaders_ready_; }
     const char* execution_backend() const noexcept {
+        if (mtl_active_) return "Metal";
         return vk_active_ ? "Vulkan" : (vk_shaders_ready_ ? "CPU (Vulkan verify shaders ready)" : "CPU");
+    }
+    bool save_gmoe_profile(const std::string& path, std::string* err = nullptr) const {
+        return expert_mem_.save_profile(path, err);
     }
     const Gemma4Config& config() const noexcept { return weights_.cfg; }
     const Gemma4Weights& weights() const noexcept { return weights_; }
@@ -266,9 +280,17 @@ public:
                      void* user_data,
                      strix_metrics_t* out_metrics = nullptr);
 
-    // Phase 4 Multimodal Hook (SigLIP Vision / Audio towers deferred to Phase 4).
-    // Returns false and sets `err` until Phase 4 image token encoding is wired.
+    // Phase 4 Multimodal Soft-Token Embedding Prefill (SigLIP Vision / Audio Conformer outputs)
+    bool prefill_embeddings(const float* embeds,
+                            int32_t n_tokens,
+                            int32_t start_pos,
+                            float* out_logits = nullptr,
+                            bool compute_logits = false);
     bool encode_image_tokens(const float* image_embeds,
+                             int32_t n_tokens,
+                             int32_t start_pos,
+                             std::string* err = nullptr);
+    bool encode_audio_tokens(const float* audio_embeds,
                              int32_t n_tokens,
                              int32_t start_pos,
                              std::string* err = nullptr);
@@ -298,6 +320,9 @@ private:
     void run_moe_cpu(int32_t layer_idx);
     bool init_vulkan_resources(const Gemma4LoadOptions& opts);
     void destroy_vulkan_resources();
+    // Optional Vulkan compute pipelines & staging (when STRIX_HAS_VULKAN == 1)
+    static constexpr int32_t kVkMaxBatch = 16;
+
     bool dispatch_gemv_vk(VkCommandBuffer cb,
                           GgmlType type,
                           uint64_t w_bda,
@@ -305,7 +330,18 @@ private:
                           uint64_t y_bda,
                           int32_t k,
                           int32_t n,
-                          uint32_t flags = 0u);
+                          uint32_t flags = 0u,
+                          int32_t batch = 1);
+    bool forward_batch_vulkan(const int32_t* token_ids,
+                              const float* input_embeds,
+                              int32_t batch,
+                              int32_t base_pos,
+                              bool is_tree_verify,
+                              const uint32_t* anc_masks,
+                              const int32_t* node_pos,
+                              float* out_logits,
+                              bool compute_logits,
+                              bool logits_all_tokens);
     bool forward_token_vulkan(int32_t token_id,
                               int32_t q_pos,
                               bool is_verify_node,
@@ -416,11 +452,20 @@ private:
     VkComputePipeline p_gemv_q5_k_{};
     VkComputePipeline p_gemv_q6_k_{};
     VkComputePipeline p_gemv_q8_0_{};
+    VkComputePipeline p_gemv_f32_b8_{};
+    VkComputePipeline p_gemv_bf16_b8_{};
+    VkComputePipeline p_gemv_q3_k_b8_{};
+    VkComputePipeline p_gemv_q4_k_b8_{};
+    VkComputePipeline p_gemv_q5_1_b8_{};
+    VkComputePipeline p_gemv_q5_k_b8_{};
+    VkComputePipeline p_gemv_q6_k_b8_{};
+    VkComputePipeline p_gemv_q8_0_b8_{};
     VkBufferRef       vk_ple_staging_{};
     VkBufferRef       vk_x_host_{};
     VkBufferRef       vk_logits_host_{};
     VkBufferRef       vk_node_pos_host_{};
     VkBufferRef       vk_tree_mask_host_{};
+    VkBufferRef       vk_causal_mask_host_{};
     VkBufferRef       vk_accept_nodes_host_{};
     VkBufferRef       vk_topk_ids_host_{};
     VkBufferRef       vk_topk_wts_host_{};
@@ -448,6 +493,7 @@ private:
     VkBufferRef       vk_moe_act_{};
     VkBufferRef       vk_moe_exp_out_{};
     VkBufferRef       vk_moe_out_{};
+    VkBufferRef       vk_moe_batch_in_{};
     VkBufferRef       vk_ffn_combined_{};
     VkBufferRef       vk_ple_gate_{};
     VkBufferRef       vk_ple_proj_{};
@@ -458,6 +504,116 @@ private:
     std::vector<LayerGpuBdAs> vk_layer_bdas_;
     bool              vk_active_        = false;
     bool              vk_shaders_ready_ = false;
+
+    bool init_metal_resources(const Gemma4LoadOptions& opts);
+    void destroy_metal_resources();
+    bool forward_batch_metal(const int32_t* token_ids,
+                             const float* input_embeds,
+                             int32_t batch,
+                             int32_t base_pos,
+                             bool is_tree_verify,
+                             const uint32_t* anc_masks,
+                             const int32_t* node_pos,
+                             float* out_logits,
+                             bool compute_logits,
+                             bool logits_all_tokens);
+    bool commit_verify_path_metal(const int32_t* accept_nodes,
+                                  int32_t n_accept,
+                                  int32_t start_pos);
+    void reset_metal_kv();
+
+#if STRIX_HAS_METAL
+    struct LayerMtlBufs {
+        MetalBufferRef attn_norm{};
+        MetalBufferRef attn_q_norm{};
+        MetalBufferRef attn_k_norm{};
+        MetalBufferRef attn_post_norm{};
+        MetalBufferRef ffn_norm{};
+        MetalBufferRef ffn_post_norm_1{};
+        MetalBufferRef ffn_pre_norm_2{};
+        MetalBufferRef ffn_gate_inp{};
+        MetalBufferRef ffn_gate_inp_bias{};
+        MetalBufferRef ffn_gate_inp_scale{};
+        MetalBufferRef ffn_post_norm_2{};
+        MetalBufferRef ffn_post_norm{};
+        MetalBufferRef attn_q{};
+        MetalBufferRef attn_k{};
+        MetalBufferRef attn_v{};
+        MetalBufferRef attn_output{};
+        MetalBufferRef ffn_gate{};
+        MetalBufferRef ffn_up{};
+        MetalBufferRef ffn_down{};
+        MetalBufferRef ple_inp_gate{};
+        MetalBufferRef ple_proj{};
+        MetalBufferRef ple_post_norm{};
+    };
+    bool dispatch_gemv_mtl(void* enc,
+                           void* cmd_buf,
+                           GgmlType type,
+                           const MetalBufferRef& w_buf,
+                           const MetalBufferRef& x_buf,
+                           size_t x_off,
+                           const MetalBufferRef& y_buf,
+                           size_t y_off,
+                           int32_t k,
+                           int32_t n,
+                           uint32_t flags = 0u,
+                           int32_t batch = 1);
+
+    MetalRuntime         mtl_{};
+    MetalMegaArena       mtl_weight_arena_{};
+    MetalMegaArena       mtl_scratch_arena_{};
+    MetalComputePipeline mp_geglu_{};
+    MetalComputePipeline mp_ple_direct_{};
+    MetalComputePipeline mp_gemma4_attn_{};
+    MetalComputePipeline mp_gemma4_ops_{};
+    MetalComputePipeline mp_gemv_f32_{};
+    MetalComputePipeline mp_gemv_bf16_{};
+    MetalComputePipeline mp_gemv_q4_k_{};
+    MetalComputePipeline mp_gemv_q5_1_{};
+    MetalComputePipeline mp_gemv_q5_k_{};
+    MetalComputePipeline mp_gemv_q6_k_{};
+    MetalComputePipeline mp_gemv_q8_0_{};
+    MetalBufferRef       mtl_output_norm_{};
+    MetalBufferRef       mtl_rope_freqs_{};
+    MetalBufferRef       mtl_output_weight_{};
+    MetalBufferRef       mtl_ple_staging_{};
+    MetalBufferRef       mtl_x_{};
+    MetalBufferRef       mtl_attn_in_{};
+    MetalBufferRef       mtl_q_{};
+    MetalBufferRef       mtl_k_{};
+    MetalBufferRef       mtl_v_{};
+    MetalBufferRef       mtl_attn_out_{};
+    MetalBufferRef       mtl_attn_proj_{};
+    MetalBufferRef       mtl_attn_res_{};
+    MetalBufferRef       mtl_ffn_in_{};
+    MetalBufferRef       mtl_ffn_gate_{};
+    MetalBufferRef       mtl_ffn_up_{};
+    MetalBufferRef       mtl_ffn_act_{};
+    MetalBufferRef       mtl_ffn_out_{};
+    MetalBufferRef       mtl_moe_in_{};
+    MetalBufferRef       mtl_router_in_{};
+    MetalBufferRef       mtl_router_logits_{};
+    MetalBufferRef       mtl_router_probs_{};
+    MetalBufferRef       mtl_topk_ids_{};
+    MetalBufferRef       mtl_topk_wts_{};
+    MetalBufferRef       mtl_moe_sg_{};
+    MetalBufferRef       mtl_moe_su_{};
+    MetalBufferRef       mtl_moe_act_{};
+    MetalBufferRef       mtl_moe_exp_out_{};
+    MetalBufferRef       mtl_moe_out_{};
+    MetalBufferRef       mtl_ffn_combined_{};
+    MetalBufferRef       mtl_ple_gate_{};
+    MetalBufferRef       mtl_ple_proj_{};
+    MetalBufferRef       mtl_out_norm_{};
+    MetalBufferRef       mtl_logits_{};
+    MetalBufferRef       mtl_node_pos_{};
+    MetalBufferRef       mtl_tree_mask_{};
+    MetalBufferRef       mtl_causal_mask_{};
+    MetalBufferRef       mtl_accept_nodes_{};
+    std::vector<LayerMtlBufs> mtl_layer_bufs_;
+#endif
+    bool              mtl_active_       = false;
 
     int32_t  cur_pos_     = 0;
     uint64_t rng_state_   = 0x9E3779B97F4A7C15ULL;
