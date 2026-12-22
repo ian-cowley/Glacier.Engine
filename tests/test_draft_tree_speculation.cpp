@@ -586,7 +586,7 @@ void test_vulkan_16node_tree_verify_parity() {
         static_assert(sizeof(PcQsaAttn) == 84);
 
         auto p_qsa = rt.create_pipeline_from_file(
-            sdir + "/qsa_flash_attn.spv", sizeof(PcQsaAttn), 0,
+            sdir + "/qsa_flash_attn.spv", sizeof(PcQsaAttn), 32,
             {{0u, 0u}, {1u, 128u}, {2u, 0u}}, &err);
         EXPECT_TRUE(p_qsa.valid(), "load qsa_flash_attn.spv (GQA_SHARED=0, KV_INT8=0)");
 
@@ -672,7 +672,7 @@ void test_vulkan_16node_tree_verify_parity() {
         #pragma pack(pop)
         static_assert(sizeof(PcGdnTree) == 76);
 
-        auto p_gdn = rt.create_pipeline_from_file(sdir + "/gdn_tree_wy_verify.spv", sizeof(PcGdnTree), 0, {}, &err);
+        auto p_gdn = rt.create_pipeline_from_file(sdir + "/gdn_tree_wy_verify.spv", sizeof(PcGdnTree), 32, {}, &err);
         EXPECT_TRUE(p_gdn.valid(), "load gdn_tree_wy_verify.spv");
 
         constexpr uint32_t K = 16u;

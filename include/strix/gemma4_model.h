@@ -157,6 +157,11 @@ struct Gemma4LayerKvState {
     std::vector<float> v_cache;          // [kv_capacity, n_kv_heads, head_dim]
     std::vector<float> k_verify;         // [DraftTree::kMaxNodes, n_kv_heads, head_dim]
     std::vector<float> v_verify;         // [DraftTree::kMaxNodes, n_kv_heads, head_dim]
+    // Optional Vulkan GPU KV buffers (valid when owns_cache && Gemma4Runner::has_vulkan())
+    VkBufferRef        vk_k_cache{};
+    VkBufferRef        vk_v_cache{};
+    VkBufferRef        vk_k_verify{};
+    VkBufferRef        vk_v_verify{};
 };
 
 // Extended runtime options for Gemma4Runner (compatible with RuntimeOptions + ABI v3 fields)
@@ -293,6 +298,27 @@ private:
     void run_moe_cpu(int32_t layer_idx);
     bool init_vulkan_resources(const Gemma4LoadOptions& opts);
     void destroy_vulkan_resources();
+    bool dispatch_gemv_vk(VkCommandBuffer cb,
+                          GgmlType type,
+                          uint64_t w_bda,
+                          uint64_t x_bda,
+                          uint64_t y_bda,
+                          int32_t k,
+                          int32_t n,
+                          uint32_t flags = 0u);
+    bool forward_token_vulkan(int32_t token_id,
+                              int32_t q_pos,
+                              bool is_verify_node,
+                              int32_t verify_node_idx,
+                              int32_t verify_base_pos,
+                              uint32_t verify_anc_mask,
+                              const int32_t* verify_node_pos,
+                              float* out_logits,
+                              bool compute_logits);
+    bool commit_verify_path_vulkan(const int32_t* accept_nodes,
+                                   int32_t n_accept,
+                                   int32_t start_pos);
+    void reset_vulkan_kv();
 
     Gemma4LoadOptions            opts_{};
     Gemma4Weights                weights_{};
@@ -357,11 +383,79 @@ private:
     bool      last_step_committed_tree_ = false;
 
     // Optional Vulkan compute pipelines & staging (when STRIX_HAS_VULKAN == 1)
+    struct LayerGpuBdAs {
+        uint64_t attn_norm          = 0;
+        uint64_t attn_q_norm        = 0;
+        uint64_t attn_k_norm        = 0;
+        uint64_t attn_post_norm     = 0;
+        uint64_t ffn_norm           = 0;
+        uint64_t ffn_post_norm_1    = 0;
+        uint64_t ffn_pre_norm_2     = 0;
+        uint64_t ffn_gate_inp       = 0;
+        uint64_t ffn_gate_inp_bias  = 0;
+        uint64_t ffn_gate_inp_scale = 0;
+        uint64_t ffn_post_norm_2    = 0;
+        uint64_t ffn_post_norm      = 0;
+        uint64_t ple_post_norm      = 0;
+    };
+
     VkRuntime         rt_{};
+    VkMegaArena       vk_weight_arena_{};
+    VkMegaArena       vk_scratch_arena_{};
+    VkMegaArena       vk_host_arena_{};
+    VkCommandBuffer   vk_cb_            = VK_NULL_HANDLE;
     VkComputePipeline p_geglu_{};
     VkComputePipeline p_ple_direct_{};
     VkComputePipeline p_gemma4_attn_{};
+    VkComputePipeline p_gemma4_ops_{};
+    VkComputePipeline p_gemv_f32_{};
+    VkComputePipeline p_gemv_bf16_{};
+    VkComputePipeline p_gemv_q3_k_{};
+    VkComputePipeline p_gemv_q4_k_{};
+    VkComputePipeline p_gemv_q5_1_{};
+    VkComputePipeline p_gemv_q5_k_{};
+    VkComputePipeline p_gemv_q6_k_{};
+    VkComputePipeline p_gemv_q8_0_{};
     VkBufferRef       vk_ple_staging_{};
+    VkBufferRef       vk_x_host_{};
+    VkBufferRef       vk_logits_host_{};
+    VkBufferRef       vk_node_pos_host_{};
+    VkBufferRef       vk_tree_mask_host_{};
+    VkBufferRef       vk_accept_nodes_host_{};
+    VkBufferRef       vk_topk_ids_host_{};
+    VkBufferRef       vk_topk_wts_host_{};
+    VkBufferRef       vk_moe_in_host_{};
+    VkBufferRef       vk_moe_out_host_{};
+    VkBufferRef       vk_x_{};
+    VkBufferRef       vk_attn_in_{};
+    VkBufferRef       vk_q_{};
+    VkBufferRef       vk_k_{};
+    VkBufferRef       vk_v_{};
+    VkBufferRef       vk_attn_out_{};
+    VkBufferRef       vk_attn_proj_{};
+    VkBufferRef       vk_attn_res_{};
+    VkBufferRef       vk_ffn_in_{};
+    VkBufferRef       vk_ffn_gate_{};
+    VkBufferRef       vk_ffn_up_{};
+    VkBufferRef       vk_ffn_act_{};
+    VkBufferRef       vk_ffn_out_{};
+    VkBufferRef       vk_moe_in_{};
+    VkBufferRef       vk_router_in_{};
+    VkBufferRef       vk_router_logits_{};
+    VkBufferRef       vk_router_probs_{};
+    VkBufferRef       vk_moe_sg_{};
+    VkBufferRef       vk_moe_su_{};
+    VkBufferRef       vk_moe_act_{};
+    VkBufferRef       vk_moe_exp_out_{};
+    VkBufferRef       vk_moe_out_{};
+    VkBufferRef       vk_ffn_combined_{};
+    VkBufferRef       vk_ple_gate_{};
+    VkBufferRef       vk_ple_proj_{};
+    VkBufferRef       vk_out_norm_{};
+    VkBufferRef       vk_logits_{};
+    uint64_t          vk_output_norm_bda_ = 0;
+    uint64_t          vk_rope_freqs_bda_  = 0;
+    std::vector<LayerGpuBdAs> vk_layer_bdas_;
     bool              vk_active_        = false;
     bool              vk_shaders_ready_ = false;
 

@@ -135,11 +135,15 @@ struct RawMmap {
         }
 #else
         if (prefault) {
+#if defined(POSIX_FADV_WILLNEED)
             (void)::posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
+#endif
             (void)::madvise(const_cast<uint8_t*>(data), size, MADV_WILLNEED);
         } else {
             (void)::madvise(const_cast<uint8_t*>(data), size, MADV_DONTNEED);
+#if defined(POSIX_FADV_DONTNEED)
             (void)::posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_DONTNEED);
+#endif
         }
 #endif
         if (prefault) {

@@ -927,10 +927,15 @@ struct PleEngramEngine::Impl {
         if (borrowed_fd >= 0) {
             size_t got = 0;
             if (read_at_posix_exact(borrowed_fd, abs_off, row_bytes, dst_raw, &got) && got == row_bytes) {
+#if defined(POSIX_FADV_DONTNEED)
                 (void)::posix_fadvise(borrowed_fd,
                                       static_cast<off_t>(aligned_off),
                                       static_cast<off_t>(aligned_len),
                                       POSIX_FADV_DONTNEED);
+#else
+                (void)aligned_off;
+                (void)aligned_len;
+#endif
                 return true;
             }
         }
@@ -1325,7 +1330,12 @@ bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std
                 scale_ptr = raw_scale;
                 const uint64_t page_off = sc_off & ~4095ULL;
                 const uint64_t page_len = ((sc_off + sc->byte_size + 4095ULL) & ~4095ULL) - page_off;
+#if defined(POSIX_FADV_DONTNEED)
                 (void)::posix_fadvise(smf.fd, static_cast<off_t>(page_off), static_cast<off_t>(page_len), POSIX_FADV_DONTNEED);
+#else
+                (void)page_off;
+                (void)page_len;
+#endif
             }
 #endif
         }

@@ -741,12 +741,116 @@ void test_moe_dual_ffn_and_eviction_parity() {
                 "exact 12-token greedy parity under constrained Tier 0/1 MoE eviction");
 }
 
+#if STRIX_HAS_VULKAN
+// ============================================================================
+// 3. Vulkan GPU vs CPU Forward Parity (Dense+PLE+SWA/Global+K=V & Dual MoE)
+// ============================================================================
+void test_vulkan_vs_cpu_parity() {
+    std::printf("[test] 3. Gemma4Runner Vulkan GPU vs CPU Parity (Dense+PLE & Dual Dense+MoE)...\n");
+
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    auto check_case = [&](const char* label, const std::vector<uint8_t>& gguf_bytes, bool test_tree) {
+        strix::Gemma4LoadOptions opts_cpu{};
+        opts_cpu.force_cpu             = true;
+        opts_cpu.max_seq_len           = 64;
+        opts_cpu.max_batch             = 16;
+        opts_cpu.vram_expert_budget_mb = 64u;
+        opts_cpu.arena_budget_mb       = 64u;
+
+        strix::Gemma4LoadOptions opts_vk = opts_cpu;
+        opts_vk.force_cpu  = false;
+        opts_vk.shader_dir = STRIX_DEFAULT_SHADER_DIR;
+
+        strix::Gemma4Runner cpu, vk;
+        std::string err;
+        EXPECT_TRUE(cpu.init_from_buffer(opts_cpu, gguf_bytes.data(), gguf_bytes.size(), &err),
+                    (std::string(label) + " CPU init").c_str());
+        EXPECT_TRUE(vk.init_from_buffer(opts_vk, gguf_bytes.data(), gguf_bytes.size(), &err),
+                    (std::string(label) + " Vulkan init").c_str());
+        EXPECT_TRUE(vk.has_vulkan(), (std::string(label) + " vk.has_vulkan() == true").c_str());
+        EXPECT_TRUE(std::strcmp(vk.execution_backend(), "Vulkan") == 0,
+                    (std::string(label) + " execution_backend() == \"Vulkan\"").c_str());
+        if (!vk.has_vulkan()) return;
+
+        const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+        const int32_t vocab = cpu.config().vocab_size;
+        std::vector<float> lc(vocab), lv(vocab);
+        EXPECT_TRUE(cpu.prefill(prompt, 6, 0, lc.data(), true), (std::string(label) + " CPU prefill").c_str());
+        EXPECT_TRUE(vk.prefill(prompt, 6, 0, lv.data(), true), (std::string(label) + " VK prefill").c_str());
+
+        float max_diff = 0.0f;
+        for (int32_t v = 0; v < vocab; ++v) max_diff = std::max(max_diff, std::fabs(lc[v] - lv[v]));
+        const double cos = cosine_sim(lc.data(), lv.data(), static_cast<size_t>(vocab));
+        std::printf("  [%s] prefill max_diff=%.3e cos=%.6f\n", label, max_diff, cos);
+        EXPECT_TRUE(max_diff <= 1e-3f && cos >= 0.9999,
+                    (std::string(label) + " prefill GPU vs CPU parity <= 1e-3 / cos >= 0.9999").c_str());
+
+        if (test_tree) {
+            strix::DraftTree tree{};
+            tree.num_nodes = 5;
+            tree.token_ids[0] = vf.tok_model; tree.parent_idx[0] = -1; tree.depth[0] = 0;
+            tree.token_ids[1] = 20;           tree.parent_idx[1] = 0;  tree.depth[1] = 1;
+            tree.token_ids[2] = 21;           tree.parent_idx[2] = 0;  tree.depth[2] = 1;
+            tree.token_ids[3] = 22;           tree.parent_idx[3] = 1;  tree.depth[3] = 2;
+            tree.token_ids[4] = 23;           tree.parent_idx[4] = 2;  tree.depth[4] = 2;
+            tree.rebuild_masks();
+
+            EXPECT_TRUE(cpu.forward_verify_tree(tree, 6, true), (std::string(label) + " CPU verify_tree").c_str());
+            EXPECT_TRUE(vk.forward_verify_tree(tree, 6, true), (std::string(label) + " VK verify_tree").c_str());
+            float tree_max_diff = 0.0f;
+            for (int32_t n = 0; n < tree.num_nodes; ++n) {
+                for (int32_t v = 0; v < vocab; ++v) {
+                    const size_t idx = static_cast<size_t>(n) * vocab + v;
+                    tree_max_diff = std::max(tree_max_diff, std::fabs(cpu.logits_buffer()[idx] - vk.logits_buffer()[idx]));
+                }
+            }
+            std::printf("  [%s] DraftTree verify max_diff=%.3e\n", label, tree_max_diff);
+            EXPECT_TRUE(tree_max_diff <= 1e-3f,
+                        (std::string(label) + " DraftTree verify GPU vs CPU parity <= 1e-3").c_str());
+
+            const int32_t accept[3] = {0, 2, 4};
+            EXPECT_TRUE(cpu.commit_verify_path(accept, 3, 6), (std::string(label) + " CPU commit_verify_path").c_str());
+            EXPECT_TRUE(vk.commit_verify_path(accept, 3, 6), (std::string(label) + " VK commit_verify_path").c_str());
+
+            const int32_t g_cpu = cpu.forward_single(24, 9, lc.data(), true);
+            const int32_t g_vk  = vk.forward_single(24, 9, lv.data(), true);
+            float post_diff = 0.0f;
+            for (int32_t v = 0; v < vocab; ++v) post_diff = std::max(post_diff, std::fabs(lc[v] - lv[v]));
+            std::printf("  [%s] post-commit decode max_diff=%.3e greedy cpu=%d vk=%d\n", label, post_diff, g_cpu, g_vk);
+            EXPECT_TRUE(post_diff <= 1e-3f && g_cpu == g_vk,
+                        (std::string(label) + " post-commit decode GPU vs CPU parity <= 1e-3").c_str());
+        }
+
+        // 8-token greedy decode parity
+        strix_gen_params_t gp{};
+        gp.max_tokens  = 8;
+        gp.temperature = 0.0f;
+        gp.top_k       = 1;
+        std::vector<int32_t> tc, tv;
+        auto cb = [](int32_t tok, const char*, void* ud) -> int {
+            static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+            return 0;
+        };
+        cpu.generate(prompt, 6, gp, cb, &tc, nullptr);
+        vk.generate(prompt, 6, gp, cb, &tv, nullptr);
+        EXPECT_TRUE(tc == tv && !tc.empty(),
+                    (std::string(label) + " 8-token greedy decode GPU == CPU").c_str());
+    };
+
+    check_case("Dense+PLE+SWA/Global+K=V+shared_kv", build_dense_ple_gemma4_gguf(vf), true);
+    check_case("MoE-26B-A4B-DualFFN", build_moe_26b_style_gemma4_gguf(vf), true);
+}
+#endif
+
 } // namespace
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     test_dense_ple_iswa_and_c_api();
     test_moe_dual_ffn_and_eviction_parity();
+#if STRIX_HAS_VULKAN
+    test_vulkan_vs_cpu_parity();
+#endif
 
     if (g_failures == 0) {
         std::printf("[PASS] test_gemma4_runner all checks passed!\n");

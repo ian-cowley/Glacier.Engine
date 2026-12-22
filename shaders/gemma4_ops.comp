@@ -1,0 +1,315 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Gemma 4 General GPU Ops (BDA, zero descriptor sets):
+//   mode 0: rms_norm
+//     Dispatch: gx = batch, local_size_x = 256
+//     a_addr = x [batch, dim], b_addr = norm_w [dim] (0 = unweighted),
+//     c_addr = dst [batch, dim] (may alias a_addr),
+//     d_addr = optional post_scale_vec [dim] (0 = none),
+//     p0 = dim, p1 = batch, f0 = eps, f1 = scalar_mul (pass 1.0 when unused).
+//
+//   mode 1: per_head_norm_rope (Q/K per-head RMSNorm + NeoX / p-RoPE)
+//     Dispatch: gx = batch * n_heads, local_size_x = 128
+//     a_addr = heads [batch, n_heads, head_dim] (in-place),
+//     b_addr = norm_w [head_dim] (0 = unweighted),
+//     c_addr = rope_freqs [rope_dim / 2] (0 = standard RoPE),
+//     e_addr = node_pos [batch] uint32 (0 = use p3 + tok),
+//     sub_op = bit 0: do_norm, bit 1: do_rope,
+//     p0 = head_dim, p1 = n_heads, p2 = rope_dim, p3 = base_pos,
+//     f0 = eps, f1 = freq_base.
+//
+//   mode 2: kv_scatter / kv_commit
+//     sub_op == 0 (scatter): Dispatch gx = (batch * kv_dim + 255) / 256, local_size_x = 256
+//       a_addr = k_src [batch, kv_dim], b_addr = v_src [batch, kv_dim],
+//       c_addr = k_dst [cap, kv_dim],   d_addr = v_dst [cap, kv_dim],
+//       e_addr = node_pos [batch] uint32 (0 = use p3 + tok),
+//       p0 = kv_dim, p1 = batch, p2 = swa_cap (0 = linear), p3 = base_pos (0xFFFFFFFFu = slot=tok).
+//     sub_op == 1 (commit): Dispatch gx = (n_accept * kv_dim + 255) / 256, local_size_x = 256
+//       a_addr = k_verify, b_addr = v_verify, c_addr = k_cache, d_addr = v_cache,
+//       e_addr = accept_nodes [n_accept] uint32,
+//       p0 = kv_dim, p1 = n_accept, p2 = swa_cap (0 = linear), p3 = start_pos.
+//
+//   mode 3: elementwise (add, scale, softcap, scaled_acc, zero)
+//     Dispatch: gx = (p0 + 255) / 256, local_size_x = 256
+//     sub_op 0: c[i] = a[i] + b[i]
+//     sub_op 1: c[i] = a[i] * f0
+//     sub_op 2: c[i] = f0 * tanh(a[i] / f0) (final_logit_softcapping)
+//     sub_op 3: c[i] += a[i] * f0 * (b_addr != 0 ? b[0] : 1.0)
+//     sub_op 4: c[i] = 0.0
+//     p0 = count, f0 = scalar.
+//
+//   mode 4: router_softmax_topk
+//     Dispatch: gx = batch, local_size_x = 1 (single-thread exact tie-break parity with CPU)
+//     a_addr = logits [batch, n_experts], b_addr = bias [n_experts] (0 = none),
+//     c_addr = out_ids [batch, top_k] uint32, d_addr = out_wts [batch, top_k] float,
+//     e_addr = scratch_probs [batch, n_experts] float,
+//     p0 = n_experts, p1 = top_k, p2 = batch.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint     mode;
+    uint     sub_op;
+    uint     p0;
+    uint     p1;
+    uint     p2;
+    uint     p3;
+    float    f0;
+    float    f1;
+} pc;
+
+shared float sRed[256];
+
+float wgSum(float v, uint t, uint wgSize) {
+    sRed[t] = v;
+    barrier();
+    for (uint s = wgSize >> 1u; s > 0u; s >>= 1u) {
+        if (t < s) sRed[t] += sRed[t + s];
+        barrier();
+    }
+    return sRed[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+
+    // ------------------------------------------------------------------------
+    // Mode 0: RMSNorm (with optional weight, scalar mul, and post-scale vec)
+    // ------------------------------------------------------------------------
+    if (pc.mode == 0u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p1) return;
+        uint dim = pc.p0;
+        uint base = b * dim;
+
+        F32ROBuf X = F32ROBuf(pc.a_addr);
+        F32ROBuf W = F32ROBuf(pc.b_addr);
+        F32Buf   Y = F32Buf(pc.c_addr);
+        F32ROBuf S = F32ROBuf(pc.d_addr);
+
+        float ss = 0.0;
+        for (uint i = t; i < dim; i += 256u) {
+            float v = X.d[base + i];
+            ss += v * v;
+        }
+        float invRms = inversesqrt(wgSum(ss, t, 256u) / float(dim) + pc.f0);
+        float mul = pc.f1;
+        bool hasW = (pc.b_addr != 0ul);
+        bool hasS = (pc.d_addr != 0ul);
+        for (uint i = t; i < dim; i += 256u) {
+            float y = X.d[base + i] * invRms * mul;
+            if (hasW) y *= W.d[i];
+            if (hasS) y *= S.d[i];
+            Y.d[base + i] = y;
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode 1: Per-head RMSNorm + NeoX RoPE (optional p-RoPE frequencies)
+    // ------------------------------------------------------------------------
+    if (pc.mode == 1u) {
+        uint wg      = gl_WorkGroupID.x;
+        uint headDim = pc.p0;
+        uint nHeads  = pc.p1;
+        uint tok     = wg / nHeads;
+        uint h       = wg - tok * nHeads;
+        uint base    = (tok * nHeads + h) * headDim;
+
+        F32Buf   H = F32Buf(pc.a_addr);
+        F32ROBuf W = F32ROBuf(pc.b_addr);
+        F32ROBuf RF = F32ROBuf(pc.c_addr);
+
+        bool doNorm = (pc.sub_op & 1u) != 0u;
+        bool doRope = (pc.sub_op & 2u) != 0u;
+
+        if (doNorm) {
+            float ss = 0.0;
+            for (uint i = t; i < headDim; i += 256u) {
+                float v = H.d[base + i];
+                ss += v * v;
+            }
+            float invRms = inversesqrt(wgSum(ss, t, 256u) / float(headDim) + pc.f0);
+            bool hasW = (pc.b_addr != 0ul);
+            for (uint i = t; i < headDim; i += 256u) {
+                float y = H.d[base + i] * invRms;
+                if (hasW) y *= W.d[i];
+                H.d[base + i] = y;
+            }
+            barrier();
+        }
+
+        if (doRope) {
+            uint ropeDim = (pc.p2 > 0u && pc.p2 <= headDim) ? pc.p2 : headDim;
+            uint halfDim = ropeDim >> 1u;
+            uint pos = (pc.e_addr != 0ul) ? U32ROBuf(pc.e_addr).d[tok] : (pc.p3 + tok);
+            bool hasRf = (pc.c_addr != 0ul);
+            float freqBase = pc.f1;
+
+            for (uint i = t; i < halfDim; i += 256u) {
+                float exponent = float(2u * i) / float(ropeDim);
+                float baseFreq = 1.0 / pow(freqBase, exponent);
+                float freq = baseFreq;
+                if (hasRf) {
+                    float rf = RF.d[i];
+                    if (rf != 0.0) freq = baseFreq / rf;
+                }
+                float theta = float(pos) * freq;
+                float c = cos(theta);
+                float s = sin(theta);
+                float v0 = H.d[base + i];
+                float v1 = H.d[base + i + halfDim];
+                H.d[base + i]           = v0 * c - v1 * s;
+                H.d[base + i + halfDim] = v0 * s + v1 * c;
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode 2: KV scatter & DraftTree KV commit
+    // ------------------------------------------------------------------------
+    if (pc.mode == 2u) {
+        uint gid   = gl_GlobalInvocationID.x;
+        uint kvDim = pc.p0;
+        uint count = pc.p1;
+        uint total = count * kvDim;
+        if (gid >= total) return;
+
+        uint tok = gid / kvDim;
+        uint d   = gid - tok * kvDim;
+
+        F32ROBuf KS = F32ROBuf(pc.a_addr);
+        F32ROBuf VS = F32ROBuf(pc.b_addr);
+        F32Buf   KD = F32Buf(pc.c_addr);
+        F32Buf   VD = F32Buf(pc.d_addr);
+
+        if (pc.sub_op == 0u) {
+            uint dstSlot = tok;
+            if (pc.p3 != 0xFFFFFFFFu) {
+                uint pos = (pc.e_addr != 0ul) ? U32ROBuf(pc.e_addr).d[tok] : (pc.p3 + tok);
+                dstSlot = (pc.p2 > 0u) ? (pos % pc.p2) : pos;
+            }
+            uint dstIdx = dstSlot * kvDim + d;
+            KD.d[dstIdx] = KS.d[gid];
+            VD.d[dstIdx] = VS.d[gid];
+        } else {
+            uint srcNode = U32ROBuf(pc.e_addr).d[tok];
+            uint dstPos  = pc.p3 + tok;
+            uint dstSlot = (pc.p2 > 0u) ? (dstPos % pc.p2) : dstPos;
+            uint srcIdx  = srcNode * kvDim + d;
+            uint dstIdx  = dstSlot * kvDim + d;
+            KD.d[dstIdx] = KS.d[srcIdx];
+            VD.d[dstIdx] = VS.d[srcIdx];
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode 3: Elementwise (add, scale, softcap, scaled_acc, zero)
+    // ------------------------------------------------------------------------
+    if (pc.mode == 3u) {
+        uint gid = gl_GlobalInvocationID.x;
+        if (gid >= pc.p0) return;
+
+        F32ROBuf A = F32ROBuf(pc.a_addr);
+        F32ROBuf B = F32ROBuf(pc.b_addr);
+        F32Buf   C = F32Buf(pc.c_addr);
+
+        if (pc.sub_op == 0u) {
+            C.d[gid] = A.d[gid] + B.d[gid];
+        } else if (pc.sub_op == 1u) {
+            C.d[gid] = A.d[gid] * pc.f0;
+        } else if (pc.sub_op == 2u) {
+            float cap = pc.f0;
+            if (cap > 0.0) {
+                float r = A.d[gid] / cap;
+                if (r > 15.0) C.d[gid] = cap;
+                else if (r < -15.0) C.d[gid] = -cap;
+                else C.d[gid] = cap * tanh(r);
+            } else {
+                C.d[gid] = A.d[gid];
+            }
+        } else if (pc.sub_op == 3u) {
+            float w = pc.f0;
+            if (pc.b_addr != 0ul) w *= B.d[0];
+            C.d[gid] += A.d[gid] * w;
+        } else if (pc.sub_op == 4u) {
+            C.d[gid] = 0.0;
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode 4: Router Softmax + Top-K with renormalization (exact CPU parity)
+    // ------------------------------------------------------------------------
+    if (pc.mode == 4u) {
+        if (t != 0u) return;
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p2) return;
+
+        uint nExp = pc.p0;
+        uint topK = min(pc.p1, nExp);
+        uint lOff = b * nExp;
+        uint kOff = b * pc.p1;
+
+        F32ROBuf L = F32ROBuf(pc.a_addr);
+        F32ROBuf B = F32ROBuf(pc.b_addr);
+        U32Buf   I = U32Buf(pc.c_addr);
+        F32Buf   W = F32Buf(pc.d_addr);
+        F32Buf   P = F32Buf(pc.e_addr);
+
+        bool hasBias = (pc.b_addr != 0ul);
+        float mx = L.d[lOff] + (hasBias ? B.d[0] : 0.0);
+        for (uint e = 1u; e < nExp; ++e) {
+            float v = L.d[lOff + e] + (hasBias ? B.d[e] : 0.0);
+            if (v > mx) mx = v;
+        }
+        float sum = 0.0;
+        for (uint e = 0u; e < nExp; ++e) {
+            float v = L.d[lOff + e] + (hasBias ? B.d[e] : 0.0);
+            float p = exp(v - mx);
+            P.d[lOff + e] = p;
+            sum += p;
+        }
+        float invSum = (sum > 0.0) ? (1.0 / sum) : 0.0;
+        for (uint e = 0u; e < nExp; ++e) {
+            P.d[lOff + e] *= invSum;
+        }
+
+        float wSum = 0.0;
+        for (uint k = 0u; k < topK; ++k) {
+            float bestP = -1.0;
+            uint  bestE = 0u;
+            for (uint e = 0u; e < nExp; ++e) {
+                float p = P.d[lOff + e];
+                if (p > bestP) {
+                    bestP = p;
+                    bestE = e;
+                }
+            }
+            I.d[kOff + k] = bestE;
+            W.d[kOff + k] = (bestP > 0.0) ? bestP : 0.0;
+            wSum += (bestP > 0.0) ? bestP : 0.0;
+            P.d[lOff + bestE] = -2.0;
+        }
+        if (wSum > 0.0) {
+            float invW = 1.0 / wSum;
+            for (uint k = 0u; k < topK; ++k) {
+                W.d[kOff + k] *= invW;
+            }
+        }
+    }
+}

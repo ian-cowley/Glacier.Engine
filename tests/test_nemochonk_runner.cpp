@@ -396,7 +396,9 @@ bool test_nemochonk_moe_gpu_vs_cpu(strix::VkRuntime& rt, const std::string& shad
 
     float max_err_b3 = 0.0f;
     const float* gp3 = static_cast<const float*>(buf_out.host_ptr);
-    for (uint32_t i = 0; i < 3u * D; ++i) max_err_b3 = std::max(max_err_b3, std::fabs(gp3[i] - cpu_b3[i]));
+    for (uint32_t i = 0; i < 3u * D; ++i) {
+        max_err_b3 = std::max(max_err_b3, std::fabs(gp3[i] - cpu_b3[i]));
+    }
 
     // B=10 specialized SPEC_B1=8 prefill (cap=8 -> triggers cnt in 3..8 general scalar path!)
     strix::VkComputePipeline pipe_m2_g8 = rt.create_pipeline_from_file(shader_dir + "/nemochonk_moe.spv", sizeof(PcMoe), 32u, {{0, 2u}, {1, 8u}}, &err);

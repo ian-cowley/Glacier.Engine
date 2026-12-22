@@ -702,7 +702,9 @@ bool Ds41EngramTable::open(const std::string& safetensors_path, uint32_t layer_i
         if (err) *err = "open() failed for " + safetensors_path;
         return false;
     }
+#if defined(POSIX_FADV_RANDOM)
     ::posix_fadvise(impl_->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
     struct stat st{};
     if (::fstat(impl_->fd, &st) != 0 || st.st_size < 16) {
         if (err) *err = "fstat() failed or tiny file: " + safetensors_path;

@@ -628,8 +628,14 @@ bool write_ckpt_file_atomic(const std::filesystem::path& tmp_path,
            && (dflash2_blob.empty() || write_all(dflash2_blob.data(), dflash2_blob.size()))
            && write_all(crc_buf, sizeof(crc_buf));
     if (ok) {
+#ifdef __APPLE__
+        if (::fsync(fd) != 0) ok = false;
+#else
         if (::fdatasync(fd) != 0) ok = false;
+#endif
+#if defined(POSIX_FADV_DONTNEED)
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     }
     ::close(fd);
     if (!ok) {
@@ -746,7 +752,9 @@ bool read_ckpt_full_verified(const std::filesystem::path& path,
         return true;
     };
     auto close_file = [&]() {
+#if defined(POSIX_FADV_DONTNEED)
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
         ::close(fd);
     };
 #endif
