@@ -106,6 +106,7 @@ struct Gemma4LayerWeights {
     std::vector<float> attn_post_norm;        // [d_model] (optional post_attention_norm / attn_post_norm)
 
     // Dense FFN
+    int32_t            ffn_dim = 0;           // per-layer dense FFN width (E2B/E4B vary across layers)
     std::vector<float> ffn_norm;              // [d_model]
     Gemma4TensorView   ffn_gate;              // [d_model, ffn_dim]
     Gemma4TensorView   ffn_up;                // [d_model, ffn_dim]
@@ -181,6 +182,8 @@ struct Gemma4LoadOptions {
     std::string shader_dir;
     std::string mtp_gguf_path;              // Optional standalone Gemma 4 MTP sidecar GGUF
     int32_t     mtp_depth             = 3;  // Draft depth when MTP sidecar is loaded
+    bool        use_mtp_shortlist     = true;
+    int32_t     mtp_shortlist_rows    = 16384; // Rounded down to multiple of 4 when applied
     uint32_t    arena_budget_mb       = 0;
     uint32_t    vram_expert_budget_mb = 0;
     uint32_t    enable_async_prefetch = 1;
@@ -234,6 +237,11 @@ struct Gemma4MtpState {
     Gemma4TensorView ffn_down;
     GgufArchive      archive;
 
+    // Optional compact MTP LM head shortlist (preserves full-vocab target verification)
+    std::vector<int32_t> shortlist_ids;
+    std::vector<uint8_t> shortlist_lm_head_bytes;
+    Gemma4TensorView     shortlist_lm_head;
+
     // Per-session state
     int32_t              kv_pos = 0; // number of (pos, tok[pos+1], trunk_h[pos]) pairs in MTP KV cache
     std::vector<int32_t> committed_toks;
@@ -275,6 +283,7 @@ struct Gemma4MtpState {
     MetalBufferRef mtl_ffn_gate{};
     MetalBufferRef mtl_ffn_up{};
     MetalBufferRef mtl_ffn_down{};
+    MetalBufferRef mtl_shortlist_lm_head{};
     MetalBufferRef mtl_k_cache{};
     MetalBufferRef mtl_v_cache{};
     MetalBufferRef mtl_eh_in{};
@@ -398,6 +407,7 @@ public:
         if (mtp_drafter_) mtp_drafter_->set_max_depth(mtp_.depth);
     }
     int32_t mtp_depth() const noexcept { return mtp_.depth; }
+    int32_t mtp_shortlist_size() const noexcept { return static_cast<int32_t>(mtp_.shortlist_ids.size()); }
     bool mtp_draft_chain(int32_t anchor_tok, int32_t start_pos, int32_t max_nodes, DraftTree* out_tree);
     int64_t mtp_rounds() const noexcept { return mtp_.rounds; }
     int64_t mtp_accepted_tokens() const noexcept { return mtp_.accepted_tokens; }

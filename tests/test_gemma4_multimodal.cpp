@@ -194,7 +194,7 @@ std::vector<uint8_t> build_tiny_gemma4_text_gguf(uint32_t d_model) {
     gb.kv_u32.push_back({"gemma4.attention.key_length_swa", hd});
     gb.kv_u32.push_back({"gemma4.attention.sliding_window", 16u});
     gb.kv_u32.push_back({"gemma4.embedding_length_per_layer_input", ple_dim});
-    gb.kv_u32.push_back({"gemma4.attention.shared_kv_layers", 1u});
+    gb.kv_u32.push_back({"gemma4.attention.shared_kv_layers", 0u});
     gb.kv_bool_arr.push_back({"gemma4.attention.sliding_window_pattern", {true, false}});
     gb.kv_f32.push_back({"gemma4.attention.layer_norm_rms_epsilon", 1e-6f});
     gb.kv_f32.push_back({"gemma4.attention.logit_softcapping", 50.0f});

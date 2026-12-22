@@ -356,6 +356,7 @@ int main(int argc, char** argv) {
             gopts.mtp_gguf_path = opts.mtp_gguf_path;
             gopts.mtp_depth     = opts.mtp_depth > 0 ? opts.mtp_depth : 3;
         }
+        gopts.use_mtp_shortlist     = opts.use_shortlist_lmhead;
         gopts.arena_budget_mb       = opts.arena_budget_mb;
         gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
         gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
@@ -405,7 +406,7 @@ int main(int argc, char** argv) {
                 mm_ar.close();
             }
         }
-        std::printf("[strix-bench] Loaded %s in %.2fs | Arch=Gemma4 | Backend=%s | Batch=%d | Ctx=%d | Experts=%d(top_k=%d) | ArenaMB=%u | VramExpMB=%u | AsyncPrefetch=%s | PLE=%s | Lookup=%s(max=%d) | MTP=%s(depth=%d)\n",
+        std::printf("[strix-bench] Loaded %s in %.2fs | Arch=Gemma4 | Backend=%s | Batch=%d | Ctx=%d | Experts=%d(top_k=%d) | ArenaMB=%u | VramExpMB=%u | AsyncPrefetch=%s | PLE=%s | Lookup=%s(max=%d) | MTP=%s(depth=%d,sl=%d)\n",
                     model_path.c_str(), load_s,
                     gemma4.execution_backend(),
                     gemma4.config().max_batch,
@@ -419,7 +420,8 @@ int main(int argc, char** argv) {
                     enable_prompt_lookup ? "ON" : "OFF",
                     lookup_max,
                     gemma4.has_mtp() ? "ON" : "OFF",
-                    gemma4.has_mtp() ? gemma4.mtp_depth() : 0);
+                    gemma4.has_mtp() ? gemma4.mtp_depth() : 0,
+                    gemma4.has_mtp() ? gemma4.mtp_shortlist_size() : 0);
 
         if (run_bench) {
             auto run_g4_case = [&](int32_t n_prompt, int32_t n_gen) {
