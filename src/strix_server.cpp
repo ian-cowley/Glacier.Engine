@@ -1,5 +1,6 @@
 #include "engine_internal.h"
 #include "strix/gemma4_model.h"
+#include "strix/gemma4_multimodal.h"
 #include "strix/neuralese.h"
 #include "strix/strix_api.h"
 #include "strix/strix_link.h"
@@ -28,6 +29,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <concepts>
 #include <condition_variable>
 #include <csignal>
@@ -531,8 +533,310 @@ std::string compact_json(const std::string& s) {
     return out;
 }
 
-// Parse OpenAI content field (handles string, null, or [{"type":"text","text":"..."}]).
-std::string parse_message_content(const std::string& msg_obj) {
+// Parse OpenAI content field + optional multimodal image/audio parts (32 MiB decoded cap).
+constexpr size_t kMaxDecodedMediaBytes = 32ULL * 1024ULL * 1024ULL;
+
+struct MediaPayload {
+    enum class Kind { ImagePatches, ImageRgb, AudioMel, AudioWav };
+    Kind               kind = Kind::ImagePatches;
+    int32_t            dim0 = 0; // grid_h (patches), width (rgb), num_frames (mel), sample_rate (wav)
+    int32_t            dim1 = 0; // grid_w (patches), height (rgb), mel_bins (mel), 0 (wav)
+    std::vector<float> data;
+};
+
+bool base64_decode_bounded(const std::string& in, size_t max_bytes, std::vector<uint8_t>& out) {
+    out.clear();
+    static constexpr int8_t kLut[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    out.reserve(std::min<size_t>(max_bytes, (in.size() / 4u) * 3u + 3u));
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char ch : in) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        const int8_t v = kLut[ch];
+        if (v == -2) break; // '=' padding
+        if (v < 0) return false;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out.size() >= max_bytes) return false;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    return true;
+}
+
+bool decode_ppm_p6(const std::vector<uint8_t>& bytes, MediaPayload& out) {
+    if (bytes.size() < 11 || bytes[0] != 'P' || bytes[1] != '6') return false;
+    size_t i = 2;
+    auto read_int = [&](int32_t& dst) -> bool {
+        while (i < bytes.size()) {
+            const unsigned char c = bytes[i];
+            if (c == '#') {
+                while (i < bytes.size() && bytes[i] != '\n') ++i;
+            } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++i;
+            } else break;
+        }
+        if (i >= bytes.size() || bytes[i] < '0' || bytes[i] > '9') return false;
+        uint64_t val = 0;
+        while (i < bytes.size() && bytes[i] >= '0' && bytes[i] <= '9') {
+            val = val * 10u + static_cast<uint64_t>(bytes[i] - '0');
+            if (val > 8192u) return false;
+            ++i;
+        }
+        dst = static_cast<int32_t>(val);
+        return true;
+    };
+    int32_t w = 0, h = 0, maxv = 0;
+    if (!read_int(w) || !read_int(h) || !read_int(maxv) || w <= 0 || h <= 0 || maxv <= 0 || maxv > 255) return false;
+    if (i >= bytes.size() || !std::isspace(bytes[i])) return false;
+    ++i;
+    const size_t px_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    if (bytes.size() - i < px_bytes) return false;
+    out.kind = MediaPayload::Kind::ImageRgb;
+    out.dim0 = w;
+    out.dim1 = h;
+    out.data.resize(px_bytes);
+    const float inv = 1.0f / static_cast<float>(maxv);
+    for (size_t k = 0; k < px_bytes; ++k) out.data[k] = static_cast<float>(bytes[i + k]) * inv;
+    return true;
+}
+
+bool decode_bmp_uncompressed(const std::vector<uint8_t>& bytes, MediaPayload& out) {
+    if (bytes.size() < 54 || bytes[0] != 'B' || bytes[1] != 'M') return false;
+    auto u16 = [&](size_t off) -> uint16_t { return static_cast<uint16_t>(bytes[off] | (bytes[off + 1] << 8)); };
+    auto u32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(bytes[off]) |
+               (static_cast<uint32_t>(bytes[off + 1]) << 8) |
+               (static_cast<uint32_t>(bytes[off + 2]) << 16) |
+               (static_cast<uint32_t>(bytes[off + 3]) << 24);
+    };
+    const uint32_t data_off = u32(10);
+    const uint32_t hdr_size = u32(14);
+    if (hdr_size < 40 || data_off >= bytes.size()) return false;
+    const int32_t w = static_cast<int32_t>(u32(18));
+    const int32_t raw_h = static_cast<int32_t>(u32(22));
+    const bool top_down = (raw_h < 0);
+    const int32_t h = top_down ? -raw_h : raw_h;
+    const uint16_t bpp = u16(28);
+    const uint32_t comp = u32(30);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (bpp != 24 && bpp != 32) || comp != 0) return false;
+    const size_t stride = ((static_cast<size_t>(w) * static_cast<size_t>(bpp) + 31u) / 32u) * 4u;
+    if (static_cast<size_t>(data_off) + stride * static_cast<size_t>(h) > bytes.size()) return false;
+    out.kind = MediaPayload::Kind::ImageRgb;
+    out.dim0 = w;
+    out.dim1 = h;
+    out.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+    const size_t px_step = static_cast<size_t>(bpp / 8u);
+    constexpr float kInv255 = 1.0f / 255.0f;
+    for (int32_t y = 0; y < h; ++y) {
+        const int32_t src_y = top_down ? y : (h - 1 - y);
+        const uint8_t* row = bytes.data() + data_off + static_cast<size_t>(src_y) * stride;
+        for (int32_t x = 0; x < w; ++x) {
+            const uint8_t* px = row + static_cast<size_t>(x) * px_step;
+            const size_t dst = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+            out.data[dst + 0] = static_cast<float>(px[2]) * kInv255; // R
+            out.data[dst + 1] = static_cast<float>(px[1]) * kInv255; // G
+            out.data[dst + 2] = static_cast<float>(px[0]) * kInv255; // B
+        }
+    }
+    return true;
+}
+
+bool decode_wav_pcm16(const std::vector<uint8_t>& bytes, MediaPayload& out) {
+    if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+    auto u16 = [&](size_t off) -> uint16_t { return static_cast<uint16_t>(bytes[off] | (bytes[off + 1] << 8)); };
+    auto u32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(bytes[off]) |
+               (static_cast<uint32_t>(bytes[off + 1]) << 8) |
+               (static_cast<uint32_t>(bytes[off + 2]) << 16) |
+               (static_cast<uint32_t>(bytes[off + 3]) << 24);
+    };
+    uint16_t audio_fmt = 0, channels = 0, bps = 0;
+    uint32_t sample_rate = 0;
+    size_t data_off = 0, data_sz = 0;
+    size_t pos = 12;
+    while (pos + 8 <= bytes.size()) {
+        const uint32_t sz = u32(pos + 4);
+        const size_t next = pos + 8 + static_cast<size_t>(sz) + (sz & 1u);
+        if (pos + 8 + sz > bytes.size()) break;
+        if (std::memcmp(bytes.data() + pos, "fmt ", 4) == 0 && sz >= 16) {
+            audio_fmt   = u16(pos + 8);
+            channels    = u16(pos + 10);
+            sample_rate = u32(pos + 12);
+            bps         = u16(pos + 22);
+        } else if (std::memcmp(bytes.data() + pos, "data", 4) == 0) {
+            data_off = pos + 8;
+            data_sz  = sz;
+        }
+        pos = next;
+    }
+    if (audio_fmt != 1 || channels == 0 || bps != 16 || sample_rate == 0 || data_sz < 2u * channels) return false;
+    const size_t n_frames = data_sz / (2u * static_cast<size_t>(channels));
+    out.kind = MediaPayload::Kind::AudioWav;
+    out.dim0 = static_cast<int32_t>(sample_rate);
+    out.dim1 = 0;
+    out.data.resize(n_frames);
+    const float inv = 1.0f / (32768.0f * static_cast<float>(channels));
+    for (size_t i = 0; i < n_frames; ++i) {
+        float acc = 0.0f;
+        for (uint16_t c = 0; c < channels; ++c) {
+            const size_t o = data_off + (i * channels + c) * 2u;
+            const int16_t s = static_cast<int16_t>(bytes[o] | (bytes[o + 1] << 8));
+            acc += static_cast<float>(s);
+        }
+        out.data[i] = acc * inv;
+    }
+    return true;
+}
+
+bool parse_float_array_json(const std::string& arr_raw, std::vector<float>& out);
+
+bool parse_media_part(const std::string& part, std::vector<MediaPayload>& out_media, std::string& err) {
+    const std::string ptype = get_json_str(part, "type");
+    if (ptype == "image_url") {
+        std::string img_obj;
+        if (!find_top_level_value(part, "image_url", img_obj) || img_obj.empty()) {
+            err = "image_url part missing object";
+            return false;
+        }
+        const std::string url = (img_obj[0] == '{') ? get_json_str(img_obj, "url") : "";
+        const size_t comma = url.find(',');
+        if (url.compare(0, 5, "data:") != 0 || comma == std::string::npos) {
+            err = "Only base64 data: URLs are supported for image_url (ppm, bmp, or x-strix-f32)";
+            return false;
+        }
+        const std::string meta = url.substr(5, comma - 5);
+        const std::string b64  = url.substr(comma + 1);
+        std::vector<uint8_t> raw;
+        if (!base64_decode_bounded(b64, kMaxDecodedMediaBytes, raw)) {
+            err = "Invalid or oversized base64 image payload (32 MiB limit)";
+            return false;
+        }
+        MediaPayload mp;
+        if (meta.find("image/x-strix-f32") != std::string::npos) {
+            const size_t gp = meta.find("grid=");
+            int32_t gh = 0, gw = 0;
+            if (gp != std::string::npos) {
+                const size_t xp = meta.find('x', gp + 5);
+                if (xp != std::string::npos) {
+                    gh = std::atoi(meta.c_str() + gp + 5);
+                    gw = std::atoi(meta.c_str() + xp + 1);
+                }
+            }
+            if (gh <= 0 || gw <= 0 || (raw.size() % sizeof(float)) != 0) {
+                err = "Invalid grid=HxW or byte length for image/x-strix-f32";
+                return false;
+            }
+            mp.kind = MediaPayload::Kind::ImagePatches;
+            mp.dim0 = gh;
+            mp.dim1 = gw;
+            mp.data.resize(raw.size() / sizeof(float));
+            std::memcpy(mp.data.data(), raw.data(), raw.size());
+        } else if (meta.find("image/ppm") != std::string::npos || (raw.size() >= 2 && raw[0] == 'P' && raw[1] == '6')) {
+            if (!decode_ppm_p6(raw, mp)) {
+                err = "Failed to decode binary P6 PPM image";
+                return false;
+            }
+        } else if (meta.find("image/bmp") != std::string::npos || (raw.size() >= 2 && raw[0] == 'B' && raw[1] == 'M')) {
+            if (!decode_bmp_uncompressed(raw, mp)) {
+                err = "Failed to decode uncompressed 24/32-bit BMP image";
+                return false;
+            }
+        } else {
+            err = "Unsupported image MIME type (use image/ppm, image/bmp, or image/x-strix-f32;grid=HxW)";
+            return false;
+        }
+        out_media.push_back(std::move(mp));
+        return true;
+    }
+    if (ptype == "image_patches") {
+        const int32_t gh = static_cast<int32_t>(get_json_num(part, "grid_h", 0.0));
+        const int32_t gw = static_cast<int32_t>(get_json_num(part, "grid_w", 0.0));
+        if (gh <= 0 || gw <= 0) {
+            err = "image_patches requires positive grid_h and grid_w";
+            return false;
+        }
+        MediaPayload mp;
+        mp.kind = MediaPayload::Kind::ImagePatches;
+        mp.dim0 = gh;
+        mp.dim1 = gw;
+        const std::string b64 = get_json_str(part, "data");
+        if (!b64.empty()) {
+            std::vector<uint8_t> raw;
+            if (!base64_decode_bounded(b64, kMaxDecodedMediaBytes, raw) || (raw.size() % sizeof(float)) != 0) {
+                err = "Invalid or oversized base64 image_patches data";
+                return false;
+            }
+            mp.data.resize(raw.size() / sizeof(float));
+            std::memcpy(mp.data.data(), raw.data(), raw.size());
+        } else {
+            std::string arr_raw;
+            if (!find_top_level_value(part, "patches", arr_raw) || !parse_float_array_json(arr_raw, mp.data)) {
+                err = "image_patches requires base64 'data' or float array 'patches'";
+                return false;
+            }
+        }
+        out_media.push_back(std::move(mp));
+        return true;
+    }
+    if (ptype == "input_audio") {
+        std::string aud_obj;
+        if (!find_top_level_value(part, "input_audio", aud_obj) || aud_obj.empty() || aud_obj[0] != '{') {
+            err = "input_audio part missing object";
+            return false;
+        }
+        const std::string b64 = get_json_str(aud_obj, "data");
+        const std::string fmt = get_json_str(aud_obj, "format");
+        std::vector<uint8_t> raw;
+        if (b64.empty() || !base64_decode_bounded(b64, kMaxDecodedMediaBytes, raw)) {
+            err = "Invalid or oversized base64 input_audio data (32 MiB limit)";
+            return false;
+        }
+        MediaPayload mp;
+        if (fmt == "wav") {
+            if (!decode_wav_pcm16(raw, mp)) {
+                err = "Failed to decode 16-bit PCM WAV input_audio";
+                return false;
+            }
+        } else if (fmt == "f32_mel" || fmt.empty()) {
+            const int32_t nf = static_cast<int32_t>(get_json_num(aud_obj, "num_frames", 0.0));
+            const int32_t mb = static_cast<int32_t>(get_json_num(aud_obj, "mel_bins", 0.0));
+            if (nf <= 0 || mb <= 0 || (raw.size() % sizeof(float)) != 0 ||
+                raw.size() / sizeof(float) != static_cast<size_t>(nf) * static_cast<size_t>(mb)) {
+                err = "input_audio f32_mel requires matching num_frames, mel_bins, and float32 byte length";
+                return false;
+            }
+            mp.kind = MediaPayload::Kind::AudioMel;
+            mp.dim0 = nf;
+            mp.dim1 = mb;
+            mp.data.resize(raw.size() / sizeof(float));
+            std::memcpy(mp.data.data(), raw.data(), raw.size());
+        } else {
+            err = "Unsupported input_audio format (expected 'wav' or 'f32_mel')";
+            return false;
+        }
+        out_media.push_back(std::move(mp));
+        return true;
+    }
+    return true;
+}
+
+std::string parse_message_content_rich(const std::string& msg_obj,
+                                       std::vector<MediaPayload>& out_media,
+                                       std::string& media_err) {
     std::string raw;
     if (!find_top_level_value(msg_obj, "content", raw) || raw.empty() || raw == "null") return "";
     if (raw[0] == '\"') {
@@ -553,6 +857,11 @@ std::string parse_message_content(const std::string& msg_obj) {
                 std::string part = raw.substr(i, e - i + 1);
                 if (get_json_str(part, "type") == "text") {
                     out += get_json_str(part, "text");
+                } else if (media_err.empty()) {
+                    std::string perr;
+                    if (!parse_media_part(part, out_media, perr)) {
+                        media_err = std::move(perr);
+                    }
                 }
                 i = e + 1;
             } else {
@@ -576,13 +885,15 @@ struct RichMessage {
     std::string reasoning;
     std::string tool_call_id;
     std::vector<ParsedToolCall> tool_calls;
+    std::vector<MediaPayload> media;
 };
 
-std::vector<RichMessage> parse_messages_rich(const std::string& body) {
+std::vector<RichMessage> parse_messages_rich(const std::string& body, std::string* out_media_err = nullptr) {
     std::vector<RichMessage> msgs;
     std::string arr;
     if (!find_top_level_value(body, "messages", arr) || arr.empty() || arr[0] != '[') return msgs;
 
+    std::string media_err;
     size_t cur = 1;
     while (cur < arr.size()) {
         while (cur < arr.size() && (std::isspace(static_cast<unsigned char>(arr[cur])) || arr[cur] == ',')) ++cur;
@@ -595,7 +906,7 @@ std::vector<RichMessage> parse_messages_rich(const std::string& body) {
 
         RichMessage m;
         m.role         = get_json_str(item, "role");
-        m.content      = parse_message_content(item);
+        m.content      = parse_message_content_rich(item, m.media, media_err);
         m.reasoning    = get_json_str(item, "reasoning_content");
         if (m.reasoning.empty()) m.reasoning = get_json_str(item, "reasoning");
         m.tool_call_id = get_json_str(item, "tool_call_id");
@@ -634,6 +945,9 @@ std::vector<RichMessage> parse_messages_rich(const std::string& body) {
             }
         }
         if (!m.role.empty()) msgs.push_back(std::move(m));
+    }
+    if (out_media_err && !media_err.empty()) {
+        *out_media_err = std::move(media_err);
     }
     return msgs;
 }
@@ -1346,6 +1660,8 @@ struct ServerContext {
     strix::StrixEngineImpl&             engine;
 #endif
     std::unique_ptr<strix::Gemma4Runner> gemma4;
+    std::unique_ptr<strix::Gemma4VisionTower> gemma4_vision;
+    std::unique_ptr<strix::Gemma4AudioTower> gemma4_audio;
     std::unique_ptr<strix::PromptLookupDrafter> gemma4_lookup;
     bool                    is_gemma4 = false;
     std::string             gemma4_model_name = "gemma4";
@@ -2055,7 +2371,136 @@ struct LocalPreparedReq {
     bool               draft_mode          = false;
     bool               enable_thinking_eff = false;
     bool               raw_effort_empty    = false;
+    std::vector<MediaPayload> media;
+    std::string        media_err;
 };
+
+struct EncodedMediaBlock {
+    bool               is_audio = false;
+    int32_t            n_tokens = 0;
+    std::vector<float> embeds;
+};
+
+bool encode_gemma4_media_blocks(const ServerContext& ctx,
+                                const std::vector<MediaPayload>& media,
+                                std::vector<EncodedMediaBlock>& out_blocks,
+                                std::string& out_err) {
+    out_blocks.clear();
+    if (media.empty()) return true;
+    for (const auto& mp : media) {
+        if (mp.kind == MediaPayload::Kind::ImagePatches || mp.kind == MediaPayload::Kind::ImageRgb) {
+            if (!ctx.gemma4_vision || !ctx.gemma4_vision->is_initialized()) {
+                out_err = "Server has no Gemma 4 vision mmproj loaded (pass --mmproj <mmproj.gguf>)";
+                return false;
+            }
+            const int32_t pin = ctx.gemma4_vision->patch_in_dim();
+            int32_t gh = 0, gw = 0;
+            std::vector<float> patches;
+            const float* patch_ptr = nullptr;
+            if (mp.kind == MediaPayload::Kind::ImagePatches) {
+                gh = mp.dim0;
+                gw = mp.dim1;
+                if (static_cast<int32_t>(mp.data.size()) != gh * gw * pin) {
+                    out_err = "image_patches element count mismatch with grid_h*grid_w*patch_in_dim";
+                    return false;
+                }
+                patch_ptr = mp.data.data();
+            } else {
+                const int32_t ps = std::max(1, static_cast<int32_t>(std::lround(std::sqrt(static_cast<double>(pin / 3)))));
+                if (ps * ps * 3 != pin) {
+                    out_err = "Vision tower patch_in_dim is not 3*p*p";
+                    return false;
+                }
+                // Resize RGB [w, h] to compact grid multiples of 3*ps (default 3x3 pooled => 3x6 = 2 tokens up to 12x12)
+                const int32_t target_gh = std::max(3, std::min(12, ((mp.dim1 / ps + 2) / 3) * 3));
+                const int32_t target_gw = std::max(3, std::min(12, ((mp.dim0 / ps + 2) / 3) * 3));
+                const int32_t rw = target_gw * ps;
+                const int32_t rh = target_gh * ps;
+                patches.assign(static_cast<size_t>(target_gh * target_gw * pin), 0.0f);
+                for (int32_t y = 0; y < rh; ++y) {
+                    const float sy = (rh > 1 && mp.dim1 > 1) ? (static_cast<float>(y) * (mp.dim1 - 1) / (rh - 1)) : 0.0f;
+                    const int32_t y0 = static_cast<int32_t>(sy);
+                    const int32_t y1 = std::min(y0 + 1, mp.dim1 - 1);
+                    const float fy = sy - y0;
+                    for (int32_t x = 0; x < rw; ++x) {
+                        const float sx = (rw > 1 && mp.dim0 > 1) ? (static_cast<float>(x) * (mp.dim0 - 1) / (rw - 1)) : 0.0f;
+                        const int32_t x0 = static_cast<int32_t>(sx);
+                        const int32_t x1 = std::min(x0 + 1, mp.dim0 - 1);
+                        const float fx = sx - x0;
+                        const int32_t py = y / ps, px = x / ps;
+                        const int32_t iy = y % ps, ix = x % ps;
+                        const size_t p_idx = static_cast<size_t>((py * target_gw + px) * pin + (iy * ps + ix) * 3);
+                        for (int32_t c = 0; c < 3; ++c) {
+                            const float v00 = mp.data[static_cast<size_t>((y0 * mp.dim0 + x0) * 3 + c)];
+                            const float v01 = mp.data[static_cast<size_t>((y0 * mp.dim0 + x1) * 3 + c)];
+                            const float v10 = mp.data[static_cast<size_t>((y1 * mp.dim0 + x0) * 3 + c)];
+                            const float v11 = mp.data[static_cast<size_t>((y1 * mp.dim0 + x1) * 3 + c)];
+                            const float top = v00 + (v01 - v00) * fx;
+                            const float bot = v10 + (v11 - v10) * fx;
+                            patches[p_idx + c] = top + (bot - top) * fy;
+                        }
+                    }
+                }
+                gh = target_gh;
+                gw = target_gw;
+                patch_ptr = patches.data();
+            }
+            EncodedMediaBlock blk;
+            blk.is_audio = false;
+            if (!ctx.gemma4_vision->encode(patch_ptr, gh, gw, blk.embeds, &out_err)) {
+                return false;
+            }
+            blk.n_tokens = static_cast<int32_t>(blk.embeds.size() / static_cast<size_t>(ctx.gemma4_vision->out_dim()));
+            out_blocks.push_back(std::move(blk));
+        } else {
+            if (!ctx.gemma4_audio || !ctx.gemma4_audio->is_initialized()) {
+                out_err = "Server has no Gemma 4 audio mmproj loaded (pass --mmproj <mmproj.gguf>)";
+                return false;
+            }
+            const int32_t mel_bins = ctx.gemma4_audio->mel_bins();
+            int32_t num_frames = 0;
+            std::vector<float> mel_buf;
+            const float* mel_ptr = nullptr;
+            if (mp.kind == MediaPayload::Kind::AudioMel) {
+                num_frames = mp.dim0;
+                if (mp.dim1 != mel_bins || static_cast<int32_t>(mp.data.size()) != num_frames * mel_bins) {
+                    out_err = "input_audio mel_bins mismatch with loaded audio tower";
+                    return false;
+                }
+                mel_ptr = mp.data.data();
+            } else {
+                // Lightweight Hann-windowed log-energy mel-band framing for 16-bit PCM WAV payloads
+                const int32_t sr = std::max(1, mp.dim0);
+                const int32_t win = std::max(16, (sr * 25) / 1000);
+                const int32_t hop = std::max(8, (sr * 10) / 1000);
+                num_frames = std::max(16, (static_cast<int32_t>(mp.data.size()) <= win) ? 16 : (1 + (static_cast<int32_t>(mp.data.size()) - win) / hop));
+                mel_buf.assign(static_cast<size_t>(num_frames * mel_bins), -10.0f);
+                const int32_t sub = std::max(1, win / mel_bins);
+                for (int32_t t = 0; t < num_frames; ++t) {
+                    const size_t base = static_cast<size_t>(t) * static_cast<size_t>(hop);
+                    for (int32_t b = 0; b < mel_bins; ++b) {
+                        double e = 1e-10;
+                        const size_t s0 = base + static_cast<size_t>((b * win) / mel_bins);
+                        for (int32_t k = 0; k < sub && s0 + k < mp.data.size(); ++k) {
+                            const double v = mp.data[s0 + k];
+                            e += v * v;
+                        }
+                        mel_buf[static_cast<size_t>(t * mel_bins + b)] = static_cast<float>(std::log(e / static_cast<double>(sub)));
+                    }
+                }
+                mel_ptr = mel_buf.data();
+            }
+            EncodedMediaBlock blk;
+            blk.is_audio = true;
+            if (!ctx.gemma4_audio->encode(mel_ptr, num_frames, blk.embeds, &out_err)) {
+                return false;
+            }
+            blk.n_tokens = static_cast<int32_t>(blk.embeds.size() / static_cast<size_t>(ctx.gemma4_audio->out_dim()));
+            out_blocks.push_back(std::move(blk));
+        }
+    }
+    return true;
+}
 
 LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::string& body) {
     LocalPreparedReq p;
@@ -2063,7 +2508,12 @@ LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::str
     p.req_id     = "chatcmpl-strix-" + std::to_string(p.req_seq);
     p.created_ts = static_cast<int64_t>(std::time(nullptr));
 
-    auto msgs       = parse_messages_rich(body);
+    auto msgs       = parse_messages_rich(body, &p.media_err);
+    for (auto& m : msgs) {
+        if (!m.media.empty()) {
+            for (auto& mp : m.media) p.media.push_back(std::move(mp));
+        }
+    }
     p.tools         = parse_tools(body);
     p.stream        = get_json_bool(body, "stream", false);
 
@@ -2455,6 +2905,25 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
                                                      const std::string& member_id_log) {
     strix::team::LocalChatResult out;
     LocalPreparedReq p = prepare_local_chat_req(ctx, body);
+    if (!p.media_err.empty()) {
+        out.ok            = false;
+        out.status_code   = 400;
+        out.error         = p.media_err;
+        out.response_json = "{\"error\":{\"message\":\"" + json_escape(p.media_err) + "\",\"type\":\"invalid_request_error\"}}";
+        return out;
+    }
+
+    std::vector<EncodedMediaBlock> encoded_media;
+    if (ctx.is_gemma4 && !p.media.empty()) {
+        std::string merr;
+        if (!encode_gemma4_media_blocks(ctx, p.media, encoded_media, merr)) {
+            out.ok            = false;
+            out.status_code   = 400;
+            out.error         = merr;
+            out.response_json = "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}";
+            return out;
+        }
+    }
 
     std::vector<int32_t> prompt_ids;
     int32_t max_tok = 0;
@@ -2506,7 +2975,27 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         return 0;
     };
     if (ctx.is_gemma4 && ctx.gemma4) {
-        ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+        if (!encoded_media.empty()) {
+            ctx.gemma4->reset();
+            int32_t mpos = 0;
+            std::string merr;
+            for (const auto& blk : encoded_media) {
+                const bool ok_m = blk.is_audio
+                    ? ctx.gemma4->encode_audio_tokens(blk.embeds.data(), blk.n_tokens, mpos, &merr)
+                    : ctx.gemma4->encode_image_tokens(blk.embeds.data(), blk.n_tokens, mpos, &merr);
+                if (!ok_m) {
+                    out.ok = false;
+                    out.status_code = 400;
+                    out.error = merr;
+                    out.response_json = "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}";
+                    return out;
+                }
+                mpos += blk.n_tokens;
+            }
+            ctx.gemma4->generate_continuation(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+        } else {
+            ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+        }
     } else {
 #if STRIX_HAS_VULKAN
         ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
@@ -2631,6 +3120,18 @@ bool handle_local_chat_http(ServerContext&      ctx,
     }
 
     LocalPreparedReq p = prepare_local_chat_req(ctx, body);
+    if (!p.media_err.empty()) {
+        sink.send_json(400, "{\"error\":{\"message\":\"" + json_escape(p.media_err) + "\",\"type\":\"invalid_request_error\"}}", member_id_hdr);
+        return false;
+    }
+    std::vector<EncodedMediaBlock> encoded_media;
+    if (ctx.is_gemma4 && !p.media.empty()) {
+        std::string merr;
+        if (!encode_gemma4_media_blocks(ctx, p.media, encoded_media, merr)) {
+            sink.send_json(400, "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}", member_id_hdr);
+            return false;
+        }
+    }
     std::vector<int32_t> prompt_ids;
     int32_t max_tok = 0;
     bool is_short = false;
@@ -2956,7 +3457,21 @@ bool handle_local_chat_http(ServerContext&      ctx,
     };
 
     if (is_g4) {
-        ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+        if (!encoded_media.empty()) {
+            ctx.gemma4->reset();
+            int32_t mpos = 0;
+            std::string merr;
+            for (const auto& blk : encoded_media) {
+                const bool ok_m = blk.is_audio
+                    ? ctx.gemma4->encode_audio_tokens(blk.embeds.data(), blk.n_tokens, mpos, &merr)
+                    : ctx.gemma4->encode_image_tokens(blk.embeds.data(), blk.n_tokens, mpos, &merr);
+                if (!ok_m) break;
+                mpos += blk.n_tokens;
+            }
+            ctx.gemma4->generate_continuation(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+        } else {
+            ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+        }
     } else {
 #if STRIX_HAS_VULKAN
         ctx.engine.round_flush_cb = flush_cb;
@@ -3750,6 +4265,7 @@ int main(int argc, char** argv) {
 #endif
 
     std::string model_path;
+    std::string mmproj_path;
     std::string mtp_override_path;
     std::string steer_path;
     std::string default_effort;
@@ -3825,6 +4341,7 @@ int main(int argc, char** argv) {
         else if (a == "--engram-direct")          try_set_opt_engram_direct(opts, 1);
         else if (a == "--no-engram-direct")       try_set_opt_engram_direct(opts, 0);
         else if (a == "--mtp-gguf")               opts.mtp_gguf_path = next_val();
+        else if (a == "--mmproj")                 mmproj_path = next_val();
         else if (a == "--steer")                  steer_path = next_val();
         else if (a == "--default-effort") {
             std::string raw_de = next_val();
@@ -3967,6 +4484,11 @@ int main(int argc, char** argv) {
         gopts.max_seq_len           = opts.max_seq_len;
         gopts.max_batch             = opts.max_batch;
         gopts.shader_dir            = opts.shader_dir;
+        if (opts.use_mtp && !opts.mtp_gguf_path.empty()) {
+            gopts.mtp_gguf_path = opts.mtp_gguf_path;
+            gopts.mtp_depth     = opts.mtp_depth > 0 ? opts.mtp_depth : 2;
+        }
+        gopts.use_mtp_shortlist     = opts.use_shortlist_lmhead;
         gopts.arena_budget_mb       = opts.arena_budget_mb;
         gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
         gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
@@ -3977,6 +4499,36 @@ int main(int argc, char** argv) {
         if (!srv_ctx.gemma4->init(gopts, model_path, &err)) {
             std::fprintf(stderr, "[strix-serve] Gemma4 INIT FAILED: %s\n", err.c_str());
             return 1;
+        }
+        if (!mmproj_path.empty()) {
+            strix::GgufArchive mm_ar;
+            std::string mm_err;
+            if (!mm_ar.open(mmproj_path, &mm_err)) {
+                std::fprintf(stderr, "[strix-serve] WARNING: failed to open --mmproj %s: %s\n",
+                             mmproj_path.c_str(), mm_err.c_str());
+            } else {
+                if (strix::Gemma4VisionTower::is_vision_mmproj(mm_ar)) {
+                    auto vt = std::make_unique<strix::Gemma4VisionTower>();
+                    if (vt->init_from_archive(mm_ar, &mm_err)) {
+                        std::printf("[strix-serve] Loaded Vision mmproj %s | layers=%d hidden=%d out=%d\n",
+                                    mmproj_path.c_str(), vt->num_layers(), vt->hidden_dim(), vt->out_dim());
+                        srv_ctx.gemma4_vision = std::move(vt);
+                    } else {
+                        std::fprintf(stderr, "[strix-serve] WARNING: vision mmproj init failed: %s\n", mm_err.c_str());
+                    }
+                }
+                if (strix::Gemma4AudioTower::is_audio_mmproj(mm_ar)) {
+                    auto at = std::make_unique<strix::Gemma4AudioTower>();
+                    if (at->init_from_archive(mm_ar, &mm_err)) {
+                        std::printf("[strix-serve] Loaded Audio mmproj %s | layers=%d hidden=%d out=%d\n",
+                                    mmproj_path.c_str(), at->num_layers(), at->hidden_dim(), at->out_dim());
+                        srv_ctx.gemma4_audio = std::move(at);
+                    } else {
+                        std::fprintf(stderr, "[strix-serve] WARNING: audio mmproj init failed: %s\n", mm_err.c_str());
+                    }
+                }
+                mm_ar.close();
+            }
         }
         if (enable_prompt_lookup) {
             srv_ctx.gemma4_lookup = std::make_unique<strix::PromptLookupDrafter>();
@@ -4090,10 +4642,10 @@ int main(int argc, char** argv) {
     }
 
     if (srv_ctx.is_gemma4 && srv_ctx.gemma4) {
-        std::printf("[strix-serve] Listening on http://%s:%d (%s, %s, Batch=%d, Ctx=%d, Experts=%d(top_k=%d), ArenaMB=%u, VramExpMB=%u, AsyncPrefetch=%s, PLE=%s, Lookup=%s(max=%d), DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+        std::printf("[strix-serve] Listening on http://%s:%d (%s, %s, Batch=%d, Ctx=%d, Experts=%d(top_k=%d), ArenaMB=%u, VramExpMB=%u, AsyncPrefetch=%s, PLE=%s, Lookup=%s(max=%d), MTP=%s(depth=%d,sl=%d), Vision=%s, Audio=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                     host.c_str(), port,
                     srv_ctx.gemma4_model_name.c_str(),
-                    srv_ctx.gemma4->has_vulkan() ? "Vulkan+CPU" : "CPU",
+                    srv_ctx.gemma4->execution_backend(),
                     srv_ctx.gemma4->config().max_batch,
                     srv_ctx.gemma4->config().max_seq_len,
                     srv_ctx.gemma4->config().n_experts,
@@ -4104,6 +4656,11 @@ int main(int argc, char** argv) {
                     srv_ctx.gemma4->ple().is_direct_token_mode() ? "DIRECT" : "OFF",
                     enable_prompt_lookup ? "ON" : "OFF",
                     lookup_max,
+                    srv_ctx.gemma4->has_mtp() ? "ON" : "OFF",
+                    srv_ctx.gemma4->has_mtp() ? srv_ctx.gemma4->mtp_depth() : 0,
+                    srv_ctx.gemma4->has_mtp() ? srv_ctx.gemma4->mtp_shortlist_size() : 0,
+                    (srv_ctx.gemma4_vision && srv_ctx.gemma4_vision->is_initialized()) ? "ON" : "OFF",
+                    (srv_ctx.gemma4_audio && srv_ctx.gemma4_audio->is_initialized()) ? "ON" : "OFF",
                     default_effort.empty() ? "auto" : default_effort.c_str(),
                     srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
                     srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");

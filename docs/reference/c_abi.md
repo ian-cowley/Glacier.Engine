@@ -2,7 +2,7 @@
 
 `libglacier_strix.so` (and `glacier_strix.dll` on Windows) exposes a pure C ABI defined in [`include/strix/strix_api.h`](../../include/strix/strix_api.h) for native host bindings such as [`Qwen4StrixNativeModel`](https://github.com/ian-cowley/Glacier.Inference/blob/main/src/Glacier.Inference/Gpu/Strix/Qwen4StrixNativeModel.cs) in `Glacier.Inference`.
 
-- **Library Version:** `0.1.0` (`STRIX_VERSION_MAJOR=0`, `STRIX_VERSION_MINOR=1`, `STRIX_VERSION_PATCH=0`, `STRIX_VERSION_STRING="0.1.0"`)
+- **Library Version:** `0.2.0` (`STRIX_VERSION_MAJOR=0`, `STRIX_VERSION_MINOR=2`, `STRIX_VERSION_PATCH=0`, `STRIX_VERSION_STRING="0.2.0"`)
 - **ABI Version:** `STRIX_ABI_VERSION = 3` (checked via `strix_abi_version()`, `sizeof(strix_load_params_t) == 192` on 64-bit LP64/LLP64)
 - **Opaque Engine Handle:** `typedef struct strix_engine_t strix_engine_t;`
 
@@ -83,7 +83,10 @@ Returning `0` from `strix_token_cb_t` continues streaming; returning non-zero st
 | `strix_vocab_size(engine)` / `strix_eos_token(engine)` | Query vocabulary size and EOS token ID. |
 | `strix_encode(engine, utf8_text, parse_special, out_ids, max_ids)` | UTF-8 tokenization into caller buffer. |
 | `strix_decode(engine, ids, n_ids, out_utf8, max_bytes)` | Detokenization of token IDs into UTF-8 buffer. |
-| `strix_version()` / `strix_abi_version()` | Returns `"0.1.0"` and `3` (`STRIX_ABI_VERSION`). |
+| `strix_prefill_embeddings(engine, embeds, n_tokens, start_pos, out_logits)` | Prefills raw `[n_tokens, d_model]` multimodal soft-token embeddings (Vision/Audio towers) into the KV cache. Returns `0` on success. |
+| `strix_encode_image_tokens(engine, image_embeds, n_tokens, start_pos)` | Encodes precomputed Vision tower soft-token embeddings into Gemma 4 KV state starting at `start_pos`. Returns `0` on success. |
+| `strix_encode_audio_tokens(engine, audio_embeds, n_tokens, start_pos)` | Encodes precomputed Audio Conformer soft-token embeddings into Gemma 4 KV state starting at `start_pos`. Returns `0` on success. |
+| `strix_version()` / `strix_abi_version()` | Returns `"0.2.0"` and `3` (`STRIX_ABI_VERSION`). |
 
 ---
 

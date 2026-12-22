@@ -123,3 +123,30 @@ UMA memory headroom after populating all 4 slots at 64K context: **31 GiB availa
 - **Fleet Health & Wire Compression:** `4/4` healthy peers over `strixs` (`X25519+ML-KEM-768+ChaCha20-Poly1305`), `24.42%` aggregate wire savings, SSE dispatch `4/4 OK` (`1.36x` speedup, `1.26x` Neuralese shorthand compression).
 - **Throughput Across Fleet Profiles:** `code_spsc 46.1 tok/s`, `rare_python_ctypes 47.1 tok/s`, `prose 36.9 tok/s`, `cross_turn_a 60.1 tok/s`, and `cross_turn_b_lookup 40.3 tok/s`.
 - **Persistent `--cache-disk` Checkpoints:** `1,648` tokens restored in `71.9 ms` warm hit (vs `3,321.6 ms` cold miss).
+
+---
+
+## 7. Gemma 4 Cross-Platform Fleet Benchmarks (`v0.2.0`, `2026-12-22`)
+
+Real-weight parity and throughput across **EVO-X1** (Radeon 890M Vulkan 1.4 RADV) and **Apple M6 Mac Mini** (`32 GiB` UMA, Metal 4, 15/15 `.metal` shaders). Greedy outputs match **100% verbatim** across Vulkan, Metal 4, and the `llama-completion` oracle (`48/48` on E2B & 31B).
+
+| Model & Configuration | Host / Backend | Load | Prefill (`pp`) | Decode (`tg`) | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **`gemma-4-E2B-it-Q4_K_M` + `mmproj-F16`** (`PLE=DIRECT`) | **Apple M6 / Metal 4** | `1.11 s` | **`75.9 tok/s`** | **`47.57 tok/s`** | 48/48 verbatim `llama.cpp`; Vision `16L` + Audio `12L` loaded |
+| **`gemma-4-E2B-it-Q4_K_M` + `mmproj-F16`** (`PLE=DIRECT`) | EVO-X1 / Vulkan | `0.35 s` | `7.7 tok/s` | `6.13 tok/s` | 48/48 verbatim `llama.cpp`; Vision `l1=1920.54`, Audio `l1=13100.35` |
+| **`gemma-4-26B-A4B-it-UD-Q4_K_M`** (`MTP=OFF`, prime) | EVO-X1 / Vulkan | `1.63 s` | `5.2–20.2 tok/s` | `9.67–15.22 tok/s` | Baseline (`--no-prompt-lookup`, cold→warm) |
+| **`gemma-4-26B-A4B` + `mtp_v3` `depth=1, sl=16384`** | EVO-X1 / Vulkan | `0.82 s` | `19.9 tok/s` | **`14.29–17.40 tok/s`** | **`70.3%` accept** (`mean=0.70`), `+14.3%` vs warm baseline (`+35.4%` vs `sl=0`) |
+| **`gemma-4-26B-A4B` + `mtp_v3` `depth=2, sl=16384`** | EVO-X1 / Vulkan | `0.74 s` | `19.8 tok/s` | `13.31–15.83 tok/s` | `50.0%` accept (`mean=1.00`), 100% verbatim greedy match |
+| **`gemma-4-26B-A4B` (`--prompt-lookup`, `merge_sort` echo)** | EVO-X1 / Vulkan | `0.61 s` | `37.3 tok/s` | **`27.88–32.94 tok/s`** | `pp183/pp131`, `2.59x` speedup on code echo |
+| **`gemma-4-26B-A4B-it-UD-Q4_K_M`** (auto pool, prime) | **Apple M6 / Metal 4** | `0.40 s` | `10.1 tok/s` | **`11.44 tok/s`** | Verbatim match to EVO-X1 |
+| **`gemma-4-26B-A4B` + `mtp_v3` `depth=2, sl=16384`** | **Apple M6 / Metal 4** | `1.82–2.37 s` | `4.4–4.8 tok/s` | `8.48–14.21 tok/s` | `50.0%` accept (`mean=1.00`), verbatim match |
+| **`gemma-4-26B-A4B` (`--prompt-lookup`, `merge_sort` echo)** | **Apple M6 / Metal 4** | `0.88 s` | `14.5 tok/s` | **`29.73 tok/s`** | `pp183, gen=80` verbatim echo |
+| **`gemma-4-26B-A4B` (Tier 0/1/2 + `.gmoe.profile` warm)** | **Apple M6 / Metal 4** | `0.60 s` | **`17.5 tok/s`** | **`15.23 tok/s`** | `--vram-expert-mb 2048 --arena-mb 4096` (`+78%` vs cold `8.57`) |
+| **`gemma-4-31B-it-UD-Q4_K_XL`** (quantum) | EVO-X1 / Vulkan | `8.84 s` | `6.5 tok/s` | `2.91 tok/s` | 48/48 verbatim `llama.cpp`; 4-layer CB flush avoids TDR |
+
+### Live `strix-serve` Multimodal HTTP Verification (`v0.2.0`, `abi_version=3`)
+- `GET /health` -> `200 {"status":"ok","version":"0.2.0","abi_version":3}` on both EVO-X1 (`Vulkan`) and Apple M6 (`Metal`), banner reporting `PLE=DIRECT, Vision=ON, Audio=ON`.
+- `POST /v1/chat/completions` with `image_url` (`data:image/ppm;base64,...`): **200** (`prompt_tok=20`, identical response prefix on EVO-X1 & M6).
+- `POST /v1/chat/completions` with `input_audio` (`wav` 16-bit PCM mono 16 kHz): **200** (`prompt_tok=24` on EVO-X1 & M6).
+- `POST /v1/chat/completions` with `input_audio` (`f32_mel` `16x128`): **200** (`prompt_tok=22`, EVO-X1).
+- `POST /v1/chat/completions` (`stream: true` SSE with `image_url` PPM): **200** (`19` SSE chunks on both EVO-X1 & M6).

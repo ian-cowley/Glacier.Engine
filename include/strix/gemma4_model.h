@@ -430,6 +430,14 @@ public:
                      void* user_data,
                      strix_metrics_t* out_metrics = nullptr);
 
+    // Continue generation from the current KV cache position (e.g. after encode_image_tokens / encode_audio_tokens).
+    int32_t generate_continuation(const int32_t* prompt_tokens,
+                                  int32_t n_prompt,
+                                  const strix_gen_params_t& gen_params,
+                                  strix_token_cb_t callback,
+                                  void* user_data,
+                                  strix_metrics_t* out_metrics = nullptr);
+
     // Phase 4 Multimodal Soft-Token Embedding Prefill (SigLIP Vision / Audio Conformer outputs)
     bool prefill_embeddings(const float* embeds,
                             int32_t n_tokens,
@@ -450,6 +458,13 @@ public:
 
 private:
     bool init_loaded_archive(const Gemma4LoadOptions& opts, std::string* err);
+    int32_t generate_internal(const int32_t* prompt_tokens,
+                              int32_t n_prompt,
+                              const strix_gen_params_t& gen_params,
+                              strix_token_cb_t callback,
+                              void* user_data,
+                              strix_metrics_t* out_metrics,
+                              bool do_reset);
     bool forward_token_internal(int32_t token_id,
                                 int32_t q_pos,
                                 bool is_verify_node,
