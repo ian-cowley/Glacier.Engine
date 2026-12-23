@@ -220,7 +220,7 @@ void test_config_parsing_and_json_helpers() {
                 "role": "worker",
                 "aliases": ["fast", "beast"],
                 "backend": "http",
-                "base_url": "http://192.168.1.108:8085/",
+                "base_url": "http://192.0.2.108:8085/",
                 "model": "qwen3-coder-30b",
                 "max_concurrency": 2,
                 "timeout_sec": 90,

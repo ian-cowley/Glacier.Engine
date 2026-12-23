@@ -60,7 +60,7 @@ ParsedUrl parse_http_url(const std::string& url);
 
 struct HttpRequest {
     std::string method = "POST";
-    std::string base_url;         // e.g. "http://192.168.1.108:8085" or "strixs://192.168.1.108:8091"
+    std::string base_url;         // e.g. "http://192.0.2.108:8085" or "strixs://192.0.2.108:8091"
     std::string path = "/";       // appended to base_url's base_path
     std::string body;
     std::string content_type = "application/json";
