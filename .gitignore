@@ -37,6 +37,8 @@ appsettings*.json
 *.vault
 .vault_pass
 secrets*.json
+team.json
+team.local.json
 artifacts/
 fuzz-out/
 fuzz-artifacts/

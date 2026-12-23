@@ -304,9 +304,9 @@ private:
 // ---------------------------------------------------------------------------
 struct LinkHttpRequest {
     std::string method = "POST";
-    std::string host;            // e.g. "192.168.1.108" (or leave empty and set base_url)
+    std::string host;            // e.g. "192.0.2.108" (or leave empty and set base_url)
     int         port   = 8085;
-    std::string base_url;        // optional: e.g. "strixs://192.168.1.108:8091"
+    std::string base_url;        // optional: e.g. "strixs://192.0.2.108:8091"
     std::string path   = "/";    // e.g. "/v1/chat/completions"
     std::string body;
     std::string content_type = "application/json";
