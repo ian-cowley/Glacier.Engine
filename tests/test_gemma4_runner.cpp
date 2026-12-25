@@ -87,6 +87,13 @@ struct GgufTensorDef {
     std::string           name;
     std::vector<uint64_t> ne;
     std::vector<float>    f32;
+    uint32_t              ggml_type = 0u; // 0 = F32, 2 = Q4_0
+    std::vector<uint8_t>  raw;
+
+    GgufTensorDef(std::string n, std::vector<uint64_t> dims, std::vector<float> vals)
+        : name(std::move(n)), ne(std::move(dims)), f32(std::move(vals)) {}
+    GgufTensorDef(std::string n, std::vector<uint64_t> dims, std::vector<float> vals, uint32_t t, std::vector<uint8_t> r)
+        : name(std::move(n)), ne(std::move(dims)), f32(std::move(vals)), ggml_type(t), raw(std::move(r)) {}
 };
 
 struct GgufKvDef {
@@ -160,15 +167,19 @@ std::vector<uint8_t> serialize_gguf_v3(const std::vector<GgufKvDef>& kvs,
         put_str(t.name);
         put_u32(static_cast<uint32_t>(t.ne.size()));
         for (uint64_t d : t.ne) put_u64(d);
-        put_u32(0u); // GgmlType::F32
+        put_u32(t.ggml_type);
         put_u64(data_off);
-        const size_t bytes = t.f32.size() * sizeof(float);
+        const size_t bytes = !t.raw.empty() ? t.raw.size() : (t.f32.size() * sizeof(float));
         data_off += ((bytes + 31u) / 32u) * 32u;
     }
     while ((buf.size() % 32u) != 0u) buf.push_back(0u);
     for (const auto& t : tensors) {
-        const auto* p = reinterpret_cast<const uint8_t*>(t.f32.data());
-        buf.insert(buf.end(), p, p + t.f32.size() * sizeof(float));
+        if (!t.raw.empty()) {
+            buf.insert(buf.end(), t.raw.begin(), t.raw.end());
+        } else {
+            const auto* p = reinterpret_cast<const uint8_t*>(t.f32.data());
+            buf.insert(buf.end(), p, p + t.f32.size() * sizeof(float));
+        }
         while ((buf.size() % 32u) != 0u) buf.push_back(0u);
     }
     return buf;
@@ -439,6 +450,121 @@ std::vector<uint8_t> build_moe_26b_style_gemma4_gguf(const Gemma4VocabFixture& v
                       rvec(kExperts * 2 * kMoeFfn * kDModel, 0.2f)});
         ts.push_back({p + "ffn_down_exps.weight", {kMoeFfn, kDModel, kExperts},
                       rvec(kExperts * kDModel * kMoeFfn, 0.2f)});
+        std::vector<float> dsc(kExperts);
+        for (int e = 0; e < kExperts; ++e) dsc[e] = 0.8f + 0.05f * static_cast<float>(e);
+        ts.push_back({p + "ffn_down_exps.scale", {kExperts}, std::move(dsc)});
+        ts.push_back({p + "post_ffw_norm_2.weight", {kDModel}, ones(kDModel, 0.95f)});
+        ts.push_back({p + "post_ffw_norm.weight", {kDModel}, ones(kDModel)});
+    }
+    return serialize_gguf_v3(kvs, ts);
+}
+
+std::vector<uint8_t> build_q4_0_moe_gemma4_gguf(const Gemma4VocabFixture& vf) {
+    // Q4_0 quantized Dual Dense + MoE Gemma 4 model (d_model=64, ffn=64, moe_ffn=32, heads=2, hd=32)
+    // Exercises Q4_0 dense + Q4_0 MoE + intra-layer K=V on Metal 4 without CPU fallback.
+    constexpr int32_t kLayers  = 2;
+    constexpr int32_t kDModel  = 64;
+    constexpr int32_t kFfnDim  = 64;
+    constexpr int32_t kMoeFfn  = 32;
+    constexpr int32_t kExperts = 8;
+    constexpr int32_t kTopK    = 4;
+    constexpr int32_t kHeads   = 2;
+    constexpr int32_t kKvHeads = 1;
+    constexpr int32_t kHd      = 32;
+    constexpr int32_t kVocab   = 64;
+
+    uint32_t rng = 0x40404040u;
+    auto rvec = [&](size_t n, float scale) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            v[i] = (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * scale;
+        }
+        return v;
+    };
+    auto ones = [&](size_t n, float val = 1.0f) { return std::vector<float>(n, val); };
+    auto make_q4_0 = [&](size_t rows, size_t cols) {
+        const size_t nb32 = cols / 32u;
+        std::vector<uint8_t> out(rows * nb32 * 18u, 0u);
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t b = 0; b < nb32; ++b) {
+                uint8_t* blk = out.data() + (r * nb32 + b) * 18u;
+                const uint16_t dh = 0x299Au; // ~0.0437f in fp16
+                std::memcpy(blk, &dh, 2);
+                for (size_t l = 0; l < 16u; ++l) {
+                    rng = rng * 1664525u + 1013904223u;
+                    blk[2 + l] = static_cast<uint8_t>((rng >> 16) & 0xFFu);
+                }
+            }
+        }
+        return out;
+    };
+
+    std::vector<GgufKvDef> kvs;
+    auto add_str  = [&](const std::string& k, const std::string& v) { kvs.push_back({k, GgufKvDef::Str, v}); };
+    auto add_u32  = [&](const std::string& k, uint32_t v) { kvs.push_back({k, GgufKvDef::U32, "", v}); };
+    auto add_f32  = [&](const std::string& k, float v) { kvs.push_back({k, GgufKvDef::F32, "", 0u, v}); };
+    auto add_barr = [&](const std::string& k, std::vector<bool> v) { kvs.push_back({k, GgufKvDef::BoolArr, "", 0u, 0.0f, std::move(v)}); };
+    auto add_sarr = [&](const std::string& k, std::vector<std::string> v) { kvs.push_back({k, GgufKvDef::StrArr, "", 0u, 0.0f, {}, std::move(v)}); };
+    auto add_iarr = [&](const std::string& k, std::vector<int32_t> v) { kvs.push_back({k, GgufKvDef::I32Arr, "", 0u, 0.0f, {}, {}, std::move(v)}); };
+
+    add_str("general.architecture", "gemma4");
+    add_u32("gemma4.block_count", kLayers);
+    add_u32("gemma4.embedding_length", kDModel);
+    add_u32("gemma4.feed_forward_length", kFfnDim);
+    add_u32("gemma4.expert_count", kExperts);
+    add_u32("gemma4.expert_used_count", kTopK);
+    add_u32("gemma4.expert_feed_forward_length", kMoeFfn);
+    add_u32("gemma4.attention.head_count", kHeads);
+    add_u32("gemma4.attention.head_count_kv", kKvHeads);
+    add_u32("gemma4.attention.key_length", kHd);
+    add_u32("gemma4.attention.key_length_swa", kHd);
+    add_u32("gemma4.attention.sliding_window", 8u);
+    add_barr("gemma4.attention.sliding_window_pattern", {true, false});
+    add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+    add_f32("gemma4.final_logit_softcapping", 30.0f);
+    add_f32("gemma4.rope.freq_base", 1000000.0f);
+    add_f32("gemma4.rope.freq_base_swa", 10000.0f);
+
+    add_str("tokenizer.ggml.model", "llama");
+    add_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(vf.bos_id));
+    add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(vf.eos_id));
+    add_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(vf.pad_id));
+    add_sarr("tokenizer.ggml.tokens", vf.tokens);
+    add_iarr("tokenizer.ggml.token_type", vf.types);
+
+    std::vector<GgufTensorDef> ts;
+    ts.push_back({"token_embd.weight", {kDModel, kVocab}, {}, 2u, make_q4_0(kVocab, kDModel)});
+    ts.push_back({"output_norm.weight", {kDModel}, ones(kDModel)});
+    auto out_q40 = make_q4_0(kVocab, kDModel);
+    for (int32_t stop_id : {vf.pad_id, vf.eos_id, vf.turn_end_id, vf.ch_end_id}) {
+        std::memset(out_q40.data() + static_cast<size_t>(stop_id) * (kDModel / 32u) * 18u, 0, (kDModel / 32u) * 18u);
+    }
+    ts.push_back({"output.weight", {kDModel, kVocab}, {}, 2u, std::move(out_q40)});
+
+    for (int32_t l = 0; l < kLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        ts.push_back({p + "attn_norm.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "attn_q.weight", {kDModel, kHeads * kHd}, {}, 2u, make_q4_0(kHeads * kHd, kDModel)});
+        ts.push_back({p + "attn_k.weight", {kDModel, kKvHeads * kHd}, {}, 2u, make_q4_0(kKvHeads * kHd, kDModel)});
+        if (l == 0) {
+            ts.push_back({p + "attn_v.weight", {kDModel, kKvHeads * kHd}, {}, 2u, make_q4_0(kKvHeads * kHd, kDModel)});
+        }
+        ts.push_back({p + "attn_output.weight", {kHeads * kHd, kDModel}, {}, 2u, make_q4_0(kDModel, kHeads * kHd)});
+        ts.push_back({p + "attn_q_norm.weight", {kHd}, ones(kHd)});
+        ts.push_back({p + "attn_k_norm.weight", {kHd}, ones(kHd)});
+
+        ts.push_back({p + "ffn_norm.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "ffn_gate.weight", {kDModel, kFfnDim}, {}, 2u, make_q4_0(kFfnDim, kDModel)});
+        ts.push_back({p + "ffn_up.weight", {kDModel, kFfnDim}, {}, 2u, make_q4_0(kFfnDim, kDModel)});
+        ts.push_back({p + "ffn_down.weight", {kFfnDim, kDModel}, {}, 2u, make_q4_0(kDModel, kFfnDim)});
+        ts.push_back({p + "post_ffw_norm_1.weight", {kDModel}, ones(kDModel, 0.9f)});
+
+        ts.push_back({p + "pre_ffw_norm_2.weight", {kDModel}, ones(kDModel)});
+        ts.push_back({p + "ffn_gate_inp.weight", {kDModel, kExperts}, rvec(kExperts * kDModel, 0.3f)});
+        ts.push_back({p + "ffn_gate_inp.scale", {kDModel}, ones(kDModel, 1.25f)});
+        ts.push_back({p + "ffn_gate_up_exps.weight", {kDModel, 2 * kMoeFfn, kExperts}, {}, 2u, make_q4_0(kExperts * 2 * kMoeFfn, kDModel)});
+        ts.push_back({p + "ffn_down_exps.weight", {kMoeFfn, kDModel, kExperts}, {}, 2u, make_q4_0(kExperts * kDModel, kMoeFfn)});
         std::vector<float> dsc(kExperts);
         for (int e = 0; e < kExperts; ++e) dsc[e] = 0.8f + 0.05f * static_cast<float>(e);
         ts.push_back({p + "ffn_down_exps.scale", {kExperts}, std::move(dsc)});
@@ -985,6 +1111,7 @@ void test_metal_vs_cpu_parity() {
 
     check_case("Dense+PLE+SWA/Global+K=V+shared_kv", build_dense_ple_gemma4_gguf(vf));
     check_case("MoE-26B-A4B-DualFFN", build_moe_26b_style_gemma4_gguf(vf));
+    check_case("MoE-26B-A4B-Q4_0-K=V", build_q4_0_moe_gemma4_gguf(vf));
 }
 #endif
 
@@ -1168,6 +1295,24 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     test_dense_ple_iswa_and_c_api();
     test_moe_dual_ffn_and_eviction_parity();
+    {
+        const Gemma4VocabFixture vf = make_gemma4_vocab();
+        const auto q40_bytes = build_q4_0_moe_gemma4_gguf(vf);
+        strix::Gemma4LoadOptions opts{};
+        opts.force_cpu   = true;
+        opts.max_seq_len = 64;
+        opts.max_batch   = 16;
+        strix::Gemma4Runner r;
+        std::string err;
+        EXPECT_TRUE(r.init_from_buffer(opts, q40_bytes.data(), q40_bytes.size(), &err),
+                    "Q4_0 MoE CPU init");
+        const int32_t prompt[4] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello};
+        std::vector<float> logits(static_cast<size_t>(r.config().vocab_size), 0.0f);
+        EXPECT_TRUE(r.prefill(prompt, 4, 0, logits.data(), true), "Q4_0 MoE CPU prefill");
+        bool all_fin = true;
+        for (float v : logits) { if (!std::isfinite(v)) { all_fin = false; break; } }
+        EXPECT_TRUE(all_fin, "Q4_0 MoE CPU logits finite");
+    }
 #if STRIX_HAS_VULKAN
     test_vulkan_vs_cpu_parity();
 #endif

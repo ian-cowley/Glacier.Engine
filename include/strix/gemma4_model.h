@@ -723,6 +723,12 @@ private:
         MetalBufferRef ple_inp_gate{};
         MetalBufferRef ple_proj{};
         MetalBufferRef ple_post_norm{};
+        MetalBufferRef ffn_gate_up_exps{};
+        MetalBufferRef ffn_gate_exps{};
+        MetalBufferRef ffn_up_exps{};
+        MetalBufferRef ffn_down_exps{};
+        MetalBufferRef ffn_down_exps_scale{};
+        bool           mtl_direct_moe = false;
     };
     bool dispatch_gemv_mtl(void* enc,
                            void* cmd_buf,
@@ -737,6 +743,20 @@ private:
                            uint32_t flags = 0u,
                            int32_t batch = 1,
                            size_t w_off = 0);
+    bool dispatch_moe_gemv_mtl(void* enc,
+                               void* cmd_buf,
+                               GgmlType type,
+                               const MetalBufferRef& w_buf,
+                               const MetalBufferRef& x_buf,
+                               const MetalBufferRef& topk_ids_buf,
+                               const MetalBufferRef& y_buf,
+                               int32_t k,
+                               int32_t n,
+                               int32_t batch,
+                               int32_t top_k,
+                               int32_t n_experts,
+                               size_t exp_stride_bytes,
+                               bool x_per_slot);
 
     struct MtlExpertSlot {
         uint64_t       key        = UINT64_MAX;
@@ -756,9 +776,11 @@ private:
     std::vector<MtlExpertSlab> mtl_exp_slabs_;
     std::vector<MtlExpertSlot> mtl_exp_slots_;
     std::vector<uint32_t>      mtl_exp_free_;
+    std::unordered_map<uint64_t, uint32_t> mtl_exp_slot_map_;
     size_t                     mtl_exp_slot_bytes_ = 0;
     uint64_t                   mtl_exp_clock_      = 0;
     MetalBufferRef             mtl_moe_batch_in_{};
+    std::vector<MetalBufferRef> mtl_mmap_files_;
 
     MetalRuntime         mtl_{};
     MetalMegaArena       mtl_weight_arena_{};
@@ -769,11 +791,21 @@ private:
     MetalComputePipeline mp_gemma4_ops_{};
     MetalComputePipeline mp_gemv_f32_{};
     MetalComputePipeline mp_gemv_bf16_{};
+    MetalComputePipeline mp_gemv_q4_0_{};
     MetalComputePipeline mp_gemv_q4_k_{};
     MetalComputePipeline mp_gemv_q5_1_{};
     MetalComputePipeline mp_gemv_q5_k_{};
     MetalComputePipeline mp_gemv_q6_k_{};
     MetalComputePipeline mp_gemv_q8_0_{};
+    MetalComputePipeline mp_moe_combine_{};
+    MetalComputePipeline mp_moe_f32_{};
+    MetalComputePipeline mp_moe_bf16_{};
+    MetalComputePipeline mp_moe_q4_0_{};
+    MetalComputePipeline mp_moe_q4_k_{};
+    MetalComputePipeline mp_moe_q5_1_{};
+    MetalComputePipeline mp_moe_q5_k_{};
+    MetalComputePipeline mp_moe_q6_k_{};
+    MetalComputePipeline mp_moe_q8_0_{};
     MetalBufferRef       mtl_output_norm_{};
     MetalBufferRef       mtl_rope_freqs_{};
     MetalBufferRef       mtl_output_weight_{};
@@ -799,6 +831,7 @@ private:
     MetalBufferRef       mtl_topk_wts_{};
     MetalBufferRef       mtl_moe_sg_{};
     MetalBufferRef       mtl_moe_su_{};
+    MetalBufferRef       mtl_moe_gu_{};
     MetalBufferRef       mtl_moe_act_{};
     MetalBufferRef       mtl_moe_exp_out_{};
     MetalBufferRef       mtl_moe_out_{};
@@ -813,7 +846,8 @@ private:
     MetalBufferRef       mtl_accept_nodes_{};
     std::vector<LayerMtlBufs> mtl_layer_bufs_;
 #endif
-    bool              mtl_active_       = false;
+    bool              mtl_active_         = false;
+    bool              mtl_all_moe_direct_ = false;
 
     int32_t  cur_pos_     = 0;
     uint64_t rng_state_   = 0x9E3779B97F4A7C15ULL;
