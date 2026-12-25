@@ -254,7 +254,8 @@ foreach(ENG_SRC
     src/dflash2_drafter.cpp
     src/speculative_drafter.cpp
     src/gemma4_runner.cpp
-    src/gemma4_multimodal.cpp)
+    src/gemma4_multimodal.cpp
+    src/dory2_runner.cpp)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${ENG_SRC}")
         list(APPEND STRIX_ENGINE_SOURCES "${ENG_SRC}")
     endif()
@@ -514,6 +515,23 @@ if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gemma4
         add_dependencies(test_gemma4_multimodal strix_shaders)
     endif()
     add_test(NAME test_gemma4_multimodal COMMAND test_gemma4_multimodal)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dory2_runner.cpp")
+    enable_testing()
+    add_executable(test_dory2_runner tests/test_dory2_runner.cpp)
+    target_include_directories(test_dory2_runner PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_options(test_dory2_runner PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_dory2_runner PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_dory2_runner PRIVATE strix_engine Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_dory2_runner strix_shaders)
+    endif()
+    add_test(NAME test_dory2_runner COMMAND test_dory2_runner)
 endif()
 
 # Stage 2A HTQ2 Vulkan benchmark & 3-node StrixLink-PQ pipeline ring benchmark

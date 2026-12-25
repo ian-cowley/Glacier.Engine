@@ -1,3 +1,4 @@
+#include "dory2_runner.h"
 #include "engine_internal.h"
 #include "strix/gemma4_model.h"
 #include "strix/gemma4_multimodal.h"
@@ -1665,6 +1666,9 @@ struct ServerContext {
     std::unique_ptr<strix::PromptLookupDrafter> gemma4_lookup;
     bool                    is_gemma4 = false;
     std::string             gemma4_model_name = "gemma4";
+    std::unique_ptr<strix::Dory2Runner> dory2;
+    bool                    is_dory2 = false;
+    std::string             dory2_model_name = "dory2-4b";
     std::mutex              local_gpu_mu;
     std::string             default_effort;
     bool                    steer_thinking_only = false;
@@ -2580,6 +2584,8 @@ LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::str
     }
     if (ctx.is_gemma4 && ctx.gemma4) {
         p.prompt = format_gemma4_chat_prompt(ctx.gemma4->tokenizer(), msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
+    } else if (ctx.is_dory2 && ctx.dory2) {
+        p.prompt = format_qwen4_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
     } else {
 #if STRIX_HAS_VULKAN
         p.prompt = ctx.engine.runner.is_nemochonk()
@@ -2616,6 +2622,22 @@ bool prepare_and_coalesce_local_req(ServerContext&          ctx,
     if (ctx.is_gemma4 && ctx.gemma4) {
         prompt_ids = ctx.gemma4->tokenizer().encode(p.prompt, true);
         const int32_t max_ctx = ctx.gemma4->config().max_seq_len;
+        if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
+            const std::string msg = "Prompt exceeds server context length ("
+                                  + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx) + ")";
+            out_err_json = "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}";
+            return false;
+        }
+        const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
+        out_max_tok = (p.raw_max_tok <= 0.0)
+            ? std::min<int32_t>(32768, rem)
+            : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
+        out_is_short = (static_cast<int32_t>(prompt_ids.size()) <= 256 && out_max_tok <= 512);
+        return true;
+    }
+    if (ctx.is_dory2 && ctx.dory2) {
+        prompt_ids = ctx.dory2->tokenizer().encode(p.prompt, true);
+        const int32_t max_ctx = ctx.dory2->config().max_seq_len;
         if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
             const std::string msg = "Prompt exceeds server context length ("
                                   + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx) + ")";
@@ -2939,15 +2961,17 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
 
     LocalGpuLease lease(ctx, is_short);
 #if STRIX_HAS_VULKAN
-    if (!ctx.is_gemma4) {
+    if (!ctx.is_gemma4 && !ctx.is_dory2) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
                                      !p.enable_thinking_eff);
     }
 
     const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
         ? ctx.gemma4->config().max_seq_len
-        : ctx.engine.runner.config().max_seq_len;
-    if (!ctx.is_gemma4 && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+        : ((ctx.is_dory2 && ctx.dory2)
+            ? ctx.dory2->config().max_seq_len
+            : ctx.engine.runner.config().max_seq_len);
+    if (!ctx.is_gemma4 && !ctx.is_dory2 && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
         if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
             const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
             max_tok = (p.raw_max_tok <= 0.0)
@@ -2956,7 +2980,9 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         }
     }
 #else
-    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4) ? ctx.gemma4->config().max_seq_len : 0;
+    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
+        ? ctx.gemma4->config().max_seq_len
+        : ((ctx.is_dory2 && ctx.dory2) ? ctx.dory2->config().max_seq_len : 0);
 #endif
 
     strix_gen_params_t gp{};
@@ -2996,6 +3022,8 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         } else {
             ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
         }
+    } else if (ctx.is_dory2 && ctx.dory2) {
+        ctx.dory2->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
     } else {
 #if STRIX_HAS_VULKAN
         ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
@@ -3014,7 +3042,7 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         full_text.resize(full_text.size() - rem_utf8);
     }
 #if STRIX_HAS_VULKAN
-    const int32_t cache_n  = ctx.is_gemma4 ? 0 : ctx.engine.last_cache_n;
+    const int32_t cache_n  = (ctx.is_gemma4 || ctx.is_dory2) ? 0 : ctx.engine.last_cache_n;
 #else
     const int32_t cache_n  = 0;
 #endif
@@ -3023,11 +3051,15 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
 #if STRIX_HAS_VULKAN
     auto parsed = ctx.is_gemma4
         ? parse_gemma4_response(full_text, p.req_seq)
-        : (ctx.engine.runner.is_nemochonk()
-            ? parse_nemochonk_response(full_text, p.req_seq)
-            : parse_qwen4_response(full_text, p.tools.param_types, p.req_seq));
+        : (ctx.is_dory2
+            ? parse_qwen4_response(full_text, p.tools.param_types, p.req_seq)
+            : (ctx.engine.runner.is_nemochonk()
+                ? parse_nemochonk_response(full_text, p.req_seq)
+                : parse_qwen4_response(full_text, p.tools.param_types, p.req_seq)));
 #else
-    auto parsed = parse_gemma4_response(full_text, p.req_seq);
+    auto parsed = ctx.is_dory2
+        ? parse_qwen4_response(full_text, p.tools.param_types, p.req_seq)
+        : parse_gemma4_response(full_text, p.req_seq);
 #endif
     if (const size_t rem_c = trailing_incomplete_utf8_len(parsed.content); rem_c > 0 && rem_c <= parsed.content.size()) {
         parsed.content.resize(parsed.content.size() - rem_c);
@@ -3039,9 +3071,11 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
 #if STRIX_HAS_VULKAN
     const std::string model_id_str = ctx.is_gemma4
         ? ctx.gemma4_model_name
-        : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b");
+        : (ctx.is_dory2
+            ? ctx.dory2_model_name
+            : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b"));
 #else
-    const std::string model_id_str = ctx.gemma4_model_name;
+    const std::string model_id_str = ctx.is_dory2 ? ctx.dory2_model_name : ctx.gemma4_model_name;
 #endif
     const char* model_id = model_id_str.c_str();
     std::ostringstream js;
@@ -3084,6 +3118,16 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         const std::string tag = member_id_log.empty() ? "" : (" [" + member_id_log + "]");
         std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
                     tag.c_str(), static_cast<unsigned long long>(p.req_seq),
+                    metrics.prompt_tokens, metrics.prefill_tok_per_sec,
+                    metrics.generated_tokens, metrics.decode_tok_per_sec,
+                    metrics.prefill_ms, finish_reason.c_str());
+        std::fflush(stdout);
+    } else if (ctx.is_dory2 && ctx.dory2) {
+        const std::string tag = member_id_log.empty() ? "" : (" [" + member_id_log + "]");
+        std::printf("[strix-serve]%s req#%llu arch=dory2(K=%d,%s) prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+                    tag.c_str(), static_cast<unsigned long long>(p.req_seq),
+                    ctx.dory2->config().num_loops,
+                    strix::dory2_kv_cache_mode_name(ctx.dory2->config().kv_cache_mode),
                     metrics.prompt_tokens, metrics.prefill_tok_per_sec,
                     metrics.generated_tokens, metrics.decode_tok_per_sec,
                     metrics.prefill_ms, finish_reason.c_str());
@@ -3143,15 +3187,17 @@ bool handle_local_chat_http(ServerContext&      ctx,
 
     LocalGpuLease lease(ctx, is_short);
 #if STRIX_HAS_VULKAN
-    if (!ctx.is_gemma4) {
+    if (!ctx.is_gemma4 && !ctx.is_dory2) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
                                      !p.enable_thinking_eff);
     }
 
     const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
         ? ctx.gemma4->config().max_seq_len
-        : ctx.engine.runner.config().max_seq_len;
-    if (!ctx.is_gemma4 && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+        : ((ctx.is_dory2 && ctx.dory2)
+            ? ctx.dory2->config().max_seq_len
+            : ctx.engine.runner.config().max_seq_len);
+    if (!ctx.is_gemma4 && !ctx.is_dory2 && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
         if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
             const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
             max_tok = (p.raw_max_tok <= 0.0)
@@ -3160,7 +3206,9 @@ bool handle_local_chat_http(ServerContext&      ctx,
         }
     }
 #else
-    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4) ? ctx.gemma4->config().max_seq_len : 0;
+    const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
+        ? ctx.gemma4->config().max_seq_len
+        : ((ctx.is_dory2 && ctx.dory2) ? ctx.dory2->config().max_seq_len : 0);
 #endif
 
     strix_gen_params_t gp{};
@@ -3178,14 +3226,17 @@ bool handle_local_chat_http(ServerContext&      ctx,
     }
 
     const bool is_g4 = ctx.is_gemma4 && ctx.gemma4;
+    const bool is_d2 = ctx.is_dory2 && ctx.dory2;
 #if STRIX_HAS_VULKAN
-    const bool is_nc = !is_g4 && ctx.engine.runner.is_nemochonk();
+    const bool is_nc = !is_g4 && !is_d2 && ctx.engine.runner.is_nemochonk();
     const std::string model_id_str = is_g4
         ? ctx.gemma4_model_name
-        : std::string(is_nc ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b");
+        : (is_d2
+            ? ctx.dory2_model_name
+            : std::string(is_nc ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b"));
 #else
     const bool is_nc = false;
-    const std::string model_id_str = ctx.gemma4_model_name;
+    const std::string model_id_str = is_d2 ? ctx.dory2_model_name : ctx.gemma4_model_name;
 #endif
     const char* model_id = model_id_str.c_str();
     const std::string chunk_pfx = "data: {\"id\":\"" + p.req_id
@@ -3199,6 +3250,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
         const ResponseSink* sink;
         bool                is_gemma4;
         bool                is_nemochonk;
+        bool                is_dory2;
         bool                filter_tool_xml;
         bool                in_tool_call;
         bool                in_thinking;
@@ -3253,7 +3305,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
             flush_utf8_field("content", utf8_pending);
         }
     };
-    StreamCtx sctx{&sink, is_g4, is_nc, !p.tools.compact_defs.empty(), false,
+    StreamCtx sctx{&sink, is_g4, is_nc, is_d2, !p.tools.compact_defs.empty(), false,
                    is_nc ? false : p.enable_thinking_eff, chunk_pfx, "", "", "", "", ""};
     sctx.full_text.reserve(static_cast<size_t>(std::max<int32_t>(64, max_tok)) * 6);
     sctx.pending_sse.reserve(4096);
@@ -3384,6 +3436,12 @@ bool handle_local_chat_http(ServerContext&      ctx,
             }
             return 0;
         }
+        auto flush_dory2 = [&]() {
+            if (s->is_dory2 && !s->pending_sse.empty()) {
+                s->sink->write_stream_chunk(s->pending_sse);
+                s->pending_sse.clear();
+            }
+        };
         if (s->in_thinking) {
             s->hold_buf.append(piece);
             size_t end_th = s->hold_buf.find("</think>");
@@ -3394,6 +3452,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
                     s->emit_reasoning(s->hold_buf.substr(0, emit_len));
                     s->hold_buf.erase(0, emit_len);
                 }
+                flush_dory2();
                 return 0;
             }
             if (end_th > 0) {
@@ -3407,11 +3466,13 @@ bool handle_local_chat_http(ServerContext&      ctx,
                     s->emit_content(s->hold_buf);
                     s->hold_buf.clear();
                 }
+                flush_dory2();
                 return 0;
             }
         } else {
             if (!s->filter_tool_xml) {
                 s->emit_content(piece);
+                flush_dory2();
                 return 0;
             }
             s->hold_buf.append(piece);
@@ -3446,6 +3507,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
                 }
             }
         }
+        flush_dory2();
         return 0;
     };
     auto flush_cb = [](void* ud) {
@@ -3472,6 +3534,8 @@ bool handle_local_chat_http(ServerContext&      ctx,
         } else {
             ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
         }
+    } else if (is_d2) {
+        ctx.dory2->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
     } else {
 #if STRIX_HAS_VULKAN
         ctx.engine.round_flush_cb = flush_cb;
@@ -3498,7 +3562,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
     flush_cb(&sctx);
 
 #if STRIX_HAS_VULKAN
-    const int32_t cache_n  = is_g4 ? 0 : ctx.engine.last_cache_n;
+    const int32_t cache_n  = (is_g4 || is_d2) ? 0 : ctx.engine.last_cache_n;
 #else
     const int32_t cache_n  = 0;
 #endif
@@ -3511,12 +3575,16 @@ bool handle_local_chat_http(ServerContext&      ctx,
 #if STRIX_HAS_VULKAN
         auto parsed = is_g4
             ? parse_gemma4_response(sctx.full_text, p.req_seq)
-            : (is_nc
-                ? parse_nemochonk_response(sctx.full_text, p.req_seq)
-                : parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq));
+            : (is_d2
+                ? parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq)
+                : (is_nc
+                    ? parse_nemochonk_response(sctx.full_text, p.req_seq)
+                    : parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq)));
 #else
         (void)is_nc;
-        auto parsed = parse_gemma4_response(sctx.full_text, p.req_seq);
+        auto parsed = is_d2
+            ? parse_qwen4_response(sctx.full_text, p.tools.param_types, p.req_seq)
+            : parse_gemma4_response(sctx.full_text, p.req_seq);
 #endif
         if (!parsed.tool_calls.empty()) {
             finish_reason = "tool_calls";
@@ -3565,6 +3633,16 @@ bool handle_local_chat_http(ServerContext&      ctx,
         const std::string tag = member_id_hdr.empty() ? "" : (" [" + member_id_hdr + "]");
         std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
                     tag.c_str(), static_cast<unsigned long long>(p.req_seq),
+                    metrics.prompt_tokens, metrics.prefill_tok_per_sec,
+                    metrics.generated_tokens, metrics.decode_tok_per_sec,
+                    metrics.prefill_ms, finish_reason.c_str());
+        std::fflush(stdout);
+    } else if (is_d2) {
+        const std::string tag = member_id_hdr.empty() ? "" : (" [" + member_id_hdr + "]");
+        std::printf("[strix-serve]%s req#%llu arch=dory2(K=%d,%s) prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+                    tag.c_str(), static_cast<unsigned long long>(p.req_seq),
+                    ctx.dory2->config().num_loops,
+                    strix::dory2_kv_cache_mode_name(ctx.dory2->config().kv_cache_mode),
                     metrics.prompt_tokens, metrics.prefill_tok_per_sec,
                     metrics.generated_tokens, metrics.decode_tok_per_sec,
                     metrics.prefill_ms, finish_reason.c_str());
@@ -4035,9 +4113,11 @@ void dispatch_http_request(ServerContext&           ctx,
 #if STRIX_HAS_VULKAN
         const std::string mid = ctx.is_gemma4
             ? ctx.gemma4_model_name
-            : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b");
+            : (ctx.is_dory2
+                ? ctx.dory2_model_name
+                : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b"));
 #else
-        const std::string mid = ctx.gemma4_model_name;
+        const std::string mid = ctx.is_dory2 ? ctx.dory2_model_name : ctx.gemma4_model_name;
 #endif
         std::string json = ctx.team_router.enabled()
             ? ctx.team_router.build_models_json(mid)
@@ -4285,6 +4365,9 @@ int main(int argc, char** argv) {
     int         prompt_lookup_flag = -1; // -1 = auto (ON by default when use_mtp=true), 0 = OFF, 1 = ON
     int         hybrid_router_flag = -1; // -1 = auto (ON when both DFlash2 and MTP loaded), 0 = OFF, 1 = ON
     int32_t     lookup_max = 6;
+    int32_t     dory2_num_loops = 0;     // <= 0 -> GGUF dory2.num_loops
+    int32_t     dory2_kv_mode   = -1;    // < 0 -> GGUF default; 0 = per_loop; 1 = last_loop
+    bool        force_cpu       = false;
 
     strix::RuntimeOptions opts{};
     opts.max_seq_len = 16384;
@@ -4332,7 +4415,7 @@ int main(int argc, char** argv) {
                 "Usage: %s -m <trunk.gguf> [--engram <ple.gguf>] [--shortlist <bin>] [--team <team.json>] "
                 "[--host 127.0.0.1] [--port 8080] [--ctx 16384] [--batch 512] "
                 "[--arena-mb N] [--vram-expert-mb N] [--gmoe-profile <path>] [--no-async-prefetch] "
-                "[--moe-cpu-layers N] [--kv fp16|int8]\n",
+                "[--moe-cpu-layers N] [--kv fp16|int8] [--num-loops K] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
                 argv[0]);
             return 0;
         }
@@ -4407,6 +4490,14 @@ int main(int argc, char** argv) {
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--cache-disk")             try_set_opt_cache_disk_dir(opts, next_val());
         else if (a == "--cache-disk-gb")          try_set_opt_cache_disk_gb(opts, std::max(0, std::atoi(next_val().c_str())));
+        else if (a == "--num-loops")              dory2_num_loops = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--dory2-kv-mode") {
+            std::string dm = next_val();
+            if (dm == "per_loop")       dory2_kv_mode = 0;
+            else if (dm == "last_loop") dory2_kv_mode = 1;
+            else { std::fprintf(stderr, "Invalid --dory2-kv-mode '%s' (expected per_loop|last_loop)\n", dm.c_str()); return 2; }
+        }
+        else if (a == "--force-cpu")              force_cpu = true;
         else if (a == "--test-prefix-cache") {
 #if STRIX_HAS_VULKAN
             std::string report;
@@ -4540,6 +4631,23 @@ int main(int argc, char** argv) {
             srv_ctx.gemma4->set_drafter(srv_ctx.gemma4_lookup.get());
         }
         srv_ctx.gemma4_model_name = derive_gemma4_model_id(srv_ctx.gemma4->config());
+    } else if (probed_arch == "dory2") {
+        srv_ctx.is_dory2 = true;
+        srv_ctx.dory2 = std::make_unique<strix::Dory2Runner>();
+        strix::Dory2LoadOptions dopts{};
+        dopts.device_ordinal = opts.device_ordinal;
+        dopts.max_seq_len    = opts.max_seq_len;
+        dopts.max_batch      = opts.max_batch;
+        dopts.num_loops      = dory2_num_loops;
+        dopts.kv_cache_mode  = dory2_kv_mode;
+        dopts.shader_dir     = opts.shader_dir;
+        dopts.force_cpu      = force_cpu;
+        std::string err;
+        if (!srv_ctx.dory2->init(dopts, model_path, &err)) {
+            std::fprintf(stderr, "[strix-serve] Dory2 INIT FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        srv_ctx.dory2_model_name = "dory2-4b-k" + std::to_string(srv_ctx.dory2->config().num_loops);
     } else {
 #if STRIX_HAS_VULKAN
         engine.enable_prefix_cache = prefix_cache;
@@ -4578,7 +4686,7 @@ int main(int argc, char** argv) {
     srv_ctx.debug_allowed_dir    = debug_allowed_dir;
     srv_ctx.allowed_cors_origins = allowed_cors_origins;
 #if STRIX_HAS_VULKAN
-    srv_ctx.steer_active.store(!srv_ctx.is_gemma4 && try_steering_enabled(engine.runner));
+    srv_ctx.steer_active.store(!srv_ctx.is_gemma4 && !srv_ctx.is_dory2 && try_steering_enabled(engine.runner));
 #else
     srv_ctx.steer_active.store(false);
 #endif
@@ -4661,6 +4769,22 @@ int main(int argc, char** argv) {
                     srv_ctx.gemma4->has_mtp() ? srv_ctx.gemma4->mtp_shortlist_size() : 0,
                     (srv_ctx.gemma4_vision && srv_ctx.gemma4_vision->is_initialized()) ? "ON" : "OFF",
                     (srv_ctx.gemma4_audio && srv_ctx.gemma4_audio->is_initialized()) ? "ON" : "OFF",
+                    default_effort.empty() ? "auto" : default_effort.c_str(),
+                    srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
+                    srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
+    } else if (srv_ctx.is_dory2 && srv_ctx.dory2) {
+        std::printf("[strix-serve] Listening on http://%s:%d (%s, %s, Physical=%d, Loops=%d/%d, Virtual=%d, KvMode=%s(attn_slots=%d,gdp_slots=%d), Ctx=%d, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+                    host.c_str(), port,
+                    srv_ctx.dory2_model_name.c_str(),
+                    srv_ctx.dory2->execution_backend(),
+                    srv_ctx.dory2->config().n_physical,
+                    srv_ctx.dory2->config().num_loops,
+                    srv_ctx.dory2->config().max_loops,
+                    srv_ctx.dory2->config().n_virtual,
+                    strix::dory2_kv_cache_mode_name(srv_ctx.dory2->config().kv_cache_mode),
+                    srv_ctx.dory2->config().n_attn_kv_slots,
+                    srv_ctx.dory2->config().n_gdp_slots,
+                    srv_ctx.dory2->config().max_seq_len,
                     default_effort.empty() ? "auto" : default_effort.c_str(),
                     srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
                     srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
