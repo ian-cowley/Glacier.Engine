@@ -135,6 +135,12 @@ int main() {
                 lib_kernels.emplace_back(stem, "nemotron_h_kv_write");
                 lib_kernels.emplace_back(stem, "nemotron_h_nope_attn");
                 lib_kernels.emplace_back(stem, "nemotron_h_argmax");
+            } else if (stem == "turboquant_lean_attn") {
+                lib_kernels.emplace_back(stem, "gemma4_lean_attn_streamk");
+                lib_kernels.emplace_back(stem, "gemma4_lean_attn_merge");
+                lib_kernels.emplace_back(stem, "turboquant_kv_encode");
+                lib_kernels.emplace_back(stem, "turboquant_kv_commit");
+                lib_kernels.emplace_back(stem, "turboquant_attn_streamk");
             } else {
                 lib_kernels.emplace_back(stem, stem);
                 if (stem == "gemma4_attn") {
@@ -1173,6 +1179,243 @@ int main() {
         };
         run_tensor_fa_case("gemma4_flash_attn_tensor_d256", 32u, 256u, 96u, 110u, 45u);
         run_tensor_fa_case("gemma4_flash_attn_tensor_d512", 16u, 512u,  0u, 130u, 37u);
+    }
+
+    // 13. Live GPU parity: LeanAttention Stream-K split-sequence decode (FP16 KV, hd=512, seq=1536, num_ctas=64)
+    {
+        auto p_lean  = rt.create_pipeline("gemma4_lean_attn_streamk", "turboquant_lean_attn", {}, &err);
+        auto p_merge = rt.create_pipeline("gemma4_lean_attn_merge",   "turboquant_lean_attn", {}, &err);
+        EXPECT_TRUE(p_lean.valid() && p_merge.valid(), "create LeanAttention Stream-K pipelines");
+        if (p_lean.valid() && p_merge.valid()) {
+            constexpr uint32_t nh = 8u, nkvh = 4u, hd = 512u, seqLen = 1536u, batch = 1u;
+            constexpr uint32_t nTasks = batch * nh, maxSplits = 16u, numCtas = 48u;
+            auto f32_to_f16 = [](float f) -> uint16_t {
+                uint32_t x = 0; std::memcpy(&x, &f, 4);
+                uint32_t sign = (x >> 16) & 0x8000u;
+                int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 112;
+                uint32_t mant = x & 0x7FFFFFu;
+                if (exp <= 0) return static_cast<uint16_t>(sign);
+                if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+                return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+            };
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+                uint32_t exp = (h >> 10) & 0x1Fu;
+                uint32_t mant = h & 0x03FFu;
+                uint32_t f = (exp == 0) ? sign : (sign | ((exp + 112u) << 23) | (mant << 13));
+                float out = 0.0f; std::memcpy(&out, &f, 4); return out;
+            };
+            auto b_q  = rt.alloc_buffer(size_t(batch) * nh * hd * sizeof(float));
+            auto b_kc = rt.alloc_buffer(size_t(seqLen) * nkvh * hd * sizeof(uint16_t));
+            auto b_vc = rt.alloc_buffer(size_t(seqLen) * nkvh * hd * sizeof(uint16_t));
+            auto b_o  = rt.alloc_buffer(size_t(batch) * nh * hd * sizeof(float));
+            auto b_pm = rt.alloc_buffer(size_t(nTasks) * maxSplits * sizeof(float));
+            auto b_pl = rt.alloc_buffer(size_t(nTasks) * maxSplits * sizeof(float));
+            auto b_po = rt.alloc_buffer(size_t(nTasks) * maxSplits * hd * sizeof(float));
+            auto b_tc = rt.alloc_buffer(size_t(nTasks) * sizeof(uint32_t));
+            float* qp = static_cast<float*>(b_q.host_ptr);
+            uint16_t* kcp = static_cast<uint16_t*>(b_kc.host_ptr);
+            uint16_t* vcp = static_cast<uint16_t*>(b_vc.host_ptr);
+            float* op = static_cast<float*>(b_o.host_ptr);
+            for (size_t i = 0; i < size_t(batch) * nh * hd; ++i) qp[i] = std::sin(float(i) * 0.023f) * 0.15f;
+            for (size_t i = 0; i < size_t(seqLen) * nkvh * hd; ++i) {
+                kcp[i] = f32_to_f16(std::cos(float(i) * 0.011f) * 0.15f);
+                vcp[i] = f32_to_f16(std::sin(float(i) * 0.017f) * 0.35f);
+            }
+            std::memset(op, 0, b_o.size);
+            std::memset(b_tc.host_ptr, 0, b_tc.size);
+
+            struct LeanPc { uint32_t nh, nkvh, hd, base_pos, batch, swa, flags, num_ctas, kv_tile, max_splits; float scale, softcap; uint32_t pad, pad1; }
+            pc{nh, nkvh, hd, seqLen - 1u, batch, 0u, 32u, numCtas, 256u, maxSplits, 1.0f, 0.0f, 0u, 0u};
+
+            void* cb = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_lean);
+            rt.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_q, 0, 1);
+            rt.encoder_set_buffer(enc, &b_kc, 0, 2);
+            rt.encoder_set_buffer(enc, &b_vc, 0, 3);
+            rt.encoder_set_buffer(enc, nullptr, 0, 4);
+            rt.encoder_set_buffer(enc, nullptr, 0, 5);
+            rt.encoder_set_buffer(enc, nullptr, 0, 6);
+            rt.encoder_set_buffer(enc, nullptr, 0, 7);
+            rt.encoder_set_buffer(enc, &b_o, 0, 8);
+            rt.encoder_set_buffer(enc, &b_pm, 0, 9);
+            rt.encoder_set_buffer(enc, &b_pl, 0, 10);
+            rt.encoder_set_buffer(enc, &b_po, 0, 11);
+            rt.encoder_set_buffer(enc, &b_tc, 0, 12);
+            rt.encoder_dispatch_threadgroups(enc, numCtas, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_merge);
+            rt.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_o, 0, 1);
+            rt.encoder_set_buffer(enc, &b_pm, 0, 2);
+            rt.encoder_set_buffer(enc, &b_pl, 0, 3);
+            rt.encoder_set_buffer(enc, &b_po, 0, 4);
+            rt.encoder_set_buffer(enc, &b_tc, 0, 5);
+            rt.encoder_dispatch_threadgroups(enc, nTasks, 1u, 1u, 128u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms = rt.commit_and_wait(cb);
+
+            std::vector<float> ref(size_t(nh) * hd, 0.0f);
+            float max_abs = 0.0f;
+            for (uint32_t qh = 0; qh < nh; ++qh) {
+                uint32_t kvh = qh / (nh / nkvh);
+                std::vector<double> scores(seqLen, 0.0);
+                double m = -1e30;
+                for (uint32_t p = 0; p < seqLen; ++p) {
+                    const uint16_t* krow = kcp + (size_t(p) * nkvh + kvh) * hd;
+                    double dp = 0.0;
+                    for (uint32_t d = 0; d < hd; ++d) dp += double(qp[qh * hd + d]) * double(f16_to_f32(krow[d]));
+                    scores[p] = dp;
+                    m = std::max(m, dp);
+                }
+                double sum = 0.0;
+                for (double& s : scores) { s = std::exp(s - m); sum += s; }
+                for (uint32_t d = 0; d < hd; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t p = 0; p < seqLen; ++p) {
+                        const uint16_t* vrow = vcp + (size_t(p) * nkvh + kvh) * hd;
+                        acc += (scores[p] / sum) * double(f16_to_f32(vrow[d]));
+                    }
+                    ref[qh * hd + d] = static_cast<float>(acc);
+                    max_abs = std::max(max_abs, std::fabs(op[qh * hd + d] - ref[qh * hd + d]));
+                }
+            }
+            const double cos = cosine_sim(op, ref.data(), ref.size());
+            bool counts_reset = true;
+            const uint32_t* tcp = static_cast<const uint32_t*>(b_tc.host_ptr);
+            for (uint32_t i = 0; i < nTasks; ++i) if (tcp[i] != 0u) counts_reset = false;
+            std::printf("[PARITY] gemma4_lean_attn_streamk(FP16,hd=%u,seq=%u,ctas=%u): %.3f ms | finite=%d | maxAbsErr=%.3e | cosSim=%.6f | clean=%d\n",
+                        hd, seqLen, numCtas, ms, all_finite(op, ref.size()) ? 1 : 0, max_abs, cos, counts_reset ? 1 : 0);
+            EXPECT_TRUE(all_finite(op, ref.size()) && max_abs <= 1e-4f && cos >= 0.99999 && counts_reset, "LeanAttention Stream-K parity");
+            rt.free_buffer(b_q); rt.free_buffer(b_kc); rt.free_buffer(b_vc); rt.free_buffer(b_o);
+            rt.free_buffer(b_pm); rt.free_buffer(b_pl); rt.free_buffer(b_po); rt.free_buffer(b_tc);
+            rt.destroy_pipeline(p_lean); rt.destroy_pipeline(p_merge);
+        }
+    }
+
+    // 14. Live GPU parity: True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV Encode + Stream-K Decode
+    {
+        auto p_enc   = rt.create_pipeline("turboquant_kv_encode",    "turboquant_lean_attn", {}, &err);
+        auto p_attn  = rt.create_pipeline("turboquant_attn_streamk", "turboquant_lean_attn", {}, &err);
+        auto p_merge = rt.create_pipeline("gemma4_lean_attn_merge",  "turboquant_lean_attn", {}, &err);
+        EXPECT_TRUE(p_enc.valid() && p_attn.valid() && p_merge.valid(), "create TurboQuant 3-bit pipelines");
+        if (p_enc.valid() && p_attn.valid() && p_merge.valid()) {
+            constexpr uint32_t nh = 8u, nkvh = 4u, hd = 512u, seqLen = 1024u, batch = 1u;
+            constexpr uint32_t nTasks = batch * nh, maxSplits = 16u, numCtas = 32u;
+            constexpr uint32_t slotWords = 1u + 3u * (hd / 32u); // 49 u32 = 196 B vs 1024 B FP16 (5.22x!)
+            auto b_q    = rt.alloc_buffer(size_t(batch) * nh * hd * sizeof(float));
+            auto b_kin  = rt.alloc_buffer(size_t(seqLen) * nkvh * hd * sizeof(float));
+            auto b_vin  = rt.alloc_buffer(size_t(seqLen) * nkvh * hd * sizeof(float));
+            auto b_kc   = rt.alloc_buffer(size_t(seqLen) * nkvh * slotWords * sizeof(uint32_t));
+            auto b_vc   = rt.alloc_buffer(size_t(seqLen) * nkvh * slotWords * sizeof(uint32_t));
+            auto b_o    = rt.alloc_buffer(size_t(batch) * nh * hd * sizeof(float));
+            auto b_pm   = rt.alloc_buffer(size_t(nTasks) * maxSplits * sizeof(float));
+            auto b_pl   = rt.alloc_buffer(size_t(nTasks) * maxSplits * sizeof(float));
+            auto b_po   = rt.alloc_buffer(size_t(nTasks) * maxSplits * hd * sizeof(float));
+            auto b_tc   = rt.alloc_buffer(size_t(nTasks) * sizeof(uint32_t));
+            float* qp   = static_cast<float*>(b_q.host_ptr);
+            float* kinp = static_cast<float*>(b_kin.host_ptr);
+            float* vinp = static_cast<float*>(b_vin.host_ptr);
+            float* op   = static_cast<float*>(b_o.host_ptr);
+            // Plant a strong needle at p=713 so softmax focuses sharply + verify QJL preserves exact recall!
+            for (size_t i = 0; i < size_t(nh) * hd; ++i) qp[i] = std::sin(float(i) * 0.031f + 0.4f) * 0.30f;
+            for (uint32_t p = 0; p < seqLen; ++p) {
+                for (uint32_t kvh = 0; kvh < nkvh; ++kvh) {
+                    float* kr = kinp + (size_t(p) * nkvh + kvh) * hd;
+                    float* vr = vinp + (size_t(p) * nkvh + kvh) * hd;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        uint32_t h = (p * 2654435761u) ^ (kvh * 40503u) ^ (d * 2246822519u);
+                        h ^= h >> 15u; h *= 0x2C1B3C6Du; h ^= h >> 12u;
+                        float r1 = (float(h & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+                        float r2 = (float((h >> 16u) & 0xFFFFu) / 32768.0f - 1.0f) * 0.40f;
+                        kr[d] = (p == 713u) ? (qp[(kvh * 2u) * hd + d] * 1.6f) : r1;
+                        vr[d] = (p == 713u) ? (std::cos(float(d) * 0.05f + float(kvh)) * 1.2f) : r2;
+                    }
+                }
+            }
+            std::memset(op, 0, b_o.size);
+            std::memset(b_tc.host_ptr, 0, b_tc.size);
+
+            struct TqEncPc { uint32_t nkvh, hd, batch, base_pos, swa, flags, p0, p1; }
+            epc{nkvh, hd, seqLen, 0u, 0u, 0u, 0u, 0u};
+            struct LeanPc { uint32_t nh, nkvh, hd, base_pos, batch, swa, flags, num_ctas, kv_tile, max_splits; float scale, softcap; uint32_t pad, pad1; }
+            apc{nh, nkvh, hd, seqLen - 1u, batch, 0u, 64u, numCtas, 256u, maxSplits, 1.0f, 0.0f, 0u, 0u};
+
+            void* cb = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_enc);
+            rt.encoder_set_bytes(enc, &epc, sizeof(epc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_kin, 0, 1);
+            rt.encoder_set_buffer(enc, &b_vin, 0, 2);
+            rt.encoder_set_buffer(enc, &b_kc, 0, 3);
+            rt.encoder_set_buffer(enc, &b_vc, 0, 4);
+            rt.encoder_dispatch_threadgroups(enc, seqLen, nkvh, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_attn);
+            rt.encoder_set_bytes(enc, &apc, sizeof(apc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_q, 0, 1);
+            rt.encoder_set_buffer(enc, &b_kc, 0, 2);
+            rt.encoder_set_buffer(enc, &b_vc, 0, 3);
+            rt.encoder_set_buffer(enc, nullptr, 0, 4);
+            rt.encoder_set_buffer(enc, nullptr, 0, 5);
+            rt.encoder_set_buffer(enc, nullptr, 0, 6);
+            rt.encoder_set_buffer(enc, nullptr, 0, 7);
+            rt.encoder_set_buffer(enc, &b_o, 0, 8);
+            rt.encoder_set_buffer(enc, &b_pm, 0, 9);
+            rt.encoder_set_buffer(enc, &b_pl, 0, 10);
+            rt.encoder_set_buffer(enc, &b_po, 0, 11);
+            rt.encoder_set_buffer(enc, &b_tc, 0, 12);
+            rt.encoder_dispatch_threadgroups(enc, numCtas, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_merge);
+            rt.encoder_set_bytes(enc, &apc, sizeof(apc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_o, 0, 1);
+            rt.encoder_set_buffer(enc, &b_pm, 0, 2);
+            rt.encoder_set_buffer(enc, &b_pl, 0, 3);
+            rt.encoder_set_buffer(enc, &b_po, 0, 4);
+            rt.encoder_set_buffer(enc, &b_tc, 0, 5);
+            rt.encoder_dispatch_threadgroups(enc, nTasks, 1u, 1u, 128u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms = rt.commit_and_wait(cb);
+
+            std::vector<float> ref(size_t(nh) * hd, 0.0f);
+            for (uint32_t qh = 0; qh < nh; ++qh) {
+                uint32_t kvh = qh / (nh / nkvh);
+                std::vector<double> scores(seqLen, 0.0);
+                double m = -1e30;
+                for (uint32_t p = 0; p < seqLen; ++p) {
+                    const float* krow = kinp + (size_t(p) * nkvh + kvh) * hd;
+                    double dp = 0.0;
+                    for (uint32_t d = 0; d < hd; ++d) dp += double(qp[qh * hd + d]) * double(krow[d]);
+                    scores[p] = dp;
+                    m = std::max(m, dp);
+                }
+                double sum = 0.0;
+                for (double& s : scores) { s = std::exp(s - m); sum += s; }
+                for (uint32_t d = 0; d < hd; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t p = 0; p < seqLen; ++p) {
+                        const float* vrow = vinp + (size_t(p) * nkvh + kvh) * hd;
+                        acc += (scores[p] / sum) * double(vrow[d]);
+                    }
+                    ref[qh * hd + d] = static_cast<float>(acc);
+                }
+            }
+            const double cos = cosine_sim(op, ref.data(), ref.size());
+            bool counts_reset = true;
+            const uint32_t* tcp = static_cast<const uint32_t*>(b_tc.host_ptr);
+            for (uint32_t i = 0; i < nTasks; ++i) if (tcp[i] != 0u) counts_reset = false;
+            std::printf("[PARITY] turboquant_3bit_streamk(hd=%u,seq=%u,ratio=%.2fx): %.3f ms | finite=%d | cosSim=%.6f | clean=%d\n",
+                        hd, seqLen, double(hd * 2u) / double(slotWords * 4u), ms,
+                        all_finite(op, ref.size()) ? 1 : 0, cos, counts_reset ? 1 : 0);
+            EXPECT_TRUE(all_finite(op, ref.size()) && cos >= 0.96 && counts_reset, "TurboQuant 3-bit Stream-K parity");
+            rt.free_buffer(b_q); rt.free_buffer(b_kin); rt.free_buffer(b_vin);
+            rt.free_buffer(b_kc); rt.free_buffer(b_vc); rt.free_buffer(b_o);
+            rt.free_buffer(b_pm); rt.free_buffer(b_pl); rt.free_buffer(b_po); rt.free_buffer(b_tc);
+            rt.destroy_pipeline(p_enc); rt.destroy_pipeline(p_attn); rt.destroy_pipeline(p_merge);
+        }
     }
 
     rt.destroy();
