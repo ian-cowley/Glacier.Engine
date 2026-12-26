@@ -1291,7 +1291,14 @@ double ExpertMemoryManager::compute_eviction_score(const Tier0Slot& slot) const 
     const double tau = std::max(1.0, cfg_.lfu_decay_tau);
     const double decay = std::exp2(-static_cast<double>(dt) / tau);
     const double recency_bonus = 1.0 / (1.0 + static_cast<double>(dt));
-    return slot.freq * decay + recency_bonus;
+    double score = slot.freq * decay + recency_bonus;
+    if (cfg_.shallow_retention_bias > 0.0 && cfg_.total_layers > 1) {
+        const double depth_frac = std::clamp(
+            static_cast<double>(slot.key.layer()) / static_cast<double>(cfg_.total_layers - 1),
+            0.0, 1.0);
+        score *= (1.0 + cfg_.shallow_retention_bias * (1.0 - depth_frac));
+    }
+    return score;
 }
 
 uint32_t ExpertMemoryManager::select_tier0_victim_locked() const noexcept {
@@ -1654,7 +1661,16 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
     if (to_copy.empty()) return;
 
 #if STRIX_HAS_VULKAN
-    const bool use_async = (vk_ && vk_->device() != VK_NULL_HANDLE &&
+    // On host-visible UMA slabs (slot.host_ptr != nullptr), a single direct memcpy avoids
+    // double-copying through WC staging_ring_ and eliminates extra vkQueueSubmit/fence overhead.
+    bool all_host_visible = true;
+    for (const auto& pc : to_copy) {
+        if (tier0_slots_[pc.slot_idx].host_ptr == nullptr) {
+            all_host_visible = false;
+            break;
+        }
+    }
+    const bool use_async = (!all_host_visible && vk_ && vk_->device() != VK_NULL_HANDLE &&
                             cfg_.enable_async_prefetch != 0 && !staging_ring_.empty());
     if (use_async) {
         uint32_t ring_idx = UINT32_MAX;
@@ -1795,22 +1811,320 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
     for (const auto& pc : to_copy) {
         size_t got = 0;
         const bool loaded = load_source_bytes_unlocked(pc.src, tmp.data(), slot_size_bytes_, &got);
-        std::lock_guard<std::mutex> relock(mu_);
-        auto it = key_to_tier0_.find(pc.key);
-        if (it != key_to_tier0_.end() && it->second == pc.slot_idx) {
-            Tier0Slot& s = tier0_slots_[pc.slot_idx];
-            if (loaded && upload_tier0_slot_sync(s, tmp.data(), got)) {
-                s.tier = ExpertResidencyTier::Tier0Device;
-                s.seeded_pending_load = false;
-                s.inflight_ring_idx = UINT32_MAX;
-                telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                key_to_tier0_.erase(pc.key);
-                s.occupied = false;
-                s.key = {};
-                s.tier = ExpertResidencyTier::Tier2Disk;
+        bool uploaded = false;
+        {
+            std::lock_guard<std::mutex> relock(mu_);
+            auto it = key_to_tier0_.find(pc.key);
+            if (it != key_to_tier0_.end() && it->second == pc.slot_idx) {
+                Tier0Slot& s = tier0_slots_[pc.slot_idx];
+                if (loaded && upload_tier0_slot_sync(s, tmp.data(), got)) {
+                    s.tier = ExpertResidencyTier::Tier0Device;
+                    s.seeded_pending_load = false;
+                    s.inflight_ring_idx = UINT32_MAX;
+                    telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+                    uploaded = true;
+                } else {
+                    key_to_tier0_.erase(pc.key);
+                    s.occupied = false;
+                    s.key = {};
+                    s.tier = ExpertResidencyTier::Tier2Disk;
+                }
             }
         }
+        if (uploaded) {
+            maybe_release_source_host_pages(pc.src);
+        }
+    }
+}
+
+uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
+                                                           const uint32_t* expert_ids,
+                                                           uint32_t k,
+                                                           bool respect_admission) {
+    if (!initialized_ || !expert_ids || k == 0 || tier0_slots_.empty() || is_layer_forced_cpu(layer)) {
+        return 0u;
+    }
+
+    struct PendingCopy {
+        ExpertKey         key;
+        uint32_t          slot_idx;
+        ExpertSliceSource src;
+    };
+    std::vector<PendingCopy> to_copy;
+
+    std::unique_lock<std::mutex> lk(mu_);
+    retire_completed_staging_locked();
+
+    to_copy.reserve(k);
+    for (uint32_t i = 0; i < k; ++i) {
+        const ExpertKey key = ExpertKey::make(layer, expert_ids[i]);
+        auto it = key_to_tier0_.find(key);
+        if (it != key_to_tier0_.end()) {
+            // Already resident or in-flight — no extra DMA and no profile distortion
+            continue;
+        }
+        auto sit = sources_.find(key);
+        if (sit == sources_.end()) continue;
+
+        bool duplicate = false;
+        for (const auto& pc : to_copy) {
+            if (pc.key == key) { duplicate = true; break; }
+        }
+        if (duplicate) continue;
+
+        double init_freq = 1.0;
+        const bool pool_full = (key_to_tier0_.size() >= tier0_slots_.size());
+        if (pool_full && respect_admission) {
+            // Thrash-proof Fate admission: once Tier 0 is full, only allow speculative eviction
+            // for decisively hotter experts (decayed heat >= admission_min_hits and shallow-weighted
+            // score >= 2.0x the coldest unpinned victim), capped at 2 speculative evictions per call.
+            if (to_copy.size() >= 2u) {
+                break;
+            }
+            double cand_score = 1.0;
+            if (cfg_.admission_min_hits > 1u) {
+                auto mit = miss_tracker_.find(key);
+                if (mit == miss_tracker_.end()) {
+                    continue;
+                }
+                const double tau = std::max(1.0, cfg_.lfu_decay_tau);
+                const uint64_t dt = (current_step_ >= mit->second.last_step)
+                    ? (current_step_ - mit->second.last_step) : 0ULL;
+                const double decayed = mit->second.count * std::exp2(-static_cast<double>(dt) / tau);
+                if (decayed + 1.0 + 1e-9 < static_cast<double>(cfg_.admission_min_hits)) {
+                    continue;
+                }
+                cand_score = decayed + 1.0;
+            }
+            const uint32_t candidate_victim = select_tier0_victim_locked();
+            if (candidate_victim == UINT32_MAX) continue;
+            if (tier0_slots_[candidate_victim].occupied) {
+                const double victim_score = compute_eviction_score(tier0_slots_[candidate_victim]);
+                double cand_weighted = cand_score;
+                if (cfg_.shallow_retention_bias > 0.0 && cfg_.total_layers > 1) {
+                    const double depth_frac = std::clamp(
+                        static_cast<double>(layer) / static_cast<double>(cfg_.total_layers - 1),
+                        0.0, 1.0);
+                    cand_weighted *= (1.0 + cfg_.shallow_retention_bias * (1.0 - depth_frac));
+                }
+                if (cand_weighted + 1e-9 < victim_score * 2.0) {
+                    continue;
+                }
+            }
+            init_freq = cand_score;
+            miss_tracker_.erase(key);
+        }
+
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_freq);
+        if (slot_idx == UINT32_MAX) break;
+
+        tier0_slots_[slot_idx].tier = ExpertResidencyTier::InFlightDma;
+        to_copy.push_back({key, slot_idx, sit->second});
+    }
+
+    if (to_copy.empty()) return 0u;
+
+#if STRIX_HAS_VULKAN
+    // On host-visible UMA slabs (slot.host_ptr != nullptr), a single direct memcpy avoids
+    // double-copying through WC staging_ring_ and eliminates extra vkQueueSubmit/fence overhead.
+    bool all_host_visible = true;
+    for (const auto& pc : to_copy) {
+        if (tier0_slots_[pc.slot_idx].host_ptr == nullptr) {
+            all_host_visible = false;
+            break;
+        }
+    }
+    const bool use_async = (!all_host_visible && vk_ && vk_->device() != VK_NULL_HANDLE &&
+                            cfg_.enable_async_prefetch != 0 && !staging_ring_.empty());
+    if (use_async) {
+        uint32_t ring_idx = UINT32_MAX;
+        for (uint32_t r = 0; r < static_cast<uint32_t>(staging_ring_.size()); ++r) {
+            if (staging_ring_[r].state == StagingState::Free && staging_ring_[r].waiters == 0) {
+                ring_idx = r;
+                break;
+            }
+        }
+        if (ring_idx != UINT32_MAX) {
+            StagingRingSlot& rs = staging_ring_[ring_idx];
+            const size_t ring_cap = rs.xfer.capacity_bytes();
+            const uint32_t max_in_ring = static_cast<uint32_t>(ring_cap / slot_size_bytes_);
+            const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(to_copy.size()), max_in_ring);
+            if (count > 0) {
+                uint8_t* stage_ptr = static_cast<uint8_t*>(rs.xfer.mapped_ptr());
+                TransferStagingBuffer* xfer_ptr = &rs.xfer;
+                std::vector<PendingCopy> batch(to_copy.begin(), to_copy.begin() + count);
+                for (size_t j = count; j < to_copy.size(); ++j) {
+                    Tier0Slot& s = tier0_slots_[to_copy[j].slot_idx];
+                    if (s.tier == ExpertResidencyTier::InFlightDma) {
+                        key_to_tier0_.erase(s.key);
+                        s.occupied = false;
+                        s.key = {};
+                        s.inflight_ring_idx = UINT32_MAX;
+                        s.inflight_seq = 0;
+                        s.tier = ExpertResidencyTier::Tier2Disk;
+                    }
+                }
+
+                const uint64_t my_seq = next_submission_seq_++;
+                const uint64_t tl = next_timeline_val_.fetch_add(1, std::memory_order_relaxed);
+                rs.state = StagingState::Preparing;
+                rs.submission_seq = my_seq;
+                rs.timeline_val = tl;
+                rs.wait_in_progress = false;
+                rs.pending_slots.clear();
+
+                const uint32_t first_slab = tier0_slots_[batch[0].slot_idx].slab_idx;
+                const VkBufferRef first_slab_ref = tier0_slabs_[first_slab];
+                std::vector<size_t> src_offs, dst_offs, sizes;
+                struct SecondaryCopy {
+                    VkBufferRef slab_ref;
+                    size_t      stage_off;
+                    size_t      dst_off;
+                    size_t      bytes;
+                };
+                std::vector<SecondaryCopy> secondary_copies;
+
+                for (uint32_t j = 0; j < count; ++j) {
+                    Tier0Slot& ts = tier0_slots_[batch[j].slot_idx];
+                    ts.inflight_ring_idx = ring_idx;
+                    ts.inflight_seq = my_seq;
+                    rs.pending_slots.push_back({layer, batch[j].slot_idx});
+                    const size_t st_off = static_cast<size_t>(j) * slot_size_bytes_;
+                    if (ts.slab_idx == first_slab) {
+                        src_offs.push_back(st_off);
+                        dst_offs.push_back(ts.offset_in_slab);
+                        sizes.push_back(batch[j].src.byte_size);
+                    } else {
+                        secondary_copies.push_back(
+                            {tier0_slabs_[ts.slab_idx], st_off, ts.offset_in_slab, batch[j].src.byte_size});
+                    }
+                }
+                lk.unlock();
+
+                bool all_loaded = true;
+                for (uint32_t j = 0; j < count; ++j) {
+                    size_t got = 0;
+                    if (!load_source_bytes_unlocked(batch[j].src,
+                                                    stage_ptr + static_cast<size_t>(j) * slot_size_bytes_,
+                                                    slot_size_bytes_,
+                                                    &got)) {
+                        all_loaded = false;
+                        break;
+                    }
+                }
+
+                bool submitted = false;
+                if (all_loaded) {
+                    std::lock_guard<std::mutex> xlk(vk_transfer_mu_);
+                    submitted = vk_->submit_async_copy_regions(
+                        *xfer_ptr,
+                        first_slab_ref,
+                        src_offs.data(),
+                        dst_offs.data(),
+                        sizes.data(),
+                        static_cast<uint32_t>(sizes.size()),
+                        tl);
+                    if (submitted) {
+                        for (const auto& sc : secondary_copies) {
+                            (void)vk_->upload_to_buffer(sc.slab_ref,
+                                                        stage_ptr + sc.stage_off,
+                                                        sc.bytes,
+                                                        sc.dst_off);
+                        }
+                    }
+                }
+
+                lk.lock();
+                auto& rs_now = staging_ring_[ring_idx];
+                if (submitted && rs_now.submission_seq == my_seq && rs_now.state == StagingState::Preparing) {
+                    rs_now.state = StagingState::Submitted;
+                    telemetry_.fate_prefetches_issued.fetch_add(count, std::memory_order_relaxed);
+                    lk.unlock();
+                    for (const auto& pc : batch) {
+                        maybe_release_source_host_pages(pc.src);
+                    }
+                    staging_cv_.notify_all();
+                    return count;
+                }
+                if (rs_now.submission_seq == my_seq && rs_now.state == StagingState::Preparing) {
+                    rs_now.state = StagingState::Free;
+                    rs_now.pending_slots.clear();
+                }
+                for (const auto& pc : batch) {
+                    Tier0Slot& s = tier0_slots_[pc.slot_idx];
+                    if (s.tier == ExpertResidencyTier::InFlightDma &&
+                        s.inflight_ring_idx == ring_idx &&
+                        s.inflight_seq == my_seq) {
+                        key_to_tier0_.erase(s.key);
+                        s.occupied = false;
+                        s.key = {};
+                        s.inflight_ring_idx = UINT32_MAX;
+                        s.inflight_seq = 0;
+                        s.tier = ExpertResidencyTier::Tier2Disk;
+                    }
+                }
+                staging_cv_.notify_all();
+                return 0u;
+            }
+        }
+    }
+#endif
+
+    // Synchronous / UMA direct-memcpy fallback path
+    lk.unlock();
+    uint32_t scheduled = 0u;
+    std::vector<uint8_t> tmp;
+    for (const auto& pc : to_copy) {
+        const uint8_t* ptr = (pc.src.part_count == 0u) ? pc.src.host_ptr : nullptr;
+        size_t got = pc.src.byte_size;
+        bool loaded = true;
+        if (!ptr && pc.src.part_count == 0u) {
+            tmp.resize(slot_size_bytes_);
+            loaded = load_source_bytes_unlocked(pc.src, tmp.data(), slot_size_bytes_, &got);
+            ptr = tmp.data();
+        }
+        bool uploaded = false;
+        {
+            std::lock_guard<std::mutex> relock(mu_);
+            auto it = key_to_tier0_.find(pc.key);
+            if (it != key_to_tier0_.end() && it->second == pc.slot_idx) {
+                Tier0Slot& s = tier0_slots_[pc.slot_idx];
+                if (loaded && upload_tier0_source_sync(s, pc.src, ptr, got)) {
+                    s.tier = ExpertResidencyTier::Tier0Device;
+                    s.seeded_pending_load = false;
+                    s.inflight_ring_idx = UINT32_MAX;
+                    s.inflight_seq = 0;
+                    telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+                    telemetry_.fate_prefetches_issued.fetch_add(1, std::memory_order_relaxed);
+                    ++scheduled;
+                    uploaded = true;
+                } else {
+                    key_to_tier0_.erase(pc.key);
+                    s.occupied = false;
+                    s.key = {};
+                    s.tier = ExpertResidencyTier::Tier2Disk;
+                }
+            }
+        }
+        if (uploaded) {
+            maybe_release_source_host_pages(pc.src);
+        }
+    }
+    return scheduled;
+}
+
+void ExpertMemoryManager::record_fate_prediction_accuracy(uint32_t matched_count, uint32_t actual_count) noexcept {
+    if (matched_count > 0u) {
+        telemetry_.fate_router_hits.fetch_add(matched_count, std::memory_order_relaxed);
+    }
+    if (actual_count > 0u) {
+        telemetry_.fate_router_evals.fetch_add(actual_count, std::memory_order_relaxed);
+    }
+}
+
+void ExpertMemoryManager::record_fate_prefetch_hit(uint32_t count) noexcept {
+    if (count > 0u) {
+        telemetry_.fate_prefetch_hits.fetch_add(count, std::memory_order_relaxed);
     }
 }
 
@@ -2299,8 +2613,12 @@ ExpertMemoryTelemetry ExpertMemoryManager::telemetry() const noexcept {
     t.cpu_split_events    = telemetry_.cpu_split_events.load(std::memory_order_relaxed);
     t.evictions           = telemetry_.evictions.load(std::memory_order_relaxed);
     t.dma_promotions      = telemetry_.dma_promotions.load(std::memory_order_relaxed);
-    t.profile_seeded      = telemetry_.profile_seeded.load(std::memory_order_relaxed);
-    t.host_bytes_released = telemetry_.host_bytes_released.load(std::memory_order_relaxed);
+    t.profile_seeded         = telemetry_.profile_seeded.load(std::memory_order_relaxed);
+    t.host_bytes_released    = telemetry_.host_bytes_released.load(std::memory_order_relaxed);
+    t.fate_prefetches_issued = telemetry_.fate_prefetches_issued.load(std::memory_order_relaxed);
+    t.fate_prefetch_hits     = telemetry_.fate_prefetch_hits.load(std::memory_order_relaxed);
+    t.fate_router_evals      = telemetry_.fate_router_evals.load(std::memory_order_relaxed);
+    t.fate_router_hits       = telemetry_.fate_router_hits.load(std::memory_order_relaxed);
     return t;
 }
 
@@ -2314,6 +2632,10 @@ void ExpertMemoryManager::reset_telemetry() noexcept {
     telemetry_.dma_promotions.store(0, std::memory_order_relaxed);
     telemetry_.profile_seeded.store(0, std::memory_order_relaxed);
     telemetry_.host_bytes_released.store(0, std::memory_order_relaxed);
+    telemetry_.fate_prefetches_issued.store(0, std::memory_order_relaxed);
+    telemetry_.fate_prefetch_hits.store(0, std::memory_order_relaxed);
+    telemetry_.fate_router_evals.store(0, std::memory_order_relaxed);
+    telemetry_.fate_router_hits.store(0, std::memory_order_relaxed);
 }
 
 bool ExpertMemoryManager::save_profile(const std::string& path, std::string* err) const {

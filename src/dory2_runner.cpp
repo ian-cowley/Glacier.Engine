@@ -1217,6 +1217,7 @@ bool Dory2Runner::init_loaded_archive(const Dory2LoadOptions& opts, std::string*
         destroy();
         return false;
     }
+    set_early_exit(opts.early_exit_tau, opts.early_exit_min_loops);
 
     if (weights_.archive.has_kv("tokenizer.ggml.tokens")) {
         std::string terr;
@@ -1486,6 +1487,7 @@ bool Dory2Runner::rebuild_runtime_state(std::string* err) {
     cur_.resize(B * static_cast<size_t>(c.d_model));
     input_h_.resize(B * static_cast<size_t>(c.d_model));
     state_.resize(B * static_cast<size_t>(c.d_model));
+    prev_state_.resize(B * static_cast<size_t>(c.d_model));
     loop_input_.resize(B * static_cast<size_t>(c.d_model));
     residual_.resize(B * static_cast<size_t>(c.d_model));
     normed_.resize(B * static_cast<size_t>(c.d_model));
@@ -1570,6 +1572,7 @@ bool Dory2Runner::set_num_loops(int32_t num_loops, int32_t kv_cache_mode, std::s
 
 void Dory2Runner::reset() {
     cur_pos_ = 0;
+    adaptive_stats_ = {};
     for (auto& slot : attn_kv_) {
         std::fill(slot.k_cache.begin(), slot.k_cache.end(), 0.0f);
         std::fill(slot.v_cache.begin(), slot.v_cache.end(), 0.0f);
@@ -1886,7 +1889,16 @@ void Dory2Runner::cpu_forward_batch(const int32_t* tokens, int32_t n_tokens, int
     std::memcpy(input_h_.data(), cur_.data(), vec_bytes);
     std::memcpy(state_.data(),   cur_.data(), vec_bytes);
 
+    const bool    use_early_exit = (c.early_exit_tau > 0.0f) && (c.num_loops > 1);
+    const int32_t min_loops      = std::clamp(c.early_exit_min_loops, 1, c.num_loops);
+    int32_t       loops_ran      = 0;
+    float         last_max_rel   = 0.0f;
+    bool          exited_early   = false;
+
     for (int32_t k = 0; k < c.num_loops; ++k) {
+        if (use_early_exit) {
+            std::memcpy(prev_state_.data(), state_.data(), vec_bytes);
+        }
         for (int32_t bi = 0; bi < n_tokens; ++bi) {
             const size_t off = static_cast<size_t>(bi) * static_cast<size_t>(D);
             for (int32_t i = 0; i < D; ++i) {
@@ -1928,7 +1940,75 @@ void Dory2Runner::cpu_forward_batch(const int32_t* tokens, int32_t n_tokens, int
                 state_[off + i]  = s + (ns - s) * exit_gate[i];
             }
         }
+        loops_ran = k + 1;
+
+        // Ouro adaptive early-exit check: ||h_k - h_{k-1}||_2 / (||h_k||_2 + 1e-8) < tau
+        if (use_early_exit) {
+            float max_rel = 0.0f;
+            for (int32_t bi = 0; bi < n_tokens; ++bi) {
+                const size_t off = static_cast<size_t>(bi) * static_cast<size_t>(D);
+                double diff_sq = 0.0;
+                double norm_sq = 0.0;
+                for (int32_t i = 0; i < D; ++i) {
+                    const double h_cur  = static_cast<double>(state_[off + i]);
+                    const double h_prev = static_cast<double>(prev_state_[off + i]);
+                    const double d      = h_cur - h_prev;
+                    diff_sq += d * d;
+                    norm_sq += h_cur * h_cur;
+                }
+                const float rel = static_cast<float>(std::sqrt(diff_sq) / (std::sqrt(norm_sq) + 1e-8));
+                if (rel > max_rel) max_rel = rel;
+            }
+            last_max_rel = max_rel;
+
+            if (loops_ran >= min_loops && loops_ran < c.num_loops && max_rel < c.early_exit_tau) {
+                // Propagate converged loop-k KV (PerLoop mode) & GDP recurrent states forward to skipped loops
+                // [k+1 .. K-1] so future tokens running deeper loops never read stale/zero state!
+                const size_t kv_dim = static_cast<size_t>(c.n_kv_heads) * static_cast<size_t>(c.head_dim);
+                const size_t kv_off = static_cast<size_t>(start_pos) * kv_dim;
+                const size_t kv_cpy = static_cast<size_t>(n_tokens) * kv_dim * sizeof(float);
+                for (int32_t r = 0; r < c.n_recurrent; ++r) {
+                    const int32_t src_il = c.n_input + k * c.n_recurrent + r;
+                    const char kind = c.layer_pattern[static_cast<size_t>(c.physical_layer[static_cast<size_t>(src_il)])];
+                    if (kind == '*' && c.kv_cache_mode == Dory2KvCacheMode::PerLoop) {
+                        const int32_t src_slot = c.attn_cache_slot[static_cast<size_t>(src_il)];
+                        const auto& src_kv = attn_kv_[static_cast<size_t>(src_slot)];
+                        for (int32_t dk = k + 1; dk < c.num_loops; ++dk) {
+                            const int32_t dst_il   = c.n_input + dk * c.n_recurrent + r;
+                            const int32_t dst_slot = c.attn_cache_slot[static_cast<size_t>(dst_il)];
+                            if (dst_slot == src_slot) continue;
+                            auto& dst_kv = attn_kv_[static_cast<size_t>(dst_slot)];
+                            std::memcpy(dst_kv.k_cache.data() + kv_off, src_kv.k_cache.data() + kv_off, kv_cpy);
+                            std::memcpy(dst_kv.v_cache.data() + kv_off, src_kv.v_cache.data() + kv_off, kv_cpy);
+                        }
+                    } else if (kind == 'M') {
+                        const int32_t src_slot = c.gdp_state_slot[static_cast<size_t>(src_il)];
+                        const auto& src_gdp = gdp_states_[static_cast<size_t>(src_slot)];
+                        for (int32_t dk = k + 1; dk < c.num_loops; ++dk) {
+                            const int32_t dst_il   = c.n_input + dk * c.n_recurrent + r;
+                            const int32_t dst_slot = c.gdp_state_slot[static_cast<size_t>(dst_il)];
+                            auto& dst_gdp = gdp_states_[static_cast<size_t>(dst_slot)];
+                            std::memcpy(dst_gdp.conv_state.data(), src_gdp.conv_state.data(), src_gdp.conv_state.size() * sizeof(float));
+                            std::memcpy(dst_gdp.rec_state.data(),  src_gdp.rec_state.data(),  src_gdp.rec_state.size()  * sizeof(float));
+                        }
+                    }
+                }
+                il = c.n_input + c.num_loops * c.n_recurrent;
+                exited_early = true;
+                break;
+            }
+        }
     }
+
+    adaptive_stats_.tokens_processed     += static_cast<uint64_t>(n_tokens);
+    adaptive_stats_.total_loops_executed += static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(loops_ran);
+    if (exited_early) {
+        adaptive_stats_.early_exits += static_cast<uint64_t>(n_tokens);
+    }
+    adaptive_stats_.last_token_loops = loops_ran;
+    adaptive_stats_.last_rel_delta   = last_max_rel;
+    const size_t hbin = static_cast<size_t>(std::clamp(loops_ran - 1, 0, 15));
+    adaptive_stats_.depth_histogram[hbin] += static_cast<uint64_t>(n_tokens);
 
     std::memcpy(cur_.data(), state_.data(), vec_bytes);
     for (int32_t i = 0; i < c.n_output; ++i) {

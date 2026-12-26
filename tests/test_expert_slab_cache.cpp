@@ -279,6 +279,83 @@ void test_madv_dontneed_safety() {
 #endif
 }
 
+// 5. Fate Shallow-Favoring Slab Retention & Thrash-Proof Speculative Prefetch:
+//    - Equal-frequency shallow layer (L=0) MUST survive eviction while deep layer (L=31) is evicted
+//      when shallow_retention_bias > 0 (since Fate cross-layer prefetch hides deep misses better!).
+//    - prefetch_experts_speculative MUST fill free slabs immediately, block 1-off thrash when full,
+//      and track Fate recall / prefetch telemetry cleanly.
+void test_fate_shallow_retention_and_speculative_prefetch() {
+    strix::ExpertMemoryConfig cfg{};
+    cfg.vram_expert_budget_mb        = 1;
+    cfg.total_layers                 = 32;
+    cfg.experts_per_layer            = 8;
+    cfg.slot_size_bytes              = 262144; // 4 slabs total
+    cfg.avail_ram_override_bytes     = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.allow_host_tier0_fallback    = true;
+    cfg.enable_async_prefetch        = 0;
+    cfg.admission_min_hits           = 2;
+    cfg.lfu_decay_tau                = 128.0;
+    cfg.shallow_retention_bias       = 0.35;
+    cfg.release_host_pages_on_upload = false;
+
+    strix::ExpertMemoryManager mgr;
+    std::string err;
+    CHECK(mgr.init(cfg, nullptr, &err), "init Fate shallow-retention manager");
+    CHECK(mgr.tier0_capacity() == 4u, "exact capacity == 4 slabs");
+
+    std::vector<uint8_t> dummy(1024, 0x33u);
+    for (uint32_t l : {0u, 1u, 15u, 31u}) {
+        for (uint32_t e = 0; e < 4; ++e) {
+            strix::ExpertSliceSource src{};
+            src.host_ptr  = dummy.data();
+            src.byte_size = dummy.size();
+            CHECK(mgr.register_expert_slice(strix::ExpertKey::make(l, e), src, &err), "register Fate slice");
+        }
+    }
+
+    // Speculatively prefetch 2 shallow (L=0) and 2 deep (L=31) experts into the 4 free slabs
+    const uint32_t e01[2] = {0, 1};
+    CHECK(mgr.prefetch_experts_speculative(0u, e01, 2, true) == 2u, "speculative prefetch fills 2 shallow free slabs");
+    CHECK(mgr.prefetch_experts_speculative(31u, e01, 2, true) == 2u, "speculative prefetch fills 2 deep free slabs");
+    CHECK(mgr.tier0_resident_count() == 4u, "all 4 slabs populated by Fate prefetch");
+
+    // Touch both shallow L=0 and deep L=31 equally (same step, same frequency!)
+    uint32_t rs[2]{}, rm[2]{};
+    uint32_t mc = 0;
+    mgr.wait_and_resolve(0u, e01, 2, rs, rm, &mc);
+    CHECK(mc == 0u, "shallow prefetched experts hit Tier 0");
+    mgr.release_pins(0u, e01, 2);
+    mgr.wait_and_resolve(31u, e01, 2, rs, rm, &mc);
+    CHECK(mc == 0u, "deep prefetched experts hit Tier 0");
+    mgr.release_pins(31u, e01, 2);
+
+    // Thrash-proof check: a 1-off speculative guess for (L=15, e=2) MUST NOT evict when pool is full
+    const uint32_t guess[1] = {2};
+    CHECK(mgr.prefetch_experts_speculative(15u, guess, 1, true) == 0u, "1-off speculative guess blocked when pool full");
+    CHECK(mgr.telemetry().evictions == 0u, "zero thrash evictions from 1-off speculative guess");
+
+    // Promote a hotter expert (L=1, e=3) via 3 misses -> must evict a DEEP (L=31) slab, NOT shallow (L=0)!
+    CHECK(mgr.admit_and_promote_to_tier0(strix::ExpertKey::make(1u, 3u)) == UINT32_MAX, "1st miss blocked");
+    CHECK(mgr.admit_and_promote_to_tier0(strix::ExpertKey::make(1u, 3u)) == UINT32_MAX, "2nd miss blocked by hotter slabs");
+    const uint32_t slot_new = mgr.admit_and_promote_to_tier0(strix::ExpertKey::make(1u, 3u));
+    CHECK(slot_new != UINT32_MAX, "3rd miss on shallow L=1 expert promotes");
+    CHECK(mgr.query_tier(strix::ExpertKey::make(0u, 0u)) == strix::ExpertResidencyTier::Tier0Device &&
+          mgr.query_tier(strix::ExpertKey::make(0u, 1u)) == strix::ExpertResidencyTier::Tier0Device,
+          "shallow L=0 experts protected by shallow_retention_bias");
+    const bool deep_evicted =
+        (mgr.query_tier(strix::ExpertKey::make(31u, 0u)) != strix::ExpertResidencyTier::Tier0Device) ||
+        (mgr.query_tier(strix::ExpertKey::make(31u, 1u)) != strix::ExpertResidencyTier::Tier0Device);
+    CHECK(deep_evicted, "deep L=31 expert selected as victim over equal-frequency shallow L=0 experts");
+
+    // Verify Fate recall & prefetch telemetry accounting
+    mgr.record_fate_prediction_accuracy(6u, 8u);
+    mgr.record_fate_prefetch_hit(4u);
+    const auto t = mgr.telemetry();
+    CHECK(t.fate_prefetches_issued == 4u, "4 Fate prefetches issued recorded");
+    CHECK(t.fate_prefetch_hits == 4u, "4 Fate prefetch hits recorded");
+    CHECK(std::fabs(t.fate_recall() - 0.75) < 1e-9, "fate_recall() == 0.75 exact");
+}
+
 } // namespace
 
 int main() {
@@ -286,6 +363,7 @@ int main() {
     test_two_hit_admission_and_lfu_lru_eviction();
     test_recency_decay_workload_shift();
     test_madv_dontneed_safety();
+    test_fate_shallow_retention_and_speculative_prefetch();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_expert_slab_cache: all Strata slab cache tests passed!\n");

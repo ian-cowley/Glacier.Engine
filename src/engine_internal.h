@@ -153,6 +153,9 @@ struct Qwen4CpuMoeView {
     size_t         slab_up_off      = 0;
     size_t         slab_down_off    = 0;
     size_t         slab_total_bytes = 0;
+    // Host router gate matrix [d_model, n_experts] for zero-weight Fate cross-layer prefetch
+    GgmlType       router_gate_type = GgmlType::F32;
+    const uint8_t* router_gate_host = nullptr;
 };
 
 // ============================================================================
@@ -490,6 +493,13 @@ private:
     std::vector<float>     cpu_moe_in_tmp_;
     std::vector<float>     cpu_moe_out_tmp_;
     std::vector<Qwen4CpuMoeView> cpu_moe_views_;
+    // Fate cross-layer prefetch prediction tracking (layer L -> L+1, overlapped with GPU compute)
+    VkFence                slab_fence_         = VK_NULL_HANDLE;
+    uint32_t               fate_pred_layer_    = UINT32_MAX;
+    std::vector<uint32_t>  fate_pred_exps_;
+    uint32_t               fate_pending_layer_ = UINT32_MAX;
+    uint32_t               fate_pending_toks_  = 0u;
+    std::vector<float>     fate_pending_h_;
 };
 
 // ============================================================================
