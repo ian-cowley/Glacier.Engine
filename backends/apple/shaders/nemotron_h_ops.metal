@@ -274,12 +274,13 @@ kernel void nemotron_h_nope_attn(
     }
 }
 
-// Device argmax over [n_cols] (gx = 1, local_size_x = 128)
+// Device argmax over [batch, n_cols] (gx = batch, local_size_x = 128)
 kernel void nemotron_h_argmax(
     constant NemotronOpsParams& pc [[buffer(0)]],
     const device float* LOGITS     [[buffer(1)]],
     device uint*        OUT_ID     [[buffer(2)]],
     device float*       OUT_VAL    [[buffer(3)]],
+    uint3 tgid                     [[threadgroup_position_in_grid]],
     uint  lid                      [[thread_index_in_threadgroup]],
     uint  sg                       [[simdgroup_index_in_threadgroup]],
     uint  lane                     [[thread_index_in_simdgroup]])
@@ -288,10 +289,15 @@ kernel void nemotron_h_argmax(
     threadgroup uint  s_idx[4];
 
     uint n_cols = pc.p0;
+    uint batch  = max(1u, pc.p1);
+    uint b      = tgid.x;
+    if (b >= batch || n_cols == 0u) return;
+    ulong base  = ulong(b) * ulong(n_cols);
+
     float best_v = -3.4e38f;
     uint  best_i = 0u;
     for (uint i = lid; i < n_cols; i += 128u) {
-        float v = LOGITS[i];
+        float v = LOGITS[base + i];
         if (v > best_v) {
             best_v = v;
             best_i = i;
@@ -316,7 +322,7 @@ kernel void nemotron_h_argmax(
                 fi = s_idx[w];
             }
         }
-        OUT_ID[0]  = fi;
-        OUT_VAL[0] = fv;
+        OUT_ID[b]  = fi;
+        OUT_VAL[b] = fv;
     }
 }

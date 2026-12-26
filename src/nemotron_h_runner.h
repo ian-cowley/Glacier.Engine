@@ -104,15 +104,25 @@ void nemotron_h_router_topk_cpu(const float* logits,
                                 float* out_weights) noexcept;
 
 struct NemotronHLoadOptions {
-    int         device_ordinal = 0;
-    int32_t     max_seq_len    = 16384;
-    int32_t     max_batch      = 64;
-    bool        use_int8_kv    = false;
+    int         device_ordinal     = 0;
+    int32_t     max_seq_len        = 16384;
+    int32_t     max_batch          = 64;
+    bool        use_int8_kv        = false;
+    bool        enable_speculative = false; // lossless prompt-lookup speculative decode via Mamba-2 rollback
     std::string shader_dir;
 };
 
 class NemotronHRunner {
 public:
+    static constexpr int32_t kVerifyMaxTokens = 16;
+
+    struct SpeculativeStats {
+        int32_t verify_batches  = 0;
+        int32_t drafted_tokens  = 0;
+        int32_t accepted_tokens = 0;
+        int32_t rollbacks       = 0;
+    };
+
     NemotronHRunner() = default;
     ~NemotronHRunner();
 
@@ -129,6 +139,24 @@ public:
                  float* out_logits = nullptr, bool compute_logits = true);
 
     int32_t forward_single(int32_t token_id, int32_t pos, float* out_logits = nullptr);
+
+    // Mamba-2 chunk-parallel state-rollback speculative verification:
+    // Evaluates draft_tokens[0..n_draft-1] at [start_pos .. start_pos+n_draft-1] WITHOUT mutating
+    // persistent Mamba-2 conv_state/ssm_state. Writes per-step greedy argmax into out_argmax[0..n_draft-1]
+    // (and optional [n_draft, vocab_size] logits into out_logits_all).
+    // Follow with commit_verify_prefix(n_accept) for n_accept in [0..n_draft] or rollback_verify().
+    bool supports_mamba_rollback() const noexcept;
+    bool forward_verify_chain(const int32_t* draft_tokens,
+                              int32_t n_draft,
+                              int32_t start_pos,
+                              int32_t* out_argmax,
+                              float* out_logits_all = nullptr);
+    bool commit_verify_prefix(int32_t n_accept);
+    void rollback_verify() noexcept;
+
+    void set_speculative_enabled(bool enable) noexcept { speculative_enabled_ = enable; }
+    bool speculative_enabled() const noexcept { return speculative_enabled_; }
+    const SpeculativeStats& last_speculative_stats() const noexcept { return spec_stats_; }
 
     int32_t generate(const int32_t* prompt_tokens,
                      int32_t n_prompt,
@@ -352,6 +380,10 @@ private:
         MetalComputePipeline mamba_conv1d;
         MetalComputePipeline mamba_ssm_scan;
         MetalComputePipeline mamba_group_norm;
+        MetalComputePipeline mamba_conv1d_verify;
+        MetalComputePipeline mamba_ssm_scan_verify;
+        MetalComputePipeline mamba_commit_conv;
+        MetalComputePipeline mamba_commit_ssm;
 
         MetalComputePipeline moe_router;
         MetalComputePipeline moe_group_experts;
@@ -383,6 +415,11 @@ private:
         MetalBufferRef proj_out;
         std::vector<MetalBufferRef> conv_state;
         std::vector<MetalBufferRef> ssm_state;
+        // Compact per-step Mamba-2 verify transition capture (~45x smaller than K full SSM copies)
+        std::vector<MetalBufferRef> verify_conv_in; // [n_mamba] each [verify_max_batch, conv_dim] F32
+        std::vector<MetalBufferRef> verify_dA;      // [n_mamba] each [verify_max_batch, n_head] F32
+        std::vector<MetalBufferRef> verify_x_dt;    // [n_mamba] each [verify_max_batch, d_inner] F32
+        std::vector<MetalBufferRef> verify_B;       // [n_mamba] each [verify_max_batch, n_group * d_state] F32
 
         MetalBufferRef router_logits;
         MetalBufferRef topk_ids;
@@ -405,6 +442,7 @@ private:
         std::vector<MetalBufferRef> v_scale;
 
         MetalBufferRef logits;
+        MetalBufferRef verify_logits;
         MetalBufferRef argmax_out;
         MetalBufferRef argmax_val;
     };
@@ -415,12 +453,15 @@ private:
     bool prefill_metal(const int32_t* tokens, int32_t n_tokens, int32_t start_pos,
                        float* out_logits, bool compute_logits);
     int32_t forward_single_metal(int32_t token_id, int32_t pos, float* out_logits);
+    bool forward_verify_chain_metal(const int32_t* draft_tokens, int32_t n_draft, int32_t start_pos,
+                                    int32_t* out_argmax, float* out_logits_all);
+    bool commit_verify_prefix_metal(int32_t n_accept);
     bool mtl_dispatch_linear(void* enc, void* cb, const MtlTensor& w,
                              const MetalBufferRef& x_buf, size_t x_off,
                              const MetalBufferRef& y_buf, size_t y_off,
                              uint32_t batch);
     void mtl_record_layer(void* enc, void* cb, const MtlLayerWeights& lw,
-                          uint32_t start_pos, uint32_t batch);
+                          uint32_t start_pos, uint32_t batch, bool verify_mode = false);
 
     MetalRuntime                 mtl_{};
     MetalMegaArena               mtl_weight_arena_{};
@@ -451,10 +492,16 @@ private:
 
     VkCommandBuffer           work_cb_         = VK_NULL_HANDLE;
     VkCommandBuffer           single_cb_       = VK_NULL_HANDLE;
-    bool                      single_cb_valid_ = false;
-    bool                      initialized_     = false;
-    int32_t                   cur_pos_         = 0;
-    uint64_t                  rng_state_       = 0x9E3779B97F4A7C15ULL;
+    bool                      single_cb_valid_      = false;
+    bool                      initialized_          = false;
+    int32_t                   cur_pos_              = 0;
+    uint64_t                  rng_state_            = 0x9E3779B97F4A7C15ULL;
+    bool                      speculative_enabled_  = false;
+    bool                      verify_pending_       = false;
+    int32_t                   verify_start_pos_     = 0;
+    int32_t                   verify_count_         = 0;
+    int32_t                   verify_max_batch_     = 0;
+    SpeculativeStats          spec_stats_{};
 };
 
 } // namespace strix

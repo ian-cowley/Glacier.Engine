@@ -126,6 +126,10 @@ int main() {
                 lib_kernels.emplace_back(stem, "nemotron_h_conv1d_silu");
                 lib_kernels.emplace_back(stem, "nemotron_h_ssm_scan_gate");
                 lib_kernels.emplace_back(stem, "nemotron_h_group_rmsnorm");
+                lib_kernels.emplace_back(stem, "nemotron_h_conv1d_silu_verify");
+                lib_kernels.emplace_back(stem, "nemotron_h_ssm_scan_gate_verify");
+                lib_kernels.emplace_back(stem, "nemotron_h_mamba2_commit_conv");
+                lib_kernels.emplace_back(stem, "nemotron_h_mamba2_commit_ssm");
             } else if (stem == "nemotron_h_moe") {
                 lib_kernels.emplace_back(stem, "nemotron_h_router_topk");
                 lib_kernels.emplace_back(stem, "nemotron_h_moe_up_relu2_q5_0");
