@@ -234,6 +234,10 @@ private:
         VkComputePipeline mamba_conv1d;
         VkComputePipeline mamba_ssm_scan;
         VkComputePipeline mamba_group_norm;
+        VkComputePipeline mamba_conv1d_verify;
+        VkComputePipeline mamba_ssm_scan_verify;
+        VkComputePipeline mamba_commit_conv;
+        VkComputePipeline mamba_commit_ssm;
 
         VkComputePipeline moe_router;
         VkComputePipeline moe_up_q5_0_fp32;
@@ -272,6 +276,11 @@ private:
         VkBufferRef proj_out;       // [max_batch, d_model] F32
         std::vector<VkBufferRef> conv_state; // [n_mamba] each [3, ssm_conv_dim] F32
         std::vector<VkBufferRef> ssm_state;  // [n_mamba] each [ssm_d_inner, ssm_d_state] F32
+        // Compact per-step Mamba-2 verify transition capture (~45x smaller than K full SSM copies)
+        std::vector<VkBufferRef> verify_conv_in; // [n_mamba] each [verify_max_batch, ssm_conv_dim] F32
+        std::vector<VkBufferRef> verify_dA;      // [n_mamba] each [verify_max_batch, ssm_n_head] F32
+        std::vector<VkBufferRef> verify_x_dt;    // [n_mamba] each [verify_max_batch, ssm_d_inner] F32
+        std::vector<VkBufferRef> verify_B;       // [n_mamba] each [verify_max_batch, ssm_n_group * ssm_d_state] F32
 
         // MoE scratch
         VkBufferRef router_logits;  // [max_batch, n_experts] F32
@@ -303,8 +312,9 @@ private:
 
         // Output logits & argmax
         VkBufferRef logits;         // [vocab_size] F32 (host-visible)
-        VkBufferRef argmax_out;     // [1] uint32 (host-visible)
-        VkBufferRef argmax_val;     // [1] F32 (host-visible)
+        VkBufferRef verify_logits;  // [verify_max_batch, vocab_size] F32 (host-visible)
+        VkBufferRef argmax_out;     // [verify_max_batch] uint32 (host-visible)
+        VkBufferRef argmax_val;     // [verify_max_batch] F32 (host-visible)
     };
 
     bool init_pipelines(const std::string& shader_dir, std::string* err);
@@ -316,7 +326,10 @@ private:
     void cmd_linear(VkCommandBuffer cb, const TensorRef& w,
                     uint64_t x_f32, uint64_t x_q8_q, uint64_t x_q8_ds,
                     uint64_t y_f32, uint32_t batch, bool prefer_dp4a = true, bool x_already_q8 = false);
-    void cmd_record_layer(VkCommandBuffer cb, const LayerWeights& lw, uint32_t start_pos, uint32_t batch, bool use_ctrl);
+    void cmd_record_layer(VkCommandBuffer cb, const LayerWeights& lw, uint32_t start_pos, uint32_t batch, bool use_ctrl, bool verify_mode = false);
+    bool forward_verify_chain_vulkan(const int32_t* draft_tokens, int32_t n_draft, int32_t start_pos,
+                                     int32_t* out_argmax, float* out_logits_all);
+    bool commit_verify_prefix_vulkan(int32_t n_accept);
 
 #if STRIX_HAS_METAL
     struct MtlTensor {

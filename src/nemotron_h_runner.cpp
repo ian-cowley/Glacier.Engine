@@ -230,6 +230,32 @@ struct PcMamba2 {
 };
 static_assert(sizeof(PcMamba2) == 88);
 
+struct PcMamba2Verify {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint64_t f_addr;
+    uint64_t g_addr;
+    uint64_t h_addr;
+    uint64_t i_addr;
+    uint64_t j_addr;
+    uint32_t batch;
+    uint32_t p0;
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3;
+    uint32_t p4;
+    uint32_t path_pack0;
+    uint32_t path_pack1;
+    uint32_t path_pack2;
+    uint32_t path_pack3;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+static_assert(sizeof(PcMamba2Verify) == 128);
+
 struct PcNemotronMoe {
     uint64_t a_addr;
     uint64_t b_addr;
@@ -483,6 +509,10 @@ void NemotronHRunner::destroy_pipelines() {
     d(pipes_.mamba_conv1d);
     d(pipes_.mamba_ssm_scan);
     d(pipes_.mamba_group_norm);
+    d(pipes_.mamba_conv1d_verify);
+    d(pipes_.mamba_ssm_scan_verify);
+    d(pipes_.mamba_commit_conv);
+    d(pipes_.mamba_commit_ssm);
     d(pipes_.moe_router);
     d(pipes_.moe_up_q5_0_fp32);
     d(pipes_.moe_up_q5_0_dp4a);
@@ -517,6 +547,10 @@ void NemotronHRunner::destroy() {
     }
     sc_.conv_state.clear();
     sc_.ssm_state.clear();
+    sc_.verify_conv_in.clear();
+    sc_.verify_dA.clear();
+    sc_.verify_x_dt.clear();
+    sc_.verify_B.clear();
     sc_.k_cache.clear();
     sc_.v_cache.clear();
     sc_.k_scale.clear();
@@ -582,6 +616,10 @@ bool NemotronHRunner::init_pipelines(const std::string& shader_dir, std::string*
     if (!load(pipes_.mamba_conv1d,     "nemotron_h_mamba2", sizeof(PcMamba2), {{0, 0u}})) return false;
     if (!load(pipes_.mamba_ssm_scan,   "nemotron_h_mamba2", sizeof(PcMamba2), {{0, 1u}})) return false;
     if (!load(pipes_.mamba_group_norm, "nemotron_h_mamba2", sizeof(PcMamba2), {{0, 2u}})) return false;
+    if (!load(pipes_.mamba_conv1d_verify,   "nemotron_h_mamba2_verify", sizeof(PcMamba2Verify), {{0, 0u}})) return false;
+    if (!load(pipes_.mamba_ssm_scan_verify, "nemotron_h_mamba2_verify", sizeof(PcMamba2Verify), {{0, 1u}})) return false;
+    if (!load(pipes_.mamba_commit_conv,     "nemotron_h_mamba2_verify", sizeof(PcMamba2Verify), {{0, 2u}})) return false;
+    if (!load(pipes_.mamba_commit_ssm,      "nemotron_h_mamba2_verify", sizeof(PcMamba2Verify), {{0, 3u}})) return false;
 
     if (!load(pipes_.moe_router,         "nemotron_h_moe", sizeof(PcNemotronMoe), {{0, 0u}, {1, 0u}})) return false;
     if (!load(pipes_.moe_up_q5_0_fp32,   "nemotron_h_moe", sizeof(PcNemotronMoe), {{0, 1u}, {1, 0u}})) return false;
@@ -643,11 +681,22 @@ bool NemotronHRunner::alloc_scratch(std::string* err) {
     sc_.mamba_y  = alloc_z(mb * d_inner * sizeof(float));
     sc_.proj_out = alloc_z(mb * D * sizeof(float));
 
+    verify_max_batch_ = std::min<int32_t>(cfg_.max_batch, kVerifyMaxTokens);
+    const size_t vmb  = static_cast<size_t>(std::max<int32_t>(1, verify_max_batch_));
+
     sc_.conv_state.resize(static_cast<size_t>(cfg_.n_mamba_layers));
     sc_.ssm_state.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    sc_.verify_conv_in.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    sc_.verify_dA.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    sc_.verify_x_dt.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    sc_.verify_B.resize(static_cast<size_t>(cfg_.n_mamba_layers));
     for (int32_t i = 0; i < cfg_.n_mamba_layers; ++i) {
-        sc_.conv_state[i] = alloc_z(static_cast<size_t>(cfg_.ssm_d_conv - 1) * conv_dim * sizeof(float));
-        sc_.ssm_state[i]  = alloc_z(d_inner * d_state * sizeof(float));
+        sc_.conv_state[i]     = alloc_z(static_cast<size_t>(cfg_.ssm_d_conv - 1) * conv_dim * sizeof(float));
+        sc_.ssm_state[i]      = alloc_z(d_inner * d_state * sizeof(float));
+        sc_.verify_conv_in[i] = alloc_z(vmb * conv_dim * sizeof(float));
+        sc_.verify_dA[i]      = alloc_z(vmb * static_cast<size_t>(std::max<int32_t>(1, cfg_.ssm_n_head)) * sizeof(float));
+        sc_.verify_x_dt[i]    = alloc_z(vmb * d_inner * sizeof(float));
+        sc_.verify_B[i]       = alloc_z(vmb * static_cast<size_t>(std::max<int32_t>(1, cfg_.ssm_n_group)) * d_state * sizeof(float));
     }
 
     // MoE
@@ -697,11 +746,13 @@ bool NemotronHRunner::alloc_scratch(std::string* err) {
     }
 
     // Output logits & argmax (host-visible for zero-copy CPU readback)
-    sc_.logits     = alloc_h(static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
-    sc_.argmax_out = alloc_h(sizeof(uint32_t));
-    sc_.argmax_val = alloc_h(sizeof(float));
+    sc_.logits        = alloc_h(static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    sc_.verify_logits = alloc_h(vmb * static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    sc_.argmax_out    = alloc_h(vmb * sizeof(uint32_t));
+    sc_.argmax_val    = alloc_h(vmb * sizeof(float));
 
-    if (!sc_.x_res.valid() || !sc_.logits.valid() || !sc_.argmax_out.valid() || !sc_.step_ctrl.valid()) {
+    if (!sc_.x_res.valid() || !sc_.logits.valid() || !sc_.verify_logits.valid() ||
+        !sc_.argmax_out.valid() || !sc_.step_ctrl.valid()) {
         if (err) *err = "Failed to allocate NemotronH Vulkan scratch buffers";
         return false;
     }
@@ -821,8 +872,9 @@ bool NemotronHRunner::init(const NemotronHLoadOptions& opts,
 
     if (!record_single_cb(err)) return false;
 
-    initialized_ = true;
-    cur_pos_     = 0;
+    initialized_         = true;
+    cur_pos_             = 0;
+    speculative_enabled_ = opts.enable_speculative;
 
     std::printf(
         "[nemotron-h] Loaded %s (%s) in %.2fs | layers=%d (Mamba2=%d, MoE=%d, Dense=%d, Attn=%d) "
@@ -965,9 +1017,9 @@ void NemotronHRunner::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
 }
 
 void NemotronHRunner::cmd_record_layer(VkCommandBuffer cb, const LayerWeights& lw,
-                                       uint32_t start_pos, uint32_t batch, bool use_ctrl) {
+                                       uint32_t start_pos, uint32_t batch, bool use_ctrl, bool verify_mode) {
 #if !STRIX_HAS_VULKAN
-    (void)cb; (void)lw; (void)start_pos; (void)batch; (void)use_ctrl;
+    (void)cb; (void)lw; (void)start_pos; (void)batch; (void)use_ctrl; (void)verify_mode;
 #else
     const uint32_t D = static_cast<uint32_t>(cfg_.d_model);
     const bool allow_dp4a = rt_.caps().has_dp4a && parse_env_bool("STRIX_NEMOTRON_DP4A", true);
@@ -999,8 +1051,23 @@ void NemotronHRunner::cmd_record_layer(VkCommandBuffer cb, const LayerWeights& l
                    sc_.zx_bc_dt.bda, batch, allow_dp4a, false);
         rt_.cmd_barrier_compute(cb);
 
-        // Mode 0: causal conv1d + bias + SiLU + update conv_state
-        {
+        // Mode 0: causal conv1d + bias + SiLU (mutating conv_state normally, or read-only + capture in verify_mode)
+        if (verify_mode) {
+            PcMamba2Verify pc{};
+            pc.a_addr = sc_.zx_bc_dt.bda;
+            pc.b_addr = sc_.conv_state[lw.mamba_slot].bda;
+            pc.c_addr = lw.ssm_conv1d_w.bda;
+            pc.d_addr = lw.ssm_conv1d_b.bda;
+            pc.e_addr = sc_.conv_out.bda;
+            pc.f_addr = sc_.verify_conv_in[lw.mamba_slot].bda;
+            pc.batch  = batch;
+            pc.p0     = conv_dim;
+            pc.p1     = in_proj_dim;
+            pc.p2     = d_inner;
+            pc.p3     = static_cast<uint32_t>(cfg_.ssm_d_conv);
+            rt_.cmd_dispatch(cb, pipes_.mamba_conv1d_verify, &pc, sizeof(pc), (conv_dim + 127u) >> 7);
+            rt_.cmd_barrier_compute(cb);
+        } else {
             PcMamba2 pc{};
             pc.a_addr = sc_.zx_bc_dt.bda;
             pc.b_addr = sc_.conv_state[lw.mamba_slot].bda;
@@ -1016,8 +1083,28 @@ void NemotronHRunner::cmd_record_layer(VkCommandBuffer cb, const LayerWeights& l
             rt_.cmd_barrier_compute(cb);
         }
 
-        // Mode 1: Mamba-2 SSM scan + D*x skip + * silu(z)
-        {
+        // Mode 1: Mamba-2 SSM scan + D*x skip + * silu(z) (read-only + compact transition capture in verify_mode)
+        if (verify_mode) {
+            PcMamba2Verify pc{};
+            pc.a_addr = sc_.conv_out.bda;
+            pc.b_addr = sc_.zx_bc_dt.bda;
+            pc.c_addr = sc_.ssm_state[lw.mamba_slot].bda;
+            pc.d_addr = lw.ssm_a.bda;
+            pc.e_addr = lw.ssm_d.bda;
+            pc.f_addr = lw.ssm_dt_b.bda;
+            pc.g_addr = sc_.mamba_y.bda;
+            pc.h_addr = sc_.verify_dA[lw.mamba_slot].bda;
+            pc.i_addr = sc_.verify_x_dt[lw.mamba_slot].bda;
+            pc.j_addr = sc_.verify_B[lw.mamba_slot].bda;
+            pc.batch  = batch;
+            pc.p0     = d_inner;
+            pc.p1     = n_head;
+            pc.p2     = d_state;
+            pc.p3     = n_group;
+            pc.p4     = in_proj_dim;
+            rt_.cmd_dispatch(cb, pipes_.mamba_ssm_scan_verify, &pc, sizeof(pc), d_inner);
+            rt_.cmd_barrier_compute(cb);
+        } else {
             PcMamba2 pc{};
             pc.a_addr = sc_.conv_out.bda;
             pc.b_addr = sc_.zx_bc_dt.bda;
@@ -1436,20 +1523,30 @@ bool NemotronHRunner::record_single_cb(std::string* err) {
 // ============================================================================
 
 bool NemotronHRunner::supports_mamba_rollback() const noexcept {
-#if STRIX_HAS_METAL && defined(__APPLE__)
     const bool mamba_shapes_ok =
         (cfg_.n_mamba_layers == 0) ||
         (cfg_.ssm_d_conv == 4 && cfg_.ssm_n_head > 0 && cfg_.ssm_n_group > 0 &&
          cfg_.ssm_d_state > 0 && cfg_.ssm_d_state <= 128 &&
          (cfg_.ssm_d_inner % cfg_.ssm_n_head) == 0 &&
          (cfg_.ssm_n_head % cfg_.ssm_n_group) == 0);
-    return initialized_ && mtl_active_ && mamba_shapes_ok && verify_max_batch_ >= 2 &&
-           mp_.mamba_conv1d_verify.valid() && mp_.mamba_ssm_scan_verify.valid() &&
-           mp_.mamba_commit_conv.valid() && mp_.mamba_commit_ssm.valid() &&
-           msc_.verify_logits.valid();
-#else
-    return false;
+    if (!initialized_ || !mamba_shapes_ok || verify_max_batch_ < 2) {
+        return false;
+    }
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_) {
+        return mp_.mamba_conv1d_verify.valid() && mp_.mamba_ssm_scan_verify.valid() &&
+               mp_.mamba_commit_conv.valid() && mp_.mamba_commit_ssm.valid() &&
+               msc_.verify_logits.valid();
+    }
 #endif
+#if STRIX_HAS_VULKAN
+    if (!rt_.is_device_lost()) {
+        return pipes_.mamba_conv1d_verify.valid() && pipes_.mamba_ssm_scan_verify.valid() &&
+               pipes_.mamba_commit_conv.valid() && pipes_.mamba_commit_ssm.valid() &&
+               sc_.verify_logits.valid();
+    }
+#endif
+    return false;
 }
 
 bool NemotronHRunner::forward_verify_chain(const int32_t* draft_tokens,
@@ -1462,8 +1559,12 @@ bool NemotronHRunner::forward_verify_chain(const int32_t* draft_tokens,
         return forward_verify_chain_metal(draft_tokens, n_draft, start_pos, out_argmax, out_logits_all);
     }
 #endif
+#if STRIX_HAS_VULKAN
+    return forward_verify_chain_vulkan(draft_tokens, n_draft, start_pos, out_argmax, out_logits_all);
+#else
     (void)draft_tokens; (void)n_draft; (void)start_pos; (void)out_argmax; (void)out_logits_all;
     return false;
+#endif
 }
 
 bool NemotronHRunner::commit_verify_prefix(int32_t n_accept) {
@@ -1472,8 +1573,158 @@ bool NemotronHRunner::commit_verify_prefix(int32_t n_accept) {
         return commit_verify_prefix_metal(n_accept);
     }
 #endif
+#if STRIX_HAS_VULKAN
+    return commit_verify_prefix_vulkan(n_accept);
+#else
     (void)n_accept;
     return false;
+#endif
+}
+
+bool NemotronHRunner::forward_verify_chain_vulkan(const int32_t* draft_tokens,
+                                                  int32_t n_draft,
+                                                  int32_t start_pos,
+                                                  int32_t* out_argmax,
+                                                  float* out_logits_all) {
+#if !STRIX_HAS_VULKAN
+    (void)draft_tokens; (void)n_draft; (void)start_pos; (void)out_argmax; (void)out_logits_all;
+    return false;
+#else
+    if (!supports_mamba_rollback() || mtl_active_ || rt_.is_device_lost() ||
+        !draft_tokens || !out_argmax ||
+        n_draft <= 0 || n_draft > verify_max_batch_ ||
+        start_pos < 0 || start_pos + n_draft > cfg_.max_seq_len) {
+        return false;
+    }
+
+    const uint32_t D = static_cast<uint32_t>(cfg_.d_model);
+    const uint32_t K = static_cast<uint32_t>(n_draft);
+    const bool allow_dp4a = rt_.caps().has_dp4a && parse_env_bool("STRIX_NEMOTRON_DP4A", true);
+
+    float* emb_dst = static_cast<float*>(sc_.x_res.host_ptr);
+    for (int32_t i = 0; i < n_draft; ++i) {
+        extract_embd_row_generic(tok_embd_type_, tok_embd_host_ptr_, draft_tokens[i],
+                                 cfg_.d_model, emb_dst + static_cast<size_t>(i) * D);
+    }
+
+    rt_.begin_cmd(work_cb_, true);
+    rt_.cmd_barrier_transfer_to_compute(work_cb_);
+
+    for (int32_t il = 0; il < cfg_.n_layers; ++il) {
+        cmd_record_layer(work_cb_, layers_[il], static_cast<uint32_t>(start_pos), K,
+                         /*use_ctrl=*/false, /*verify_mode=*/true);
+    }
+
+    // Final output_norm across all K verify tokens: x_res[0..K-1] -> norm_out[0..K-1]
+    {
+        PcNemotronOps pc{};
+        pc.a_addr = sc_.x_res.bda;
+        pc.b_addr = output_norm_.bda;
+        pc.c_addr = sc_.norm_out.bda;
+        pc.p0     = D;
+        pc.p1     = K;
+        pc.f0     = cfg_.rms_eps;
+        rt_.cmd_dispatch(work_cb_, pipes_.op_rmsnorm, &pc, sizeof(pc), K);
+        rt_.cmd_barrier_compute(work_cb_);
+    }
+
+    // Batched LM head across all K tokens -> verify_logits[0..K-1, vocab_size]
+    cmd_linear(work_cb_, output_, sc_.norm_out.bda, sc_.q8_q.bda, sc_.q8_ds.bda,
+               sc_.verify_logits.bda, K, allow_dp4a, false);
+    rt_.cmd_barrier_compute(work_cb_);
+
+    // Batched deterministic GPU argmax across all K tokens -> argmax_out[0..K-1]
+    {
+        PcArgmax apc{sc_.verify_logits.bda, sc_.argmax_out.bda, sc_.argmax_val.bda,
+                     static_cast<uint32_t>(cfg_.vocab_size), K};
+        rt_.cmd_dispatch(work_cb_, pipes_.argmax, &apc, sizeof(apc), K);
+    }
+
+    rt_.cmd_barrier_host_read(work_cb_);
+    rt_.end_cmd(work_cb_);
+    rt_.submit_and_wait(work_cb_);
+    if (rt_.is_device_lost()) return false;
+
+    const auto* ids = static_cast<const uint32_t*>(sc_.argmax_out.host_ptr);
+    for (int32_t i = 0; i < n_draft; ++i) {
+        out_argmax[i] = static_cast<int32_t>(ids[i]);
+    }
+    if (out_logits_all) {
+        std::memcpy(out_logits_all, sc_.verify_logits.host_ptr,
+                    static_cast<size_t>(n_draft) * static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    }
+
+    verify_pending_   = true;
+    verify_start_pos_ = start_pos;
+    verify_count_     = n_draft;
+    return true;
+#endif
+}
+
+bool NemotronHRunner::commit_verify_prefix_vulkan(int32_t n_accept) {
+#if !STRIX_HAS_VULKAN
+    (void)n_accept;
+    return false;
+#else
+    if (!verify_pending_ || mtl_active_ || rt_.is_device_lost() ||
+        n_accept < 0 || n_accept > verify_count_) {
+        return false;
+    }
+    if (n_accept == 0) {
+        rollback_verify();
+        return true;
+    }
+
+    const uint32_t conv_dim = static_cast<uint32_t>(cfg_.ssm_conv_dim());
+    const uint32_t d_inner  = static_cast<uint32_t>(cfg_.ssm_d_inner);
+    const uint32_t n_head   = static_cast<uint32_t>(cfg_.ssm_n_head);
+    const uint32_t d_state  = static_cast<uint32_t>(cfg_.ssm_d_state);
+    const uint32_t n_group  = static_cast<uint32_t>(cfg_.ssm_n_group);
+
+    PcMamba2Verify base_pc{};
+    base_pc.batch = static_cast<uint32_t>(n_accept);
+    uint32_t* packs[4] = {&base_pc.path_pack0, &base_pc.path_pack1, &base_pc.path_pack2, &base_pc.path_pack3};
+    for (int32_t i = 0; i < n_accept; ++i) {
+        const uint32_t ui = static_cast<uint32_t>(i);
+        *(packs[ui >> 2]) |= ((ui & 0xFFu) << ((ui & 3u) * 8u));
+    }
+
+    if (cfg_.n_mamba_layers > 0) {
+        rt_.begin_cmd(work_cb_, true);
+        for (int32_t slot = 0; slot < cfg_.n_mamba_layers; ++slot) {
+            // 1. O(1) conv_state commit for accepted prefix
+            {
+                PcMamba2Verify pc = base_pc;
+                pc.a_addr = sc_.conv_state[slot].bda;
+                pc.b_addr = sc_.verify_conv_in[slot].bda;
+                pc.p0     = conv_dim;
+                rt_.cmd_dispatch(work_cb_, pipes_.mamba_commit_conv, &pc, sizeof(pc), (conv_dim + 127u) >> 7);
+            }
+            // 2. Single-pass chunk-parallel ssm_state commit for accepted prefix
+            {
+                PcMamba2Verify pc = base_pc;
+                pc.a_addr = sc_.ssm_state[slot].bda;
+                pc.b_addr = sc_.verify_dA[slot].bda;
+                pc.c_addr = sc_.verify_x_dt[slot].bda;
+                pc.d_addr = sc_.verify_B[slot].bda;
+                pc.p0     = d_inner;
+                pc.p1     = n_head;
+                pc.p2     = d_state;
+                pc.p3     = n_group;
+                rt_.cmd_dispatch(work_cb_, pipes_.mamba_commit_ssm, &pc, sizeof(pc), d_inner);
+            }
+        }
+        rt_.cmd_barrier_compute(work_cb_);
+        rt_.end_cmd(work_cb_);
+        rt_.submit_and_wait(work_cb_);
+        if (rt_.is_device_lost()) return false;
+    }
+
+    cur_pos_        = verify_start_pos_ + n_accept;
+    verify_pending_ = false;
+    verify_count_   = 0;
+    return true;
+#endif
 }
 
 void NemotronHRunner::rollback_verify() noexcept {

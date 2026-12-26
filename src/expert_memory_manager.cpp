@@ -1,4 +1,5 @@
 #include "strix/expert_memory_manager.h"
+#include "strix/htq2_format.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -850,6 +851,8 @@ void ExpertMemoryManager::shutdown() {
         current_step_ = 1;
         next_submission_seq_ = 1;
         next_timeline_val_.store(1, std::memory_order_relaxed);
+        telemetry_.mixed_bit_htq2_slabs.store(0, std::memory_order_relaxed);
+        telemetry_.strixe2_cold_registered.store(0, std::memory_order_relaxed);
     }
 
     {
@@ -1222,6 +1225,8 @@ bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSlice
                     }
                     slot.seeded_pending_load = false;
                     slot.tier = ExpertResidencyTier::Tier0Device;
+                    slot.aux_tag = src.aux_tag;
+                    refresh_mixed_bit_slab_gauge_locked();
                     uploaded = true;
                 }
             }
@@ -1229,6 +1234,81 @@ bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSlice
         if (uploaded) {
             maybe_release_source_host_pages(src);
         }
+    }
+    return true;
+}
+
+bool ExpertMemoryManager::register_strixe2_cold_layer(const std::string& strixe2_path,
+                                                      uint32_t layer_override,
+                                                      uint32_t* out_registered_count,
+                                                      bool* out_flatquant_absorbed,
+                                                      std::string* err) {
+    if (out_registered_count) *out_registered_count = 0u;
+    if (out_flatquant_absorbed) *out_flatquant_absorbed = false;
+    if (!initialized_) {
+        if (err) *err = "ExpertMemoryManager is not initialized";
+        return false;
+    }
+    if (strixe2_path.empty()) {
+        if (err) *err = "Empty STRIXE2 cold-expert path";
+        return false;
+    }
+
+    uint8_t header_page[kStrixeHeaderPageBytes]{};
+    {
+        std::ifstream ifs(strixe2_path, std::ios::binary);
+        if (!ifs) {
+            if (err) *err = "Failed to open STRIXE2 file: " + strixe2_path;
+            return false;
+        }
+        ifs.read(reinterpret_cast<char*>(header_page), static_cast<std::streamsize>(sizeof(header_page)));
+        const std::streamsize got = ifs.gcount();
+        if (got < static_cast<std::streamsize>(sizeof(StrixExpertFileHeader))) {
+            if (err) *err = "Truncated STRIXE2 header (<64 bytes): " + strixe2_path;
+            return false;
+        }
+        Strixe2HeaderInfo probe{};
+        if (!parse_strixe2_header(header_page, static_cast<size_t>(got), probe, err)) {
+            return false;
+        }
+        if (!probe.is_v2_soa) {
+            if (err) *err = "Expected STRIXE2 v2 SoA file for cold-expert slab registration";
+            return false;
+        }
+        if (probe.header.expert_stride_bytes > slot_size_bytes_) {
+            if (err) *err = "STRIXE2 cold expert_stride_bytes exceeds configured Tier 0 slot_size_bytes";
+            return false;
+        }
+        std::error_code fsec;
+        const uint64_t fsize = static_cast<uint64_t>(std::filesystem::file_size(strixe2_path, fsec));
+        const uint64_t cold_base = probe.cold_payload_offset;
+        const uint64_t stride = probe.header.expert_stride_bytes;
+        const uint64_t cold_span = static_cast<uint64_t>(probe.header.n_cold_experts) * stride;
+        if (fsec || cold_base > fsize || cold_span > fsize - cold_base) {
+            if (err) *err = "STRIXE2 file truncated before end of cold expert payload: " + strixe2_path;
+            return false;
+        }
+        const int32_t shard_id = register_shard_file(strixe2_path, err);
+        if (shard_id < 0) {
+            return false;
+        }
+        const uint32_t layer_id = (layer_override != UINT32_MAX) ? layer_override : probe.header.layer_id;
+        uint32_t registered = 0u;
+        for (uint32_t i = 0u; i < probe.header.n_cold_experts; ++i) {
+            const uint32_t eid = probe.cold_expert_ids[i];
+            ExpertSliceSource src{};
+            src.shard_id   = shard_id;
+            src.abs_offset = cold_base + static_cast<uint64_t>(i) * stride;
+            src.byte_size  = static_cast<size_t>(stride);
+            src.aux_tag    = static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2);
+            if (!register_expert_slice(ExpertKey::make(layer_id, eid), src, err)) {
+                return false;
+            }
+            ++registered;
+        }
+        telemetry_.strixe2_cold_registered.fetch_add(registered, std::memory_order_relaxed);
+        if (out_registered_count) *out_registered_count = registered;
+        if (out_flatquant_absorbed) *out_flatquant_absorbed = probe.flatquant_absorbed;
     }
     return true;
 }
@@ -1355,7 +1435,10 @@ uint32_t ExpertMemoryManager::allocate_or_evict_tier0_locked(ExpertKey key, doub
     slot.freq = init_freq;
     slot.last_step = current_step_;
     slot.seeded_pending_load = false;
+    auto sit = sources_.find(key);
+    slot.aux_tag = (sit != sources_.end()) ? sit->second.aux_tag : 0ULL;
     key_to_tier0_[key] = victim;
+    refresh_mixed_bit_slab_gauge_locked();
     return victim;
 }
 
@@ -1449,6 +1532,18 @@ void ExpertMemoryManager::maybe_release_source_host_pages(const ExpertSliceSourc
     }
 }
 
+void ExpertMemoryManager::refresh_mixed_bit_slab_gauge_locked() noexcept {
+    uint64_t count = 0ULL;
+    for (const auto& s : tier0_slots_) {
+        if (s.occupied && !s.seeded_pending_load && s.tier == ExpertResidencyTier::Tier0Device &&
+            (s.aux_tag == static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2) ||
+             s.aux_tag == static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq1))) {
+            ++count;
+        }
+    }
+    telemetry_.mixed_bit_htq2_slabs.store(count, std::memory_order_relaxed);
+}
+
 void ExpertMemoryManager::retire_completed_staging_locked() {
 #if STRIX_HAS_VULKAN
     if (!vk_ || vk_->device() == VK_NULL_HANDLE) return;
@@ -1480,6 +1575,7 @@ void ExpertMemoryManager::retire_completed_staging_locked() {
         }
     }
     if (retired_any) {
+        refresh_mixed_bit_slab_gauge_locked();
         staging_cv_.notify_all();
     }
 #endif
@@ -1550,6 +1646,7 @@ bool ExpertMemoryManager::wait_staging_slot_locked(uint32_t ring_idx, std::uniqu
             }
             rs_now.pending_slots.clear();
             rs_now.state = StagingState::Free;
+            refresh_mixed_bit_slab_gauge_locked();
         }
         staging_cv_.notify_all();
         return ok;
@@ -1821,13 +1918,17 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
                     s.tier = ExpertResidencyTier::Tier0Device;
                     s.seeded_pending_load = false;
                     s.inflight_ring_idx = UINT32_MAX;
+                    s.aux_tag = pc.src.aux_tag;
+                    refresh_mixed_bit_slab_gauge_locked();
                     telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
                     uploaded = true;
                 } else {
                     key_to_tier0_.erase(pc.key);
                     s.occupied = false;
                     s.key = {};
+                    s.aux_tag = 0ULL;
                     s.tier = ExpertResidencyTier::Tier2Disk;
+                    refresh_mixed_bit_slab_gauge_locked();
                 }
             }
         }
@@ -2094,6 +2195,8 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
                     s.seeded_pending_load = false;
                     s.inflight_ring_idx = UINT32_MAX;
                     s.inflight_seq = 0;
+                    s.aux_tag = pc.src.aux_tag;
+                    refresh_mixed_bit_slab_gauge_locked();
                     telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
                     telemetry_.fate_prefetches_issued.fetch_add(1, std::memory_order_relaxed);
                     ++scheduled;
@@ -2102,7 +2205,9 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
                     key_to_tier0_.erase(pc.key);
                     s.occupied = false;
                     s.key = {};
+                    s.aux_tag = 0ULL;
                     s.tier = ExpertResidencyTier::Tier2Disk;
+                    refresh_mixed_bit_slab_gauge_locked();
                 }
             }
         }
@@ -2270,6 +2375,8 @@ uint32_t ExpertMemoryManager::promote_to_tier0(ExpertKey key, uint64_t* out_bda)
         s.inflight_ring_idx = UINT32_MAX;
         s.inflight_seq = 0;
         s.last_step = current_step_;
+        s.aux_tag = src.aux_tag;
+        refresh_mixed_bit_slab_gauge_locked();
         if (out_bda) *out_bda = s.bda;
         telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
         final_slot = slot_idx;
@@ -2409,9 +2516,11 @@ uint32_t ExpertMemoryManager::admit_and_promote_to_tier0(ExpertKey key, uint64_t
         s.inflight_ring_idx = UINT32_MAX;
         s.inflight_seq = 0;
         s.last_step = current_step_;
+        s.aux_tag = src.aux_tag;
         if (pin_on_success) {
             ++s.pin_count;
         }
+        refresh_mixed_bit_slab_gauge_locked();
         if (out_bda) *out_bda = s.bda;
         telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
         final_slot = slot_idx;
@@ -2594,6 +2703,17 @@ ExpertResidencyTier ExpertMemoryManager::query_tier(ExpertKey key) const {
     return ExpertResidencyTier::Tier2Disk;
 }
 
+uint64_t ExpertMemoryManager::get_expert_aux_tag(ExpertKey key) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto sit = sources_.find(key);
+    return (sit != sources_.end()) ? sit->second.aux_tag : 0ULL;
+}
+
+uint64_t ExpertMemoryManager::slot_aux_tag(uint32_t slot_idx) const noexcept {
+    if (slot_idx >= tier0_slots_.size()) return 0ULL;
+    return tier0_slots_[slot_idx].aux_tag;
+}
+
 uint64_t ExpertMemoryManager::slot_bda(uint32_t slot_idx) const noexcept {
     if (slot_idx >= tier0_slots_.size()) return 0;
     return tier0_slots_[slot_idx].bda;
@@ -2617,8 +2737,10 @@ ExpertMemoryTelemetry ExpertMemoryManager::telemetry() const noexcept {
     t.host_bytes_released    = telemetry_.host_bytes_released.load(std::memory_order_relaxed);
     t.fate_prefetches_issued = telemetry_.fate_prefetches_issued.load(std::memory_order_relaxed);
     t.fate_prefetch_hits     = telemetry_.fate_prefetch_hits.load(std::memory_order_relaxed);
-    t.fate_router_evals      = telemetry_.fate_router_evals.load(std::memory_order_relaxed);
-    t.fate_router_hits       = telemetry_.fate_router_hits.load(std::memory_order_relaxed);
+    t.fate_router_evals       = telemetry_.fate_router_evals.load(std::memory_order_relaxed);
+    t.fate_router_hits        = telemetry_.fate_router_hits.load(std::memory_order_relaxed);
+    t.mixed_bit_htq2_slabs    = telemetry_.mixed_bit_htq2_slabs.load(std::memory_order_relaxed);
+    t.strixe2_cold_registered = telemetry_.strixe2_cold_registered.load(std::memory_order_relaxed);
     return t;
 }
 

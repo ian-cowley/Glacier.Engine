@@ -56,6 +56,13 @@ enum class ExpertResidencyTier : uint8_t {
     InFlightDma     = 3,
 };
 
+// Frozen v1 mixed-bit quant tag carried in ExpertSliceSource::aux_tag & Tier0Slot::aux_tag.
+enum class ExpertSlabQuantTag : uint64_t {
+    NativeGguf  = 0ULL, // Hot experts in native GGUF quantization (e.g. Q4_K_M / Q5_0 / Q8_0)
+    Strixe2Htq2 = 1ULL, // Cold experts packed as STRIXE2 SoA HTQ2 (2.25 bpw BlockHtq2_64 + WHT-64)
+    Strixe2Htq1 = 2ULL, // Ultra-cold experts packed as STRIXE2 SoA HTQ1 (1.25 bpw)
+};
+
 // ============================================================================
 // .gmoe.profile Binary Contract (GPRF v1 — matches ExpertRoutingProfile.cs)
 // ============================================================================
@@ -197,10 +204,12 @@ struct ExpertMemoryTelemetry {
     uint64_t dma_promotions         = 0;
     uint64_t profile_seeded         = 0;
     uint64_t host_bytes_released    = 0;
-    uint64_t fate_prefetches_issued = 0;
-    uint64_t fate_prefetch_hits     = 0;
-    uint64_t fate_router_evals      = 0;
-    uint64_t fate_router_hits       = 0;
+    uint64_t fate_prefetches_issued  = 0;
+    uint64_t fate_prefetch_hits      = 0;
+    uint64_t fate_router_evals       = 0;
+    uint64_t fate_router_hits        = 0;
+    uint64_t mixed_bit_htq2_slabs    = 0; // Live gauge of Tier 0 slabs holding STRIXE2 HTQ2/HTQ1 cold experts
+    uint64_t strixe2_cold_registered = 0; // Total STRIXE2 cold-expert slices registered across all layers
 
     double hit_rate() const noexcept {
         const uint64_t total = tier0_hits + tier0_misses;
@@ -265,6 +274,15 @@ public:
     // Register an expert source (host pointer or Tier 2 shard slice).
     // Automatically uploads if this key was pre-seeded into Tier 0 from .gmoe.profile.
     bool register_expert_slice(ExpertKey key, const ExpertSliceSource& src, std::string* err = nullptr);
+
+    // Register all cold experts from a STRIXE2 (v2 SoA HTQ2, 2.25 bpw) layer sidecar file as
+    // Tier 2 slices tagged with ExpertSlabQuantTag::Strixe2Htq2. Supports optional inline
+    // expert_id_map (kStrixeFlagHasExpertIdMap) and FlatQuant absorption flag.
+    bool register_strixe2_cold_layer(const std::string& strixe2_path,
+                                     uint32_t layer_override = UINT32_MAX,
+                                     uint32_t* out_registered_count = nullptr,
+                                     bool* out_flatquant_absorbed = nullptr,
+                                     std::string* err = nullptr);
 
     // Register an expert slice and optionally pre-populate Tier 0 immediately (e.g. prewarm).
     bool prewarm_expert(ExpertKey key, const void* host_ptr, size_t byte_size, std::string* err = nullptr);
@@ -334,8 +352,10 @@ public:
     bool invoke_cpu_fallback(const MoeCpuFallbackRequest& req);
     void record_cpu_split() noexcept;
 
-    // Query residency tier / BDA / telemetry snapshot.
+    // Query residency tier / quant tag / BDA / telemetry snapshot.
     ExpertResidencyTier query_tier(ExpertKey key) const;
+    uint64_t get_expert_aux_tag(ExpertKey key) const;
+    uint64_t slot_aux_tag(uint32_t slot_idx) const noexcept;
     uint64_t slot_bda(uint32_t slot_idx) const noexcept;
     void*    slot_host_ptr(uint32_t slot_idx) const noexcept;
     ExpertMemoryTelemetry telemetry() const noexcept;
@@ -353,6 +373,7 @@ private:
         size_t              offset_in_slab      = 0;
         uint64_t            bda                 = 0;
         void*               host_ptr            = nullptr;
+        uint64_t            aux_tag             = 0;
         double              freq                = 0.0;
         uint64_t            last_step           = 0;
         bool                occupied            = false;
@@ -419,6 +440,7 @@ private:
     bool     upload_tier0_source_sync(Tier0Slot& slot, const ExpertSliceSource& src, const void* materialized_bytes, size_t bytes);
     void     maybe_release_source_host_pages(const ExpertSliceSource& src) noexcept;
     void     retire_completed_staging_locked();
+    void     refresh_mixed_bit_slab_gauge_locked() noexcept;
     bool     wait_staging_slot_locked(uint32_t ring_idx, std::unique_lock<std::mutex>& lk);
     uint8_t* ensure_tier1_cached_locked(ExpertKey key, const ExpertSliceSource& src, size_t* out_bytes);
 
@@ -489,6 +511,8 @@ private:
         std::atomic<uint64_t> fate_prefetch_hits{0};
         std::atomic<uint64_t> fate_router_evals{0};
         std::atomic<uint64_t> fate_router_hits{0};
+        std::atomic<uint64_t> mixed_bit_htq2_slabs{0};
+        std::atomic<uint64_t> strixe2_cold_registered{0};
     } telemetry_{};
 };
 
