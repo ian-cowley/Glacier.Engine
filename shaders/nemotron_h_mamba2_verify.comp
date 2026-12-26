@@ -1,0 +1,280 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Nemotron-H Mamba-2 Chunk-Parallel State-Rollback Verification & Commit Shader (Wave32, 128 threads/WG).
+// Matches Apple Metal 4 M2 bit-exact rollback semantics so Vulkan and Metal stay 100% parity on Cascade-3.
+//
+// Modes (via specialization constant MODE):
+//   0: conv1d_silu_verify    (read-only conv_state; outputs conv_out[b, ch] + saves verify_conv_in[b, ch])
+//   1: ssm_scan_gate_verify  (read-only ssm_state; outputs mamba_y[b, ii] + saves compact verify_{dA,x_dt,B})
+//   2: mamba2_commit_conv    (O(1) shift of conv_state[0..2, ch] using verify_conv_in[path_idx[0..n_accept-1]])
+//   3: mamba2_commit_ssm     (single-pass FMA recurrence commit of ssm_state[ii, ds] over path_idx[0..n_accept-1])
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+// Exact 128-byte push-constant block (Vulkan spec minimum guaranteed maxPushConstantsSize).
+// path_pack0..3 store 16 x uint8 path indices (path_idx[i] in [0..255]) for chain or tree commit paths.
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint64_t f_addr;
+    uint64_t g_addr;
+    uint64_t h_addr;
+    uint64_t i_addr;
+    uint64_t j_addr;
+    uint     batch;       // MODE 0/1: verify batch K (1..16); MODE 2/3: n_accept (1..16)
+    uint     p0;
+    uint     p1;
+    uint     p2;
+    uint     p3;
+    uint     p4;
+    uint     path_pack0;  // bytes 0..3   = path_idx[0..3]
+    uint     path_pack1;  // bytes 4..7   = path_idx[4..7]
+    uint     path_pack2;  // bytes 8..11  = path_idx[8..11]
+    uint     path_pack3;  // bytes 12..15 = path_idx[12..15]
+    uint     _pad0;
+    uint     _pad1;
+} pc;
+
+shared float s_wave[4];
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+float softplus(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+uint get_path_idx(uint idx) {
+    uint w = (idx < 4u) ? pc.path_pack0
+           : ((idx < 8u) ? pc.path_pack1
+           : ((idx < 12u) ? pc.path_pack2 : pc.path_pack3));
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint lid  = gl_LocalInvocationID.x;
+    uint warp = lid >> 5;
+    uint lane = lid & 31u;
+
+    if (MODE == 0u) {
+        // conv1d_silu_verify (strictly read-only conv_state!):
+        //   gx = (conv_dim + 127) / 128, local_size_x = 128
+        //   a = zxBCdt        [batch, in_proj_dim] (RO)
+        //   b = conv_state    [3, conv_dim]        (RO - NOT modified)
+        //   c = ssm_conv1d_w  [conv_dim, 4]        (RO)
+        //   d = ssm_conv1d_b  [conv_dim]           (RO)
+        //   e = conv_out      [batch, conv_dim]    (WO)
+        //   f = verify_conv_in[batch, conv_dim]    (WO)
+        //   p0 = conv_dim, p1 = in_proj_dim, p2 = d_inner (xBC offset)
+        uint conv_dim    = pc.p0;
+        uint in_proj_dim = pc.p1;
+        uint xbc_off     = pc.p2;
+        uint ch = gl_WorkGroupID.x * 128u + lid;
+        if (ch >= conv_dim) return;
+
+        F32ROBuf ZX   = F32ROBuf(pc.a_addr);
+        F32ROBuf CS   = F32ROBuf(pc.b_addr);
+        F32ROBuf CW   = F32ROBuf(pc.c_addr);
+        F32ROBuf CB   = F32ROBuf(pc.d_addr);
+        F32Buf   COUT = F32Buf(pc.e_addr);
+        F32Buf   VCI  = F32Buf(pc.f_addr);
+
+        float h0 = CS.d[0u * conv_dim + ch];
+        float h1 = CS.d[1u * conv_dim + ch];
+        float h2 = CS.d[2u * conv_dim + ch];
+
+        uint woff = ch * 4u;
+        float w0 = CW.d[woff + 0u];
+        float w1 = CW.d[woff + 1u];
+        float w2 = CW.d[woff + 2u];
+        float w3 = CW.d[woff + 3u];
+        float bias = CB.d[ch];
+
+        for (uint b = 0u; b < pc.batch; ++b) {
+            float cur = ZX.d[b * in_proj_dim + xbc_off + ch];
+            VCI.d[b * conv_dim + ch] = cur;
+            float acc = fma(h0, w0, fma(h1, w1, fma(h2, w2, fma(cur, w3, bias))));
+            COUT.d[b * conv_dim + ch] = silu(acc);
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+        }
+        return;
+    }
+
+    if (MODE == 1u) {
+        // ssm_scan_gate_verify (strictly read-only ssm_state!):
+        //   gx = d_inner, local_size_x = 128 (d_state <= 128)
+        //   a = conv_out    [batch, conv_dim]
+        //   b = zxBCdt      [batch, in_proj_dim]
+        //   c = ssm_state   [d_inner, d_state]          (RO - NOT modified)
+        //   d = ssm_a       [n_head]
+        //   e = ssm_d       [n_head]
+        //   f = ssm_dt_b    [n_head]
+        //   g = y_buf       [batch, d_inner]
+        //   h = verify_dA   [batch, n_head]
+        //   i = verify_x_dt [batch, d_inner]
+        //   j = verify_B    [batch, n_group * d_state]
+        //   p0 = d_inner, p1 = n_head, p2 = d_state, p3 = n_group, p4 = in_proj_dim
+        uint d_inner     = pc.p0;
+        uint n_head      = pc.p1;
+        uint d_state     = pc.p2;
+        uint n_group     = pc.p3;
+        uint in_proj_dim = pc.p4;
+        uint ii = gl_WorkGroupID.x;
+        if (ii >= d_inner) return;
+
+        uint head_dim        = d_inner / n_head;
+        uint h               = ii / head_dim;
+        uint heads_per_group = n_head / n_group;
+        uint g               = h / heads_per_group;
+        uint conv_dim        = d_inner + 2u * n_group * d_state;
+        uint dt_off          = 2u * d_inner + 2u * n_group * d_state;
+
+        F32ROBuf COUT = F32ROBuf(pc.a_addr);
+        F32ROBuf ZX   = F32ROBuf(pc.b_addr);
+        F32ROBuf ST   = F32ROBuf(pc.c_addr);
+        F32ROBuf A    = F32ROBuf(pc.d_addr);
+        F32ROBuf D    = F32ROBuf(pc.e_addr);
+        F32ROBuf DTB  = F32ROBuf(pc.f_addr);
+        F32Buf   YBUF = F32Buf(pc.g_addr);
+        F32Buf   VDA  = F32Buf(pc.h_addr);
+        F32Buf   VXDT = F32Buf(pc.i_addr);
+        F32Buf   VB   = F32Buf(pc.j_addr);
+
+        float a_h   = A.d[h];
+        float d_h   = D.d[h];
+        float dtb_h = DTB.d[h];
+        uint st_idx = ii * d_state + lid;
+        float s     = (lid < d_state) ? ST.d[st_idx] : 0.0;
+
+        bool is_head_leader  = (ii == h * head_dim);
+        bool is_group_leader = (ii == g * heads_per_group * head_dim);
+
+        for (uint b = 0u; b < pc.batch; ++b) {
+            float dt_in = ZX.d[b * in_proj_dim + dt_off + h] + dtb_h;
+            float dt_v  = softplus(dt_in);
+            float dA    = exp(dt_v * a_h);
+            uint  cb    = b * conv_dim;
+            float x_v   = COUT.d[cb + ii];
+            float x_dt  = x_v * dt_v;
+
+            if (lid == 0u) {
+                VXDT.d[b * d_inner + ii] = x_dt;
+                if (is_head_leader) {
+                    VDA.d[b * n_head + h] = dA;
+                }
+            }
+
+            float y_part = 0.0;
+            if (lid < d_state) {
+                float B_v = COUT.d[cb + d_inner + g * d_state + lid];
+                float C_v = COUT.d[cb + d_inner + n_group * d_state + g * d_state + lid];
+                if (is_group_leader) {
+                    VB.d[(b * n_group + g) * d_state + lid] = B_v;
+                }
+                s = fma(x_dt, B_v, dA * s);
+                y_part = s * C_v;
+            }
+
+            float wsum = subgroupAdd(y_part);
+            if (lane == 0u) s_wave[warp] = wsum;
+            barrier();
+
+            if (lid == 0u) {
+                float y_val = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3] + x_v * d_h;
+                float z_v   = ZX.d[b * in_proj_dim + ii];
+                YBUF.d[b * d_inner + ii] = y_val * silu(z_v);
+            }
+            if (pc.batch > 1u) barrier();
+        }
+        return;
+    }
+
+    if (MODE == 2u) {
+        // mamba2_commit_conv: O(1) shift of conv_state[0..2, ch] for accepted path_idx[0..n_accept-1]
+        //   gx = (conv_dim + 127) / 128, local_size_x = 128
+        //   a = conv_state     [3, conv_dim]                (RW)
+        //   b = verify_conv_in [verify_max_batch, conv_dim] (RO)
+        //   batch = n_accept (1..16), p0 = conv_dim
+        uint n_accept = pc.batch;
+        uint conv_dim = pc.p0;
+        uint ch = gl_WorkGroupID.x * 128u + lid;
+        if (ch >= conv_dim || n_accept == 0u) return;
+
+        F32Buf   CS  = F32Buf(pc.a_addr);
+        F32ROBuf VCI = F32ROBuf(pc.b_addr);
+
+        float h0, h1, h2;
+        if (n_accept >= 3u) {
+            h0 = VCI.d[get_path_idx(n_accept - 3u) * conv_dim + ch];
+            h1 = VCI.d[get_path_idx(n_accept - 2u) * conv_dim + ch];
+            h2 = VCI.d[get_path_idx(n_accept - 1u) * conv_dim + ch];
+        } else if (n_accept == 2u) {
+            h0 = CS.d[2u * conv_dim + ch];
+            h1 = VCI.d[get_path_idx(0u) * conv_dim + ch];
+            h2 = VCI.d[get_path_idx(1u) * conv_dim + ch];
+        } else {
+            h0 = CS.d[1u * conv_dim + ch];
+            h1 = CS.d[2u * conv_dim + ch];
+            h2 = VCI.d[get_path_idx(0u) * conv_dim + ch];
+        }
+
+        CS.d[0u * conv_dim + ch] = h0;
+        CS.d[1u * conv_dim + ch] = h1;
+        CS.d[2u * conv_dim + ch] = h2;
+        return;
+    }
+
+    if (MODE == 3u) {
+        // mamba2_commit_ssm: single-pass FMA recurrence commit over accepted path_idx[0..n_accept-1]
+        //   gx = d_inner, local_size_x = 128 (d_state <= 128)
+        //   a = ssm_state   [d_inner, d_state]                  (RW)
+        //   b = verify_dA   [verify_max_batch, n_head]          (RO)
+        //   c = verify_x_dt [verify_max_batch, d_inner]         (RO)
+        //   d = verify_B    [verify_max_batch, n_group*d_state] (RO)
+        //   batch = n_accept (1..16), p0 = d_inner, p1 = n_head, p2 = d_state, p3 = n_group
+        uint n_accept = pc.batch;
+        uint d_inner  = pc.p0;
+        uint n_head   = pc.p1;
+        uint d_state  = pc.p2;
+        uint n_group  = pc.p3;
+        uint ii = gl_WorkGroupID.x;
+        if (ii >= d_inner || lid >= d_state || n_accept == 0u) return;
+
+        uint head_dim = d_inner / n_head;
+        uint h        = ii / head_dim;
+        uint g        = h / (n_head / n_group);
+
+        F32Buf   ST   = F32Buf(pc.a_addr);
+        F32ROBuf VDA  = F32ROBuf(pc.b_addr);
+        F32ROBuf VXDT = F32ROBuf(pc.c_addr);
+        F32ROBuf VB   = F32ROBuf(pc.d_addr);
+
+        uint st_idx = ii * d_state + lid;
+        float s = ST.d[st_idx];
+
+        for (uint step = 0u; step < n_accept; ++step) {
+            uint p    = get_path_idx(step);
+            float dA  = VDA.d[p * n_head + h];
+            float xdt = VXDT.d[p * d_inner + ii];
+            float B_v = VB.d[(p * n_group + g) * d_state + lid];
+            s = fma(xdt, B_v, dA * s);
+        }
+
+        ST.d[st_idx] = s;
+        return;
+    }
+}

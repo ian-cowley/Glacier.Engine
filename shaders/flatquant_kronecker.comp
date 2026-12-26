@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// FlatQuant Kronecker Online Activation Rotation Shader (Wave32, 128 threads/WG).
+// Frozen v1 contract (orthogonal-kronecker-pl-pr):
+//   Given activation row x[b] of length D = kron_m * kron_n (D <= 8192),
+//   reshape row-major to X[kron_m, kron_n]:
+//     mode == 0 (forward): Y = P_L * X * P_R^T   (flattened row-major; matches (P_L (x) P_R) vec_row(X))
+//     mode == 1 (inverse): Y = P_L^T * X * P_R   (exact inverse when P_L, P_R are orthogonal)
+//   y_addr MAY alias x_addr for zero-extra-buffer in-place rotation (Stage 1 reads all X into LDS
+//   before barrier(), and Stage 2 writes Y strictly after barrier()).
+//
+// Dispatch: gx = batch, gy = 1, gz = 1, local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;   // [batch, kron_m * kron_n] F32
+    uint64_t pl_addr;  // [kron_m, kron_m] F32 row-major
+    uint64_t pr_addr;  // [kron_n, kron_n] F32 row-major
+    uint64_t y_addr;   // [batch, kron_m * kron_n] F32 (may alias x_addr)
+    uint     batch;
+    uint     kron_m;
+    uint     kron_n;
+    uint     mode;     // 0 = forward (P_L X P_R^T), 1 = inverse (P_L^T X P_R)
+} pc; // 4*8 + 4*4 = 48 bytes
+
+// 8192 floats = exact 32 KiB LDS (fits Vulkan minimum guaranteed shared memory and RADV 64 KiB LDS)
+shared float sTmp[8192];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint m = pc.kron_m;
+    uint n = pc.kron_n;
+    uint dim = m * n;
+    if (b >= pc.batch || m == 0u || n == 0u || dim > 8192u) return;
+
+    uint lid  = gl_LocalInvocationID.x;
+    uint base = b * dim;
+
+    F32ROBuf X  = F32ROBuf(pc.x_addr);
+    F32ROBuf PL = F32ROBuf(pc.pl_addr);
+    F32ROBuf PR = F32ROBuf(pc.pr_addr);
+    F32Buf   Y  = F32Buf(pc.y_addr);
+
+    // Stage 1: T[i, k] = sum_{j=0..n-1} X[i, j] * (mode==0 ? P_R[k, j] : P_R[j, k])
+    for (uint idx = lid; idx < dim; idx += 128u) {
+        uint i = idx / n;
+        uint k = idx - i * n;
+        uint x_row = base + i * n;
+        float acc = 0.0;
+        if (pc.mode == 0u) {
+            uint pr_row = k * n;
+            for (uint j = 0u; j < n; ++j) {
+                acc = fma(X.d[x_row + j], PR.d[pr_row + j], acc);
+            }
+        } else {
+            for (uint j = 0u; j < n; ++j) {
+                acc = fma(X.d[x_row + j], PR.d[j * n + k], acc);
+            }
+        }
+        sTmp[idx] = acc;
+    }
+
+    barrier();
+
+    // Stage 2: Y[r, k] = sum_{i=0..m-1} (mode==0 ? P_L[r, i] : P_L[i, r]) * T[i, k]
+    for (uint idx = lid; idx < dim; idx += 128u) {
+        uint r = idx / n;
+        uint k = idx - r * n;
+        float acc = 0.0;
+        if (pc.mode == 0u) {
+            uint pl_row = r * m;
+            for (uint i = 0u; i < m; ++i) {
+                acc = fma(PL.d[pl_row + i], sTmp[i * n + k], acc);
+            }
+        } else {
+            for (uint i = 0u; i < m; ++i) {
+                acc = fma(PL.d[i * m + r], sTmp[i * n + k], acc);
+            }
+        }
+        Y.d[base + idx] = acc;
+    }
+}

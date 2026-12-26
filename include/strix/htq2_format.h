@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 #if defined(__AVX2__) && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
@@ -769,6 +771,275 @@ inline float ds41_clamped_swiglu(float gate, float up, float limit = 10.0f) noex
     const float g = (gate > limit) ? limit : gate;
     const float u = (up < -limit) ? -limit : (up > limit ? limit : up);
     return (g / (1.0f + std::exp(-g))) * u;
+}
+
+// ============================================================================
+// Frozen v1 Contract: STRIXE2 Cold-Expert Header Extensions & FlatQuant Kronecker
+// ============================================================================
+
+inline constexpr char     kStrixeMagicV1[8]             = {'S', 'T', 'R', 'I', 'X', 'E', '1', '\0'};
+inline constexpr char     kStrixeMagicV2[8]             = {'S', 'T', 'R', 'I', 'X', 'E', '2', '\0'};
+inline constexpr size_t   kStrixeHeaderPageBytes        = 4096u;
+inline constexpr uint64_t kStrixeFlagHasExpertIdMap     = 1ULL << 0; // uint32_t expert_ids[n_cold] at byte offset 64
+inline constexpr uint64_t kStrixeFlagFlatQuantAbsorbed  = 1ULL << 1; // gate/up rows pre-rotated by (P_L (x) P_R)
+inline constexpr uint32_t kStrixeMaxInlineExpertIds     =
+    static_cast<uint32_t>((kStrixeHeaderPageBytes - sizeof(StrixExpertFileHeader)) / sizeof(uint32_t)); // 1008
+
+struct Strixe2HeaderInfo {
+    StrixExpertFileHeader header{};
+    uint64_t              cold_payload_offset = 0; // cold_data_offset if non-zero, else hot_data_offset (split cold-only file)
+    bool                  is_v2_soa           = false;
+    bool                  has_expert_id_map   = false;
+    bool                  flatquant_absorbed  = false;
+    std::vector<uint32_t> cold_expert_ids; // length == header.n_cold_experts
+};
+
+inline bool parse_strixe2_header(const void* page_bytes,
+                                 size_t page_len,
+                                 Strixe2HeaderInfo& out,
+                                 std::string* err = nullptr) {
+    out = {};
+    if (!page_bytes || page_len < sizeof(StrixExpertFileHeader)) {
+        if (err) *err = "STRIXE header buffer shorter than 64 bytes";
+        return false;
+    }
+    std::memcpy(&out.header, page_bytes, sizeof(StrixExpertFileHeader));
+
+    const bool is_v1 = (std::memcmp(out.header.magic, kStrixeMagicV1, 8) == 0 && out.header.version == 1u);
+    const bool is_v2 = (std::memcmp(out.header.magic, kStrixeMagicV2, 8) == 0 && out.header.version == 2u);
+    if (!is_v1 && !is_v2) {
+        if (err) *err = "Invalid STRIXE magic/version (expected STRIXE1 v1 or STRIXE2 v2)";
+        return false;
+    }
+    if (out.header.dim == 0u || out.header.inter_dim == 0u ||
+        (out.header.dim % 64u) != 0u || (out.header.inter_dim % 64u) != 0u) {
+        if (err) *err = "STRIXE dim/inter_dim must be positive multiples of 64";
+        return false;
+    }
+    const size_t min_stride = is_v2
+        ? htq2_soa_expert_stride_bytes(out.header.dim, out.header.inter_dim)
+        : htq2_expert_stride_bytes(out.header.dim, out.header.inter_dim);
+    if (out.header.expert_stride_bytes < min_stride) {
+        if (err) *err = "STRIXE expert_stride_bytes smaller than packed HTQ2 payload";
+        return false;
+    }
+
+    out.cold_payload_offset = (out.header.cold_data_offset != 0ULL)
+        ? out.header.cold_data_offset
+        : out.header.hot_data_offset;
+    out.is_v2_soa           = is_v2;
+    out.has_expert_id_map   = (out.header.reserved & kStrixeFlagHasExpertIdMap) != 0ULL;
+    out.flatquant_absorbed  = (out.header.reserved & kStrixeFlagFlatQuantAbsorbed) != 0ULL;
+
+    const uint32_t n_cold = out.header.n_cold_experts;
+    out.cold_expert_ids.resize(n_cold);
+    if (out.has_expert_id_map) {
+        if (n_cold > kStrixeMaxInlineExpertIds) {
+            if (err) *err = "STRIXE2 inline expert_id_map exceeds 1008-entry 4 KiB header capacity";
+            return false;
+        }
+        const size_t map_end = sizeof(StrixExpertFileHeader) + static_cast<size_t>(n_cold) * sizeof(uint32_t);
+        if (page_len < map_end) {
+            if (err) *err = "STRIXE2 header page truncated before end of inline expert_id_map";
+            return false;
+        }
+        if (n_cold > 0u && out.cold_payload_offset < map_end) {
+            if (err) *err = "STRIXE2 cold payload offset overlaps header/expert_id_map";
+            return false;
+        }
+        const auto* raw_ids = reinterpret_cast<const uint8_t*>(page_bytes) + sizeof(StrixExpertFileHeader);
+        for (uint32_t i = 0; i < n_cold; ++i) {
+            uint32_t eid = 0u;
+            std::memcpy(&eid, raw_ids + static_cast<size_t>(i) * sizeof(uint32_t), sizeof(uint32_t));
+            if (out.header.n_total_experts > 0u && eid >= out.header.n_total_experts) {
+                if (err) *err = "STRIXE2 inline expert_id out of range";
+                return false;
+            }
+            out.cold_expert_ids[i] = eid;
+        }
+    } else {
+        if (n_cold > 0u && out.cold_payload_offset < sizeof(StrixExpertFileHeader)) {
+            if (err) *err = "STRIXE2 cold payload offset overlaps 64-byte header";
+            return false;
+        }
+        for (uint32_t i = 0; i < n_cold; ++i) {
+            out.cold_expert_ids[i] = out.header.n_hot_experts + i;
+        }
+    }
+    return true;
+}
+
+inline bool write_strixe2_header_page(const StrixExpertFileHeader& hdr,
+                                      const uint32_t* cold_expert_ids,
+                                      uint32_t cold_expert_id_count,
+                                      uint8_t out_page[kStrixeHeaderPageBytes],
+                                      std::string* err = nullptr) {
+    if (!out_page) {
+        if (err) *err = "Null output header page";
+        return false;
+    }
+    StrixExpertFileHeader copy = hdr;
+    if (cold_expert_ids && cold_expert_id_count > 0u) {
+        if (cold_expert_id_count > kStrixeMaxInlineExpertIds) {
+            if (err) *err = "cold_expert_id_count exceeds 1008 inline header entries";
+            return false;
+        }
+        if (copy.n_cold_experts != cold_expert_id_count) {
+            if (err) *err = "cold_expert_id_count must equal header.n_cold_experts";
+            return false;
+        }
+        copy.reserved |= kStrixeFlagHasExpertIdMap;
+    }
+    std::memset(out_page, 0, kStrixeHeaderPageBytes);
+    std::memcpy(out_page, &copy, sizeof(StrixExpertFileHeader));
+    if (cold_expert_ids && cold_expert_id_count > 0u) {
+        std::memcpy(out_page + sizeof(StrixExpertFileHeader),
+                    cold_expert_ids,
+                    static_cast<size_t>(cold_expert_id_count) * sizeof(uint32_t));
+    }
+    return true;
+}
+
+// FlatQuant Kronecker Online Rotation (P_L (x) P_R):
+//   x in R^{m*n} -> reshape row-major to X in R^{m x n}
+//   forward: Y = P_L * X * P_R^T, flattened row-major
+//   inverse: Y = P_L^T * X * P_R, flattened row-major
+inline constexpr uint32_t kFlatQuantKroneckerMaxDim = 8192u;
+inline constexpr const char* kFlatQuantKroneckerTransformName = "orthogonal-kronecker-pl-pr";
+
+struct FlatQuantKroneckerConfig {
+    uint32_t    version   = 1u;
+    uint32_t    kron_m    = 0u;
+    uint32_t    kron_n    = 0u;
+    std::string transform;
+    bool        active    = false;
+
+    uint32_t dim() const noexcept { return kron_m * kron_n; }
+    bool valid() const noexcept {
+        return active && version == 1u && kron_m > 0u && kron_n > 0u &&
+               (static_cast<uint64_t>(kron_m) * static_cast<uint64_t>(kron_n) <= kFlatQuantKroneckerMaxDim);
+    }
+};
+
+// Push-constant layout matching shaders/flatquant_kronecker.comp exactly.
+struct PcFlatQuantKronecker {
+    uint64_t x_addr;   // [batch, kron_m * kron_n] F32
+    uint64_t pl_addr;  // [kron_m, kron_m] F32 row-major
+    uint64_t pr_addr;  // [kron_n, kron_n] F32 row-major
+    uint64_t y_addr;   // [batch, kron_m * kron_n] F32 (may alias x_addr)
+    uint32_t batch;
+    uint32_t kron_m;
+    uint32_t kron_n;
+    uint32_t mode;     // 0 = forward (P_L X P_R^T), 1 = inverse (P_L^T X P_R)
+};
+static_assert(sizeof(PcFlatQuantKronecker) == 48, "PcFlatQuantKronecker must match GLSL std430 layout (48 B)");
+
+// Parse frozen v1 `flatquant.kronecker.*` metadata from any GgufArchive-compatible reader.
+template <typename ArchiveT>
+inline bool parse_flatquant_kronecker_metadata(const ArchiveT& archive,
+                                               uint32_t expected_hidden_size,
+                                               FlatQuantKroneckerConfig& out,
+                                               std::string* err = nullptr) {
+    out = {};
+    if (!archive.has_kv("flatquant.kronecker.kron_m") || !archive.has_kv("flatquant.kronecker.kron_n")) {
+        return false; // Absent is normal (no FlatQuant metadata attached)
+    }
+    const uint32_t ver = archive.get_u32("flatquant.kronecker.version", 1u);
+    const uint32_t m   = archive.get_u32("flatquant.kronecker.kron_m", 0u);
+    const uint32_t n   = archive.get_u32("flatquant.kronecker.kron_n", 0u);
+    const std::string tr = archive.get_str("flatquant.kronecker.transform", kFlatQuantKroneckerTransformName);
+
+    if (ver != 1u) {
+        if (err) *err = "Unsupported flatquant.kronecker.version (expected 1)";
+        return false;
+    }
+    if (tr != kFlatQuantKroneckerTransformName) {
+        if (err) *err = "Unsupported flatquant.kronecker.transform: " + tr;
+        return false;
+    }
+    const uint64_t prod = static_cast<uint64_t>(m) * static_cast<uint64_t>(n);
+    if (m == 0u || n == 0u || prod > kFlatQuantKroneckerMaxDim ||
+        (expected_hidden_size > 0u && prod != static_cast<uint64_t>(expected_hidden_size))) {
+        if (err) *err = "Invalid flatquant.kronecker dimensions (m*n must equal hidden_size <= 8192)";
+        return false;
+    }
+
+    out.version   = ver;
+    out.kron_m    = m;
+    out.kron_n    = n;
+    out.transform = tr;
+    out.active    = true;
+    return true;
+}
+
+// Reference CPU Kronecker rotation matching shaders/flatquant_kronecker.comp.
+// Supports in-place operation (y == x).
+inline void flatquant_kronecker_apply_cpu(const float* x,
+                                          const float* p_l,
+                                          const float* p_r,
+                                          uint32_t m,
+                                          uint32_t n,
+                                          float* y,
+                                          bool inverse = false) {
+    if (!x || !p_l || !p_r || !y || m == 0u || n == 0u) return;
+    const size_t dim = static_cast<size_t>(m) * static_cast<size_t>(n);
+    std::vector<float> tmp(dim, 0.0f);
+
+    // Stage 1: T[i, k] = sum_{j=0..n-1} X[i, j] * (inverse ? P_R[j, k] : P_R[k, j])
+    for (uint32_t i = 0u; i < m; ++i) {
+        const float* x_row = x + static_cast<size_t>(i) * n;
+        for (uint32_t k = 0u; k < n; ++k) {
+            float acc = 0.0f;
+            if (!inverse) {
+                const float* pr_row = p_r + static_cast<size_t>(k) * n;
+                for (uint32_t j = 0u; j < n; ++j) {
+                    acc = std::fma(x_row[j], pr_row[j], acc);
+                }
+            } else {
+                for (uint32_t j = 0u; j < n; ++j) {
+                    acc = std::fma(x_row[j], p_r[static_cast<size_t>(j) * n + k], acc);
+                }
+            }
+            tmp[static_cast<size_t>(i) * n + k] = acc;
+        }
+    }
+
+    // Stage 2: Y[r, k] = sum_{i=0..m-1} (inverse ? P_L[i, r] : P_L[r, i]) * T[i, k]
+    for (uint32_t r = 0u; r < m; ++r) {
+        float* y_row = y + static_cast<size_t>(r) * n;
+        for (uint32_t k = 0u; k < n; ++k) {
+            float acc = 0.0f;
+            if (!inverse) {
+                const float* pl_row = p_l + static_cast<size_t>(r) * m;
+                for (uint32_t i = 0u; i < m; ++i) {
+                    acc = std::fma(pl_row[i], tmp[static_cast<size_t>(i) * n + k], acc);
+                }
+            } else {
+                for (uint32_t i = 0u; i < m; ++i) {
+                    acc = std::fma(p_l[static_cast<size_t>(i) * m + r], tmp[static_cast<size_t>(i) * n + k], acc);
+                }
+            }
+            y_row[k] = acc;
+        }
+    }
+}
+
+// Absorb orthogonal (P_L (x) P_R) into every row of W [out_rows, m*n] so W_rot * (P x) == W * x.
+inline void flatquant_kronecker_absorb_weight_cpu(const float* w_in,
+                                                  const float* p_l,
+                                                  const float* p_r,
+                                                  uint32_t out_rows,
+                                                  uint32_t m,
+                                                  uint32_t n,
+                                                  float* w_out) {
+    if (!w_in || !p_l || !p_r || !w_out || out_rows == 0u || m == 0u || n == 0u) return;
+    const size_t dim = static_cast<size_t>(m) * static_cast<size_t>(n);
+    for (uint32_t row = 0u; row < out_rows; ++row) {
+        flatquant_kronecker_apply_cpu(w_in + static_cast<size_t>(row) * dim,
+                                      p_l, p_r, m, n,
+                                      w_out + static_cast<size_t>(row) * dim,
+                                      /*inverse=*/false);
+    }
 }
 
 } // namespace strix
