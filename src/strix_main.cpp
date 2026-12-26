@@ -151,6 +151,8 @@ void print_usage(const char* prog) {
         "  --arena-mb <N>         Tier 1/2 pinned host expert arena budget in MiB (0 = auto / env STRIX_ARENA_BUDGET_MB)\n"
         "  --vram-expert-mb <N>   Tier 0 resident expert pool budget in MiB (0 = auto)\n"
         "  --gmoe-profile <path>  Optional .gmoe.profile hot-expert warmup profile path\n"
+        "  --strixe2-dir <dir>    Directory with layer_XX_cold.strixe 2.25 bpw HTQ2 cold experts\n"
+        "  --flatquant-factors <p> Optional FlatQuant Kronecker P_L/P_R .safetensors override\n"
         "  --mmproj <path>        Optional Gemma 4 multimodal projector (vision/audio) GGUF\n"
         "  --no-async-prefetch    Disable async Tier 1 -> Tier 0 DMA expert prefetch\n"
         "  --thinking <0|1>       Enable reasoning/thinking output (default: 0)\n"
@@ -283,6 +285,8 @@ int main(int argc, char** argv) {
         else if (a == "--arena-mb")                opts.arena_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--vram-expert-mb")          opts.vram_expert_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--gmoe-profile")            opts.gmoe_profile_path = next_val();
+        else if (a == "--strixe2-dir")             opts.strixe2_cold_dir = next_val();
+        else if (a == "--flatquant-factors")       opts.flatquant_factors_path = next_val();
         else if (a == "--mmproj")                  mmproj_path = next_val();
         else if (a == "--no-async-prefetch")       opts.enable_async_prefetch = false;
         else if (a == "--verify-golden")           golden_dir = next_val();

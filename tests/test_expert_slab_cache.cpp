@@ -676,6 +676,130 @@ void test_flatquant_kronecker_and_strixe2_cold_slabs() {
     }
 }
 
+// 6e. FlatQuant Kronecker safetensors loader (valid F32/F16/BF16, corrupt/truncated fail-safe, & real Colab artifacts)
+void test_flatquant_safetensors_loader() {
+    auto write_safetensors = [](const std::string& path,
+                                const std::string& json_hdr,
+                                const std::vector<uint8_t>& payload) {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        const uint64_t hlen = static_cast<uint64_t>(json_hdr.size());
+        ofs.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+        ofs.write(json_hdr.data(), static_cast<std::streamsize>(json_hdr.size()));
+        if (!payload.empty()) {
+            ofs.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        }
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string valid_sf = (tmp_dir / "strix_test_fq_valid.safetensors").string();
+    const std::string bad_sf   = (tmp_dir / "strix_test_fq_bad.safetensors").string();
+
+    // Build synthetic safetensors with blk.0 (F32, 4x8=32) and blk.1 (F16 pl, BF16 pr, 4x8=32) + global (F32, 4x8=32)
+    const auto pl0 = make_orthogonal_matrix(4u, 0.25f);
+    const auto pr0 = make_orthogonal_matrix(8u, 0.71f);
+    const auto pl1 = make_orthogonal_matrix(4u, 0.55f);
+    const auto pr1 = make_orthogonal_matrix(8u, 1.13f);
+
+    std::vector<uint8_t> payload;
+    auto append_bytes = [&](const void* src, size_t n) -> std::pair<size_t, size_t> {
+        const size_t s = payload.size();
+        payload.resize(s + n);
+        std::memcpy(payload.data() + s, src, n);
+        return {s, payload.size()};
+    };
+    const auto o_pl0 = append_bytes(pl0.data(), pl0.size() * sizeof(float));
+    const auto o_pr0 = append_bytes(pr0.data(), pr0.size() * sizeof(float));
+    std::vector<uint16_t> pl1_f16(pl1.size());
+    for (size_t i = 0; i < pl1.size(); ++i) pl1_f16[i] = strix::f32_to_fp16(pl1[i]);
+    const auto o_pl1 = append_bytes(pl1_f16.data(), pl1_f16.size() * sizeof(uint16_t));
+    std::vector<uint16_t> pr1_bf16(pr1.size());
+    for (size_t i = 0; i < pr1.size(); ++i) {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &pr1[i], 4u);
+        pr1_bf16[i] = static_cast<uint16_t>(bits >> 16);
+    }
+    const auto o_pr1 = append_bytes(pr1_bf16.data(), pr1_bf16.size() * sizeof(uint16_t));
+    const auto o_gpl = append_bytes(pl0.data(), pl0.size() * sizeof(float));
+    const auto o_gpr = append_bytes(pr0.data(), pr0.size() * sizeof(float));
+
+    auto off_str = [](std::pair<size_t, size_t> o) {
+        return "[" + std::to_string(o.first) + "," + std::to_string(o.second) + "]";
+    };
+    const std::string hdr =
+        std::string("{\"__metadata__\":{\"contract\":\"v1_304\"},") +
+        "\"blk.0.flatquant_ffn_pl.weight\":{\"dtype\":\"F32\",\"shape\":[4,4],\"data_offsets\":" + off_str(o_pl0) + "}," +
+        "\"blk.0.flatquant_ffn_pr.weight\":{\"dtype\":\"F32\",\"shape\":[8,8],\"data_offsets\":" + off_str(o_pr0) + "}," +
+        "\"blk.1.flatquant_ffn_pl.weight\":{\"dtype\":\"F16\",\"shape\":[4,4],\"data_offsets\":" + off_str(o_pl1) + "}," +
+        "\"blk.1.flatquant_ffn_pr.weight\":{\"dtype\":\"BF16\",\"shape\":[8,8],\"data_offsets\":" + off_str(o_pr1) + "}," +
+        "\"flatquant.pl.weight\":{\"dtype\":\"F32\",\"shape\":[4,4],\"data_offsets\":" + off_str(o_gpl) + "}," +
+        "\"flatquant.pr.weight\":{\"dtype\":\"F32\",\"shape\":[8,8],\"data_offsets\":" + off_str(o_gpr) + "}}";
+    write_safetensors(valid_sf, hdr, payload);
+
+    strix::FlatQuantFactorSet fset{};
+    std::string err;
+    CHECK(strix::load_flatquant_factors_safetensors(valid_sf, 32u, fset, &err),
+          ("load valid FlatQuant safetensors: " + err).c_str());
+    CHECK(fset.for_layer(0u) != nullptr && fset.for_layer(0u)->kron_m == 4u && fset.for_layer(0u)->kron_n == 8u,
+          "blk.0 F32 FlatQuant factors loaded");
+    CHECK(fset.for_layer(1u) != nullptr && fset.for_layer(1u)->kron_m == 4u && fset.for_layer(1u)->kron_n == 8u,
+          "blk.1 F16/BF16 FlatQuant factors loaded");
+    CHECK(fset.for_layer(99u) == &fset.global, "missing layer falls back to global FlatQuant factors");
+    if (fset.for_layer(0u)) {
+        float max_d = 0.0f;
+        for (size_t i = 0; i < pl0.size(); ++i) max_d = std::max(max_d, std::fabs(fset.for_layer(0u)->p_l[i] - pl0[i]));
+        CHECK(max_d == 0.0f, "F32 P_L round-trip bit-exact");
+    }
+    if (fset.for_layer(1u)) {
+        float max_f16 = 0.0f, max_bf16 = 0.0f;
+        for (size_t i = 0; i < pl1.size(); ++i) max_f16 = std::max(max_f16, std::fabs(fset.for_layer(1u)->p_l[i] - pl1[i]));
+        for (size_t i = 0; i < pr1.size(); ++i) max_bf16 = std::max(max_bf16, std::fabs(fset.for_layer(1u)->p_r[i] - pr1[i]));
+        CHECK(max_f16 < 2e-3f && max_bf16 < 2e-2f, "F16/BF16 FlatQuant factors decoded accurately");
+    }
+
+    // Mismatched hidden_size rejected
+    strix::FlatQuantFactorSet bad_set{};
+    CHECK(!strix::load_flatquant_factors_safetensors(valid_sf, 64u, bad_set, &err),
+          "mismatched expected_hidden_size rejected");
+
+    // Truncated payload rejected safely
+    std::vector<uint8_t> trunc_payload(payload.begin(), payload.begin() + 16);
+    write_safetensors(bad_sf, hdr, trunc_payload);
+    CHECK(!strix::load_flatquant_factors_safetensors(bad_sf, 32u, bad_set, &err),
+          "truncated safetensors payload rejected");
+
+    std::error_code ec;
+    std::filesystem::remove(valid_sf, ec);
+    std::filesystem::remove(bad_sf, ec);
+
+    // Optional real-artifact check against staged Colab Qwen3-Coder-30B-A3B FlatQuant factors (when present)
+    const std::filesystem::path qwen_sf = "/home/ian/models/colab_staging/qwen3_coder_30b_fq_htq2/flatquant_factors.safetensors";
+    if (std::filesystem::exists(qwen_sf, ec) && !ec) {
+        strix::FlatQuantFactorSet real_fq{};
+        std::string rerr;
+        CHECK(strix::load_flatquant_factors_safetensors(qwen_sf.string(), 2048u, real_fq, &rerr),
+              ("load real Colab Qwen3-Coder-30B flatquant_factors.safetensors: " + rerr).c_str());
+        CHECK(real_fq.layers.size() >= 48u && real_fq.for_layer(0u) != nullptr && real_fq.for_layer(47u) != nullptr,
+              "real Colab Qwen3-Coder-30B has 48 layers of FlatQuant 32x64 factors");
+        if (real_fq.for_layer(0u)) {
+            CHECK(real_fq.for_layer(0u)->kron_m == 32u && real_fq.for_layer(0u)->kron_n == 64u,
+                  "real Colab Qwen3-Coder-30B blk.0 factors are 32x64");
+            // Verify P_L orthogonality (P_L^T P_L == I)
+            const auto& pl = real_fq.for_layer(0u)->p_l;
+            float max_orth = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    float dot = 0.0f;
+                    for (uint32_t k = 0; k < 32u; ++k) dot += pl[k * 32u + i] * pl[k * 32u + j];
+                    max_orth = std::max(max_orth, std::fabs(dot - (i == j ? 1.0f : 0.0f)));
+                }
+            }
+            CHECK(max_orth < 1e-4f, "real Colab Qwen3-Coder-30B blk.0 P_L is orthogonal (<1e-4)");
+            std::printf("[REAL-FLATQUANT] Qwen3-Coder-30B-A3B %zu layers loaded (32x64, L0 P_L orth err=%.3e)\n",
+                        real_fq.layers.size(), max_orth);
+        }
+    }
+}
+
 #if STRIX_HAS_VULKAN
 // 7. FlatQuant Kronecker Vulkan GPU Parity (shaders/flatquant_kronecker.spv vs CPU reference)
 void test_flatquant_kronecker_vulkan_gpu_parity() {
@@ -786,6 +910,7 @@ int main() {
     test_madv_dontneed_safety();
     test_fate_shallow_retention_and_speculative_prefetch();
     test_flatquant_kronecker_and_strixe2_cold_slabs();
+    test_flatquant_safetensors_loader();
 #if STRIX_HAS_VULKAN
     test_flatquant_kronecker_vulkan_gpu_parity();
 #endif

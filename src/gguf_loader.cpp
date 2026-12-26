@@ -1440,7 +1440,7 @@ bool load_qwen4_weights(VkRuntime& rt,
     int gdn_slot = 0;
     int qsa_slot = 0;
     const int32_t first_cpu_layer = c.n_layers - c.moe_cpu_layers;
-    const bool dynamic_slab_all = (opts.vram_expert_budget_mb > 0u);
+    const bool dynamic_slab_all = (opts.vram_expert_budget_mb > 0u || !opts.strixe2_cold_dir.empty());
     for (int il = 0; il < c.n_layers; ++il) {
         bool is_recr  = c.is_recurrent[il];
         bool cpu_moe  = (c.moe_cpu_layers > 0 && il >= first_cpu_layer);

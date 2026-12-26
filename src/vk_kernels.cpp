@@ -1,3 +1,4 @@
+#include "strix/htq2_format.h"
 #include "strix/qwen4_model.h"
 
 #include <algorithm>
@@ -485,6 +486,11 @@ struct VkKernelDispatch::Impl {
     VkComputePipeline lm_head_extrema_s2;
     VkComputePipeline argmax;
     VkComputePipeline fwht;
+    VkComputePipeline flatquant_kronecker;
+    VkComputePipeline htq2_moe_swiglu;
+    VkComputePipeline htq2_moe_down;
+    VkComputePipeline htq2_moe_combine;
+    uint32_t          htq2_rows_per_wg = 4u;
 
     bool load_pipe(VkComputePipeline& dst, const char* name, uint32_t pc_bytes,
                    uint32_t req_sg, const std::vector<VkSpecEntry>& specs, std::string* err) {
@@ -596,6 +602,7 @@ struct VkKernelDispatch::Impl {
         for (auto& kv : moe_slab_pipes) d(kv.second);
         moe_slab_pipes.clear();
         d(lm_head_shortlist); d(argmax); d(fwht);
+        d(flatquant_kronecker); d(htq2_moe_swiglu); d(htq2_moe_down); d(htq2_moe_combine);
     }
 };
 
@@ -753,6 +760,15 @@ bool VkKernelDispatch::init(VkRuntime* rt, const std::string& shader_dir, std::s
     if (!I.load_pipe(I.lm_head_shortlist, "lm_head_shortlist", sizeof(PcLmShortlist), sg, {}, err)) return false;
     if (!I.load_pipe(I.argmax,            "argmax",            sizeof(PcArgmax),      sg, {}, err)) return false;
     if (!I.load_pipe(I.fwht,              "fwht",              sizeof(PcFwht),        sg, {}, err)) return false;
+
+    const auto& caps = rt->caps();
+    const uint32_t htq2_req_sg = (caps.has_subgroup_size_ctrl && caps.min_subgroup_size <= 32u && caps.max_subgroup_size >= 32u) ? 32u : 0u;
+    const uint32_t htq2_eff_sg = (htq2_req_sg == 32u) ? 32u : std::max(1u, caps.subgroup_size);
+    I.htq2_rows_per_wg = std::max(1u, 128u / htq2_eff_sg);
+    if (!I.load_pipe(I.flatquant_kronecker, "flatquant_kronecker", sizeof(PcFlatQuantKronecker), sg, {}, err)) return false;
+    if (!I.load_pipe(I.htq2_moe_swiglu,     "htq2_moe_swiglu",     sizeof(PcHtq2Swiglu),         htq2_req_sg, {}, err)) return false;
+    if (!I.load_pipe(I.htq2_moe_down,       "htq2_moe_down",       sizeof(PcHtq2Down),           htq2_req_sg, {}, err)) return false;
+    if (!I.load_pipe(I.htq2_moe_combine,    "htq2_moe_combine",    sizeof(PcHtq2Combine),        0u, {}, err)) return false;
 
     return true;
 }
@@ -2115,6 +2131,117 @@ void VkKernelDispatch::cmd_fwht(VkCommandBuffer cb, uint64_t data_bda, uint32_t 
     impl_->invalidate_q8();
     PcFwht pc{data_bda, block_size, total_elems};
     impl_->rt->cmd_dispatch(cb, impl_->fwht, &pc, sizeof(pc), total_elems / block_size);
+}
+
+void VkKernelDispatch::cmd_flatquant_kronecker(VkCommandBuffer cb, uint64_t x_bda, uint64_t pl_bda,
+                                               uint64_t pr_bda, uint64_t y_bda, uint32_t batch,
+                                               uint32_t kron_m, uint32_t kron_n, uint32_t mode) {
+    if (!impl_ || !impl_->flatquant_kronecker.valid() || batch == 0u || kron_m == 0u || kron_n == 0u) return;
+    impl_->invalidate_q8();
+    PcFlatQuantKronecker pc{x_bda, pl_bda, pr_bda, y_bda, batch, kron_m, kron_n, mode};
+    impl_->rt->cmd_dispatch(cb, impl_->flatquant_kronecker, &pc, sizeof(pc), batch);
+}
+
+void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4LayerWeights& lw,
+                                              Qwen4Scratch& sc, const Qwen4Config& cfg,
+                                              uint32_t batch, uint32_t num_groups, uint32_t n_htq2_hits,
+                                              bool accumulate_into_proj_out, float swiglu_limit) {
+    if (!impl_ || batch == 0u || num_groups == 0u || n_htq2_hits == 0u) return;
+    auto* rt = impl_->rt;
+    const uint32_t D    = static_cast<uint32_t>(cfg.d_model);
+    const uint32_t F    = static_cast<uint32_t>(cfg.moe_ffn);
+    const uint32_t topk = static_cast<uint32_t>(cfg.top_k);
+    if ((D % 64u) != 0u || (F % 64u) != 0u || topk == 0u) return;
+    if (!sc.htq2_x_rot.valid() || !sc.htq2_mid.valid() || !sc.htq2_partial.valid() || !sc.htq2_groups.valid()) return;
+
+    impl_->invalidate_q8();
+
+    // 1. Prepare rotated activation buffer sc.htq2_x_rot [batch, D] without mutating sc.mixed:
+    //    Apply FlatQuant Kronecker (P_L (x) P_R) ONLY when this layer's STRIXE2 cold weights
+    //    have kStrixeFlagFlatQuantAbsorbed set (non-absorbed layers skip Kronecker strictly!).
+    const bool apply_fq = lw.strixe2_flatquant_absorbed &&
+                          lw.flatquant_pl_bda != 0ul && lw.flatquant_pr_bda != 0ul &&
+                          (static_cast<uint64_t>(lw.flatquant_kron_m) * static_cast<uint64_t>(lw.flatquant_kron_n) == D);
+    if (apply_fq) {
+        cmd_flatquant_kronecker(cb, sc.mixed.bda, lw.flatquant_pl_bda, lw.flatquant_pr_bda,
+                                sc.htq2_x_rot.bda, batch, lw.flatquant_kron_m, lw.flatquant_kron_n, 0u);
+    } else {
+        cmd_copy_f32(cb, sc.mixed.bda, sc.htq2_x_rot.bda, batch * D);
+    }
+
+    // Zero htq2_partial when any (b, k) pair belongs to native GGUF or CPU miss so htq2_moe_combine
+    // never accumulates stale partials from non-HTQ2 slots. Guard transfer write against prior compute.
+    const uint32_t total_pairs = batch * topk;
+    const bool need_zero_partial = (n_htq2_hits < total_pairs);
+    if (need_zero_partial) {
+        VkMemoryBarrier c2t{};
+        c2t.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        c2t.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        c2t.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &c2t, 0, nullptr, 0, nullptr);
+        vkCmdFillBuffer(cb, sc.htq2_partial.buffer, sc.htq2_partial.offset,
+                        static_cast<VkDeviceSize>(total_pairs) * static_cast<VkDeviceSize>(D) * sizeof(float), 0u);
+    }
+    rt->cmd_barrier_compute(cb);
+
+    // 2. In-place WHT-64 on sc.htq2_x_rot [batch, D]
+    cmd_fwht(cb, sc.htq2_x_rot.bda, 64u, batch * D);
+    rt->cmd_barrier_compute(cb);
+
+    // 3. Fused STRIXE2 SoA HTQ2 Gate + Up + SwiGLU -> sc.htq2_mid [total_pairs, F]
+    //    Per-group direct Tier-0 slab BDA is encoded in StrixExpertGroup::_pad0/_pad1.
+    const uint32_t rpw = std::max(1u, impl_->htq2_rows_per_wg);
+    {
+        PcHtq2Swiglu ps{};
+        ps.w_experts_addr = 0ul;
+        ps.x_rot_addr     = sc.htq2_x_rot.bda;
+        ps.groups_addr    = sc.htq2_groups.bda;
+        ps.out_addr       = sc.htq2_mid.bda;
+        ps.expert_stride  = static_cast<uint64_t>(lw.strixe2_expert_stride);
+        ps.K              = D;
+        ps.N              = F;
+        ps.num_groups     = num_groups;
+        ps.swiglu_limit   = swiglu_limit;
+        rt->cmd_dispatch(cb, impl_->htq2_moe_swiglu, &ps, sizeof(ps), (F + rpw - 1u) / rpw, num_groups, 1u);
+    }
+    rt->cmd_barrier_compute(cb);
+
+    // 4. In-place WHT-64 on sc.htq2_mid [total_pairs, F]
+    cmd_fwht(cb, sc.htq2_mid.bda, 64u, total_pairs * F);
+    if (need_zero_partial) {
+        rt->cmd_barrier_transfer_to_compute(cb);
+    }
+    rt->cmd_barrier_compute(cb);
+
+    // 5. Grouped STRIXE2 SoA HTQ2 Down Projection (weighted) -> sc.htq2_partial [total_pairs, D]
+    {
+        PcHtq2Down pd{};
+        pd.w_experts_addr   = 0ul;
+        pd.mid_rot_addr     = sc.htq2_mid.bda;
+        pd.groups_addr      = sc.htq2_groups.bda;
+        pd.out_partial_addr = sc.htq2_partial.bda;
+        pd.expert_stride    = static_cast<uint64_t>(lw.strixe2_expert_stride);
+        pd.K                = D;
+        pd.N                = F;
+        pd.num_groups       = num_groups;
+        rt->cmd_dispatch(cb, impl_->htq2_moe_down, &pd, sizeof(pd), (D + rpw - 1u) / rpw, num_groups, 1u);
+    }
+    rt->cmd_barrier_compute(cb);
+
+    // 6. Deterministic non-atomic combine over top_k partials -> sc.proj_out [batch, D]
+    {
+        PcHtq2Combine pc{};
+        pc.partial_addr = sc.htq2_partial.bda;
+        pc.out_addr     = sc.proj_out.bda;
+        pc.K            = D;
+        pc.B            = batch;
+        pc.topk         = topk;
+        pc.flags        = accumulate_into_proj_out ? 1u : 0u;
+        rt->cmd_dispatch(cb, impl_->htq2_moe_combine, &pc, sizeof(pc), (D + 255u) / 256u, batch, 1u);
+    }
 }
 
 void VkKernelDispatch::cmd_copy_f32(VkCommandBuffer cb, uint64_t src_bda, uint64_t dst_bda, uint32_t n_floats) {

@@ -145,6 +145,9 @@ struct RuntimeOptions {
     uint32_t    vram_expert_budget_mb   = 0;    // device VRAM expert cache budget (MB; 0 = all fit)
     bool        enable_async_prefetch   = true; // overlap async H2D/storage expert prefetch
     std::string gmoe_profile_path;              // optional .gmoe.profile hot-expert warmup profile path
+    // Phase B: Mixed-Bit STRIXE2 (2.25 bpw HTQ2) Cold-Expert Sidecars + FlatQuant Kronecker Online Rotation
+    std::string strixe2_cold_dir;               // --strixe2-dir <dir>: directory containing layer_XX_cold.strixe (+ optional flatquant_factors.safetensors)
+    std::string flatquant_factors_path;         // --flatquant-factors <path>: optional explicit flatquant_factors.safetensors override
 };
 
 struct Qwen4LayerWeights {
@@ -153,6 +156,13 @@ struct Qwen4LayerWeights {
     bool    has_ple      = false;
     bool    routed_moe_on_cpu       = false; // true for tail moe_cpu_layers (ffn_*_exps host-only, bda == 0)
     bool    routed_moe_dynamic_slab = false; // true for Strata per-expert dynamic VRAM slab cache (ffn_*_exps host-mmap, GPU-hits in Tier 0 slabs)
+    bool    strixe2_flatquant_absorbed = false; // true iff this layer's STRIXE2 cold experts were encoded with kStrixeFlagFlatQuantAbsorbed
+    uint32_t strixe2_cold_count        = 0;     // number of STRIXE2 cold experts registered for this layer
+    size_t   strixe2_expert_stride     = 0;     // byte stride per STRIXE2 cold expert
+    uint32_t flatquant_kron_m          = 0;     // FlatQuant P_L dimension (kron_m * kron_n == d_model)
+    uint32_t flatquant_kron_n          = 0;     // FlatQuant P_R dimension
+    uint64_t flatquant_pl_bda          = 0;     // GPU BDA of [kron_m, kron_m] F32 row-major P_L
+    uint64_t flatquant_pr_bda          = 0;     // GPU BDA of [kron_n, kron_n] F32 row-major P_R
     int32_t gdn_slot     = -1; // 0..29 for DeltaNet layers
     int32_t qsa_slot     = -1; // 0..9 for trunk QSA, 10 for MTP blk.40
 
@@ -388,6 +398,12 @@ struct Qwen4Scratch {
     VkBufferRef      moe_slab_descs{};      // host-visible MoeSlabHitDesc[max_batch * top_k]
     VkBufferRef      moe_slab_tok_ranges{}; // host-visible uint32_t[max_batch * 2] (start, count)
     VkBufferRef      moe_slab_cpu_out{};    // host-visible float[max_batch * d_model] (CPU-miss partial sum)
+
+    // Phase B: Mixed-Bit STRIXE2 HTQ2 + FlatQuant Kronecker scratch (allocated only when --strixe2-dir active)
+    VkBufferRef      htq2_x_rot{};          // [max_batch, d_model] F32 (post-FlatQuant + WHT-64 activations)
+    VkBufferRef      htq2_mid{};            // [max_batch * top_k, moe_ffn] F32 (SwiGLU + WHT-64 activations)
+    VkBufferRef      htq2_partial{};        // [max_batch * top_k, d_model] F32 (weighted Down partials)
+    VkBufferRef      htq2_groups{};         // host-visible StrixExpertGroup[max_batch * top_k]
 };
 
 // Per-active GPU-hit expert descriptor matching shaders/moe_slab_dispatch.comp std430 layout.
@@ -580,6 +596,19 @@ public:
     void cmd_moe_slab_dispatch(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
                                const Qwen4Config& cfg, uint32_t batch, uint32_t n_hits,
                                bool has_cpu_miss, bool router_already_q8);
+
+    // Phase B: FlatQuant Kronecker online activation rotation (mode 0 = forward P_L X P_R^T, 1 = inverse).
+    void cmd_flatquant_kronecker(VkCommandBuffer cb, uint64_t x_bda, uint64_t pl_bda, uint64_t pr_bda,
+                                 uint64_t y_bda, uint32_t batch, uint32_t kron_m, uint32_t kron_n,
+                                 uint32_t mode = 0u);
+
+    // Phase B: Mixed-bit STRIXE2 (2.25 bpw HTQ2) cold-expert Tier-0 slab dispatch:
+    //   Optional FlatQuant Kronecker (strictly gated on lw.strixe2_flatquant_absorbed) -> WHT-64 ->
+    //   htq2_moe_swiglu -> WHT-64 -> htq2_moe_down -> htq2_moe_combine (overwrite or += into proj_out).
+    void cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
+                                const Qwen4Config& cfg, uint32_t batch, uint32_t num_groups,
+                                uint32_t n_htq2_hits, bool accumulate_into_proj_out,
+                                float swiglu_limit = 1e30f);
 
     // --- Native MTP Input Prep (blk.40) ---
     // e_norm = RMSNorm(emb, enorm); h_norm[c] = RMSNorm(h[c], hnorm[c]); res_hc[c] = [e_norm; h_norm[c]] @ eh_proj.

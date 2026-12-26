@@ -4311,14 +4311,15 @@ void dispatch_http_request(ServerContext&           ctx,
             const auto& emgr = ctx.engine.runner.expert_memory_manager();
             if (emgr.is_initialized()) {
                 const auto et = emgr.telemetry();
-                char ebuf[512];
+                char ebuf[640];
                 std::snprintf(ebuf, sizeof(ebuf),
                               ",\"expert_cache_hit_rate\":%.6f,"
                               "\"expert_cache\":{\"enabled\":true,\"budget_mb\":%u,\"hit_rate\":%.6f,"
                               "\"hits\":%llu,\"misses\":%llu,\"evictions\":%llu,\"dma_promotions\":%llu,"
                               "\"cpu_splits\":%llu,\"slabs_used\":%u,\"slabs_total\":%u,\"host_released_mb\":%.2f,"
                               "\"shallow_retention_bias\":%.2f,\"fate_recall\":%.6f,"
-                              "\"fate_prefetches_issued\":%llu,\"fate_prefetch_hits\":%llu}",
+                              "\"fate_prefetches_issued\":%llu,\"fate_prefetch_hits\":%llu,"
+                              "\"strixe2_cold_registered\":%llu,\"mixed_bit_htq2_slabs\":%llu}",
                               et.hit_rate(),
                               emgr.config().vram_expert_budget_mb,
                               et.hit_rate(),
@@ -4333,7 +4334,9 @@ void dispatch_http_request(ServerContext&           ctx,
                               emgr.config().shallow_retention_bias,
                               et.fate_recall(),
                               static_cast<unsigned long long>(et.fate_prefetches_issued),
-                              static_cast<unsigned long long>(et.fate_prefetch_hits));
+                              static_cast<unsigned long long>(et.fate_prefetch_hits),
+                              static_cast<unsigned long long>(et.strixe2_cold_registered),
+                              static_cast<unsigned long long>(et.mixed_bit_htq2_slabs));
                 body += ebuf;
             } else {
                 body += ",\"expert_cache\":{\"enabled\":false}";
@@ -4716,7 +4719,7 @@ int main(int argc, char** argv) {
             std::printf(
                 "Usage: %s -m <trunk.gguf> [--engram <ple.gguf>] [--shortlist <bin>] [--team <team.json>] "
                 "[--host 127.0.0.1] [--port 8080] [--ctx 16384] [--batch 512] "
-                "[--arena-mb N] [--expert-vram-mb N | --vram-expert-mb N] [--gmoe-profile <path>] [--no-async-prefetch] "
+                "[--arena-mb N] [--expert-vram-mb N | --vram-expert-mb N] [--gmoe-profile <path>] [--strixe2-dir <dir>] [--flatquant-factors <path>] [--no-async-prefetch] "
                 "[--moe-cpu-layers N] [--kv fp16|int8] [--num-loops K] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
                 argv[0]);
             return 0;
@@ -4781,6 +4784,8 @@ int main(int argc, char** argv) {
         else if (a == "--arena-mb")               opts.arena_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--vram-expert-mb" || a == "--expert-vram-mb") opts.vram_expert_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--gmoe-profile")           opts.gmoe_profile_path = next_val();
+        else if (a == "--strixe2-dir")            opts.strixe2_cold_dir = next_val();
+        else if (a == "--flatquant-factors")      opts.flatquant_factors_path = next_val();
         else if (a == "--no-async-prefetch")      opts.enable_async_prefetch = false;
         else if (a == "--bf16-gdn")               opts.use_bf16_deltanet_state = true;
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
@@ -5168,8 +5173,9 @@ int main(int argc, char** argv) {
             : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
         const char* arch_label = engine.runner.is_nemochonk() ? "NemoChonk-95B-A7B" : "Qwen4-35B-A3B";
         const auto& emgr_b = engine.runner.expert_memory_manager();
-        const std::string exp_slab_banner = (opts.vram_expert_budget_mb > 0u && emgr_b.is_initialized())
-            ? (", ExpSlab=" + std::to_string(opts.vram_expert_budget_mb) + "MB(cap=" + std::to_string(emgr_b.tier0_capacity()) + ")")
+        const std::string exp_slab_banner = (emgr_b.is_initialized() && (opts.vram_expert_budget_mb > 0u || !opts.strixe2_cold_dir.empty()))
+            ? (", ExpSlab=" + std::to_string(emgr_b.config().vram_expert_budget_mb) + "MB(cap=" + std::to_string(emgr_b.tier0_capacity()) +
+               (!opts.strixe2_cold_dir.empty() ? (",HTQ2=" + std::to_string(emgr_b.telemetry().strixe2_cold_registered)) : "") + ")")
             : std::string("");
         std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d%s, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                     host.c_str(), port,

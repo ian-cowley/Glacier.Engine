@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 #if defined(__AVX2__) && !defined(__CUDACC__)
@@ -1040,6 +1041,640 @@ inline void flatquant_kronecker_absorb_weight_cpu(const float* w_in,
                                       w_out + static_cast<size_t>(row) * dim,
                                       /*inverse=*/false);
     }
+}
+
+// ============================================================================
+// Shared Vulkan Push-Constant Layouts for STRIXE2 SoA HTQ2 Shaders
+// ============================================================================
+struct PcHtq2Swiglu {
+    uint64_t w_experts_addr;
+    uint64_t x_rot_addr;
+    uint64_t groups_addr;
+    uint64_t out_addr;
+    uint64_t expert_stride;
+    uint32_t K;
+    uint32_t N;
+    uint32_t num_groups;
+    uint32_t _pad0;
+    float    swiglu_limit;
+    uint32_t _pad1;
+};
+static_assert(sizeof(PcHtq2Swiglu) == 64, "PcHtq2Swiglu must match GLSL std430 layout (64 B)");
+
+struct PcHtq2Down {
+    uint64_t w_experts_addr;
+    uint64_t mid_rot_addr;
+    uint64_t groups_addr;
+    uint64_t out_partial_addr;
+    uint64_t expert_stride;
+    uint32_t K;
+    uint32_t N;
+    uint32_t num_groups;
+    uint32_t _pad;
+};
+static_assert(sizeof(PcHtq2Down) == 56, "PcHtq2Down must match GLSL std430 layout (56 B)");
+
+struct PcHtq2Combine {
+    uint64_t partial_addr;
+    uint64_t out_addr;
+    uint32_t K;
+    uint32_t B;
+    uint32_t topk;
+    uint32_t flags; // bit 0: accumulate (+=) into out_addr instead of overwrite
+};
+static_assert(sizeof(PcHtq2Combine) == 32, "PcHtq2Combine must match GLSL std430 layout (32 B)");
+
+// CPU Reference / Fallback Single-Expert STRIXE2 SoA HTQ2 Forward:
+//   x_wht_rot [dim] MUST already be rotated by WHT-64 (and FlatQuant Kronecker BEFORE WHT-64
+//   if and only if this layer's STRIXE2 header has kStrixeFlagFlatQuantAbsorbed!).
+//   Accumulates weight * down(WHT64(swiglu(gate(x_wht_rot), up(x_wht_rot)))) into y_accum [dim].
+inline void htq2_soa_expert_forward_cpu(const uint8_t* expert_blob,
+                                        uint32_t dim,
+                                        uint32_t inter_dim,
+                                        const float* x_wht_rot,
+                                        float weight,
+                                        float swiglu_limit,
+                                        float* y_accum,
+                                        std::vector<float>& mid_scratch) {
+    if (!expert_blob || !x_wht_rot || !y_accum || dim == 0u || inter_dim == 0u ||
+        (dim % 64u) != 0u || (inter_dim % 64u) != 0u || weight == 0.0f) {
+        return;
+    }
+    const size_t gate_q2_bytes = htq2_soa_q2_bytes(inter_dim, dim);
+    const size_t gate_sc_bytes = htq2_soa_scale_bytes(inter_dim, dim);
+    const size_t gate_mat_bytes = gate_q2_bytes + gate_sc_bytes;
+    const size_t down_off = 2u * gate_mat_bytes;
+    const size_t down_q2_bytes = htq2_soa_q2_bytes(dim, inter_dim);
+
+    const uint8_t*  wg_q2 = expert_blob;
+    const uint16_t* wg_sc = reinterpret_cast<const uint16_t*>(expert_blob + gate_q2_bytes);
+    const uint8_t*  wu_q2 = expert_blob + gate_mat_bytes;
+    const uint16_t* wu_sc = reinterpret_cast<const uint16_t*>(expert_blob + gate_mat_bytes + gate_q2_bytes);
+    const uint8_t*  wd_q2 = expert_blob + down_off;
+    const uint16_t* wd_sc = reinterpret_cast<const uint16_t*>(expert_blob + down_off + down_q2_bytes);
+
+    const size_t k_q2_stride = static_cast<size_t>(dim) / 4u;
+    const size_t k_sc_stride = static_cast<size_t>(dim) / 64u;
+    const size_t n_q2_stride = static_cast<size_t>(inter_dim) / 4u;
+    const size_t n_sc_stride = static_cast<size_t>(inter_dim) / 64u;
+
+    mid_scratch.resize(static_cast<size_t>(inter_dim) * 2u);
+    float* mid = mid_scratch.data();
+    float* mid_rot = mid + inter_dim;
+
+    for (uint32_t r = 0u; r < inter_dim; ++r) {
+        const float g = decode_htq2_soa_dot_f32(
+            wg_q2 + static_cast<size_t>(r) * k_q2_stride,
+            wg_sc + static_cast<size_t>(r) * k_sc_stride,
+            x_wht_rot, dim);
+        const float u = decode_htq2_soa_dot_f32(
+            wu_q2 + static_cast<size_t>(r) * k_q2_stride,
+            wu_sc + static_cast<size_t>(r) * k_sc_stride,
+            x_wht_rot, dim);
+        mid[r] = ds41_clamped_swiglu(g, u, swiglu_limit);
+    }
+
+    wht64_vector(mid, mid_rot, inter_dim);
+
+    for (uint32_t k = 0u; k < dim; ++k) {
+        const float d = decode_htq2_soa_dot_f32(
+            wd_q2 + static_cast<size_t>(k) * n_q2_stride,
+            wd_sc + static_cast<size_t>(k) * n_sc_stride,
+            mid_rot, inter_dim);
+        y_accum[k] += weight * d;
+    }
+}
+
+// ============================================================================
+// FlatQuant Kronecker Factor Loader (Safetensors + GGUF Fallback)
+// Supports frozen v1_304 per-layer keys (`blk.<L>.flatquant_ffn_pl.weight` /
+// `blk.<L>.flatquant_ffn_pr.weight`, `blk.<L>.flatquant.pl.weight` / `pr.weight`)
+// as well as global `flatquant.pl.weight` / `flatquant.pr.weight` factors.
+// ============================================================================
+struct FlatQuantLayerFactors {
+    uint32_t           kron_m = 0u;
+    uint32_t           kron_n = 0u;
+    std::vector<float> p_l; // [kron_m * kron_m] F32 row-major
+    std::vector<float> p_r; // [kron_n * kron_n] F32 row-major
+
+    bool valid() const noexcept {
+        return kron_m > 0u && kron_n > 0u &&
+               (static_cast<uint64_t>(kron_m) * static_cast<uint64_t>(kron_n) <= kFlatQuantKroneckerMaxDim) &&
+               p_l.size() == static_cast<size_t>(kron_m) * kron_m &&
+               p_r.size() == static_cast<size_t>(kron_n) * kron_n;
+    }
+};
+
+struct FlatQuantFactorSet {
+    FlatQuantLayerFactors              global;
+    std::vector<FlatQuantLayerFactors> layers; // indexed by layer_id
+
+    const FlatQuantLayerFactors* for_layer(uint32_t layer_id) const noexcept {
+        if (layer_id < layers.size() && layers[layer_id].valid()) {
+            return &layers[layer_id];
+        }
+        return global.valid() ? &global : nullptr;
+    }
+
+    bool empty() const noexcept {
+        if (global.valid()) return false;
+        for (const auto& lf : layers) {
+            if (lf.valid()) return false;
+        }
+        return true;
+    }
+};
+
+namespace detail {
+
+inline float bf16_to_f32_flatquant(uint16_t b) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+inline void skip_json_ws(const std::string& s, size_t& pos) noexcept {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+        ++pos;
+    }
+}
+
+inline bool parse_json_string(const std::string& s, size_t& pos, std::string& out) {
+    skip_json_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size()) {
+        const char ch = s[pos++];
+        if (ch == '"') return true;
+        if (ch == '\\') {
+            if (pos >= s.size()) return false;
+            const char esc = s[pos++];
+            switch (esc) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u':
+                    if (pos + 4u > s.size()) return false;
+                    pos += 4u;
+                    out.push_back('?');
+                    break;
+                default:
+                    return false;
+            }
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return false;
+}
+
+inline bool parse_json_u64(const std::string& s, size_t& pos, uint64_t& out) {
+    skip_json_ws(s, pos);
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+    uint64_t v = 0u;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        const uint64_t d = static_cast<uint64_t>(s[pos] - '0');
+        if (v > (UINT64_MAX - d) / 10u) return false;
+        v = v * 10u + d;
+        ++pos;
+    }
+    out = v;
+    return true;
+}
+
+inline bool skip_json_value(const std::string& s, size_t& pos, int depth = 0) {
+    if (depth > 32) return false;
+    skip_json_ws(s, pos);
+    if (pos >= s.size()) return false;
+    const char ch = s[pos];
+    if (ch == '"') {
+        std::string tmp;
+        return parse_json_string(s, pos, tmp);
+    }
+    if (ch == '{') {
+        ++pos;
+        skip_json_ws(s, pos);
+        if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
+        while (pos < s.size()) {
+            std::string k;
+            if (!parse_json_string(s, pos, k)) return false;
+            skip_json_ws(s, pos);
+            if (pos >= s.size() || s[pos] != ':') return false;
+            ++pos;
+            if (!skip_json_value(s, pos, depth + 1)) return false;
+            skip_json_ws(s, pos);
+            if (pos >= s.size()) return false;
+            if (s[pos] == ',') { ++pos; continue; }
+            if (s[pos] == '}') { ++pos; return true; }
+            return false;
+        }
+        return false;
+    }
+    if (ch == '[') {
+        ++pos;
+        skip_json_ws(s, pos);
+        if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
+        while (pos < s.size()) {
+            if (!skip_json_value(s, pos, depth + 1)) return false;
+            skip_json_ws(s, pos);
+            if (pos >= s.size()) return false;
+            if (s[pos] == ',') { ++pos; continue; }
+            if (s[pos] == ']') { ++pos; return true; }
+            return false;
+        }
+        return false;
+    }
+    if (s.compare(pos, 4u, "true") == 0)  { pos += 4u; return true; }
+    if (s.compare(pos, 5u, "false") == 0) { pos += 5u; return true; }
+    if (s.compare(pos, 4u, "null") == 0)  { pos += 4u; return true; }
+    // Number
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        if (s[pos] == '-') ++pos;
+        bool any = false;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') { ++pos; any = true; }
+        if (!any) return false;
+        if (pos < s.size() && s[pos] == '.') {
+            ++pos;
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        }
+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+            ++pos;
+            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        }
+        return true;
+    }
+    return false;
+}
+
+inline bool parse_json_u64_array(const std::string& s, size_t& pos, std::vector<uint64_t>& out) {
+    out.clear();
+    skip_json_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '[') return false;
+    ++pos;
+    skip_json_ws(s, pos);
+    if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
+    while (pos < s.size()) {
+        uint64_t v = 0u;
+        if (!parse_json_u64(s, pos, v)) return false;
+        out.push_back(v);
+        skip_json_ws(s, pos);
+        if (pos >= s.size()) return false;
+        if (s[pos] == ',') { ++pos; continue; }
+        if (s[pos] == ']') { ++pos; return true; }
+        return false;
+    }
+    return false;
+}
+
+// Match FlatQuant tensor key into (is_global, layer_id, is_pl). Returns false for unrecognized keys.
+inline bool match_flatquant_tensor_key(const std::string& key,
+                                       bool& out_is_global,
+                                       uint32_t& out_layer_id,
+                                       bool& out_is_pl) noexcept {
+    out_is_global = false;
+    out_layer_id  = 0u;
+    out_is_pl     = false;
+
+    if (key == "flatquant.pl.weight" || key == "flatquant_ffn_pl.weight" || key == "flatquant.kronecker.p_l") {
+        out_is_global = true;
+        out_is_pl     = true;
+        return true;
+    }
+    if (key == "flatquant.pr.weight" || key == "flatquant_ffn_pr.weight" || key == "flatquant.kronecker.p_r") {
+        out_is_global = true;
+        out_is_pl     = false;
+        return true;
+    }
+    if (key.size() > 4u && key.compare(0u, 4u, "blk.") == 0) {
+        size_t i = 4u;
+        uint32_t lid = 0u;
+        if (i >= key.size() || key[i] < '0' || key[i] > '9') return false;
+        while (i < key.size() && key[i] >= '0' && key[i] <= '9') {
+            if (lid > 10000u) return false;
+            lid = lid * 10u + static_cast<uint32_t>(key[i] - '0');
+            ++i;
+        }
+        if (i >= key.size() || key[i] != '.') return false;
+        const std::string suffix = key.substr(i + 1u);
+        if (suffix == "flatquant_ffn_pl.weight" || suffix == "flatquant.pl.weight" || suffix == "flatquant.p_l") {
+            out_is_global = false;
+            out_layer_id  = lid;
+            out_is_pl     = true;
+            return true;
+        }
+        if (suffix == "flatquant_ffn_pr.weight" || suffix == "flatquant.pr.weight" || suffix == "flatquant.p_r") {
+            out_is_global = false;
+            out_layer_id  = lid;
+            out_is_pl     = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool decode_flatquant_raw_floats(const uint8_t* raw,
+                                        size_t byte_len,
+                                        const std::string& dtype,
+                                        size_t expected_elems,
+                                        std::vector<float>& out,
+                                        std::string* err) {
+    size_t elem_bytes = 0u;
+    if (dtype == "F32") elem_bytes = 4u;
+    else if (dtype == "F16" || dtype == "BF16") elem_bytes = 2u;
+    else {
+        if (err) *err = "Unsupported FlatQuant factor dtype: " + dtype;
+        return false;
+    }
+    if (expected_elems == 0u || byte_len != expected_elems * elem_bytes) {
+        if (err) *err = "FlatQuant factor byte size mismatch";
+        return false;
+    }
+    out.resize(expected_elems);
+    if (dtype == "F32") {
+        std::memcpy(out.data(), raw, byte_len);
+    } else if (dtype == "F16") {
+        for (size_t i = 0; i < expected_elems; ++i) {
+            uint16_t h = 0u;
+            std::memcpy(&h, raw + i * 2u, 2u);
+            out[i] = fp16_to_f32(h);
+        }
+    } else {
+        for (size_t i = 0; i < expected_elems; ++i) {
+            uint16_t b = 0u;
+            std::memcpy(&b, raw + i * 2u, 2u);
+            out[i] = bf16_to_f32_flatquant(b);
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Load FlatQuant Kronecker factors from a HuggingFace/Colab .safetensors file (F32/F16/BF16).
+inline bool load_flatquant_factors_safetensors(const std::string& path,
+                                               uint32_t expected_hidden_size,
+                                               FlatQuantFactorSet& out,
+                                               std::string* err = nullptr) {
+    out = {};
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (err) *err = "Failed to open FlatQuant safetensors file: " + path;
+        return false;
+    }
+    const std::streamoff fsize_off = ifs.tellg();
+    if (fsize_off < 10) {
+        if (err) *err = "FlatQuant safetensors file too small: " + path;
+        return false;
+    }
+    const uint64_t fsize = static_cast<uint64_t>(fsize_off);
+    ifs.seekg(0, std::ios::beg);
+
+    uint64_t header_len = 0u;
+    ifs.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
+    if (!ifs || header_len == 0u || header_len > (64ULL << 20) || 8ULL + header_len > fsize) {
+        if (err) *err = "Invalid safetensors header length in: " + path;
+        return false;
+    }
+
+    std::string header(static_cast<size_t>(header_len), '\0');
+    ifs.read(header.data(), static_cast<std::streamsize>(header_len));
+    if (!ifs) {
+        if (err) *err = "Truncated safetensors header in: " + path;
+        return false;
+    }
+
+    const uint64_t payload_offset = 8ULL + header_len;
+    const uint64_t payload_size   = fsize - payload_offset;
+
+    size_t pos = 0u;
+    detail::skip_json_ws(header, pos);
+    if (pos >= header.size() || header[pos] != '{') {
+        if (err) *err = "Malformed safetensors JSON header (expected '{')";
+        return false;
+    }
+    ++pos;
+
+    std::vector<uint8_t> raw_buf;
+    detail::skip_json_ws(header, pos);
+    while (pos < header.size() && header[pos] != '}') {
+        std::string key;
+        if (!detail::parse_json_string(header, pos, key)) {
+            if (err) *err = "Malformed tensor key in safetensors header";
+            return false;
+        }
+        detail::skip_json_ws(header, pos);
+        if (pos >= header.size() || header[pos] != ':') {
+            if (err) *err = "Expected ':' after safetensors key: " + key;
+            return false;
+        }
+        ++pos;
+
+        bool is_global = false, is_pl = false;
+        uint32_t layer_id = 0u;
+        if (key == "__metadata__" || !detail::match_flatquant_tensor_key(key, is_global, layer_id, is_pl)) {
+            if (!detail::skip_json_value(header, pos)) {
+                if (err) *err = "Malformed JSON value in safetensors header for key: " + key;
+                return false;
+            }
+        } else {
+            // Parse tensor entry object: { "dtype": "...", "shape": [k, k], "data_offsets": [s, e] }
+            detail::skip_json_ws(header, pos);
+            if (pos >= header.size() || header[pos] != '{') {
+                if (err) *err = "Expected tensor object for safetensors key: " + key;
+                return false;
+            }
+            ++pos;
+            std::string dtype;
+            std::vector<uint64_t> shape;
+            std::vector<uint64_t> offsets;
+            detail::skip_json_ws(header, pos);
+            while (pos < header.size() && header[pos] != '}') {
+                std::string field;
+                if (!detail::parse_json_string(header, pos, field)) {
+                    if (err) *err = "Malformed field name in safetensors entry: " + key;
+                    return false;
+                }
+                detail::skip_json_ws(header, pos);
+                if (pos >= header.size() || header[pos] != ':') {
+                    if (err) *err = "Expected ':' after field in safetensors entry: " + key;
+                    return false;
+                }
+                ++pos;
+                if (field == "dtype") {
+                    if (!detail::parse_json_string(header, pos, dtype)) {
+                        if (err) *err = "Malformed dtype in safetensors entry: " + key;
+                        return false;
+                    }
+                } else if (field == "shape") {
+                    if (!detail::parse_json_u64_array(header, pos, shape)) {
+                        if (err) *err = "Malformed shape in safetensors entry: " + key;
+                        return false;
+                    }
+                } else if (field == "data_offsets") {
+                    if (!detail::parse_json_u64_array(header, pos, offsets)) {
+                        if (err) *err = "Malformed data_offsets in safetensors entry: " + key;
+                        return false;
+                    }
+                } else {
+                    if (!detail::skip_json_value(header, pos)) {
+                        if (err) *err = "Malformed extra field in safetensors entry: " + key;
+                        return false;
+                    }
+                }
+                detail::skip_json_ws(header, pos);
+                if (pos < header.size() && header[pos] == ',') {
+                    ++pos;
+                    detail::skip_json_ws(header, pos);
+                }
+            }
+            if (pos >= header.size() || header[pos] != '}') {
+                if (err) *err = "Unterminated safetensors entry object: " + key;
+                return false;
+            }
+            ++pos;
+
+            if (shape.size() != 2u || shape[0] == 0u || shape[0] != shape[1] || shape[0] > kFlatQuantKroneckerMaxDim) {
+                if (err) *err = "FlatQuant factor tensor must be square 2D [k, k]: " + key;
+                return false;
+            }
+            if (offsets.size() != 2u || offsets[0] > offsets[1] || offsets[1] > payload_size) {
+                if (err) *err = "FlatQuant factor data_offsets out of file bounds: " + key;
+                return false;
+            }
+            const uint32_t k = static_cast<uint32_t>(shape[0]);
+            const size_t byte_len = static_cast<size_t>(offsets[1] - offsets[0]);
+            const size_t expected_elems = static_cast<size_t>(k) * static_cast<size_t>(k);
+
+            raw_buf.resize(byte_len);
+            ifs.seekg(static_cast<std::streamoff>(payload_offset + offsets[0]), std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(raw_buf.data()), static_cast<std::streamsize>(byte_len));
+            if (!ifs) {
+                if (err) *err = "Truncated safetensors payload reading: " + key;
+                return false;
+            }
+
+            FlatQuantLayerFactors* dst = nullptr;
+            if (is_global) {
+                dst = &out.global;
+            } else {
+                if (layer_id >= 4096u) {
+                    if (err) *err = "FlatQuant layer index out of range: " + key;
+                    return false;
+                }
+                if (layer_id >= out.layers.size()) {
+                    out.layers.resize(static_cast<size_t>(layer_id) + 1u);
+                }
+                dst = &out.layers[layer_id];
+            }
+
+            std::vector<float>& vec = is_pl ? dst->p_l : dst->p_r;
+            if (!detail::decode_flatquant_raw_floats(raw_buf.data(), byte_len, dtype, expected_elems, vec, err)) {
+                return false;
+            }
+            if (is_pl) dst->kron_m = k;
+            else       dst->kron_n = k;
+        }
+
+        detail::skip_json_ws(header, pos);
+        if (pos < header.size() && header[pos] == ',') {
+            ++pos;
+            detail::skip_json_ws(header, pos);
+        }
+    }
+
+    auto validate_lf = [&](const FlatQuantLayerFactors& lf, const char* label) -> bool {
+        if (lf.p_l.empty() && lf.p_r.empty()) return true;
+        if (!lf.valid()) {
+            if (err) *err = std::string("Incomplete or invalid FlatQuant P_L/P_R pair for ") + label;
+            return false;
+        }
+        const uint64_t prod = static_cast<uint64_t>(lf.kron_m) * static_cast<uint64_t>(lf.kron_n);
+        if (expected_hidden_size > 0u && prod != static_cast<uint64_t>(expected_hidden_size)) {
+            if (err) *err = std::string("FlatQuant kron_m * kron_n does not match model hidden_size for ") + label;
+            return false;
+        }
+        return true;
+    };
+
+    if (!validate_lf(out.global, "global")) return false;
+    for (size_t l = 0; l < out.layers.size(); ++l) {
+        if (!validate_lf(out.layers[l], ("blk." + std::to_string(l)).c_str())) return false;
+    }
+    if (out.empty()) {
+        if (err) *err = "No FlatQuant Kronecker factor tensors found in: " + path;
+        return false;
+    }
+    return true;
+}
+
+// Load FlatQuant Kronecker factors from a GgufArchive (optional fallback when no safetensors sidecar is supplied).
+template <typename ArchiveT>
+inline bool load_flatquant_factors_from_gguf(const ArchiveT& archive,
+                                             uint32_t n_layers,
+                                             uint32_t expected_hidden_size,
+                                             FlatQuantFactorSet& out,
+                                             std::string* err = nullptr) {
+    out = {};
+    auto try_read_mat = [&](const std::string& name, uint32_t& out_k, std::vector<float>& out_vec) -> bool {
+        const auto* ti = archive.find_tensor(name);
+        if (!ti || !ti->host_ptr) return false;
+        if (ti->n_dims != 2u || ti->ne[0] == 0u || ti->ne[0] != ti->ne[1] || ti->ne[0] > kFlatQuantKroneckerMaxDim) {
+            return false;
+        }
+        const uint32_t k = static_cast<uint32_t>(ti->ne[0]);
+        const size_t elems = static_cast<size_t>(k) * static_cast<size_t>(k);
+        std::string dtype;
+        if (static_cast<uint32_t>(ti->type) == 0u) dtype = "F32";
+        else if (static_cast<uint32_t>(ti->type) == 1u) dtype = "F16";
+        else if (static_cast<uint32_t>(ti->type) == 30u) dtype = "BF16";
+        else return false;
+        if (!detail::decode_flatquant_raw_floats(ti->host_ptr, ti->byte_size, dtype, elems, out_vec, err)) {
+            return false;
+        }
+        out_k = k;
+        return true;
+    };
+
+    auto try_pair = [&](const char* pl_a, const char* pr_a,
+                        const char* pl_b, const char* pr_b,
+                        FlatQuantLayerFactors& dst) -> bool {
+        uint32_t m = 0u, n = 0u;
+        std::vector<float> pl, pr;
+        if (try_read_mat(pl_a, m, pl) && try_read_mat(pr_a, n, pr)) {
+            if (expected_hidden_size == 0u || static_cast<uint64_t>(m) * n == expected_hidden_size) {
+                dst.kron_m = m; dst.kron_n = n; dst.p_l = std::move(pl); dst.p_r = std::move(pr);
+                return dst.valid();
+            }
+        }
+        if (pl_b && pr_b && try_read_mat(pl_b, m, pl) && try_read_mat(pr_b, n, pr)) {
+            if (expected_hidden_size == 0u || static_cast<uint64_t>(m) * n == expected_hidden_size) {
+                dst.kron_m = m; dst.kron_n = n; dst.p_l = std::move(pl); dst.p_r = std::move(pr);
+                return dst.valid();
+            }
+        }
+        return false;
+    };
+
+    try_pair("flatquant.pl.weight", "flatquant.pr.weight",
+             "flatquant_ffn_pl.weight", "flatquant_ffn_pr.weight",
+             out.global);
+
+    out.layers.resize(n_layers);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        try_pair((pfx + "flatquant_ffn_pl.weight").c_str(), (pfx + "flatquant_ffn_pr.weight").c_str(),
+                 (pfx + "flatquant.pl.weight").c_str(),     (pfx + "flatquant.pr.weight").c_str(),
+                 out.layers[l]);
+    }
+    return !out.empty();
 }
 
 } // namespace strix
