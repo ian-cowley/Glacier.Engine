@@ -560,6 +560,140 @@ void test_nemotron_h_metal_end_to_end_parity() {
         check(tok == ref_best, "NemotronH Metal argmax matches CPU reference");
         runner.destroy();
     }
+
+    // ------------------------------------------------------------------------
+    // Mamba-2 Chunk-Parallel State-Rollback Verification & Lossless Speculative Decode
+    // ------------------------------------------------------------------------
+    {
+        strix::NemotronHRunner ref_runner, test_runner;
+        strix::NemotronHLoadOptions opts{};
+        opts.max_seq_len = 160;
+        opts.max_batch   = 16;
+        opts.use_int8_kv = false;
+        std::string err;
+        check(ref_runner.init(opts, tmp_path, &err), "Mamba2 rollback ref_runner init");
+        check(test_runner.init(opts, tmp_path, &err), "Mamba2 rollback test_runner init");
+        check(test_runner.supports_mamba_rollback(), "NemotronHRunner Metal supports_mamba_rollback()");
+
+        auto compare_logits = [&](const char* tag, const float* got, const float* ref, int32_t n, float tol) {
+            float max_abs = 0.0f;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int32_t i = 0; i < n; ++i) {
+                max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
+                dot += static_cast<double>(got[i]) * ref[i];
+                na  += static_cast<double>(got[i]) * got[i];
+                nb  += static_cast<double>(ref[i]) * ref[i];
+            }
+            const double cos = (na > 0 && nb > 0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+            std::printf("[PARITY] NemotronH Mamba2-Rollback (%s): maxAbsErr=%.3e | cosSim=%.6f\n",
+                        tag, max_abs, cos);
+            check(max_abs <= tol && cos >= 0.99999, tag);
+        };
+
+        const int32_t prefix[4] = {1, 4, 2, 7};
+        const int32_t truth[9]  = {3, 5, 8, 2, 6, 9, 1, 11, 4};
+        const int32_t bogus[5]  = {15, 14, 13, 12, 11};
+        const int32_t partial[5]= {3, 5, 15, 14, 13}; // first 2 match truth[0..1], last 3 diverge!
+
+        // Build exact sequential reference logits after prefix + truth[0..8]
+        check(ref_runner.prefill(prefix, 4, 0, nullptr, false), "ref prefill(4)");
+        std::vector<std::vector<float>> seq_logits(9, std::vector<float>(V, 0.0f));
+        std::vector<int32_t> seq_argmax(9, -1);
+        for (int i = 0; i < 9; ++i) {
+            seq_argmax[i] = ref_runner.forward_single(truth[i], 4 + i, seq_logits[i].data());
+            check(seq_argmax[i] >= 0 && seq_argmax[i] < V, "ref forward_single valid");
+        }
+
+        // Case 1: Pure Rollback (n_accept == 0) — verify bogus[0..4], rollback, then verify truth[0..4]
+        check(test_runner.prefill(prefix, 4, 0, nullptr, false), "test prefill(4)");
+        std::vector<int32_t> v_arg(5, -1);
+        std::vector<float>   v_log(5 * V, 0.0f);
+        check(test_runner.forward_verify_chain(bogus, 5, 4, v_arg.data(), v_log.data()),
+              "forward_verify_chain(bogus, 5)");
+        test_runner.rollback_verify();
+        check(test_runner.current_pos() == 4, "rollback_verify restores cur_pos == 4");
+
+        // Verify truth[0..4] in one batched pass and compare ALL 5 logit rows + argmaxes vs sequential!
+        check(test_runner.forward_verify_chain(truth, 5, 4, v_arg.data(), v_log.data()),
+              "forward_verify_chain(truth, 5) after pure rollback");
+        for (int i = 0; i < 5; ++i) {
+            check(v_arg[i] == seq_argmax[i], "verify_chain argmax matches sequential after rollback");
+            compare_logits(("verify_step_" + std::to_string(i)).c_str(),
+                           v_log.data() + static_cast<size_t>(i) * V, seq_logits[i].data(), V, 5e-5f);
+        }
+        test_runner.rollback_verify();
+
+        // Case 2: Partial Commit (n_accept == 2 out of K == 5), then 7 subsequent single steps
+        check(test_runner.forward_verify_chain(partial, 5, 4, v_arg.data(), v_log.data()),
+              "forward_verify_chain(partial, 5)");
+        check(v_arg[0] == seq_argmax[0] && v_arg[1] == seq_argmax[1], "partial prefix argmax[0..1] exact");
+        check(test_runner.commit_verify_prefix(2), "commit_verify_prefix(2)");
+        check(test_runner.current_pos() == 6, "commit_verify_prefix(2) advances cur_pos to 6");
+        for (int i = 2; i < 9; ++i) {
+            std::vector<float> got(V, 0.0f);
+            const int32_t a = test_runner.forward_single(truth[i], 4 + i, got.data());
+            check(a == seq_argmax[i], "post-partial-commit decode argmax matches sequential");
+            compare_logits(("post_partial_step_" + std::to_string(i)).c_str(),
+                           got.data(), seq_logits[i].data(), V, 5e-5f);
+        }
+
+        // Case 3: Full Commit (n_accept == K == 5), then 4 subsequent single steps
+        test_runner.reset();
+        check(test_runner.prefill(prefix, 4, 0, nullptr, false), "test reset + prefill(4)");
+        check(test_runner.forward_verify_chain(truth, 5, 4, v_arg.data(), nullptr),
+              "forward_verify_chain(truth, 5) for full commit");
+        check(test_runner.commit_verify_prefix(5), "commit_verify_prefix(5)");
+        check(test_runner.current_pos() == 9, "commit_verify_prefix(5) advances cur_pos to 9");
+        for (int i = 5; i < 9; ++i) {
+            std::vector<float> got(V, 0.0f);
+            const int32_t a = test_runner.forward_single(truth[i], 4 + i, got.data());
+            check(a == seq_argmax[i], "post-full-commit decode argmax matches sequential");
+            compare_logits(("post_full_step_" + std::to_string(i)).c_str(),
+                           got.data(), seq_logits[i].data(), V, 5e-5f);
+        }
+
+        // Case 4: End-to-End Lossless Speculative generate() vs Non-Speculative greedy generate()
+        // Prompt embeds all 16 3-grams (2, 7, x, (x+1)%16, (x+2)%16) and ends with (2, 7),
+        // guaranteeing PromptLookupDrafter triggers on step 1 for any greedy next token g0 in [0..15]!
+        std::vector<int32_t> spec_prompt;
+        for (int32_t x = 0; x < V; ++x) {
+            spec_prompt.push_back(2);
+            spec_prompt.push_back(7);
+            spec_prompt.push_back(x);
+            spec_prompt.push_back((x + 1) % V);
+            spec_prompt.push_back((x + 2) % V);
+        }
+        spec_prompt.push_back(2);
+        spec_prompt.push_back(7);
+
+        strix_gen_params_t gp{};
+        gp.max_tokens  = 16;
+        gp.temperature = 0.0f;
+        gp.seed        = 42;
+
+        std::vector<int32_t> toks_base, toks_spec;
+        auto cb_collect = [](int32_t tok, const char* /*piece*/, void* ud) -> int32_t {
+            static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+            return 0;
+        };
+
+        ref_runner.set_speculative_enabled(false);
+        const int32_t n_base = ref_runner.generate(spec_prompt.data(), static_cast<int32_t>(spec_prompt.size()),
+                                                   gp, cb_collect, &toks_base, nullptr);
+        test_runner.set_speculative_enabled(true);
+        const int32_t n_spec = test_runner.generate(spec_prompt.data(), static_cast<int32_t>(spec_prompt.size()),
+                                                    gp, cb_collect, &toks_spec, nullptr);
+
+        const auto st = test_runner.last_speculative_stats();
+        std::printf("[SPEC] NemotronH Metal lossless generate(): base=%d spec=%d | verify_batches=%d drafted=%d accepted=%d rollbacks=%d\n",
+                    n_base, n_spec, st.verify_batches, st.drafted_tokens, st.accepted_tokens, st.rollbacks);
+        check(n_base == 16 && n_spec == 16, "both baseline and speculative generate 16 tokens");
+        check(st.verify_batches >= 1 && st.drafted_tokens >= 2, "PromptLookupDrafter exercised Mamba-2 rollback verify");
+        check(toks_base == toks_spec, "lossless speculative generate() matches non-speculative greedy token-for-token");
+
+        ref_runner.destroy();
+        test_runner.destroy();
+    }
     std::remove(tmp_path.c_str());
 }
 #endif

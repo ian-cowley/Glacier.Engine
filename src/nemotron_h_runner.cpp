@@ -1,4 +1,5 @@
 #include "nemotron_h_runner.h"
+#include "strix/speculative_drafter.h"
 
 #ifndef STRIX_DEFAULT_SHADER_DIR
 #define STRIX_DEFAULT_SHADER_DIR "build/shaders"
@@ -530,6 +531,11 @@ void NemotronHRunner::destroy() {
     single_cb_valid_   = false;
     initialized_       = false;
     cur_pos_           = 0;
+    verify_pending_    = false;
+    verify_start_pos_  = 0;
+    verify_count_      = 0;
+    verify_max_batch_  = 0;
+    spec_stats_        = {};
 }
 
 bool NemotronHRunner::init_pipelines(const std::string& shader_dir, std::string* err) {
@@ -848,7 +854,10 @@ void NemotronHRunner::reset() {
     for (const auto& r : sc_.ssm_state)  to_zero.push_back(r);
     rt_.zero_buffers(to_zero.data(), to_zero.size());
 #endif
-    cur_pos_ = 0;
+    cur_pos_          = 0;
+    verify_pending_   = false;
+    verify_start_pos_ = 0;
+    verify_count_     = 0;
 }
 
 // ============================================================================
@@ -1426,9 +1435,60 @@ bool NemotronHRunner::record_single_cb(std::string* err) {
 // Forward Pass: Prefill, Single-Token Decode, Generate
 // ============================================================================
 
+bool NemotronHRunner::supports_mamba_rollback() const noexcept {
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    const bool mamba_shapes_ok =
+        (cfg_.n_mamba_layers == 0) ||
+        (cfg_.ssm_d_conv == 4 && cfg_.ssm_n_head > 0 && cfg_.ssm_n_group > 0 &&
+         cfg_.ssm_d_state > 0 && cfg_.ssm_d_state <= 128 &&
+         (cfg_.ssm_d_inner % cfg_.ssm_n_head) == 0 &&
+         (cfg_.ssm_n_head % cfg_.ssm_n_group) == 0);
+    return initialized_ && mtl_active_ && mamba_shapes_ok && verify_max_batch_ >= 2 &&
+           mp_.mamba_conv1d_verify.valid() && mp_.mamba_ssm_scan_verify.valid() &&
+           mp_.mamba_commit_conv.valid() && mp_.mamba_commit_ssm.valid() &&
+           msc_.verify_logits.valid();
+#else
+    return false;
+#endif
+}
+
+bool NemotronHRunner::forward_verify_chain(const int32_t* draft_tokens,
+                                           int32_t n_draft,
+                                           int32_t start_pos,
+                                           int32_t* out_argmax,
+                                           float* out_logits_all) {
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_) {
+        return forward_verify_chain_metal(draft_tokens, n_draft, start_pos, out_argmax, out_logits_all);
+    }
+#endif
+    (void)draft_tokens; (void)n_draft; (void)start_pos; (void)out_argmax; (void)out_logits_all;
+    return false;
+}
+
+bool NemotronHRunner::commit_verify_prefix(int32_t n_accept) {
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_) {
+        return commit_verify_prefix_metal(n_accept);
+    }
+#endif
+    (void)n_accept;
+    return false;
+}
+
+void NemotronHRunner::rollback_verify() noexcept {
+    if (verify_pending_) {
+        cur_pos_        = verify_start_pos_;
+        verify_pending_ = false;
+        verify_count_   = 0;
+    }
+}
+
 bool NemotronHRunner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos,
                               float* out_logits, bool compute_logits) {
     if (!initialized_ || is_device_lost() || !tokens || n_tokens <= 0) return false;
+    verify_pending_ = false;
+    verify_count_   = 0;
 #if STRIX_HAS_METAL && defined(__APPLE__)
     if (mtl_active_) {
         return prefill_metal(tokens, n_tokens, start_pos, out_logits, compute_logits);
@@ -1501,6 +1561,8 @@ bool NemotronHRunner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t s
 
 int32_t NemotronHRunner::forward_single(int32_t token_id, int32_t pos, float* out_logits) {
     if (!initialized_ || is_device_lost() || pos < 0 || pos >= cfg_.max_seq_len) return -1;
+    verify_pending_ = false;
+    verify_count_   = 0;
 #if STRIX_HAS_METAL && defined(__APPLE__)
     if (mtl_active_) {
         return forward_single_metal(token_id, pos, out_logits);
@@ -1587,7 +1649,56 @@ int32_t NemotronHRunner::generate(const int32_t* prompt_tokens,
     bool keep_going = emit_one(cur_tok);
     int32_t pos = n_prompt;
 
+    spec_stats_ = {};
+    const bool use_spec = speculative_enabled_ && supports_mamba_rollback() && (gen.temperature <= 0.0f);
+    PromptLookupDrafter drafter;
+    SpeculativeTargetView dummy_view{};
+    if (use_spec) {
+        const int32_t max_d = std::min<int32_t>(6, verify_max_batch_ - 1);
+        drafter.set_config(/*min_draft=*/2, std::max<int32_t>(2, max_d), /*allow_3gram=*/true, /*max_branches=*/1);
+        drafter.reset_context(prompt_tokens, n_prompt);
+        drafter.push_token(cur_tok);
+    }
+
     while (keep_going && pos < cfg_.max_seq_len - 2) {
+        if (use_spec) {
+            const int32_t avail_ctx  = (cfg_.max_seq_len - 1) - pos;
+            const int32_t max_nodes  = std::min<int32_t>({verify_max_batch_, avail_ctx, 7});
+            DraftTree tree{};
+            if (max_nodes >= 3 && drafter.draft_tree(nullptr, dummy_view, cur_tok, pos, max_nodes, &tree) &&
+                tree.num_nodes >= 2) {
+                int32_t argmax_ids[kVerifyMaxTokens]{};
+                if (!forward_verify_chain(tree.token_ids, tree.num_nodes, pos, argmax_ids, nullptr)) {
+                    rollback_verify();
+                    return is_device_lost() ? -2 : generated;
+                }
+                int32_t accepted_drafts = 0;
+                while (accepted_drafts < tree.num_nodes - 1 &&
+                       argmax_ids[accepted_drafts] == tree.token_ids[accepted_drafts + 1]) {
+                    ++accepted_drafts;
+                }
+                int32_t emit_n = 0;
+                for (int32_t i = 0; i <= accepted_drafts; ++i) {
+                    const int32_t next_t = argmax_ids[i];
+                    keep_going = emit_one(next_t);
+                    drafter.push_token(next_t);
+                    cur_tok = next_t;
+                    emit_n = i + 1;
+                    if (!keep_going) break;
+                }
+                if (!commit_verify_prefix(emit_n)) {
+                    rollback_verify();
+                    return is_device_lost() ? -2 : generated;
+                }
+                ++spec_stats_.verify_batches;
+                spec_stats_.drafted_tokens  += (tree.num_nodes - 1);
+                spec_stats_.accepted_tokens += (emit_n - 1);
+                if (emit_n < tree.num_nodes) ++spec_stats_.rollbacks;
+                pos += emit_n;
+                continue;
+            }
+        }
+
         const int32_t greedy_next = forward_single(cur_tok, pos, nullptr);
         if (greedy_next < 0) {
             return is_device_lost() ? -2 : generated;
@@ -1600,6 +1711,9 @@ int32_t NemotronHRunner::generate(const int32_t* prompt_tokens,
                                 gen.top_p > 0.0f ? gen.top_p : 0.95f,
                                 &rng_state_);
         keep_going = emit_one(cur_tok);
+        if (use_spec) {
+            drafter.push_token(cur_tok);
+        }
     }
     const double t_d1 = now_ms();
 
@@ -1640,6 +1754,10 @@ void NemotronHRunner::destroy_metal() {
         d(mp_.mamba_conv1d);
         d(mp_.mamba_ssm_scan);
         d(mp_.mamba_group_norm);
+        d(mp_.mamba_conv1d_verify);
+        d(mp_.mamba_ssm_scan_verify);
+        d(mp_.mamba_commit_conv);
+        d(mp_.mamba_commit_ssm);
         d(mp_.moe_router);
         d(mp_.moe_group_experts);
         d(mp_.moe_up_q5_0);
@@ -1671,7 +1789,11 @@ void NemotronHRunner::destroy_metal() {
     mtl_output_norm_ = {};
     mtl_output_ = {};
     mtl_layers_.clear();
-    mtl_active_ = false;
+    mtl_active_       = false;
+    verify_pending_   = false;
+    verify_start_pos_ = 0;
+    verify_count_     = 0;
+    verify_max_batch_ = 0;
 }
 
 bool NemotronHRunner::init_metal(const NemotronHLoadOptions& opts,
@@ -1727,9 +1849,13 @@ bool NemotronHRunner::init_metal(const NemotronHLoadOptions& opts,
     if (!load_pipe(mp_.gemv_q4_k,         "gemv_q4_k",                      "gemv_q4_k"))         return fail_mtl();
     if (!load_pipe(mp_.gemv_q5_k,         "gemv_q5_k",                      "gemv_q5_k"))         return fail_mtl();
     if (!load_pipe(mp_.gemv_q6_k,         "gemv_q6_k",                      "gemv_q6_k"))         return fail_mtl();
-    if (!load_pipe(mp_.mamba_conv1d,      "nemotron_h_conv1d_silu",         "nemotron_h_mamba2")) return fail_mtl();
-    if (!load_pipe(mp_.mamba_ssm_scan,    "nemotron_h_ssm_scan_gate",       "nemotron_h_mamba2")) return fail_mtl();
-    if (!load_pipe(mp_.mamba_group_norm,  "nemotron_h_group_rmsnorm",       "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_conv1d,          "nemotron_h_conv1d_silu",         "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_ssm_scan,        "nemotron_h_ssm_scan_gate",       "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_group_norm,      "nemotron_h_group_rmsnorm",       "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_conv1d_verify,   "nemotron_h_conv1d_silu_verify",  "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_ssm_scan_verify, "nemotron_h_ssm_scan_gate_verify","nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_commit_conv,     "nemotron_h_mamba2_commit_conv",  "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_commit_ssm,      "nemotron_h_mamba2_commit_ssm",   "nemotron_h_mamba2")) return fail_mtl();
     if (!load_pipe(mp_.moe_router,        "nemotron_h_router_topk",         "nemotron_h_moe"))    return fail_mtl();
     if (!load_pipe(mp_.moe_group_experts, "nemotron_h_moe_group_experts",   "nemotron_h_moe"))    return fail_mtl();
     if (!load_pipe(mp_.moe_up_q5_0,       "nemotron_h_moe_up_relu2_q5_0",   "nemotron_h_moe"))    return fail_mtl();
@@ -1886,11 +2012,28 @@ bool NemotronHRunner::init_metal(const NemotronHLoadOptions& opts,
     msc_.conv_out = alloc_z(mb * conv_dim * sizeof(float));
     msc_.mamba_y  = alloc_z(mb * d_inner * sizeof(float));
     msc_.proj_out = alloc_z(mb * D * sizeof(float));
+    verify_max_batch_ = std::min<int32_t>(cfg_.max_batch, kVerifyMaxTokens);
+    const size_t vmb  = static_cast<size_t>(std::max<int32_t>(1, verify_max_batch_));
+
     msc_.conv_state.resize(static_cast<size_t>(cfg_.n_mamba_layers));
     msc_.ssm_state.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    msc_.verify_conv_in.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    msc_.verify_dA.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    msc_.verify_x_dt.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    msc_.verify_B.resize(static_cast<size_t>(cfg_.n_mamba_layers));
     for (int32_t i = 0; i < cfg_.n_mamba_layers; ++i) {
-        msc_.conv_state[i] = alloc_z(static_cast<size_t>(std::max(1, cfg_.ssm_d_conv - 1)) * conv_dim * sizeof(float));
-        msc_.ssm_state[i]  = alloc_z(d_inner * d_state * sizeof(float));
+        msc_.conv_state[i]     = alloc_z(static_cast<size_t>(std::max(1, cfg_.ssm_d_conv - 1)) * conv_dim * sizeof(float));
+        msc_.ssm_state[i]      = alloc_z(d_inner * d_state * sizeof(float));
+        msc_.verify_conv_in[i] = alloc_z(vmb * conv_dim * sizeof(float));
+        msc_.verify_dA[i]      = alloc_z(vmb * static_cast<size_t>(std::max(1, cfg_.ssm_n_head)) * sizeof(float));
+        msc_.verify_x_dt[i]    = alloc_z(vmb * d_inner * sizeof(float));
+        msc_.verify_B[i]       = alloc_z(vmb * static_cast<size_t>(std::max(1, cfg_.ssm_n_group)) * d_state * sizeof(float));
+        if (!msc_.conv_state[i].valid() || !msc_.ssm_state[i].valid() ||
+            !msc_.verify_conv_in[i].valid() || !msc_.verify_dA[i].valid() ||
+            !msc_.verify_x_dt[i].valid() || !msc_.verify_B[i].valid()) {
+            if (err) *err = "Failed to allocate NemotronH Metal Mamba-2 state/verify buffers";
+            return fail_mtl();
+        }
     }
 
     msc_.router_logits  = alloc_z(mb * n_exp * sizeof(float));
@@ -1930,19 +2073,24 @@ bool NemotronHRunner::init_metal(const NemotronHLoadOptions& opts,
         }
     }
 
-    msc_.logits     = alloc_z(static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
-    msc_.argmax_out = alloc_z(sizeof(uint32_t));
-    msc_.argmax_val = alloc_z(sizeof(float));
+    msc_.logits        = alloc_z(static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    msc_.verify_logits = alloc_z(vmb * static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    msc_.argmax_out    = alloc_z(vmb * sizeof(uint32_t));
+    msc_.argmax_val    = alloc_z(vmb * sizeof(float));
 
-    if (!msc_.x_res.valid() || !msc_.logits.valid() || !msc_.argmax_out.valid()) {
+    if (!msc_.x_res.valid() || !msc_.logits.valid() || !msc_.verify_logits.valid() ||
+        !msc_.argmax_out.valid() || !msc_.argmax_val.valid()) {
         if (err) *err = "Failed to allocate NemotronH Metal state buffers";
-        destroy_metal();
-        return false;
+        return fail_mtl();
     }
 
-    mtl_active_  = true;
-    initialized_ = true;
-    cur_pos_     = 0;
+    mtl_active_          = true;
+    initialized_         = true;
+    cur_pos_             = 0;
+    verify_pending_      = false;
+    verify_start_pos_    = 0;
+    verify_count_        = 0;
+    speculative_enabled_ = opts.enable_speculative || parse_env_bool("STRIX_NEMOTRON_SPEC", false);
 
     std::printf(
         "[nemotron-h] Loaded %s (%s) in %.2fs | layers=%d (Mamba2=%d, MoE=%d, Dense=%d, Attn=%d) "
@@ -1969,7 +2117,10 @@ void NemotronHRunner::reset_metal() {
     for (auto& b : msc_.ssm_state) {
         if (b.valid()) std::memset(b.host_ptr, 0, b.size);
     }
-    cur_pos_ = 0;
+    cur_pos_          = 0;
+    verify_pending_   = false;
+    verify_start_pos_ = 0;
+    verify_count_     = 0;
 #endif
 }
 
@@ -2080,9 +2231,9 @@ bool NemotronHRunner::mtl_dispatch_linear(void* enc, void* cb, const MtlTensor& 
 }
 
 void NemotronHRunner::mtl_record_layer(void* enc, void* cb, const MtlLayerWeights& lw,
-                                       uint32_t start_pos, uint32_t batch) {
+                                       uint32_t start_pos, uint32_t batch, bool verify_mode) {
 #if !defined(__APPLE__)
-    (void)enc; (void)cb; (void)lw; (void)start_pos; (void)batch;
+    (void)enc; (void)cb; (void)lw; (void)start_pos; (void)batch; (void)verify_mode;
 #else
     struct MtlOpsPc { uint32_t p0, p1, p2, p3, flags; float f0; };
     struct MtlM2Pc  { uint32_t batch, p0, p1, p2, p3, p4; float eps; uint32_t _pad; };
@@ -2116,20 +2267,23 @@ void NemotronHRunner::mtl_record_layer(void* enc, void* cb, const MtlLayerWeight
 
         {
             MtlM2Pc pc{batch, conv_dim, in_proj_dim, d_inner, 0u, 0u, cfg_.rms_eps, 0u};
-            mtl_.encoder_set_pipeline(enc, mp_.mamba_conv1d);
+            mtl_.encoder_set_pipeline(enc, verify_mode ? mp_.mamba_conv1d_verify : mp_.mamba_conv1d);
             mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
             mtl_.encoder_set_buffer(enc, &msc_.zx_bc_dt, 0, 1);
             mtl_.encoder_set_buffer(enc, &msc_.conv_state[slot], 0, 2);
             mtl_.encoder_set_buffer(enc, &lw.ssm_conv1d_w.buf, 0, 3);
             mtl_.encoder_set_buffer(enc, &lw.ssm_conv1d_b.buf, 0, 4);
             mtl_.encoder_set_buffer(enc, &msc_.conv_out, 0, 5);
+            if (verify_mode) {
+                mtl_.encoder_set_buffer(enc, &msc_.verify_conv_in[slot], 0, 6);
+            }
             mtl_.encoder_dispatch_threadgroups(enc, (conv_dim + 127u) / 128u, 1u, 1u, 128u, 1u, 1u);
             mtl_.encoder_memory_barrier(enc);
         }
 
         {
             MtlM2Pc pc{batch, d_inner, n_head, d_state, n_group, in_proj_dim, cfg_.rms_eps, 0u};
-            mtl_.encoder_set_pipeline(enc, mp_.mamba_ssm_scan);
+            mtl_.encoder_set_pipeline(enc, verify_mode ? mp_.mamba_ssm_scan_verify : mp_.mamba_ssm_scan);
             mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
             mtl_.encoder_set_buffer(enc, &msc_.conv_out, 0, 1);
             mtl_.encoder_set_buffer(enc, &msc_.zx_bc_dt, 0, 2);
@@ -2138,6 +2292,11 @@ void NemotronHRunner::mtl_record_layer(void* enc, void* cb, const MtlLayerWeight
             mtl_.encoder_set_buffer(enc, &lw.ssm_d.buf, 0, 5);
             mtl_.encoder_set_buffer(enc, &lw.ssm_dt_b.buf, 0, 6);
             mtl_.encoder_set_buffer(enc, &msc_.mamba_y, 0, 7);
+            if (verify_mode) {
+                mtl_.encoder_set_buffer(enc, &msc_.verify_dA[slot], 0, 8);
+                mtl_.encoder_set_buffer(enc, &msc_.verify_x_dt[slot], 0, 9);
+                mtl_.encoder_set_buffer(enc, &msc_.verify_B[slot], 0, 10);
+            }
             mtl_.encoder_dispatch_threadgroups(enc, d_inner, 1u, 1u, 128u, 1u, 1u);
             mtl_.encoder_memory_barrier(enc);
         }
@@ -2452,6 +2611,164 @@ int32_t NemotronHRunner::forward_single_metal(int32_t token_id, int32_t pos, flo
 #else
     if (!prefill_metal(&token_id, 1, pos, out_logits, /*compute_logits=*/true)) return -1;
     return static_cast<int32_t>(*static_cast<const uint32_t*>(msc_.argmax_out.host_ptr));
+#endif
+}
+
+bool NemotronHRunner::forward_verify_chain_metal(const int32_t* draft_tokens,
+                                                 int32_t n_draft,
+                                                 int32_t start_pos,
+                                                 int32_t* out_argmax,
+                                                 float* out_logits_all) {
+#if !defined(__APPLE__)
+    (void)draft_tokens; (void)n_draft; (void)start_pos; (void)out_argmax; (void)out_logits_all;
+    return false;
+#else
+    if (!supports_mamba_rollback() || !draft_tokens || !out_argmax ||
+        n_draft <= 0 || n_draft > verify_max_batch_ ||
+        start_pos < 0 || start_pos + n_draft > cfg_.max_seq_len) {
+        return false;
+    }
+
+    struct MtlOpsPc { uint32_t p0, p1, p2, p3, flags; float f0; };
+    const uint32_t D = static_cast<uint32_t>(cfg_.d_model);
+    const uint32_t K = static_cast<uint32_t>(n_draft);
+
+    float* emb_dst = static_cast<float*>(msc_.x_res.host_ptr);
+    for (int32_t i = 0; i < n_draft; ++i) {
+        extract_embd_row_generic(tok_embd_type_, tok_embd_host_ptr_, draft_tokens[i],
+                                 cfg_.d_model, emb_dst + static_cast<size_t>(i) * D);
+    }
+
+    void* cb  = mtl_.begin_step_command_buffer();
+    void* enc = mtl_.begin_compute_encoder(cb);
+
+    for (int32_t il = 0; il < cfg_.n_layers; ++il) {
+        mtl_record_layer(enc, cb, mtl_layers_[il], static_cast<uint32_t>(start_pos), K, /*verify_mode=*/true);
+    }
+
+    // Final output_norm across all K verify tokens: x_res[0..K-1] -> norm_out[0..K-1]
+    {
+        MtlOpsPc pc{D, K, 0u, 0u, 0u, cfg_.rms_eps};
+        mtl_.encoder_set_pipeline(enc, mp_.op_rmsnorm);
+        mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+        mtl_.encoder_set_buffer(enc, &msc_.x_res, 0, 1);
+        mtl_.encoder_set_buffer(enc, &mtl_output_norm_.buf, 0, 2);
+        mtl_.encoder_set_buffer(enc, &msc_.norm_out, 0, 3);
+        mtl_.encoder_dispatch_threadgroups(enc, K, 1u, 1u, 128u, 1u, 1u);
+        mtl_.encoder_memory_barrier(enc);
+    }
+
+    // Batched LM head across all K tokens -> verify_logits[0..K-1, vocab_size]
+    mtl_dispatch_linear(enc, cb, mtl_output_, msc_.norm_out, 0, msc_.verify_logits, 0, K);
+    mtl_.encoder_memory_barrier(enc);
+
+    // Batched device argmax across all K tokens -> argmax_out[0..K-1]
+    {
+        MtlOpsPc pc{static_cast<uint32_t>(cfg_.vocab_size), K, 0u, 0u, 0u, 0.0f};
+        mtl_.encoder_set_pipeline(enc, mp_.op_argmax);
+        mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+        mtl_.encoder_set_buffer(enc, &msc_.verify_logits, 0, 1);
+        mtl_.encoder_set_buffer(enc, &msc_.argmax_out, 0, 2);
+        mtl_.encoder_set_buffer(enc, &msc_.argmax_val, 0, 3);
+        mtl_.encoder_dispatch_threadgroups(enc, K, 1u, 1u, 128u, 1u, 1u);
+    }
+
+    mtl_.end_encoder(enc);
+    mtl_.commit_and_wait(cb);
+
+    const auto* ids = static_cast<const uint32_t*>(msc_.argmax_out.host_ptr);
+    for (int32_t i = 0; i < n_draft; ++i) {
+        out_argmax[i] = static_cast<int32_t>(ids[i]);
+    }
+    if (out_logits_all) {
+        std::memcpy(out_logits_all, msc_.verify_logits.host_ptr,
+                    static_cast<size_t>(n_draft) * static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    }
+
+    verify_pending_   = true;
+    verify_start_pos_ = start_pos;
+    verify_count_     = n_draft;
+    return true;
+#endif
+}
+
+bool NemotronHRunner::commit_verify_prefix_metal(int32_t n_accept) {
+#if !defined(__APPLE__)
+    (void)n_accept;
+    return false;
+#else
+    if (!verify_pending_ || n_accept < 0 || n_accept > verify_count_) {
+        return false;
+    }
+    if (n_accept == 0) {
+        rollback_verify();
+        return true;
+    }
+
+    struct MtlCommitPc {
+        uint32_t n_accept;
+        uint32_t p0;
+        uint32_t p1;
+        uint32_t p2;
+        uint32_t p3;
+        uint32_t _pad0;
+        uint32_t _pad1;
+        uint32_t _pad2;
+        uint32_t path_idx[16];
+    };
+
+    const uint32_t conv_dim = static_cast<uint32_t>(cfg_.ssm_conv_dim());
+    const uint32_t d_inner  = static_cast<uint32_t>(cfg_.ssm_d_inner);
+    const uint32_t n_head   = static_cast<uint32_t>(cfg_.ssm_n_head);
+    const uint32_t d_state  = static_cast<uint32_t>(cfg_.ssm_d_state);
+    const uint32_t n_group  = static_cast<uint32_t>(cfg_.ssm_n_group);
+
+    MtlCommitPc cpc{};
+    cpc.n_accept = static_cast<uint32_t>(n_accept);
+    for (int32_t i = 0; i < n_accept; ++i) {
+        cpc.path_idx[i] = static_cast<uint32_t>(i);
+    }
+
+    if (cfg_.n_mamba_layers > 0) {
+        void* cb  = mtl_.begin_step_command_buffer();
+        void* enc = mtl_.begin_compute_encoder(cb);
+
+        for (int32_t slot = 0; slot < cfg_.n_mamba_layers; ++slot) {
+            // 1. O(1) conv_state commit for accepted prefix
+            {
+                MtlCommitPc pc = cpc;
+                pc.p0 = conv_dim;
+                mtl_.encoder_set_pipeline(enc, mp_.mamba_commit_conv);
+                mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+                mtl_.encoder_set_buffer(enc, &msc_.conv_state[slot], 0, 1);
+                mtl_.encoder_set_buffer(enc, &msc_.verify_conv_in[slot], 0, 2);
+                mtl_.encoder_dispatch_threadgroups(enc, (conv_dim + 127u) / 128u, 1u, 1u, 128u, 1u, 1u);
+            }
+            // 2. Single-pass chunk-parallel ssm_state commit for accepted prefix
+            {
+                MtlCommitPc pc = cpc;
+                pc.p0 = d_inner;
+                pc.p1 = n_head;
+                pc.p2 = d_state;
+                pc.p3 = n_group;
+                mtl_.encoder_set_pipeline(enc, mp_.mamba_commit_ssm);
+                mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+                mtl_.encoder_set_buffer(enc, &msc_.ssm_state[slot], 0, 1);
+                mtl_.encoder_set_buffer(enc, &msc_.verify_dA[slot], 0, 2);
+                mtl_.encoder_set_buffer(enc, &msc_.verify_x_dt[slot], 0, 3);
+                mtl_.encoder_set_buffer(enc, &msc_.verify_B[slot], 0, 4);
+                mtl_.encoder_dispatch_threadgroups(enc, d_inner, 1u, 1u, 128u, 1u, 1u);
+            }
+        }
+
+        mtl_.end_encoder(enc);
+        mtl_.commit_and_wait(cb);
+    }
+
+    cur_pos_        = verify_start_pos_ + n_accept;
+    verify_pending_ = false;
+    verify_count_   = 0;
+    return true;
 #endif
 }
 
