@@ -7,6 +7,10 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#ifdef STRIX_METAL_HAS_TENSOR
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 struct GemvF16Params {
@@ -119,3 +123,53 @@ kernel void gemv_f16(
         }
     }
 }
+
+#ifdef STRIX_METAL_HAS_TENSOR
+// Metal 4 Hardware Neural Accelerator FP16 GEMM (BM=64, BN=64, 0 B TG mem!)
+// Directly multiplies device float X[B, K] * device half W^T[N, K] -> device float Y[B, N].
+// Dispatch: threadgroups = ((N + 63) / 64, (B + 63) / 64, 1), threadsPerThreadgroup = (128, 1, 1).
+kernel void gemm_f16_64x64(
+    constant GemvF16Params& pc [[buffer(0)]],
+    const device half*      W  [[buffer(1)]],
+    const device float*     X  [[buffer(2)]],
+    device float*           Y  [[buffer(3)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]])
+{
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * 64u;
+    if (n0 >= pc.N || m0 >= pc.B || pc.K == 0u) return;
+
+    int tileM = int(min(64u, pc.B - m0));
+    int tileN = int(min(64u, pc.N - n0));
+
+    device half*  Wnc = (device half*)W + ulong(n0) * ulong(pc.K);
+    device float* Xnc = (device float*)X + ulong(m0) * ulong(pc.K);
+
+    auto tW = tensor(Wnc, dextents<int32_t, 2>(int(pc.K), tileN), array<int, 2>({1, int(pc.K)}));
+    auto tX = tensor(Xnc, dextents<int32_t, 2>(int(pc.K), tileM), array<int, 2>({1, int(pc.K)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            64, 64, static_cast<int>(dynamic_extent), false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+    mm.run(tX, tW, cT);
+
+    device float* yTile = Y + ulong(m0) * ulong(pc.N) + ulong(n0);
+    if ((pc.flags & 1u) != 0u) {
+        #pragma unroll
+        for (short i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (idx[0] < tileN && idx[1] < tileM) {
+                    cT[i] += yTile[ulong(idx[1]) * ulong(pc.N) + ulong(idx[0])];
+                }
+            }
+        }
+    }
+    auto tY = tensor(yTile, dextents<int32_t, 2>(tileN, tileM), array<int, 2>({1, int(pc.N)}));
+    cT.store(tY);
+}
+#endif

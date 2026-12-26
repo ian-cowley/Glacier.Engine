@@ -162,6 +162,9 @@ int main() {
                         lib_kernels.emplace_back(stem, "gemm_q4_0_128x64");
                     }
                 }
+                if (stem == "gemv_f16" && caps.supports_tensor_ops) {
+                    lib_kernels.emplace_back(stem, "gemm_f16_64x64");
+                }
                 if (stem == "gemv_q5_0")   lib_kernels.emplace_back(stem, "gemm_q5_0");
             }
         }
@@ -1419,6 +1422,145 @@ int main() {
             rt.free_buffer(b_kc); rt.free_buffer(b_vc); rt.free_buffer(b_o);
             rt.free_buffer(b_pm); rt.free_buffer(b_pl); rt.free_buffer(b_po); rt.free_buffer(b_tc);
             rt.destroy_pipeline(p_enc); rt.destroy_pipeline(p_attn); rt.destroy_pipeline(p_merge);
+        }
+    }
+
+    // 15. Live GPU parity (Metal 4 Neural Accelerator): gemm_f16_64x64 (overwrite & accumulate)
+    if (caps.supports_tensor_ops) {
+        auto p_f16m = rt.create_pipeline("gemm_f16_64x64", "gemv_f16", {}, &err);
+        EXPECT_TRUE(p_f16m.valid(), "create gemm_f16_64x64 pipeline");
+        if (p_f16m.valid()) {
+            auto f32_to_fp16 = [](float f) -> uint16_t {
+                uint32_t x = 0; std::memcpy(&x, &f, 4);
+                uint32_t sign = (x >> 16) & 0x8000u;
+                int32_t  exp  = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+                uint32_t mant = (x >> 13) & 0x03FFu;
+                if (exp <= 0) return static_cast<uint16_t>(sign);
+                if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+                return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+            };
+            auto fp16_to_f32 = [](uint16_t h) -> float {
+                uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+                uint32_t exp  = (h >> 10) & 0x1Fu;
+                uint32_t mant = h & 0x03FFu;
+                uint32_t bits = (exp == 0u) ? sign : (sign | ((exp + 112u) << 23) | (mant << 13));
+                float f = 0.0f; std::memcpy(&f, &bits, 4); return f;
+            };
+
+            constexpr uint32_t kM = 96, kN = 160, kK = 256; // non-64-aligned M, N tests tile boundary guards
+            auto b_w = rt.alloc_buffer(static_cast<size_t>(kN) * kK * sizeof(uint16_t));
+            auto b_x = rt.alloc_buffer(static_cast<size_t>(kM) * kK * sizeof(float));
+            auto b_y = rt.alloc_buffer(static_cast<size_t>(kM) * kN * sizeof(float));
+            uint16_t* wp = static_cast<uint16_t*>(b_w.host_ptr);
+            float*    xp = static_cast<float*>(b_x.host_ptr);
+            float*    yp = static_cast<float*>(b_y.host_ptr);
+            for (uint32_t i = 0; i < kN * kK; ++i) wp[i] = f32_to_fp16(std::sin(static_cast<float>(i) * 0.019f) * 0.35f);
+            for (uint32_t i = 0; i < kM * kK; ++i) xp[i] = std::cos(static_cast<float>(i) * 0.031f) * 0.45f;
+
+            for (uint32_t flags : {0u, 1u}) {
+                for (uint32_t i = 0; i < kM * kN; ++i) yp[i] = (flags & 1u) ? (0.25f * std::sin(static_cast<float>(i) * 0.07f)) : 0.0f;
+                std::vector<float> y_init(yp, yp + kM * kN);
+
+                GemvF32Params pc{kK, kN, kM, flags};
+                void* cb = rt.begin_step_command_buffer();
+                void* enc = rt.begin_compute_encoder(cb);
+                rt.encoder_set_pipeline(enc, p_f16m);
+                rt.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+                rt.encoder_set_buffer(enc, &b_w, 0, 1);
+                rt.encoder_set_buffer(enc, &b_x, 0, 2);
+                rt.encoder_set_buffer(enc, &b_y, 0, 3);
+                rt.encoder_dispatch_threadgroups(enc, (kN + 63u) / 64u, (kM + 63u) / 64u, 1u, 128u, 1u, 1u);
+                rt.end_encoder(enc);
+                const double ms = rt.commit_and_wait(cb);
+
+                std::vector<float> ref(static_cast<size_t>(kM) * kN, 0.0f);
+                float max_abs = 0.0f;
+                for (uint32_t m = 0; m < kM; ++m) {
+                    for (uint32_t n = 0; n < kN; ++n) {
+                        double acc = (flags & 1u) ? static_cast<double>(y_init[m * kN + n]) : 0.0;
+                        for (uint32_t k = 0; k < kK; ++k) {
+                            acc += static_cast<double>(fp16_to_f32(wp[n * kK + k])) * static_cast<double>(xp[m * kK + k]);
+                        }
+                        ref[m * kN + n] = static_cast<float>(acc);
+                        max_abs = std::max(max_abs, std::fabs(yp[m * kN + n] - ref[m * kN + n]));
+                    }
+                }
+                const double cos = cosine_sim(yp, ref.data(), ref.size());
+                std::printf("[PARITY] gemm_f16_64x64(M=%u,N=%u,K=%u,flags=%u): %.3f ms | finite=%d | maxAbsErr=%.3e | cosSim=%.6f\n",
+                            kM, kN, kK, flags, ms, all_finite(yp, ref.size()) ? 1 : 0, max_abs, cos);
+                EXPECT_TRUE(all_finite(yp, ref.size()) && max_abs <= 5e-3f && cos >= 0.9999, "gemm_f16_64x64 parity");
+            }
+            rt.free_buffer(b_w); rt.free_buffer(b_x); rt.free_buffer(b_y);
+            rt.destroy_pipeline(p_f16m);
+        }
+    }
+
+    // 16. Live GPU parity: ple_direct_inject Mode 3 (in-place batched Direct PLE prep)
+    {
+        auto p_ple = rt.create_pipeline("ple_direct_inject", "ple_direct_inject", {}, &err);
+        EXPECT_TRUE(p_ple.valid(), "create ple_direct_inject pipeline");
+        if (p_ple.valid()) {
+            constexpr uint32_t kBatch = 4u, kLayers = 3u, kPleDim = 256u;
+            constexpr uint32_t kRows = kBatch * kLayers;
+            constexpr float kEps = 1e-6f;
+            const float kInvSqrtD = 1.0f / std::sqrt(2560.0f);
+
+            auto b_proj = rt.alloc_buffer(static_cast<size_t>(kRows) * kPleDim * sizeof(float));
+            auto b_tok  = rt.alloc_buffer(static_cast<size_t>(kRows) * kPleDim * sizeof(float));
+            auto b_norm = rt.alloc_buffer(static_cast<size_t>(kPleDim) * sizeof(float));
+            float* pp = static_cast<float*>(b_proj.host_ptr);
+            float* tp = static_cast<float*>(b_tok.host_ptr);
+            float* np = static_cast<float*>(b_norm.host_ptr);
+            std::vector<float> orig_proj(static_cast<size_t>(kRows) * kPleDim);
+            for (uint32_t i = 0; i < kRows * kPleDim; ++i) {
+                orig_proj[i] = std::sin(static_cast<float>(i) * 0.037f) * 1.7f;
+                pp[i] = orig_proj[i];
+                tp[i] = std::cos(static_cast<float>(i) * 0.023f) * 0.8f;
+            }
+            for (uint32_t d = 0; d < kPleDim; ++d) np[d] = 0.75f + 0.5f * std::sin(static_cast<float>(d) * 0.09f);
+
+            struct PlePc {
+                uint32_t mode, dim, batch, flags;
+                float eps, inv_sqrt_dmodel, layer_output_scale;
+                uint32_t pad;
+            } pc{3u, kPleDim, kRows, 3u /* has_tok | has_norm */, kEps, kInvSqrtD, 1.0f, 0u};
+
+            void* cb = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_ple);
+            rt.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_proj, 0, 1);
+            rt.encoder_set_buffer(enc, &b_tok,  0, 2);
+            rt.encoder_set_buffer(enc, &b_norm, 0, 3);
+            rt.encoder_set_buffer(enc, nullptr, 0, 4);
+            rt.encoder_set_buffer(enc, &b_proj, 0, 5); // in-place!
+            rt.encoder_dispatch_threadgroups(enc, kRows, 1u, 1u, 256u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms = rt.commit_and_wait(cb);
+
+            std::vector<float> ref(static_cast<size_t>(kRows) * kPleDim, 0.0f);
+            float max_abs = 0.0f;
+            const double inv_sqrt2 = 0.7071067811865475;
+            for (uint32_t r = 0; r < kRows; ++r) {
+                double ss = 0.0;
+                for (uint32_t d = 0; d < kPleDim; ++d) {
+                    const double v = static_cast<double>(orig_proj[r * kPleDim + d]) * kInvSqrtD;
+                    ss += v * v;
+                }
+                const double inv = 1.0 / std::sqrt(ss / static_cast<double>(kPleDim) + static_cast<double>(kEps));
+                for (uint32_t d = 0; d < kPleDim; ++d) {
+                    const double pn = static_cast<double>(orig_proj[r * kPleDim + d]) * kInvSqrtD * inv * static_cast<double>(np[d]);
+                    const float out = static_cast<float>((static_cast<double>(tp[r * kPleDim + d]) + pn) * inv_sqrt2);
+                    ref[r * kPleDim + d] = out;
+                    max_abs = std::max(max_abs, std::fabs(pp[r * kPleDim + d] - out));
+                }
+            }
+            const double cos = cosine_sim(pp, ref.data(), ref.size());
+            std::printf("[PARITY] ple_direct_inject(Mode3,rows=%u,dim=%u): %.3f ms | finite=%d | maxAbsErr=%.3e | cosSim=%.6f\n",
+                        kRows, kPleDim, ms, all_finite(pp, ref.size()) ? 1 : 0, max_abs, cos);
+            EXPECT_TRUE(all_finite(pp, ref.size()) && max_abs <= 1e-5f && cos >= 0.999999, "ple_direct_inject Mode 3 parity");
+            rt.free_buffer(b_proj); rt.free_buffer(b_tok); rt.free_buffer(b_norm);
+            rt.destroy_pipeline(p_ple);
         }
     }
 
