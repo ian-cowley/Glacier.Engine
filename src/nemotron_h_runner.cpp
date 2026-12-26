@@ -504,6 +504,9 @@ void NemotronHRunner::destroy_pipelines() {
 }
 
 void NemotronHRunner::destroy() {
+#if STRIX_HAS_METAL
+    destroy_metal();
+#endif
 #if STRIX_HAS_VULKAN
     if (rt_.device() != VK_NULL_HANDLE) {
         rt_.wait_idle();
@@ -706,9 +709,13 @@ bool NemotronHRunner::init(const NemotronHLoadOptions& opts,
     destroy();
     opts_ = opts;
 #if !STRIX_HAS_VULKAN
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    return init_metal(opts, gguf_path, err);
+#else
     (void)gguf_path;
-    if (err) *err = "NemotronHRunner requires Vulkan backend (STRIX_HAS_VULKAN=1)";
+    if (err) *err = "NemotronHRunner requires Vulkan or Apple Metal backend";
     return false;
+#endif
 #else
     const double t0 = now_ms();
     if (!archive_.open(gguf_path, err)) return false;
@@ -827,6 +834,12 @@ bool NemotronHRunner::init(const NemotronHLoadOptions& opts,
 }
 
 void NemotronHRunner::reset() {
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_) {
+        reset_metal();
+        return;
+    }
+#endif
 #if STRIX_HAS_VULKAN
     if (!initialized_ || rt_.is_device_lost()) return;
     std::vector<VkBufferRef> to_zero;
@@ -1415,7 +1428,12 @@ bool NemotronHRunner::record_single_cb(std::string* err) {
 
 bool NemotronHRunner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos,
                               float* out_logits, bool compute_logits) {
-    if (!initialized_ || rt_.is_device_lost() || !tokens || n_tokens <= 0) return false;
+    if (!initialized_ || is_device_lost() || !tokens || n_tokens <= 0) return false;
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_) {
+        return prefill_metal(tokens, n_tokens, start_pos, out_logits, compute_logits);
+    }
+#endif
 #if !STRIX_HAS_VULKAN
     (void)start_pos; (void)out_logits; (void)compute_logits;
     return false;
@@ -1482,7 +1500,12 @@ bool NemotronHRunner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t s
 }
 
 int32_t NemotronHRunner::forward_single(int32_t token_id, int32_t pos, float* out_logits) {
-    if (!initialized_ || rt_.is_device_lost() || pos < 0 || pos >= cfg_.max_seq_len) return -1;
+    if (!initialized_ || is_device_lost() || pos < 0 || pos >= cfg_.max_seq_len) return -1;
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    if (mtl_active_) {
+        return forward_single_metal(token_id, pos, out_logits);
+    }
+#endif
 #if !STRIX_HAS_VULKAN
     (void)token_id; (void)out_logits;
     return -1;
@@ -1518,20 +1541,30 @@ int32_t NemotronHRunner::generate(const int32_t* prompt_tokens,
                                   void* user_data,
                                   strix_metrics_t* out_metrics) {
     if (!initialized_ || !prompt_tokens || n_prompt <= 0) return -1;
-    if (rt_.is_device_lost()) return -2;
+    if (is_device_lost()) return -2;
 
     rng_state_ = (gen.seed != 0) ? gen.seed : 0x9E3779B97F4A7C15ULL;
     reset();
 
     const double t_p0 = now_ms();
     if (!prefill(prompt_tokens, n_prompt, 0, nullptr, /*compute_logits=*/true)) {
-        return rt_.is_device_lost() ? -2 : -1;
+        return is_device_lost() ? -2 : -1;
     }
     const double t_p1 = now_ms();
 
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    const float* logits_ptr = mtl_active_
+        ? static_cast<const float*>(msc_.logits.host_ptr)
+        : static_cast<const float*>(sc_.logits.host_ptr);
+    const uint32_t* argmax_ptr = mtl_active_
+        ? static_cast<const uint32_t*>(msc_.argmax_out.host_ptr)
+        : static_cast<const uint32_t*>(sc_.argmax_out.host_ptr);
+#else
     const auto* logits_ptr = static_cast<const float*>(sc_.logits.host_ptr);
+    const auto* argmax_ptr = static_cast<const uint32_t*>(sc_.argmax_out.host_ptr);
+#endif
     int32_t cur_tok = (gen.temperature <= 0.0f)
-        ? static_cast<int32_t>(*static_cast<const uint32_t*>(sc_.argmax_out.host_ptr))
+        ? static_cast<int32_t>(*argmax_ptr)
         : sample_logits_cpu(logits_ptr, cfg_.vocab_size, gen.temperature,
                             gen.top_k > 0 ? gen.top_k : 40,
                             gen.top_p > 0.0f ? gen.top_p : 0.95f,
@@ -1557,7 +1590,7 @@ int32_t NemotronHRunner::generate(const int32_t* prompt_tokens,
     while (keep_going && pos < cfg_.max_seq_len - 2) {
         const int32_t greedy_next = forward_single(cur_tok, pos, nullptr);
         if (greedy_next < 0) {
-            return rt_.is_device_lost() ? -2 : generated;
+            return is_device_lost() ? -2 : generated;
         }
         ++pos;
         cur_tok = (gen.temperature <= 0.0f)
@@ -1582,5 +1615,846 @@ int32_t NemotronHRunner::generate(const int32_t* prompt_tokens,
     }
     return generated;
 }
+
+// ============================================================================
+// Apple Silicon Metal 4 Backend (Zero-Copy UMA + Mamba-2 + ReLU^2 MoE + NoPE GQA)
+// ============================================================================
+#if STRIX_HAS_METAL
+
+void NemotronHRunner::destroy_metal() {
+#if defined(__APPLE__)
+    if (mtl_.is_initialized()) {
+        mtl_.wait_idle();
+        auto d = [&](MetalComputePipeline& p) { mtl_.destroy_pipeline(p); };
+        d(mp_.gemv_f32);
+        d(mp_.gemv_f16);
+        d(mp_.gemv_bf16);
+        d(mp_.gemv_q4_0);
+        d(mp_.gemm_q4_0);
+        d(mp_.gemv_q5_0);
+        d(mp_.gemm_q5_0);
+        d(mp_.gemv_q8_0);
+        d(mp_.gemv_q4_k);
+        d(mp_.gemv_q5_k);
+        d(mp_.gemv_q6_k);
+        d(mp_.mamba_conv1d);
+        d(mp_.mamba_ssm_scan);
+        d(mp_.mamba_group_norm);
+        d(mp_.moe_router);
+        d(mp_.moe_group_experts);
+        d(mp_.moe_up_q5_0);
+        d(mp_.moe_up_f32);
+        d(mp_.moe_down_q5_0);
+        d(mp_.moe_down_q8_0);
+        d(mp_.moe_down_f32);
+        d(mp_.moe_up_q5_0_grp);
+        d(mp_.moe_down_q5_0_grp);
+        d(mp_.moe_down_q8_0_grp);
+        d(mp_.moe_combine);
+        d(mp_.op_rmsnorm);
+        d(mp_.op_relu2);
+        d(mp_.op_add);
+        d(mp_.op_add2);
+        d(mp_.op_kv_write);
+        d(mp_.op_nope_attn);
+        d(mp_.op_argmax);
+        for (auto& fb : mtl_mmap_files_) {
+            mtl_.free_buffer(fb);
+        }
+        mtl_mmap_files_.clear();
+        mtl_state_arena_.destroy();
+        mtl_weight_arena_.destroy();
+        mtl_.destroy();
+    }
+#endif
+    msc_ = {};
+    mtl_output_norm_ = {};
+    mtl_output_ = {};
+    mtl_layers_.clear();
+    mtl_active_ = false;
+}
+
+bool NemotronHRunner::init_metal(const NemotronHLoadOptions& opts,
+                                 const std::string& gguf_path,
+                                 std::string* err) {
+#if !defined(__APPLE__)
+    (void)opts; (void)gguf_path;
+    if (err) *err = "Metal backend is only available on Apple Silicon";
+    return false;
+#else
+    const double t0 = now_ms();
+    if (!archive_.open(gguf_path, err)) return false;
+    if (!NemotronHConfig::from_archive(archive_, opts.max_seq_len, opts.max_batch, opts.use_int8_kv, cfg_, err)) {
+        return false;
+    }
+    if (!tokenizer_.init(archive_, err)) return false;
+    const int32_t ord = opts.device_ordinal >= 0 ? opts.device_ordinal : 0;
+    if (!mtl_.init(ord, err)) return false;
+
+#ifdef STRIX_DEFAULT_METAL_SHADER_DIR
+    const std::string sdir = opts.shader_dir.empty() ? std::string(STRIX_DEFAULT_METAL_SHADER_DIR) : opts.shader_dir;
+#else
+    const std::string sdir = opts.shader_dir.empty() ? std::string("metal_shaders") : opts.shader_dir;
+#endif
+    if (!mtl_.load_shader_directory(sdir, err)) {
+        destroy_metal();
+        return false;
+    }
+
+    std::string merr;
+    auto load_pipe = [&](MetalComputePipeline& dst, const char* fn, const char* file) -> bool {
+        dst = mtl_.create_pipeline(fn, file, {}, &merr);
+        if (!dst.valid()) {
+            if (err) *err = std::string("Metal pipeline failed (") + fn + " @ " + file + "): " + merr;
+            return false;
+        }
+        return true;
+    };
+
+    auto fail_mtl = [&]() -> bool {
+        destroy_metal();
+        return false;
+    };
+
+    if (!load_pipe(mp_.gemv_f32,          "gemv_f32",                       "gemv_f32"))          return fail_mtl();
+    if (!load_pipe(mp_.gemv_f16,          "gemv_f16",                       "gemv_f16"))          return fail_mtl();
+    if (!load_pipe(mp_.gemv_bf16,         "gemv_bf16",                      "gemv_bf16"))         return fail_mtl();
+    if (!load_pipe(mp_.gemv_q4_0,         "gemv_q4_0",                      "gemv_q4_0"))         return fail_mtl();
+    if (!load_pipe(mp_.gemm_q4_0,         "gemm_q4_0",                      "gemm_q4_0"))         return fail_mtl();
+    if (!load_pipe(mp_.gemv_q5_0,         "gemv_q5_0",                      "gemv_q5_0"))         return fail_mtl();
+    if (!load_pipe(mp_.gemm_q5_0,         "gemm_q5_0",                      "gemv_q5_0"))         return fail_mtl();
+    if (!load_pipe(mp_.gemv_q8_0,         "gemv_q8_0",                      "gemv_q8_0"))         return fail_mtl();
+    if (!load_pipe(mp_.gemv_q4_k,         "gemv_q4_k",                      "gemv_q4_k"))         return fail_mtl();
+    if (!load_pipe(mp_.gemv_q5_k,         "gemv_q5_k",                      "gemv_q5_k"))         return fail_mtl();
+    if (!load_pipe(mp_.gemv_q6_k,         "gemv_q6_k",                      "gemv_q6_k"))         return fail_mtl();
+    if (!load_pipe(mp_.mamba_conv1d,      "nemotron_h_conv1d_silu",         "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_ssm_scan,    "nemotron_h_ssm_scan_gate",       "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.mamba_group_norm,  "nemotron_h_group_rmsnorm",       "nemotron_h_mamba2")) return fail_mtl();
+    if (!load_pipe(mp_.moe_router,        "nemotron_h_router_topk",         "nemotron_h_moe"))    return fail_mtl();
+    if (!load_pipe(mp_.moe_group_experts, "nemotron_h_moe_group_experts",   "nemotron_h_moe"))    return fail_mtl();
+    if (!load_pipe(mp_.moe_up_q5_0,       "nemotron_h_moe_up_relu2_q5_0",   "nemotron_h_moe"))    return fail_mtl();
+    if (!load_pipe(mp_.moe_up_f32,        "nemotron_h_moe_up_relu2_f32",    "nemotron_h_moe"))    return fail_mtl();
+    if (!load_pipe(mp_.moe_down_q5_0,     "nemotron_h_moe_down_combine_q5_0","nemotron_h_moe"))   return fail_mtl();
+    if (!load_pipe(mp_.moe_down_q8_0,     "nemotron_h_moe_down_combine_q8_0","nemotron_h_moe"))   return fail_mtl();
+    if (!load_pipe(mp_.moe_down_f32,      "nemotron_h_moe_down_combine_f32","nemotron_h_moe"))    return fail_mtl();
+    if (!load_pipe(mp_.moe_up_q5_0_grp,   "nemotron_h_moe_up_relu2_q5_0_grouped", "nemotron_h_moe")) return fail_mtl();
+    if (!load_pipe(mp_.moe_down_q5_0_grp, "nemotron_h_moe_down_q5_0_grouped","nemotron_h_moe"))   return fail_mtl();
+    if (!load_pipe(mp_.moe_down_q8_0_grp, "nemotron_h_moe_down_q8_0_grouped","nemotron_h_moe"))   return fail_mtl();
+    if (!load_pipe(mp_.moe_combine,       "nemotron_h_moe_combine",         "nemotron_h_moe"))    return fail_mtl();
+    if (!load_pipe(mp_.op_rmsnorm,        "nemotron_h_rmsnorm",             "nemotron_h_ops"))    return fail_mtl();
+    if (!load_pipe(mp_.op_relu2,          "nemotron_h_relu2",               "nemotron_h_ops"))    return fail_mtl();
+    if (!load_pipe(mp_.op_add,            "nemotron_h_add",                 "nemotron_h_ops"))    return fail_mtl();
+    if (!load_pipe(mp_.op_add2,           "nemotron_h_add2",                "nemotron_h_ops"))    return fail_mtl();
+    if (!load_pipe(mp_.op_kv_write,       "nemotron_h_kv_write",            "nemotron_h_ops"))    return fail_mtl();
+    if (!load_pipe(mp_.op_nope_attn,      "nemotron_h_nope_attn",           "nemotron_h_ops"))    return fail_mtl();
+    if (!load_pipe(mp_.op_argmax,         "nemotron_h_argmax",              "nemotron_h_ops"))    return fail_mtl();
+
+    // Zero-copy UMA aliasing over mmap'd GGUF files (zero RAM duplication for 23 GiB Cascade-3 on 32 GiB M6)
+    const uint64_t max_buf_len = mtl_.caps().max_buffer_length;
+    for (const auto& mf : archive_.files()) {
+        if (mf.borrowed || mf.no_mmap || !mf.mmap_base || mf.file_size == 0) continue;
+        const size_t aligned_sz = (mf.file_size + kDarwinPageSize - 1ULL) & ~(kDarwinPageSize - 1ULL);
+        if (max_buf_len > 0 && aligned_sz > max_buf_len) continue;
+        MetalBufferRef wrapped = mtl_.wrap_no_copy(mf.mmap_base, aligned_sz, nullptr);
+        if (wrapped.valid()) {
+            mtl_mmap_files_.push_back(wrapped);
+        }
+    }
+
+    auto try_alias_mmap = [&](const uint8_t* ptr, size_t byte_size) -> MetalBufferRef {
+        if (!ptr || byte_size == 0) return {};
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        for (const auto& fb : mtl_mmap_files_) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(fb.host_ptr);
+            if (p >= base && (p - base) + byte_size <= fb.size) {
+                const size_t off = static_cast<size_t>(p - base);
+                if ((off & 3ULL) == 0ULL) {
+                    MetalBufferRef sub{};
+                    sub.mtl_buffer  = fb.mtl_buffer;
+                    sub.gpu_address = fb.gpu_address ? (fb.gpu_address + off) : 0;
+                    sub.host_ptr    = const_cast<uint8_t*>(ptr);
+                    sub.size        = byte_size;
+                    sub.offset      = fb.offset + off;
+                    sub.is_suballoc = true;
+                    sub.is_no_copy  = true;
+                    return sub;
+                }
+            }
+        }
+        return {};
+    };
+
+    mtl_weight_arena_.init(&mtl_, mtl_mmap_files_.empty() ? (64ULL << 20) : (16ULL << 20));
+    mtl_state_arena_.init(&mtl_, 64ULL << 20);
+
+    auto up_tensor = [&](const std::string& name, bool required, MtlTensor& out) -> bool {
+        const auto* ti = archive_.find_tensor(name);
+        if (!ti) {
+            if (required) {
+                if (err) *err = "Missing required Nemotron-H GGUF tensor: " + name;
+                return false;
+            }
+            out = {};
+            return true;
+        }
+        MetalBufferRef buf = try_alias_mmap(ti->host_ptr, ti->byte_size);
+        if (!buf.valid()) {
+            buf = mtl_weight_arena_.alloc_copy(ti->host_ptr, ti->byte_size, 256);
+        }
+        if (!buf.valid()) {
+            if (err) *err = "Failed to bind Metal tensor: " + name;
+            return false;
+        }
+        out.buf   = buf;
+        out.type  = ti->type;
+        out.bytes = ti->byte_size;
+        for (int d = 0; d < 4; ++d) out.ne[d] = static_cast<uint32_t>(ti->ne[d]);
+        return true;
+    };
+
+    const auto* emb_ti = archive_.find_tensor("token_embd.weight");
+    if (!emb_ti) {
+        if (err) *err = "Missing required GGUF tensor: token_embd.weight";
+        return fail_mtl();
+    }
+    tok_embd_host_ptr_ = emb_ti->host_ptr;
+    tok_embd_type_     = emb_ti->type;
+
+    if (!up_tensor("output_norm.weight", true, mtl_output_norm_)) return fail_mtl();
+    if (!up_tensor("output.weight", true, mtl_output_)) return fail_mtl();
+
+    mtl_layers_.resize(static_cast<size_t>(cfg_.n_layers));
+    for (int32_t il = 0; il < cfg_.n_layers; ++il) {
+        auto& lw = mtl_layers_[il];
+        lw.layer_idx  = il;
+        lw.kind       = cfg_.layer_kind[il];
+        lw.mamba_slot = cfg_.mamba_slot[il];
+        lw.attn_slot  = cfg_.attn_slot[il];
+        const std::string pfx = "blk." + std::to_string(il) + ".";
+
+        if (!up_tensor(pfx + "attn_norm.weight", true, lw.attn_norm)) return fail_mtl();
+
+        if (lw.kind == NemotronHLayerKind::Mamba2) {
+            if (!up_tensor(pfx + "ssm_in.weight",     true, lw.ssm_in))       return fail_mtl();
+            if (!up_tensor(pfx + "ssm_out.weight",    true, lw.ssm_out))      return fail_mtl();
+            if (!up_tensor(pfx + "ssm_conv1d.weight", true, lw.ssm_conv1d_w)) return fail_mtl();
+            if (!up_tensor(pfx + "ssm_conv1d.bias",   true, lw.ssm_conv1d_b)) return fail_mtl();
+            if (!up_tensor(pfx + "ssm_a",             true, lw.ssm_a))        return fail_mtl();
+            if (!up_tensor(pfx + "ssm_d",             true, lw.ssm_d))        return fail_mtl();
+            if (!up_tensor(pfx + "ssm_dt.bias",       true, lw.ssm_dt_b))     return fail_mtl();
+            if (!up_tensor(pfx + "ssm_norm.weight",   true, lw.ssm_norm))     return fail_mtl();
+        } else if (lw.kind == NemotronHLayerKind::MoeFfn) {
+            if (!up_tensor(pfx + "ffn_gate_inp.weight",   true,  lw.ffn_gate_inp))   return fail_mtl();
+            if (!up_tensor(pfx + "exp_probs_b.bias",      false, lw.exp_probs_b))    return fail_mtl();
+            if (!up_tensor(pfx + "ffn_up_exps.weight",    true,  lw.ffn_up_exps))    return fail_mtl();
+            if (!up_tensor(pfx + "ffn_down_exps.weight",  true,  lw.ffn_down_exps))  return fail_mtl();
+            if (!up_tensor(pfx + "ffn_up_shexp.weight",   false, lw.ffn_up_shexp))   return fail_mtl();
+            if (!up_tensor(pfx + "ffn_down_shexp.weight", false, lw.ffn_down_shexp)) return fail_mtl();
+            lw.up_exp_stride   = lw.ffn_up_exps.bytes / static_cast<uint64_t>(std::max<uint32_t>(1u, lw.ffn_up_exps.ne[2]));
+            lw.down_exp_stride = lw.ffn_down_exps.bytes / static_cast<uint64_t>(std::max<uint32_t>(1u, lw.ffn_down_exps.ne[2]));
+        } else if (lw.kind == NemotronHLayerKind::DenseFfn) {
+            if (!up_tensor(pfx + "ffn_up.weight",   true, lw.ffn_up_dense))   return fail_mtl();
+            if (!up_tensor(pfx + "ffn_down.weight", true, lw.ffn_down_dense)) return fail_mtl();
+        } else if (lw.kind == NemotronHLayerKind::Attention) {
+            if (!up_tensor(pfx + "attn_q.weight",      true, lw.attn_q))      return fail_mtl();
+            if (!up_tensor(pfx + "attn_k.weight",      true, lw.attn_k))      return fail_mtl();
+            if (!up_tensor(pfx + "attn_v.weight",      true, lw.attn_v))      return fail_mtl();
+            if (!up_tensor(pfx + "attn_output.weight", true, lw.attn_output)) return fail_mtl();
+        }
+    }
+
+    // Allocate shared UMA state & scratch buffers
+    auto alloc_z = [&](size_t bytes) -> MetalBufferRef {
+        return mtl_state_arena_.alloc_zeroed(std::max<size_t>(bytes, 256u), 256);
+    };
+    const size_t mb   = static_cast<size_t>(cfg_.max_batch);
+    const size_t D    = static_cast<size_t>(cfg_.d_model);
+    const size_t topk = static_cast<size_t>(std::max<int32_t>(1, cfg_.n_experts_used));
+    const size_t F    = static_cast<size_t>(std::max<int32_t>(32, cfg_.moe_ffn));
+    size_t max_dense_f = static_cast<size_t>(std::max<int32_t>(32, cfg_.shared_ffn));
+    for (int32_t fl : cfg_.ffn_len_per_layer) max_dense_f = std::max<size_t>(max_dense_f, static_cast<size_t>(std::max(0, fl)));
+    const size_t n_exp = static_cast<size_t>(std::max<int32_t>(1, cfg_.n_experts));
+
+    msc_.x_res    = alloc_z(mb * D * sizeof(float));
+    msc_.norm_out = alloc_z(mb * D * sizeof(float));
+
+    const size_t conv_dim = static_cast<size_t>(cfg_.ssm_conv_dim());
+    const size_t in_dim   = static_cast<size_t>(cfg_.ssm_in_proj_dim());
+    const size_t d_inner  = static_cast<size_t>(cfg_.ssm_d_inner);
+    const size_t d_state  = static_cast<size_t>(cfg_.ssm_d_state);
+    msc_.zx_bc_dt = alloc_z(mb * in_dim * sizeof(float));
+    msc_.conv_out = alloc_z(mb * conv_dim * sizeof(float));
+    msc_.mamba_y  = alloc_z(mb * d_inner * sizeof(float));
+    msc_.proj_out = alloc_z(mb * D * sizeof(float));
+    msc_.conv_state.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    msc_.ssm_state.resize(static_cast<size_t>(cfg_.n_mamba_layers));
+    for (int32_t i = 0; i < cfg_.n_mamba_layers; ++i) {
+        msc_.conv_state[i] = alloc_z(static_cast<size_t>(std::max(1, cfg_.ssm_d_conv - 1)) * conv_dim * sizeof(float));
+        msc_.ssm_state[i]  = alloc_z(d_inner * d_state * sizeof(float));
+    }
+
+    msc_.router_logits  = alloc_z(mb * n_exp * sizeof(float));
+    msc_.topk_ids       = alloc_z(mb * topk * sizeof(uint32_t));
+    msc_.topk_weights   = alloc_z(mb * topk * sizeof(float));
+    msc_.moe_act        = alloc_z(mb * topk * F * sizeof(float));
+    msc_.moe_down_buf   = alloc_z(mb * topk * D * sizeof(float));
+    msc_.moe_out        = alloc_z(mb * D * sizeof(float));
+    msc_.moe_exp_counts = alloc_z(n_exp * sizeof(uint32_t));
+    msc_.moe_exp_slots  = alloc_z(n_exp * mb * sizeof(uint32_t));
+    msc_.sh_act         = alloc_z(mb * max_dense_f * sizeof(float));
+    msc_.sh_out         = alloc_z(mb * D * sizeof(float));
+
+    const size_t q_dim  = static_cast<size_t>(std::max(1, cfg_.n_heads)) * static_cast<size_t>(std::max(1, cfg_.head_dim));
+    const size_t kv_h   = static_cast<size_t>(std::max<int32_t>(1, cfg_.attn_kv_heads()));
+    const size_t kv_dim = kv_h * static_cast<size_t>(std::max(1, cfg_.head_dim));
+    msc_.attn_q   = alloc_z(mb * q_dim * sizeof(float));
+    msc_.attn_k   = alloc_z(mb * kv_dim * sizeof(float));
+    msc_.attn_v   = alloc_z(mb * kv_dim * sizeof(float));
+    msc_.attn_out = alloc_z(mb * q_dim * sizeof(float));
+
+    msc_.k_cache.resize(static_cast<size_t>(cfg_.n_attn_layers));
+    msc_.v_cache.resize(static_cast<size_t>(cfg_.n_attn_layers));
+    if (cfg_.kv_int8) {
+        msc_.k_scale.resize(static_cast<size_t>(cfg_.n_attn_layers));
+        msc_.v_scale.resize(static_cast<size_t>(cfg_.n_attn_layers));
+    }
+    const size_t kv_elem_sz = cfg_.kv_int8 ? 1u : 2u;
+    const size_t kv_bytes   = static_cast<size_t>(cfg_.max_seq_len) * kv_dim * kv_elem_sz;
+    const size_t sc_bytes   = static_cast<size_t>(cfg_.max_seq_len) * kv_h * sizeof(float);
+    for (int32_t i = 0; i < cfg_.n_attn_layers; ++i) {
+        msc_.k_cache[i] = alloc_z(kv_bytes);
+        msc_.v_cache[i] = alloc_z(kv_bytes);
+        if (cfg_.kv_int8) {
+            msc_.k_scale[i] = alloc_z(sc_bytes);
+            msc_.v_scale[i] = alloc_z(sc_bytes);
+        }
+    }
+
+    msc_.logits     = alloc_z(static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    msc_.argmax_out = alloc_z(sizeof(uint32_t));
+    msc_.argmax_val = alloc_z(sizeof(float));
+
+    if (!msc_.x_res.valid() || !msc_.logits.valid() || !msc_.argmax_out.valid()) {
+        if (err) *err = "Failed to allocate NemotronH Metal state buffers";
+        destroy_metal();
+        return false;
+    }
+
+    mtl_active_  = true;
+    initialized_ = true;
+    cur_pos_     = 0;
+
+    std::printf(
+        "[nemotron-h] Loaded %s (%s) in %.2fs | layers=%d (Mamba2=%d, MoE=%d, Dense=%d, Attn=%d) "
+        "d_model=%d vocab=%d experts=%d/%d kv=%s ctx=%d batch=%d | mmap_no_copy=%zu state=%.1f MiB | GPU=%s\n",
+        cfg_.model_name.c_str(), cfg_.arch_name.c_str(), (now_ms() - t0) / 1000.0,
+        cfg_.n_layers, cfg_.n_mamba_layers, cfg_.n_moe_layers, cfg_.n_dense_layers, cfg_.n_attn_layers,
+        cfg_.d_model, cfg_.vocab_size, cfg_.n_experts_used, cfg_.n_experts,
+        cfg_.kv_int8 ? "INT8" : "FP16", cfg_.max_seq_len, cfg_.max_batch,
+        mtl_mmap_files_.size(),
+        static_cast<double>(mtl_state_arena_.total_slab_bytes()) / (1024.0 * 1024.0),
+        mtl_.caps().device_name.c_str());
+    std::fflush(stdout);
+    return true;
+#endif
+}
+
+void NemotronHRunner::reset_metal() {
+#if defined(__APPLE__)
+    if (!mtl_active_) return;
+    mtl_.wait_idle();
+    for (auto& b : msc_.conv_state) {
+        if (b.valid()) std::memset(b.host_ptr, 0, b.size);
+    }
+    for (auto& b : msc_.ssm_state) {
+        if (b.valid()) std::memset(b.host_ptr, 0, b.size);
+    }
+    cur_pos_ = 0;
+#endif
+}
+
+bool NemotronHRunner::mtl_dispatch_linear(void* enc, void* cb, const MtlTensor& w,
+                                          const MetalBufferRef& x_buf, size_t x_off,
+                                          const MetalBufferRef& y_buf, size_t y_off,
+                                          uint32_t batch) {
+#if !defined(__APPLE__)
+    (void)enc; (void)cb; (void)w; (void)x_buf; (void)x_off; (void)y_buf; (void)y_off; (void)batch;
+    return false;
+#else
+    const uint32_t K = w.in_dim();
+    const uint32_t N = w.out_dim();
+    if (!w.valid() || !x_buf.valid() || !y_buf.valid() || K == 0u || N == 0u || batch == 0u) return false;
+    struct MtlGemvPc { uint32_t K, N, B, flags; };
+
+    // Fast Metal Q5_0 paths (Cascade-3 primary quant)
+    if (w.type == GgmlType::Q5_0 && (K & 31u) == 0u) {
+        if (batch >= 16u && mp_.gemm_q5_0.valid()) {
+            MtlGemvPc pc{K, N, batch, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.gemm_q5_0);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &w.buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &x_buf, x_off, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            mtl_.encoder_dispatch_threadgroups(enc, (N + 31u) / 32u, (batch + 31u) / 32u, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        MtlGemvPc pc{K, N, batch, 0u};
+        mtl_.encoder_set_pipeline(enc, mp_.gemv_q5_0);
+        mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+        mtl_.encoder_set_buffer(enc, &w.buf, 0, 1);
+        mtl_.encoder_set_buffer(enc, &x_buf, x_off, 2);
+        mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+        const uint32_t n_wg = (N + 15u) / 16u;
+        mtl_.encoder_dispatch_threadgroups(enc, std::min<uint32_t>(n_wg, 32768u), (n_wg + 32767u) / 32768u, batch, 128u, 1u, 1u);
+        return true;
+    }
+
+    if (w.type == GgmlType::Q4_0 && (K & 31u) == 0u) {
+        if (batch >= 16u && mp_.gemm_q4_0.valid()) {
+            MtlGemvPc pc{K, N, batch, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.gemm_q4_0);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &w.buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &x_buf, x_off, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            mtl_.encoder_dispatch_threadgroups(enc, (N + 31u) / 32u, (batch + 31u) / 32u, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        MtlGemvPc pc{K, N, batch, 0u};
+        mtl_.encoder_set_pipeline(enc, mp_.gemv_q4_0);
+        mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+        mtl_.encoder_set_buffer(enc, &w.buf, 0, 1);
+        mtl_.encoder_set_buffer(enc, &x_buf, x_off, 2);
+        mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+        const uint32_t n_wg = (N + 15u) / 16u;
+        mtl_.encoder_dispatch_threadgroups(enc, std::min<uint32_t>(n_wg, 32768u), (n_wg + 32767u) / 32768u, batch, 128u, 1u, 1u);
+        return true;
+    }
+
+    const MetalComputePipeline* pipe = nullptr;
+    bool has_xds = false;
+    bool use_4row = false;
+    bool use_2d   = false;
+    switch (w.type) {
+        case GgmlType::F32:  pipe = &mp_.gemv_f32;  break;
+        case GgmlType::F16:  pipe = &mp_.gemv_f16;  use_4row = true; break;
+        case GgmlType::BF16: pipe = &mp_.gemv_bf16; break;
+        case GgmlType::Q8_0: pipe = &mp_.gemv_q8_0; has_xds = true; break;
+        case GgmlType::Q4_K: pipe = &mp_.gemv_q4_k; has_xds = true; break;
+        case GgmlType::Q5_K: pipe = &mp_.gemv_q5_k; has_xds = true; break;
+        case GgmlType::Q6_K: pipe = &mp_.gemv_q6_k; has_xds = true; use_2d = true; break;
+        default: return false;
+    }
+
+    uint32_t done = 0u;
+    while (done < batch) {
+        const uint32_t cur = std::min<uint32_t>(8u, batch - done);
+        const size_t xo = x_off + static_cast<size_t>(done) * K * sizeof(float);
+        const size_t yo = y_off + static_cast<size_t>(done) * N * sizeof(float);
+        MtlGemvPc pc{K, N, cur, 0u};
+        mtl_.encoder_set_pipeline(enc, *pipe);
+        mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+        mtl_.encoder_set_buffer(enc, &w.buf, 0, 1);
+        mtl_.encoder_set_buffer(enc, &x_buf, xo, 2);
+        if (has_xds) {
+            mtl_.encoder_set_buffer(enc, nullptr, 0, 3);
+            mtl_.encoder_set_buffer(enc, &y_buf, yo, 4);
+        } else {
+            mtl_.encoder_set_buffer(enc, &y_buf, yo, 3);
+        }
+        if (w.type == GgmlType::F32) {
+            mtl_.encoder_dispatch_threadgroups(enc, (N + 1u) / 2u, 1u, 1u, 64u, 1u, 1u);
+        } else if (use_4row) {
+            const uint32_t n_wg = (N + 15u) / 16u;
+            mtl_.encoder_dispatch_threadgroups(enc, std::min<uint32_t>(n_wg, 32768u), (n_wg + 32767u) / 32768u, 1u, 128u, 1u, 1u);
+        } else if (use_2d) {
+            const uint32_t n_wg = (N + 3u) / 4u;
+            mtl_.encoder_dispatch_threadgroups(enc, std::min<uint32_t>(n_wg, 32768u), (n_wg + 32767u) / 32768u, 1u, 128u, 1u, 1u);
+        } else {
+            mtl_.encoder_dispatch_threadgroups(enc, (N + 3u) / 4u, 1u, 1u, 128u, 1u, 1u);
+        }
+        done += cur;
+    }
+    return true;
+#endif
+}
+
+void NemotronHRunner::mtl_record_layer(void* enc, void* cb, const MtlLayerWeights& lw,
+                                       uint32_t start_pos, uint32_t batch) {
+#if !defined(__APPLE__)
+    (void)enc; (void)cb; (void)lw; (void)start_pos; (void)batch;
+#else
+    struct MtlOpsPc { uint32_t p0, p1, p2, p3, flags; float f0; };
+    struct MtlM2Pc  { uint32_t batch, p0, p1, p2, p3, p4; float eps; uint32_t _pad; };
+    struct MtlMoePc { uint32_t K, N, batch, n_experts, top_k, exp_stride_elems, max_per_exp, flags; float w_scale; uint32_t _pad; };
+
+    const uint32_t D = static_cast<uint32_t>(cfg_.d_model);
+
+    // 1. Pre-norm: x_res -> norm_out
+    {
+        MtlOpsPc pc{D, batch, 0u, 0u, 0u, cfg_.rms_eps};
+        mtl_.encoder_set_pipeline(enc, mp_.op_rmsnorm);
+        mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+        mtl_.encoder_set_buffer(enc, &msc_.x_res, 0, 1);
+        mtl_.encoder_set_buffer(enc, &lw.attn_norm.buf, 0, 2);
+        mtl_.encoder_set_buffer(enc, &msc_.norm_out, 0, 3);
+        mtl_.encoder_dispatch_threadgroups(enc, batch, 1u, 1u, 128u, 1u, 1u);
+        mtl_.encoder_memory_barrier(enc);
+    }
+
+    if (lw.kind == NemotronHLayerKind::Mamba2) {
+        const uint32_t d_inner     = static_cast<uint32_t>(cfg_.ssm_d_inner);
+        const uint32_t n_head      = static_cast<uint32_t>(cfg_.ssm_n_head);
+        const uint32_t d_state     = static_cast<uint32_t>(cfg_.ssm_d_state);
+        const uint32_t n_group     = static_cast<uint32_t>(cfg_.ssm_n_group);
+        const uint32_t conv_dim    = static_cast<uint32_t>(cfg_.ssm_conv_dim());
+        const uint32_t in_proj_dim = static_cast<uint32_t>(cfg_.ssm_in_proj_dim());
+        const int32_t  slot        = lw.mamba_slot;
+
+        mtl_dispatch_linear(enc, cb, lw.ssm_in, msc_.norm_out, 0, msc_.zx_bc_dt, 0, batch);
+        mtl_.encoder_memory_barrier(enc);
+
+        {
+            MtlM2Pc pc{batch, conv_dim, in_proj_dim, d_inner, 0u, 0u, cfg_.rms_eps, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.mamba_conv1d);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.zx_bc_dt, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.conv_state[slot], 0, 2);
+            mtl_.encoder_set_buffer(enc, &lw.ssm_conv1d_w.buf, 0, 3);
+            mtl_.encoder_set_buffer(enc, &lw.ssm_conv1d_b.buf, 0, 4);
+            mtl_.encoder_set_buffer(enc, &msc_.conv_out, 0, 5);
+            mtl_.encoder_dispatch_threadgroups(enc, (conv_dim + 127u) / 128u, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+
+        {
+            MtlM2Pc pc{batch, d_inner, n_head, d_state, n_group, in_proj_dim, cfg_.rms_eps, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.mamba_ssm_scan);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.conv_out, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.zx_bc_dt, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.ssm_state[slot], 0, 3);
+            mtl_.encoder_set_buffer(enc, &lw.ssm_a.buf, 0, 4);
+            mtl_.encoder_set_buffer(enc, &lw.ssm_d.buf, 0, 5);
+            mtl_.encoder_set_buffer(enc, &lw.ssm_dt_b.buf, 0, 6);
+            mtl_.encoder_set_buffer(enc, &msc_.mamba_y, 0, 7);
+            mtl_.encoder_dispatch_threadgroups(enc, d_inner, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+
+        {
+            MtlM2Pc pc{batch, n_group, d_inner / n_group, 0u, 0u, 0u, cfg_.rms_eps, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.mamba_group_norm);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.mamba_y, 0, 1);
+            mtl_.encoder_set_buffer(enc, &lw.ssm_norm.buf, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.mamba_y, 0, 3);
+            mtl_.encoder_dispatch_threadgroups(enc, batch * n_group, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+
+        mtl_dispatch_linear(enc, cb, lw.ssm_out, msc_.mamba_y, 0, msc_.proj_out, 0, batch);
+        mtl_.encoder_memory_barrier(enc);
+
+        {
+            MtlOpsPc pc{batch * D, 0u, 0u, 0u, 0u, 0.0f};
+            mtl_.encoder_set_pipeline(enc, mp_.op_add);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.x_res, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.proj_out, 0, 2);
+            mtl_.encoder_dispatch_threads(enc, batch * D, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+        return;
+    }
+
+    if (lw.kind == NemotronHLayerKind::MoeFfn) {
+        const uint32_t nexp = static_cast<uint32_t>(cfg_.n_experts);
+        const uint32_t topk = static_cast<uint32_t>(cfg_.n_experts_used);
+        const uint32_t F    = static_cast<uint32_t>(cfg_.moe_ffn);
+        const bool has_sh   = lw.ffn_up_shexp.valid() && lw.ffn_down_shexp.valid();
+        const uint32_t SF   = has_sh ? lw.ffn_up_shexp.out_dim() : 0u;
+
+        // Router logits
+        mtl_dispatch_linear(enc, cb, lw.ffn_gate_inp, msc_.norm_out, 0, msc_.router_logits, 0, batch);
+        if (has_sh) {
+            mtl_dispatch_linear(enc, cb, lw.ffn_up_shexp, msc_.norm_out, 0, msc_.sh_act, 0, batch);
+        }
+        mtl_.encoder_memory_barrier(enc);
+
+        // Router Top-K
+        {
+            const uint32_t rfl = (cfg_.expert_weights_norm ? 1u : 0u) | (lw.exp_probs_b.valid() ? 2u : 0u);
+            MtlMoePc pc{0u, 0u, batch, nexp, topk, 0u, 0u, rfl, cfg_.expert_weights_scale, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.moe_router);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.router_logits, 0, 1);
+            mtl_.encoder_set_buffer(enc, lw.exp_probs_b.valid() ? &lw.exp_probs_b.buf : nullptr, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.topk_ids, 0, 3);
+            mtl_.encoder_set_buffer(enc, &msc_.topk_weights, 0, 4);
+            mtl_.encoder_dispatch_threadgroups(enc, batch, 1u, 1u, 128u, 1u, 1u);
+        }
+        if (has_sh) {
+            MtlOpsPc pc{batch * SF, 0u, 0u, 0u, 0u, 0.0f};
+            mtl_.encoder_set_pipeline(enc, mp_.op_relu2);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.sh_act, 0, 1);
+            mtl_.encoder_dispatch_threads(enc, batch * SF, 1u, 1u, 128u, 1u, 1u);
+        }
+        mtl_.encoder_memory_barrier(enc);
+
+        const bool use_grouped = (batch >= 2u) && (lw.ffn_up_exps.type == GgmlType::Q5_0) &&
+                                 (lw.ffn_down_exps.type == GgmlType::Q5_0 || lw.ffn_down_exps.type == GgmlType::Q8_0);
+        if (use_grouped) {
+            MtlMoePc gpc{0u, 0u, batch, nexp, topk, 0u, static_cast<uint32_t>(cfg_.max_batch), 0u, 0.0f, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.moe_group_experts);
+            mtl_.encoder_set_bytes(enc, &gpc, sizeof(gpc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.topk_ids, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_exp_counts, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_exp_slots, 0, 3);
+            mtl_.encoder_dispatch_threadgroups(enc, nexp, 1u, 1u, 1u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+
+            MtlMoePc upc{D, F, batch, nexp, topk, static_cast<uint32_t>(lw.up_exp_stride / 2u),
+                         static_cast<uint32_t>(cfg_.max_batch), 0u, 0.0f, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.moe_up_q5_0_grp);
+            mtl_.encoder_set_bytes(enc, &upc, sizeof(upc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &lw.ffn_up_exps.buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.norm_out, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_exp_counts, 0, 3);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_exp_slots, 0, 4);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_act, 0, 5);
+            mtl_.encoder_dispatch_threadgroups(enc, (F + 3u) / 4u, nexp, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+
+            MtlMoePc dpc{F, D, batch, nexp, topk, static_cast<uint32_t>(lw.down_exp_stride / 2u),
+                         static_cast<uint32_t>(cfg_.max_batch), 0u, 0.0f, 0u};
+            const auto& dpipe = (lw.ffn_down_exps.type == GgmlType::Q5_0) ? mp_.moe_down_q5_0_grp : mp_.moe_down_q8_0_grp;
+            mtl_.encoder_set_pipeline(enc, dpipe);
+            mtl_.encoder_set_bytes(enc, &dpc, sizeof(dpc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &lw.ffn_down_exps.buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_act, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_exp_counts, 0, 3);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_exp_slots, 0, 4);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_down_buf, 0, 5);
+            mtl_.encoder_dispatch_threadgroups(enc, (D + 3u) / 4u, nexp, 1u, 128u, 1u, 1u);
+            if (has_sh) {
+                mtl_dispatch_linear(enc, cb, lw.ffn_down_shexp, msc_.sh_act, 0, msc_.sh_out, 0, batch);
+            }
+            mtl_.encoder_memory_barrier(enc);
+
+            MtlMoePc cpc{D, D, batch, nexp, topk, 0u, 0u, 0u, 0.0f, 0u};
+            mtl_.encoder_set_pipeline(enc, mp_.moe_combine);
+            mtl_.encoder_set_bytes(enc, &cpc, sizeof(cpc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_down_buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.topk_weights, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_out, 0, 3);
+            mtl_.encoder_dispatch_threads(enc, batch * D, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        } else {
+            const uint32_t up_elem = (lw.ffn_up_exps.type == GgmlType::F32) ? 4u : 2u;
+            MtlMoePc upc{D, F, batch, nexp, topk, static_cast<uint32_t>(lw.up_exp_stride / up_elem), 0u, 0u, 0.0f, 0u};
+            const auto& upipe = (lw.ffn_up_exps.type == GgmlType::F32) ? mp_.moe_up_f32 : mp_.moe_up_q5_0;
+            mtl_.encoder_set_pipeline(enc, upipe);
+            mtl_.encoder_set_bytes(enc, &upc, sizeof(upc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &lw.ffn_up_exps.buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.norm_out, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.topk_ids, 0, 3);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_act, 0, 4);
+            mtl_.encoder_dispatch_threadgroups(enc, (F + 3u) / 4u, topk, batch, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+
+            const uint32_t dn_elem = (lw.ffn_down_exps.type == GgmlType::F32) ? 4u : 2u;
+            MtlMoePc dpc{F, D, batch, nexp, topk, static_cast<uint32_t>(lw.down_exp_stride / dn_elem), 0u, 0u, 0.0f, 0u};
+            const auto& dpipe = (lw.ffn_down_exps.type == GgmlType::F32) ? mp_.moe_down_f32
+                              : ((lw.ffn_down_exps.type == GgmlType::Q5_0) ? mp_.moe_down_q5_0 : mp_.moe_down_q8_0);
+            mtl_.encoder_set_pipeline(enc, dpipe);
+            mtl_.encoder_set_bytes(enc, &dpc, sizeof(dpc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &lw.ffn_down_exps.buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_act, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.topk_ids, 0, 3);
+            mtl_.encoder_set_buffer(enc, &msc_.topk_weights, 0, 4);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_out, 0, 5);
+            mtl_.encoder_dispatch_threadgroups(enc, (D + 3u) / 4u, batch, 1u, 128u, 1u, 1u);
+            if (has_sh) {
+                mtl_dispatch_linear(enc, cb, lw.ffn_down_shexp, msc_.sh_act, 0, msc_.sh_out, 0, batch);
+            }
+            mtl_.encoder_memory_barrier(enc);
+        }
+
+        {
+            MtlOpsPc pc{batch * D, 0u, 0u, 0u, 0u, 0.0f};
+            mtl_.encoder_set_pipeline(enc, has_sh ? mp_.op_add2 : mp_.op_add);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.x_res, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.moe_out, 0, 2);
+            if (has_sh) mtl_.encoder_set_buffer(enc, &msc_.sh_out, 0, 3);
+            mtl_.encoder_dispatch_threads(enc, batch * D, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+        return;
+    }
+
+    if (lw.kind == NemotronHLayerKind::DenseFfn) {
+        const uint32_t F = lw.ffn_up_dense.out_dim();
+        mtl_dispatch_linear(enc, cb, lw.ffn_up_dense, msc_.norm_out, 0, msc_.sh_act, 0, batch);
+        mtl_.encoder_memory_barrier(enc);
+        {
+            MtlOpsPc pc{batch * F, 0u, 0u, 0u, 0u, 0.0f};
+            mtl_.encoder_set_pipeline(enc, mp_.op_relu2);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.sh_act, 0, 1);
+            mtl_.encoder_dispatch_threads(enc, batch * F, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+        mtl_dispatch_linear(enc, cb, lw.ffn_down_dense, msc_.sh_act, 0, msc_.proj_out, 0, batch);
+        mtl_.encoder_memory_barrier(enc);
+        {
+            MtlOpsPc pc{batch * D, 0u, 0u, 0u, 0u, 0.0f};
+            mtl_.encoder_set_pipeline(enc, mp_.op_add);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.x_res, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.proj_out, 0, 2);
+            mtl_.encoder_dispatch_threads(enc, batch * D, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+        return;
+    }
+
+    if (lw.kind == NemotronHLayerKind::Attention) {
+        const uint32_t n_heads    = static_cast<uint32_t>(cfg_.n_heads);
+        const uint32_t n_kv_heads = static_cast<uint32_t>(cfg_.n_kv_heads_per_layer[lw.layer_idx]);
+        const uint32_t head_dim   = static_cast<uint32_t>(cfg_.head_dim);
+        const int32_t  slot       = lw.attn_slot;
+        const uint32_t kv_fl      = cfg_.kv_int8 ? 1u : 0u;
+
+        mtl_dispatch_linear(enc, cb, lw.attn_q, msc_.norm_out, 0, msc_.attn_q, 0, batch);
+        mtl_dispatch_linear(enc, cb, lw.attn_k, msc_.norm_out, 0, msc_.attn_k, 0, batch);
+        mtl_dispatch_linear(enc, cb, lw.attn_v, msc_.norm_out, 0, msc_.attn_v, 0, batch);
+        mtl_.encoder_memory_barrier(enc);
+
+        {
+            MtlOpsPc pc{n_kv_heads, batch, head_dim, start_pos, kv_fl, 0.0f};
+            mtl_.encoder_set_pipeline(enc, mp_.op_kv_write);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.attn_k, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.attn_v, 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.k_cache[slot], 0, 3);
+            mtl_.encoder_set_buffer(enc, &msc_.v_cache[slot], 0, 4);
+            mtl_.encoder_set_buffer(enc, cfg_.kv_int8 ? &msc_.k_scale[slot] : nullptr, 0, 5);
+            mtl_.encoder_set_buffer(enc, cfg_.kv_int8 ? &msc_.v_scale[slot] : nullptr, 0, 6);
+            mtl_.encoder_dispatch_threadgroups(enc, batch * n_kv_heads, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+
+        {
+            MtlOpsPc pc{n_kv_heads, n_heads, head_dim, start_pos, kv_fl, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+            mtl_.encoder_set_pipeline(enc, mp_.op_nope_attn);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.attn_q, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.k_cache[slot], 0, 2);
+            mtl_.encoder_set_buffer(enc, &msc_.v_cache[slot], 0, 3);
+            mtl_.encoder_set_buffer(enc, cfg_.kv_int8 ? &msc_.k_scale[slot] : nullptr, 0, 4);
+            mtl_.encoder_set_buffer(enc, cfg_.kv_int8 ? &msc_.v_scale[slot] : nullptr, 0, 5);
+            mtl_.encoder_set_buffer(enc, &msc_.attn_out, 0, 6);
+            mtl_.encoder_dispatch_threadgroups(enc, n_heads, batch, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+
+        mtl_dispatch_linear(enc, cb, lw.attn_output, msc_.attn_out, 0, msc_.proj_out, 0, batch);
+        mtl_.encoder_memory_barrier(enc);
+
+        {
+            MtlOpsPc pc{batch * D, 0u, 0u, 0u, 0u, 0.0f};
+            mtl_.encoder_set_pipeline(enc, mp_.op_add);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &msc_.x_res, 0, 1);
+            mtl_.encoder_set_buffer(enc, &msc_.proj_out, 0, 2);
+            mtl_.encoder_dispatch_threads(enc, batch * D, 1u, 1u, 128u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        }
+    }
+#endif
+}
+
+bool NemotronHRunner::prefill_metal(const int32_t* tokens, int32_t n_tokens, int32_t start_pos,
+                                    float* out_logits, bool compute_logits) {
+#if !defined(__APPLE__)
+    (void)tokens; (void)n_tokens; (void)start_pos; (void)out_logits; (void)compute_logits;
+    return false;
+#else
+    if (!mtl_active_ || start_pos + n_tokens > cfg_.max_seq_len) return false;
+    struct MtlOpsPc { uint32_t p0, p1, p2, p3, flags; float f0; };
+    const uint32_t D = static_cast<uint32_t>(cfg_.d_model);
+    int32_t offset = 0;
+
+    while (offset < n_tokens) {
+        const int32_t chunk = std::min<int32_t>(cfg_.max_batch, n_tokens - offset);
+        const uint32_t chunk_pos = static_cast<uint32_t>(start_pos + offset);
+        const bool is_last = (offset + chunk == n_tokens);
+
+        float* emb_dst = static_cast<float*>(msc_.x_res.host_ptr);
+        for (int32_t i = 0; i < chunk; ++i) {
+            extract_embd_row_generic(tok_embd_type_, tok_embd_host_ptr_, tokens[offset + i],
+                                     cfg_.d_model, emb_dst + static_cast<size_t>(i) * D);
+        }
+
+        void* cb  = mtl_.begin_step_command_buffer();
+        void* enc = mtl_.begin_compute_encoder(cb);
+
+        for (int32_t il = 0; il < cfg_.n_layers; ++il) {
+            mtl_record_layer(enc, cb, mtl_layers_[il], chunk_pos, static_cast<uint32_t>(chunk));
+        }
+
+        if (is_last && compute_logits) {
+            const size_t last_x_off = static_cast<size_t>(chunk - 1) * D * sizeof(float);
+            {
+                MtlOpsPc pc{D, 1u, 0u, 0u, 0u, cfg_.rms_eps};
+                mtl_.encoder_set_pipeline(enc, mp_.op_rmsnorm);
+                mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+                mtl_.encoder_set_buffer(enc, &msc_.x_res, last_x_off, 1);
+                mtl_.encoder_set_buffer(enc, &mtl_output_norm_.buf, 0, 2);
+                mtl_.encoder_set_buffer(enc, &msc_.norm_out, 0, 3);
+                mtl_.encoder_dispatch_threadgroups(enc, 1u, 1u, 1u, 128u, 1u, 1u);
+                mtl_.encoder_memory_barrier(enc);
+            }
+            mtl_dispatch_linear(enc, cb, mtl_output_, msc_.norm_out, 0, msc_.logits, 0, 1u);
+            mtl_.encoder_memory_barrier(enc);
+            {
+                MtlOpsPc pc{static_cast<uint32_t>(cfg_.vocab_size), 1u, 0u, 0u, 0u, 0.0f};
+                mtl_.encoder_set_pipeline(enc, mp_.op_argmax);
+                mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+                mtl_.encoder_set_buffer(enc, &msc_.logits, 0, 1);
+                mtl_.encoder_set_buffer(enc, &msc_.argmax_out, 0, 2);
+                mtl_.encoder_set_buffer(enc, &msc_.argmax_val, 0, 3);
+                mtl_.encoder_dispatch_threadgroups(enc, 1u, 1u, 1u, 128u, 1u, 1u);
+            }
+        }
+
+        mtl_.end_encoder(enc);
+        mtl_.commit_and_wait(cb);
+
+        offset += chunk;
+        cur_pos_ = start_pos + offset;
+    }
+
+    if (out_logits && compute_logits) {
+        std::memcpy(out_logits, msc_.logits.host_ptr, static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    }
+    return true;
+#endif
+}
+
+int32_t NemotronHRunner::forward_single_metal(int32_t token_id, int32_t pos, float* out_logits) {
+#if !defined(__APPLE__)
+    (void)token_id; (void)pos; (void)out_logits;
+    return -1;
+#else
+    if (!prefill_metal(&token_id, 1, pos, out_logits, /*compute_logits=*/true)) return -1;
+    return static_cast<int32_t>(*static_cast<const uint32_t*>(msc_.argmax_out.host_ptr));
+#endif
+}
+
+#endif // STRIX_HAS_METAL
 
 } // namespace strix

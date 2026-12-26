@@ -619,8 +619,8 @@ private:
     void destroy_vulkan_resources();
     // Optional Vulkan compute pipelines & staging (when STRIX_HAS_VULKAN == 1)
     static constexpr int32_t kVkMaxBatch  = 16;
-    // Apple Silicon Metal batched prefill limit (uses tiled simdgroup_matrix GEMM + causal SWA staging)
-    static constexpr int32_t kMtlMaxBatch = 64;
+    // Apple Silicon Metal batched prefill limit (uses Metal 4 Neural Accelerators / simdgroup_matrix GEMM + FlashAttention-2)
+    static constexpr int32_t kMtlMaxBatch = 512;
 
     bool dispatch_gemv_vk(VkCommandBuffer cb,
                           GgmlType type,
@@ -934,12 +934,19 @@ private:
     MetalComputePipeline mp_geglu_{};
     MetalComputePipeline mp_ple_direct_{};
     MetalComputePipeline mp_gemma4_attn_{};
+    MetalComputePipeline mp_gemma4_flash_attn_{};
+    MetalComputePipeline mp_gemma4_flash_attn_d64_{};
+    MetalComputePipeline mp_gemma4_flash_attn_d128_{};
+    MetalComputePipeline mp_gemma4_flash_attn_d256_{};
+    MetalComputePipeline mp_gemma4_flash_attn_d512_{};
     MetalComputePipeline mp_gemma4_ops_{};
     MetalComputePipeline mp_gemv_f32_{};
     MetalComputePipeline mp_gemv_f16_{};
     MetalComputePipeline mp_gemv_bf16_{};
     MetalComputePipeline mp_gemv_q4_0_{};
     MetalComputePipeline mp_gemm_q4_0_{};
+    MetalComputePipeline mp_gemm_q4_0_64x64_{};
+    MetalComputePipeline mp_gemm_q4_0_128x64_{};
     MetalComputePipeline mp_gemv_q4_k_{};
     MetalComputePipeline mp_gemv_q5_1_{};
     MetalComputePipeline mp_gemv_q5_k_{};
@@ -1000,6 +1007,7 @@ private:
 #endif
     bool              mtl_active_         = false;
     bool              mtl_all_moe_direct_ = false;
+    bool              mtl_kv_fp16_        = false;
 
     int32_t  cur_pos_     = 0;
     uint64_t rng_state_   = 0x9E3779B97F4A7C15ULL;

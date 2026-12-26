@@ -5112,9 +5112,10 @@ int main(int argc, char** argv) {
                     srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
     } else if (srv_ctx.is_nemotron_h && srv_ctx.nemotron_h) {
         const auto& nc = srv_ctx.nemotron_h->config();
-        std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, Layers=%d(M2=%d,MoE=%d,Attn=%d), Experts=%d/%d, KV=%s, Batch=%d, Ctx=%d, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+        std::printf("[strix-serve] Listening on http://%s:%d (%s, %s, Layers=%d(M2=%d,MoE=%d,Attn=%d), Experts=%d/%d, KV=%s, Batch=%d, Ctx=%d, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                     host.c_str(), port,
                     srv_ctx.nemotron_h_model_name.c_str(),
+                    srv_ctx.nemotron_h->execution_backend(),
                     nc.n_layers, nc.n_mamba_layers, nc.n_moe_layers, nc.n_attn_layers,
                     nc.n_experts_used, nc.n_experts,
                     nc.kv_int8 ? "INT8" : "FP16",

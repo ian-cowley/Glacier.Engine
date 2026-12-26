@@ -5,6 +5,9 @@
 #include "strix/strix_api.h"
 #include "strix/tokenizer.h"
 #include "strix/vk_runtime.h"
+#if STRIX_HAS_METAL
+#include "metal_runtime.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -137,7 +140,9 @@ public:
     const NemotronHConfig& config() const { return cfg_; }
     const Qwen4Tokenizer&  tokenizer() const { return tokenizer_; }
     int32_t                current_pos() const { return cur_pos_; }
-    bool                   is_device_lost() const { return rt_.is_device_lost(); }
+    bool                   has_metal() const noexcept { return mtl_active_; }
+    const char*            execution_backend() const noexcept { return mtl_active_ ? "Metal" : "Vulkan 1.4 RADV"; }
+    bool                   is_device_lost() const { return mtl_active_ ? false : rt_.is_device_lost(); }
 
 private:
     struct LayerWeights {
@@ -284,6 +289,150 @@ private:
                     uint64_t x_f32, uint64_t x_q8_q, uint64_t x_q8_ds,
                     uint64_t y_f32, uint32_t batch, bool prefer_dp4a = true, bool x_already_q8 = false);
     void cmd_record_layer(VkCommandBuffer cb, const LayerWeights& lw, uint32_t start_pos, uint32_t batch, bool use_ctrl);
+
+#if STRIX_HAS_METAL
+    struct MtlTensor {
+        MetalBufferRef buf{};
+        GgmlType       type  = GgmlType::F32;
+        uint32_t       ne[4] = {1, 1, 1, 1};
+        size_t         bytes = 0;
+
+        uint32_t in_dim() const noexcept { return ne[0]; }
+        uint32_t out_dim() const noexcept { return ne[1]; }
+        bool     valid() const noexcept { return buf.valid() && bytes > 0; }
+    };
+
+    struct MtlLayerWeights {
+        int32_t            layer_idx  = 0;
+        NemotronHLayerKind kind       = NemotronHLayerKind::Mamba2;
+        int32_t            mamba_slot = -1;
+        int32_t            attn_slot  = -1;
+
+        MtlTensor attn_norm;
+        // Mamba-2
+        MtlTensor ssm_in;
+        MtlTensor ssm_out;
+        MtlTensor ssm_conv1d_w;
+        MtlTensor ssm_conv1d_b;
+        MtlTensor ssm_a;
+        MtlTensor ssm_d;
+        MtlTensor ssm_dt_b;
+        MtlTensor ssm_norm;
+        // MoE / Dense FFN
+        MtlTensor ffn_gate_inp;
+        MtlTensor exp_probs_b;
+        MtlTensor ffn_up_exps;
+        MtlTensor ffn_down_exps;
+        uint64_t  up_exp_stride   = 0;
+        uint64_t  down_exp_stride = 0;
+        MtlTensor ffn_up_shexp;
+        MtlTensor ffn_down_shexp;
+        MtlTensor ffn_up_dense;
+        MtlTensor ffn_down_dense;
+        // Attention
+        MtlTensor attn_q;
+        MtlTensor attn_k;
+        MtlTensor attn_v;
+        MtlTensor attn_output;
+    };
+
+    struct MtlPipelines {
+        MetalComputePipeline gemv_f32;
+        MetalComputePipeline gemv_f16;
+        MetalComputePipeline gemv_bf16;
+        MetalComputePipeline gemv_q4_0;
+        MetalComputePipeline gemm_q4_0;
+        MetalComputePipeline gemv_q5_0;
+        MetalComputePipeline gemm_q5_0;
+        MetalComputePipeline gemv_q8_0;
+        MetalComputePipeline gemv_q4_k;
+        MetalComputePipeline gemv_q5_k;
+        MetalComputePipeline gemv_q6_k;
+
+        MetalComputePipeline mamba_conv1d;
+        MetalComputePipeline mamba_ssm_scan;
+        MetalComputePipeline mamba_group_norm;
+
+        MetalComputePipeline moe_router;
+        MetalComputePipeline moe_group_experts;
+        MetalComputePipeline moe_up_q5_0;
+        MetalComputePipeline moe_up_f32;
+        MetalComputePipeline moe_down_q5_0;
+        MetalComputePipeline moe_down_q8_0;
+        MetalComputePipeline moe_down_f32;
+        MetalComputePipeline moe_up_q5_0_grp;
+        MetalComputePipeline moe_down_q5_0_grp;
+        MetalComputePipeline moe_down_q8_0_grp;
+        MetalComputePipeline moe_combine;
+
+        MetalComputePipeline op_rmsnorm;
+        MetalComputePipeline op_relu2;
+        MetalComputePipeline op_add;
+        MetalComputePipeline op_add2;
+        MetalComputePipeline op_kv_write;
+        MetalComputePipeline op_nope_attn;
+        MetalComputePipeline op_argmax;
+    };
+
+    struct MtlScratch {
+        MetalBufferRef x_res;
+        MetalBufferRef norm_out;
+        MetalBufferRef zx_bc_dt;
+        MetalBufferRef conv_out;
+        MetalBufferRef mamba_y;
+        MetalBufferRef proj_out;
+        std::vector<MetalBufferRef> conv_state;
+        std::vector<MetalBufferRef> ssm_state;
+
+        MetalBufferRef router_logits;
+        MetalBufferRef topk_ids;
+        MetalBufferRef topk_weights;
+        MetalBufferRef moe_act;
+        MetalBufferRef moe_down_buf;
+        MetalBufferRef moe_out;
+        MetalBufferRef moe_exp_counts;
+        MetalBufferRef moe_exp_slots;
+        MetalBufferRef sh_act;
+        MetalBufferRef sh_out;
+
+        MetalBufferRef attn_q;
+        MetalBufferRef attn_k;
+        MetalBufferRef attn_v;
+        MetalBufferRef attn_out;
+        std::vector<MetalBufferRef> k_cache;
+        std::vector<MetalBufferRef> v_cache;
+        std::vector<MetalBufferRef> k_scale;
+        std::vector<MetalBufferRef> v_scale;
+
+        MetalBufferRef logits;
+        MetalBufferRef argmax_out;
+        MetalBufferRef argmax_val;
+    };
+
+    bool init_metal(const NemotronHLoadOptions& opts, const std::string& gguf_path, std::string* err);
+    void destroy_metal();
+    void reset_metal();
+    bool prefill_metal(const int32_t* tokens, int32_t n_tokens, int32_t start_pos,
+                       float* out_logits, bool compute_logits);
+    int32_t forward_single_metal(int32_t token_id, int32_t pos, float* out_logits);
+    bool mtl_dispatch_linear(void* enc, void* cb, const MtlTensor& w,
+                             const MetalBufferRef& x_buf, size_t x_off,
+                             const MetalBufferRef& y_buf, size_t y_off,
+                             uint32_t batch);
+    void mtl_record_layer(void* enc, void* cb, const MtlLayerWeights& lw,
+                          uint32_t start_pos, uint32_t batch);
+
+    MetalRuntime                 mtl_{};
+    MetalMegaArena               mtl_weight_arena_{};
+    MetalMegaArena               mtl_state_arena_{};
+    std::vector<MetalBufferRef>  mtl_mmap_files_;
+    MtlPipelines                 mp_{};
+    MtlScratch                   msc_{};
+    MtlTensor                    mtl_output_norm_{};
+    MtlTensor                    mtl_output_{};
+    std::vector<MtlLayerWeights> mtl_layers_;
+#endif
+    bool                         mtl_active_ = false;
 
     NemotronHConfig           cfg_{};
     NemotronHLoadOptions      opts_{};

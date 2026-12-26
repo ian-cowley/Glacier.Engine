@@ -8,6 +8,10 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
+#ifdef STRIX_METAL_HAS_TENSOR
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 struct GemmQ40Params {
@@ -160,3 +164,335 @@ kernel void gemm_q4_0(
         store_tile_8x8_edge(acc11, sgStage, Y, bm1, bn + 8u, pc.M, pc.N, accum, lane);
     }
 }
+
+// ============================================================================
+// High-throughput Q4_0 Prefill GEMM:
+//   - Apple10+/Metal 4 (STRIX_METAL_HAS_TENSOR): Hardware Neural Accelerators
+//     via mpp::tensor_ops::matmul2d (zero sX staging; only 4-8 KiB sW in TG mem!)
+//     * gemm_q4_0_64x64  (BM=64,  BN=64, BK=64, sW=8 KiB)
+//     * gemm_q4_0_128x64 (BM=128, BN=64, BK=32, sW=4 KiB, 2x higher weight reuse!)
+//   - Apple7..9 fallback: simdgroup_matrix<half, 8, 8> -> FP32 (11 KiB TG mem)
+// ============================================================================
+#ifdef STRIX_METAL_HAS_TENSOR
+constant uint kGemmQ40_64TensorTgBytes  = 64u * 64u * sizeof(half);
+constant uint kGemmQ40_128TensorTgBytes = 64u * 32u * sizeof(half);
+static_assert(kGemmQ40_64TensorTgBytes  == 8192u && kGemmQ40_64TensorTgBytes  <= 32768u,
+              "gemm_q4_0_64x64 tensor TG cap");
+static_assert(kGemmQ40_128TensorTgBytes == 4096u && kGemmQ40_128TensorTgBytes <= 32768u,
+              "gemm_q4_0_128x64 tensor TG cap");
+
+inline void dequant_q4_0_block_to_half4(const device ushort* w_blk, threadgroup half4* dst4) {
+    half d = as_type<half>(w_blk[0]);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        ushort h0 = w_blk[1u + j * 2u];
+        ushort h1 = w_blk[2u + j * 2u];
+        half4 lo = half4(
+            half(h0 & 0x0Fu), half((h0 >> 8u) & 0x0Fu),
+            half(h1 & 0x0Fu), half((h1 >> 8u) & 0x0Fu));
+        half4 hi = half4(
+            half((h0 >> 4u) & 0x0Fu), half(h0 >> 12u),
+            half((h1 >> 4u) & 0x0Fu), half(h1 >> 12u));
+        dst4[j]      = (lo - half4(8.0h)) * d;
+        dst4[j + 4u] = (hi - half4(8.0h)) * d;
+    }
+}
+
+kernel void gemm_q4_0_64x64(
+    constant GemmQ40Params& pc [[buffer(0)]],
+    const device ushort*    W  [[buffer(1)]],
+    const device float*     X  [[buffer(2)]],
+    device float*           Y  [[buffer(3)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]],
+    uint  t                    [[thread_index_in_threadgroup]])
+{
+    threadgroup half sW[64u * 64u]; // [BN=64, BK=64] (8,192 B = 8 KiB)
+
+    uint n0   = tgid.x * 64u;
+    uint m0   = tgid.y * 64u;
+    if (n0 >= pc.N || m0 >= pc.M) return;
+
+    uint nb32  = pc.K >> 5u;
+    int  tileM = int(min(64u, pc.M - m0));
+    int  tileN = int(min(64u, pc.N - n0));
+
+    auto tW_proto = tensor(sW, dextents<int32_t, 2>(64, 64));
+    device float* Xnc = (device float*)X;
+    auto tX_proto = tensor(Xnc, dextents<int32_t, 2>(int(pc.K), int(pc.M)), array<int, 2>({1, int(pc.K)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            64, 64, static_cast<int>(dynamic_extent), false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tX_proto), decltype(tW_proto), float>();
+    #pragma unroll
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    // 128 threads = 64 rows x 2 contiguous Q4_0 blocks (64 weights/row)
+    uint r_idx = t >> 1u;
+    uint b_sub = t & 1u;
+    uint gn    = n0 + r_idx;
+    threadgroup half4* sW4 = (threadgroup half4*)(sW + r_idx * 64u + b_sub * 32u);
+
+    for (uint blk = 0u; blk < nb32; blk += 2u) {
+        uint b_cur = blk + b_sub;
+        if (gn < pc.N && b_cur < nb32) {
+            const device ushort* w_blk = W + (ulong(gn) * ulong(nb32) + ulong(b_cur)) * 9ul;
+            dequant_q4_0_block_to_half4(w_blk, sW4);
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) sW4[j] = half4(0.0h);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int kExt = int(min(64u, pc.K - blk * 32u));
+        auto tWv = tensor(sW, dextents<int32_t, 2>(kExt, 64), array<int, 2>({1, 64}));
+        auto tXv = tensor(Xnc + ulong(m0) * ulong(pc.K) + ulong(blk * 32u),
+                          dextents<int32_t, 2>(kExt, tileM), array<int, 2>({1, int(pc.K)}));
+        mm.run(tXv, tWv, cT);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* yTile = Y + ulong(m0) * ulong(pc.N) + ulong(n0);
+    if ((pc.flags & 1u) != 0u) {
+        #pragma unroll
+        for (short i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (idx[0] < tileN && idx[1] < tileM) {
+                    cT[i] += yTile[ulong(idx[1]) * ulong(pc.N) + ulong(idx[0])];
+                }
+            }
+        }
+    }
+    auto tY = tensor(yTile, dextents<int32_t, 2>(tileN, tileM), array<int, 2>({1, int(pc.N)}));
+    cT.store(tY);
+}
+
+kernel void gemm_q4_0_128x64(
+    constant GemmQ40Params& pc [[buffer(0)]],
+    const device ushort*    W  [[buffer(1)]],
+    const device float*     X  [[buffer(2)]],
+    device float*           Y  [[buffer(3)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]],
+    uint  t                    [[thread_index_in_threadgroup]])
+{
+    threadgroup half sW[64u * 32u]; // [BN=64, BK=32] (4,096 B = 4 KiB -> max occupancy!)
+
+    uint n0   = tgid.x * 64u;
+    uint m0   = tgid.y * 128u;
+    if (n0 >= pc.N || m0 >= pc.M) return;
+
+    uint nb32  = pc.K >> 5u;
+    int  tileM = int(min(128u, pc.M - m0));
+    int  tileN = int(min(64u,  pc.N - n0));
+
+    auto tW_proto = tensor(sW, dextents<int32_t, 2>(32, 64));
+    device float* Xnc = (device float*)X;
+    auto tX_proto = tensor(Xnc, dextents<int32_t, 2>(int(pc.K), int(pc.M)), array<int, 2>({1, int(pc.K)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            128, 64, static_cast<int>(dynamic_extent), false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tX_proto), decltype(tW_proto), float>();
+    #pragma unroll
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    // 128 threads = 64 rows x 2 halves of 16 weights
+    uint r_idx   = t >> 1u;
+    uint half_id = t & 1u;
+    uint gn      = n0 + r_idx;
+    uint shift   = half_id * 4u;
+    threadgroup half4* sW4 = (threadgroup half4*)(sW + r_idx * 32u + half_id * 16u);
+
+    for (uint blk = 0u; blk < nb32; ++blk) {
+        if (gn < pc.N) {
+            const device ushort* w_blk = W + (ulong(gn) * ulong(nb32) + ulong(blk)) * 9ul;
+            half d = as_type<half>(w_blk[0]);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                ushort h0 = w_blk[1u + j * 2u];
+                ushort h1 = w_blk[2u + j * 2u];
+                half4 qv = half4(
+                    half((h0 >> shift) & 0x0Fu), half((h0 >> (8u + shift)) & 0x0Fu),
+                    half((h1 >> shift) & 0x0Fu), half((h1 >> (8u + shift)) & 0x0Fu));
+                sW4[j] = (qv - half4(8.0h)) * d;
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) sW4[j] = half4(0.0h);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int kExt = int(min(32u, pc.K - blk * 32u));
+        auto tWv = tensor(sW, dextents<int32_t, 2>(kExt, 64), array<int, 2>({1, 32}));
+        auto tXv = tensor(Xnc + ulong(m0) * ulong(pc.K) + ulong(blk * 32u),
+                          dextents<int32_t, 2>(kExt, tileM), array<int, 2>({1, int(pc.K)}));
+        mm.run(tXv, tWv, cT);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* yTile = Y + ulong(m0) * ulong(pc.N) + ulong(n0);
+    if ((pc.flags & 1u) != 0u) {
+        #pragma unroll
+        for (short i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (idx[0] < tileN && idx[1] < tileM) {
+                    cT[i] += yTile[ulong(idx[1]) * ulong(pc.N) + ulong(idx[0])];
+                }
+            }
+        }
+    }
+    auto tY = tensor(yTile, dextents<int32_t, 2>(tileN, tileM), array<int, 2>({1, int(pc.N)}));
+    cT.store(tY);
+}
+#else
+// ============================================================================
+// Apple7..9 Fallback: BM=64, BN=64, BK=32 tiled Q4_0 GEMM (simdgroup_matrix)
+// ============================================================================
+constant uint kStride64 = 40u; // 32 + 8 halfs eliminates 32-way bank conflicts
+constant uint kGemmQ40_64TgBytes =
+    64u * kStride64 * sizeof(half) +
+    64u * kStride64 * sizeof(half) +
+    4u * 64u * sizeof(float);
+static_assert(kGemmQ40_64TgBytes == 11264u && kGemmQ40_64TgBytes <= 16384u,
+              "gemm_q4_0_64x64 exceeds 16 KiB 2x-occupancy threadgroup target");
+
+kernel void gemm_q4_0_64x64(
+    constant GemmQ40Params& pc [[buffer(0)]],
+    const device ushort*    W  [[buffer(1)]],
+    const device float*     X  [[buffer(2)]],
+    device float*           Y  [[buffer(3)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]],
+    uint  t                    [[thread_index_in_threadgroup]],
+    uint  sg                   [[simdgroup_index_in_threadgroup]],
+    uint  lane                 [[thread_index_in_simdgroup]])
+{
+    threadgroup half  sX[64u * kStride64]; // [BM=64, BK=32] padded stride 40 (5,120 B)
+    threadgroup half  sW[64u * kStride64]; // [BN=64, BK=32] row-major padded stride 40 (5,120 B)
+    threadgroup float sStage[4u * 64u];    // 4 simdgroups x 8x8 scratch (1,024 B)
+
+    uint n0   = tgid.x * 64u;
+    uint m0   = tgid.y * 64u;
+    uint nb32 = pc.K >> 5u;
+
+    // 4 simdgroups arranged as 2 (M: 32 rows each) x 2 (N: 32 cols each)
+    uint sg_m = (sg >> 1u) * 32u; // 0 or 32
+    uint sg_n = (sg & 1u)  * 32u; // 0 or 32
+
+    simdgroup_matrix<float, 8, 8> acc[4][4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    // 128 threads = 64 rows x 2 halves of 16 elements (coalesced half4 stores!)
+    uint r_idx   = t >> 1u;  // 0..63
+    uint half_id = t & 1u;   // 0 = elems 0..15, 1 = elems 16..31
+    uint gm      = m0 + r_idx;
+    uint gn      = n0 + r_idx;
+    uint k_local = half_id * 16u;
+    threadgroup half4* sX4 = (threadgroup half4*)(sX + r_idx * kStride64 + k_local);
+    threadgroup half4* sW4 = (threadgroup half4*)(sW + r_idx * kStride64 + k_local);
+
+    for (uint blk = 0u; blk < nb32; ++blk) {
+        // 1. Load 16 floats of X -> 4 coalesced half4 stores to sX
+        if (gm < pc.M) {
+            const device float4* xp = (const device float4*)(X + ulong(gm) * ulong(pc.K) + ulong(blk * 32u + k_local));
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                sX4[j] = half4(xp[j]);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) sX4[j] = half4(0.0h);
+        }
+
+        // 2. Dequantize 16 weights of W -> 4 coalesced row-major half4 stores to sW
+        if (gn < pc.N) {
+            const device ushort* w_blk = W + (ulong(gn) * ulong(nb32) + ulong(blk)) * 9ul;
+            half d = as_type<half>(w_blk[0]);
+            uint shift = half_id * 4u;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uint qw = uint(w_blk[1u + j * 2u]) | (uint(w_blk[2u + j * 2u]) << 16u);
+                half4 wv = half4(
+                    half(int((qw >> (0u  + shift)) & 0x0Fu) - 8),
+                    half(int((qw >> (8u  + shift)) & 0x0Fu) - 8),
+                    half(int((qw >> (16u + shift)) & 0x0Fu) - 8),
+                    half(int((qw >> (24u + shift)) & 0x0Fu) - 8)
+                ) * d;
+                sW4[j] = wv;
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) sW4[j] = half4(0.0h);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Hardware simdgroup_matrix multiply-accumulate across BK=32 (4 steps of 8, 64 MMAs/sg per barrier!)
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_matrix<half, 8, 8> a[4];
+            simdgroup_matrix<half, 8, 8> b[4];
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                simdgroup_load(a[r], sX + (sg_m + r * 8u) * kStride64 + ks, kStride64);
+            }
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                simdgroup_load(b[c], sW + (sg_n + c * 8u) * kStride64 + ks, kStride64, ulong2(0u, 0u), true);
+            }
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    bool accum = (pc.flags & 1u) != 0u;
+    uint bm = m0 + sg_m;
+    uint bn = n0 + sg_n;
+    if (!accum && (m0 + 64u) <= pc.M && (n0 + 64u) <= pc.N) {
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                simdgroup_store(acc[r][c], Y + ulong(bm + r * 8u) * ulong(pc.N) + ulong(bn + c * 8u), pc.N);
+            }
+        }
+    } else {
+        threadgroup float* sgStage = sStage + sg * 64u;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                store_tile_8x8_edge(acc[r][c], sgStage, Y, bm + r * 8u, bn + c * 8u, pc.M, pc.N, accum, lane);
+            }
+        }
+    }
+}
+#endif
