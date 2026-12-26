@@ -1156,6 +1156,21 @@ void test_metal_vs_cpu_parity() {
         mtl.generate(prompt, 6, gp, cb, &tm, nullptr);
         EXPECT_TRUE(tc == tm && !tc.empty(),
                     (std::string(label) + " 8-token greedy decode Metal == CPU").c_str());
+
+        // Multi-chunk prefill (compute_logits=false followed by compute_logits=true)
+        // exercises KV-shared tail pruning (!compute_logits skip + last-row collapse).
+        cpu.reset();
+        mtl.reset();
+        EXPECT_TRUE(cpu.prefill(prompt, 3, 0, nullptr, false) && cpu.prefill(prompt + 3, 3, 3, lc.data(), true),
+                    (std::string(label) + " CPU chunked prefill").c_str());
+        EXPECT_TRUE(mtl.prefill(prompt, 3, 0, nullptr, false) && mtl.prefill(prompt + 3, 3, 3, lm.data(), true),
+                    (std::string(label) + " Metal chunked prefill").c_str());
+        float chunk_diff = 0.0f;
+        for (int32_t v = 0; v < vocab; ++v) chunk_diff = std::max(chunk_diff, std::fabs(lc[v] - lm[v]));
+        const double chunk_cos = cosine_sim(lc.data(), lm.data(), static_cast<size_t>(vocab));
+        std::printf("  [%s] chunked prefill max_diff=%.3e cos=%.6f\n", label, chunk_diff, chunk_cos);
+        EXPECT_TRUE(chunk_diff <= 1e-3f && chunk_cos >= 0.9999,
+                    (std::string(label) + " chunked prefill Metal vs CPU parity").c_str());
     };
 
     check_case("Dense+PLE+SWA/Global+K=V+shared_kv", build_dense_ple_gemma4_gguf(vf));
@@ -1491,6 +1506,30 @@ void test_gemma4_assistant_mtp_parity() {
     EXPECT_TRUE(assist_f16_cpu.mtp_draft_chain(vf.tok_model, 6, 5, &cpu_f16_tree) && cpu_f16_tree.num_nodes == 5,
                 "assist F16 CPU drafts 4 tokens");
 
+    // Also test scalar U32 `gemma4-assistant.attention.head_count_kv` (used by real E4B F16 MTP GGUF)
+    std::vector<GgufKvDef> kvs_scalar = kvs;
+    for (auto& kv : kvs_scalar) {
+        if (kv.key == "gemma4-assistant.attention.head_count_kv") {
+            kv.kind = GgufKvDef::U32;
+            kv.u32  = static_cast<uint32_t>(n_kv);
+            kv.iarr.clear();
+        }
+    }
+    const std::vector<uint8_t> assist_f16_scalar_bytes = serialize_gguf_v3(kvs_scalar, ts_f16);
+    {
+        strix::Gemma4Runner assist_sc_cpu;
+        EXPECT_TRUE(assist_sc_cpu.init_from_buffer(opts, base_bytes.data(), base_bytes.size(), &err),
+                    "assist F16 scalar-kvh CPU init");
+        EXPECT_TRUE(assist_sc_cpu.load_mtp_sidecar_buffer(assist_f16_scalar_bytes.data(), assist_f16_scalar_bytes.size(), &err),
+                    "load F16 scalar-kvh gemma4-assistant sidecar (CPU)");
+        assist_sc_cpu.set_mtp_depth(4);
+        std::vector<int32_t> toks_sc;
+        strix_metrics_t met_sc{};
+        assist_sc_cpu.generate(prompt, 6, gp, cb, &toks_sc, &met_sc);
+        EXPECT_TRUE(toks_sc == toks_base && met_sc.mtp_rounds > 0,
+                    "CPU greedy decode F16 scalar-kvh gemma4-assistant == base");
+    }
+
 #if STRIX_HAS_VULKAN
     {
         strix::VkRuntime probe;
@@ -1585,6 +1624,28 @@ void test_gemma4_assistant_mtp_parity() {
             assist_mtl_sl.generate(prompt, 6, gp, cb, &toks_mtl_sl, &met_mtl_sl);
             EXPECT_TRUE(toks_mtl_sl == toks_base, "Metal greedy decode gemma4-assistant (shortlist=32) == CPU base");
             EXPECT_TRUE(met_mtl_sl.mtp_rounds > 0, "Metal gemma4-assistant shortlist executed >= 1 draft round");
+        }
+        // F16 scalar-kvh gemma4-assistant on Metal (matches real mtp-gemma-4-E4B-it-F16.gguf)
+        strix::Gemma4Runner assist_mtl_f16;
+        if (assist_mtl_f16.init_from_buffer(opts_mtl, base_bytes.data(), base_bytes.size(), &err) && assist_mtl_f16.has_metal()) {
+            EXPECT_TRUE(assist_mtl_f16.load_mtp_sidecar_buffer(assist_f16_scalar_bytes.data(), assist_f16_scalar_bytes.size(), &err),
+                        "load F16 scalar-kvh gemma4-assistant sidecar (Metal)");
+            EXPECT_TRUE(assist_mtl_f16.has_mtp_gpu(), "Metal F16 scalar-kvh gemma4-assistant has_mtp_gpu() == true");
+            assist_mtl_f16.set_mtp_depth(4);
+            EXPECT_TRUE(assist_mtl_f16.prefill(prompt, 6, 0, nullptr, true), "assist Metal F16 prefill for draft check");
+            strix::DraftTree mtl_f16_tree{};
+            EXPECT_TRUE(assist_mtl_f16.mtp_draft_chain(vf.tok_model, 6, 5, &mtl_f16_tree) && mtl_f16_tree.num_nodes == cpu_f16_tree.num_nodes,
+                        "assist Metal F16 scalar-kvh drafts matching node count");
+            bool f16_draft_eq = (mtl_f16_tree.num_nodes == cpu_f16_tree.num_nodes);
+            for (int32_t i = 0; i < cpu_f16_tree.num_nodes && f16_draft_eq; ++i) {
+                if (mtl_f16_tree.token_ids[i] != cpu_f16_tree.token_ids[i]) f16_draft_eq = false;
+            }
+            EXPECT_TRUE(f16_draft_eq, "gemma4-assistant Metal F16 scalar-kvh draft tokens == CPU F16 draft tokens");
+            std::vector<int32_t> toks_mtl_f16;
+            strix_metrics_t met_mtl_f16{};
+            assist_mtl_f16.generate(prompt, 6, gp, cb, &toks_mtl_f16, &met_mtl_f16);
+            EXPECT_TRUE(toks_mtl_f16 == toks_base && met_mtl_f16.mtp_rounds > 0,
+                        "Metal greedy decode F16 scalar-kvh gemma4-assistant == CPU base");
         }
     }
 #endif

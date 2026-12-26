@@ -1004,6 +1004,7 @@ private:
     MetalComputePipeline mp_gemma4_ops_{};
     MetalComputePipeline mp_gemv_f32_{};
     MetalComputePipeline mp_gemv_f16_{};
+    MetalComputePipeline mp_gemm_f16_64x64_{};
     MetalComputePipeline mp_gemv_bf16_{};
     MetalComputePipeline mp_gemv_q4_0_{};
     MetalComputePipeline mp_gemm_q4_0_{};
@@ -1028,7 +1029,13 @@ private:
     MetalBufferRef       mtl_output_norm_{};
     MetalBufferRef       mtl_rope_freqs_{};
     MetalBufferRef       mtl_output_weight_{};
+    MetalBufferRef       mtl_ple_model_proj_{};
+    MetalBufferRef       mtl_ple_proj_norm_{};
+    MetalBufferRef       mtl_ple_tok_staging_{};
     MetalBufferRef       mtl_ple_staging_{};
+    GgmlType             mtl_ple_model_proj_type_ = GgmlType::F16;
+    Gemma4TensorView     mtl_ple_tok_embd_{};
+    float                mtl_ple_tok_embd_scale_  = 1.0f;
     MetalBufferRef       mtl_x_{};
     MetalBufferRef       mtl_attn_in_{};
     MetalBufferRef       mtl_q_{};

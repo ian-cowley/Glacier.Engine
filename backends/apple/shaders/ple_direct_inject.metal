@@ -68,8 +68,8 @@ kernel void ple_direct_inject(
     uint b = tgid.x;
     if (b >= pc.batch || pc.dim == 0u) return;
 
-    uint D    = pc.dim;
-    uint base = b * D;
+    uint  D    = pc.dim;
+    ulong base = ulong(b) * ulong(D);
 
     if (pc.mode == 0u) {
         bool has_tok   = (pc.flags & 1u) != 0u;
@@ -107,14 +107,41 @@ kernel void ple_direct_inject(
             float normed = skip_norm ? buf_a[base + i] : (buf_a[base + i] * inv * buf_b[i]);
             buf_out[base + i] = (buf_out[base + i] + normed) * out_scale;
         }
-    } else {
+    } else if (pc.mode == 2u) {
         // Mode 2: Precomputed ple_all[batch, n_layers, ple_dim] * gelu_tanh(inp_gate[batch, ple_dim])
         //   flags = layer_idx, _pad = n_layers, buf_b = ple_all, buf_d = inp_gate, buf_out = gate_out
         uint layer    = pc.flags;
         uint n_layers = pc._pad;
-        uint ple_base = (b * n_layers + layer) * D;
+        ulong ple_base = (ulong(b) * ulong(n_layers) + ulong(layer)) * ulong(D);
         for (uint i = t; i < D; i += 256u) {
             buf_out[base + i] = gelu_tanh_clamped(buf_d[base + i]) * buf_b[ple_base + i];
+        }
+    } else {
+        // Mode 3: Batched Direct PLE prep across [batch * n_layers, ple_dim]
+        //   tgid.x = bl in [0 .. batch * n_layers - 1]
+        //   flags bit 0 = has_tok_ple, flags bit 1 = has_proj_norm
+        //   buf_a = proj_ple [batch * n_layers, ple_dim] (in-place allowed when buf_out == buf_a)
+        //   buf_b = tok_ple  [batch * n_layers, ple_dim] (already scaled by sqrt(ple_dim) * scale)
+        //   buf_c = per_layer_proj_norm [ple_dim]
+        //   buf_out = ple_all [batch * n_layers, ple_dim]
+        bool has_tok  = (pc.flags & 1u) != 0u;
+        bool has_norm = (pc.flags & 2u) != 0u;
+        float ps = pc.inv_sqrt_dmodel;
+
+        float inv = 1.0f;
+        if (has_norm) {
+            float ss = 0.0f;
+            for (uint i = t; i < D; i += 256u) {
+                float v = buf_a[base + i] * ps;
+                ss += v * v;
+            }
+            inv = rsqrt(wg_sum(ss, t, sg, lane, sRed) / float(D) + pc.eps);
+        }
+        const float inv_sqrt2 = 0.7071067811865475f;
+        for (uint i = t; i < D; i += 256u) {
+            float pn = buf_a[base + i] * ps;
+            if (has_norm) pn = pn * inv * buf_c[i];
+            buf_out[base + i] = has_tok ? ((buf_b[base + i] + pn) * inv_sqrt2) : pn;
         }
     }
 }
