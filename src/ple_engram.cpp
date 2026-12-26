@@ -1938,6 +1938,24 @@ bool PleEngramEngine::init_direct(const GgufArchive& archive, const DirectPleCon
     return true;
 }
 
+bool PleEngramEngine::dequant_direct_token_embd_row(int32_t token_id,
+                                                    float* out_tok_ple,
+                                                    float scale) const {
+    if (!is_direct_token_mode() || !direct_tok_embd_.valid() || !out_tok_ple) {
+        return false;
+    }
+    const int32_t total_ple = direct_cfg_.n_layers * direct_cfg_.ple_dim;
+    const int64_t vocab     = static_cast<int64_t>(direct_tok_embd_.ne[1]);
+    if (token_id < 0 || static_cast<int64_t>(token_id) >= vocab) {
+        std::memset(out_tok_ple, 0, static_cast<size_t>(total_ple) * sizeof(float));
+        return true;
+    }
+    const size_t row_bytes = ggml_row_bytes(direct_tok_embd_.type, static_cast<uint64_t>(total_ple));
+    const uint8_t* src     = direct_tok_embd_.host_ptr + static_cast<size_t>(token_id) * row_bytes;
+    dequant_row_any(direct_tok_embd_.type, src, out_tok_ple, total_ple, scale, nullptr);
+    return true;
+}
+
 bool PleEngramEngine::compute_direct_token_inputs(int32_t token_id,
                                                   const float* x0,
                                                   float* out_ple_all,

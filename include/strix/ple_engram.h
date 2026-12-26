@@ -134,6 +134,13 @@ public:
         }
     }
 
+    // Dequantize a single token row of `per_layer_token_embd` ([n_layers * ple_dim]) on host
+    // without running the CPU `per_layer_model_proj` matvec (for GPU-accelerated Direct PLE Mode 0).
+    // Writes zero vector if `token_id < 0` or out of vocab range; returns false if no token embd table.
+    bool dequant_direct_token_embd_row(int32_t token_id,
+                                       float* out_tok_ple,
+                                       float scale = 1.0f) const;
+
     // Exact Gemma 4 Direct PLE input computation for token `token_id` and initial scaled embedding `x0[d_model]`:
     //   proj_ple[l] = RMSNorm((per_layer_model_proj(x0)[l*ple_dim .. (l+1)*ple_dim] / sqrt(d_model)), per_layer_proj_norm)
     //   if per_layer_token_embd present:

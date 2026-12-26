@@ -120,6 +120,27 @@ struct PcGemma4MoeQ4_0 {
     uint32_t mode;
     uint32_t _pad;
 };
+struct PcGemma4MoeQ4_0Grp {
+    uint64_t w_gate_addr;
+    uint64_t w_up_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint64_t ids_addr;
+    uint64_t wts_addr;
+    uint64_t down_scale_addr;
+    uint64_t exp_counts_addr;
+    uint64_t exp_slots_addr;
+    uint64_t exp_stride;
+    uint64_t up_off_bytes;
+    uint32_t K;
+    uint32_t N;
+    uint32_t batch;
+    uint32_t top_k;
+    uint32_t n_experts;
+    uint32_t max_per_exp;
+    uint32_t mode;
+    uint32_t _pad;
+};
 struct PcGemma4Tq3Pack {
     uint64_t k_src_addr;
     uint64_t v_src_addr;
@@ -178,7 +199,8 @@ static_assert(sizeof(PcGeglu)         == 40,  "PcGeglu must match geglu.comp");
 static_assert(sizeof(PcPleDirect)     == 64,  "PcPleDirect must match ple_direct_inject.comp");
 static_assert(sizeof(PcGemvNoXds)     == 40,  "PcGemvNoXds must match gemv_f32/f16/bf16.comp");
 static_assert(sizeof(PcGemvXds)       == 48,  "PcGemvXds must match gemv_q*.comp");
-static_assert(sizeof(PcGemma4MoeQ4_0) == 96,  "PcGemma4MoeQ4_0 must match gemma4_moe_q4_0.comp");
+static_assert(sizeof(PcGemma4MoeQ4_0)    == 96,  "PcGemma4MoeQ4_0 must match gemma4_moe_q4_0.comp");
+static_assert(sizeof(PcGemma4MoeQ4_0Grp) == 120, "PcGemma4MoeQ4_0Grp must match gemma4_moe_q4_0_grp.comp");
 
 bool gpu_gemv_supported(GgmlType t, int32_t k) noexcept {
     if (k <= 0) return false;
@@ -931,9 +953,24 @@ void Gemma4Runner::destroy_vulkan_resources() {
         rt_.destroy_pipeline(p_gemma4_attn_f32_);
         rt_.destroy_pipeline(p_gemma4_attn_lean_);
         rt_.destroy_pipeline(p_gemma4_attn_reduce_);
+        rt_.destroy_pipeline(p_gemma4_attn_flash_256_);
+        rt_.destroy_pipeline(p_gemma4_attn_flash_512_);
+        rt_.destroy_pipeline(p_gemma4_attn_flash_wmma_256_);
+        rt_.destroy_pipeline(p_gemma4_attn_flash_wmma_512_);
         rt_.destroy_pipeline(p_gemma4_tq3_pack_);
         rt_.destroy_pipeline(p_gemma4_ops_);
         rt_.destroy_pipeline(p_gemma4_moe_q4_0_);
+        rt_.destroy_pipeline(p_gemma4_moe_q4_0_grp_);
+        rt_.destroy_pipeline(p_gemma4_moe_q4_0_wmma_);
+        rt_.destroy_pipeline(p_gemm_wmma_f32_);
+        rt_.destroy_pipeline(p_gemm_wmma_f16_);
+        rt_.destroy_pipeline(p_gemm_wmma_bf16_);
+        rt_.destroy_pipeline(p_gemm_wmma_q3_k_);
+        rt_.destroy_pipeline(p_gemm_wmma_q4_0_);
+        rt_.destroy_pipeline(p_gemm_wmma_q4_k_);
+        rt_.destroy_pipeline(p_gemm_wmma_q5_k_);
+        rt_.destroy_pipeline(p_gemm_wmma_q6_k_);
+        rt_.destroy_pipeline(p_gemm_wmma_q8_0_);
         rt_.destroy_pipeline(p_gemv_f32_);
         rt_.destroy_pipeline(p_gemv_f16_);
         rt_.destroy_pipeline(p_gemv_bf16_);
@@ -975,8 +1012,12 @@ void Gemma4Runner::destroy_vulkan_resources() {
         kv.vk_v_verify = {};
     }
     vk_layer_bdas_.clear();
-    vk_output_norm_bda_ = 0;
-    vk_rope_freqs_bda_  = 0;
+    vk_output_norm_bda_    = 0;
+    vk_rope_freqs_bda_     = 0;
+    vk_ple_model_proj_bda_ = 0;
+    vk_ple_proj_norm_bda_  = 0;
+    vk_ple_tok_staging_host_ = vk_ple_tok_staging_ = {};
+    vk_moe_exp_counts_ = vk_moe_exp_slots_ = {};
     vk_x_host_ = vk_logits_host_ = vk_node_pos_host_ = vk_tree_mask_host_ = vk_causal_mask_host_ = {};
     vk_accept_nodes_host_ = vk_topk_ids_host_ = vk_topk_wts_host_ = {};
     vk_moe_in_host_ = vk_moe_out_host_ = {};
@@ -989,6 +1030,7 @@ void Gemma4Runner::destroy_vulkan_resources() {
     vk_all_moe_direct_   = false;
     vk_shaders_ready_    = false;
     vk_lean_attn_active_ = false;
+    vk_ple_gpu_proj_     = false;
 }
 
 bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
@@ -996,6 +1038,7 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
     vk_all_moe_direct_   = false;
     vk_shaders_ready_    = false;
     vk_lean_attn_active_ = false;
+    vk_ple_gpu_proj_     = false;
 #if STRIX_HAS_VULKAN
     if (opts.force_cpu) return false;
     if (const char* env = std::getenv("STRIX_GEMMA4_FORCE_CPU")) {
@@ -1039,6 +1082,12 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
             kv_mode = cfg.kv_fp16 ? 1u : 0u;
             p_gemma4_attn_lean_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcGemma4AttnLean), 0, {{0, kv_mode}}, &perr);
         }
+        p_gemma4_attn_flash_256_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_flash.spv", sizeof(PcGemma4AttnLean), 32, {{0, kv_mode}, {1, 1u}}, &perr);
+        p_gemma4_attn_flash_512_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_flash.spv", sizeof(PcGemma4AttnLean), 32, {{0, kv_mode}, {1, 0u}}, &perr);
+        if (rt_.caps().has_coop_matrix_f16) {
+            p_gemma4_attn_flash_wmma_256_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_flash_wmma.spv", sizeof(PcGemma4AttnLean), 32, {{0, kv_mode}, {1, 1u}}, &perr);
+            p_gemma4_attn_flash_wmma_512_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_flash_wmma.spv", sizeof(PcGemma4AttnLean), 32, {{0, kv_mode}, {1, 0u}}, &perr);
+        }
         cfg.kv_turboquant     = (kv_mode == 2u) && p_gemma4_attn_lean_.valid();
         if (cfg.kv_turboquant) {
             cfg.kv_fp16 = false;
@@ -1046,7 +1095,20 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         p_gemma4_attn_        = rt_.create_pipeline_from_file(sdir + "/gemma4_attn.spv", sizeof(PcGemma4Attn), 0, {{0, cfg.kv_fp16 ? 1u : 0u}}, &perr);
         p_gemma4_attn_f32_    = rt_.create_pipeline_from_file(sdir + "/gemma4_attn.spv", sizeof(PcGemma4Attn), 0, {{0, 0u}}, &perr);
         p_gemma4_ops_         = rt_.create_pipeline_from_file(sdir + "/gemma4_ops.spv", sizeof(PcGemma4Ops), 0, {}, &perr);
-        p_gemma4_moe_q4_0_ = rt_.create_pipeline_from_file(sdir + "/gemma4_moe_q4_0.spv", sizeof(PcGemma4MoeQ4_0), 32, {}, &perr);
+        p_gemma4_moe_q4_0_     = rt_.create_pipeline_from_file(sdir + "/gemma4_moe_q4_0.spv", sizeof(PcGemma4MoeQ4_0), 32, {}, &perr);
+        p_gemma4_moe_q4_0_grp_ = rt_.create_pipeline_from_file(sdir + "/gemma4_moe_q4_0_grp.spv", sizeof(PcGemma4MoeQ4_0Grp), 32, {}, &perr);
+        if (rt_.caps().has_coop_matrix_f16) {
+            p_gemma4_moe_q4_0_wmma_ = rt_.create_pipeline_from_file(sdir + "/gemma4_moe_q4_0_wmma.spv", sizeof(PcGemma4MoeQ4_0Grp), 32, {}, &perr);
+            p_gemm_wmma_f32_  = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_bf16.spv", sizeof(PcGemvNoXds), 32, {{0, 1u}}, &perr);
+            p_gemm_wmma_bf16_ = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_bf16.spv", sizeof(PcGemvNoXds), 32, {{0, 0u}}, &perr);
+            p_gemm_wmma_f16_  = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_f16.spv",  sizeof(PcGemvNoXds), 32, {}, &perr);
+            p_gemm_wmma_q4_0_ = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_q4_0.spv", sizeof(PcGemvXds),   32, {}, &perr);
+            p_gemm_wmma_q8_0_ = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_q8_0.spv", sizeof(PcGemvXds),   32, {}, &perr);
+            p_gemm_wmma_q4_k_ = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_q4_k.spv", sizeof(PcGemvXds),   32, {{0, 0u}}, &perr);
+            p_gemm_wmma_q3_k_ = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_q4_k.spv", sizeof(PcGemvXds),   32, {{0, 1u}}, &perr);
+            p_gemm_wmma_q5_k_ = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_q5_k.spv", sizeof(PcGemvXds),   32, {}, &perr);
+            p_gemm_wmma_q6_k_ = rt_.create_pipeline_from_file(sdir + "/gemm_wmma_q6_k.spv", sizeof(PcGemvXds),   32, {}, &perr);
+        }
         p_gemv_f32_        = rt_.create_pipeline_from_file(sdir + "/gemv_f32.spv", sizeof(PcGemvNoXds), 32, {{0, 1u}}, &perr);
         p_gemv_f16_        = rt_.create_pipeline_from_file(sdir + "/gemv_f16.spv", sizeof(PcGemvNoXds), 32, {{0, 1u}}, &perr);
         p_gemv_bf16_       = rt_.create_pipeline_from_file(sdir + "/gemv_bf16.spv", sizeof(PcGemvNoXds), 32, {{0, 1u}}, &perr);
@@ -1156,11 +1218,17 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         }
     }
 
+    const bool ple_model_proj_gpu_ok = ple_.is_direct_token_mode() && cfg.ple_dim > 0 &&
+        ple_.direct_model_proj().valid() &&
+        gpu_gemv_supported(ple_.direct_model_proj().type, cfg.d_model) &&
+        check_pipe(ple_.direct_model_proj().type);
+
     if (ple_.is_direct_token_mode() && cfg.ple_dim > 0) {
-        const size_t stg_bytes = static_cast<size_t>(cfg.n_layers) *
-                                 static_cast<size_t>(cfg.ple_dim) *
-                                 static_cast<size_t>(cfg.max_verify_k) * sizeof(float);
-        vk_ple_staging_ = rt_.alloc_buffer(stg_bytes, /*host_cached=*/true, /*device_only=*/false);
+        const size_t stg_bytes = static_cast<size_t>(kVkMaxBatch) *
+                                 static_cast<size_t>(cfg.n_layers) *
+                                 static_cast<size_t>(cfg.ple_dim) * sizeof(float);
+        const bool stg_dev_only = !rt_.caps().has_large_rebar_uma && ple_model_proj_gpu_ok && all_gpu_supported;
+        vk_ple_staging_ = rt_.alloc_buffer(stg_bytes, /*host_cached=*/!stg_dev_only, /*device_only=*/stg_dev_only);
     }
 
     if (!all_gpu_supported) {
@@ -1170,6 +1238,14 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
 
     // Decide whether all MoE Q4_0 experts can live directly in GPU weight arena (eliminates 30 CPU-GPU syncs/token!)
     uint64_t est_dense_bytes = weights_.output.byte_size;
+    if (ple_.is_direct_token_mode()) {
+        est_dense_bytes += ple_.direct_model_proj().byte_size;
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            if (const DirectPleLayerWeights* dpl = ple_.direct_layer(l)) {
+                est_dense_bytes += dpl->inp_gate.byte_size + dpl->proj.byte_size;
+            }
+        }
+    }
     uint64_t est_moe_bytes   = 0;
     uint64_t est_kv_bytes    = 0;
     bool any_moe_layer       = false;
@@ -1205,17 +1281,16 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
                                ((est_dense_bytes + est_moe_bytes + est_kv_bytes + (512ULL << 20)) < (dev_vram * 85ULL / 100ULL));
     const bool use_vk_direct_moe = any_moe_layer && all_moe_q4_0 && moe_fits_vram;
 
-    // Allocate weight, scratch, and host-visible arenas (sized for kVkMaxBatch = 16)
+    // Allocate weight, scratch, and host-visible arenas (sized for kVkMaxBatch = 512; logits sized to DraftTree::kMaxNodes = 16)
     const bool dev_only = !rt_.caps().has_large_rebar_uma;
-    const size_t max_b = static_cast<size_t>(kVkMaxBatch);
-    const size_t batch_logit_bytes = max_b * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
+    const size_t batch_logit_bytes = static_cast<size_t>(DraftTree::kMaxNodes) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
     const size_t weight_slab_bytes = ((est_dense_bytes + (use_vk_direct_moe ? est_moe_bytes : 0ULL)) >= (1ULL << 30))
         ? (512ULL << 20)
         : (128ULL << 20);
     vk_weight_arena_.init(&rt_, weight_slab_bytes, /*host_cached=*/false, /*device_only=*/dev_only);
-    vk_scratch_arena_.init(&rt_, std::max<size_t>(64ULL << 20, 2ULL * batch_logit_bytes + (32ULL << 20)),
+    vk_scratch_arena_.init(&rt_, std::max<size_t>(64ULL << 20, batch_logit_bytes + (64ULL << 20)),
                            /*host_cached=*/false, /*device_only=*/dev_only);
-    vk_host_arena_.init(&rt_, std::max<size_t>(32ULL << 20, 2ULL * batch_logit_bytes + (8ULL << 20)),
+    vk_host_arena_.init(&rt_, std::max<size_t>(32ULL << 20, batch_logit_bytes + (32ULL << 20)),
                         /*host_cached=*/true, /*device_only=*/false);
 
     auto upload_f32_vec = [&](const std::vector<float>& vec) -> uint64_t {
@@ -1241,6 +1316,17 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
     upload_ok = upload_ok && upload_tensor(weights_.output);
     if (weights_.tied_output) {
         weights_.tok_embd.bda = weights_.output.bda;
+    }
+    if (ple_model_proj_gpu_ok && upload_ok) {
+        const DirectPleTensorDesc& mp = ple_.direct_model_proj();
+        VkBufferRef rmp = vk_weight_arena_.alloc_copy(mp.host_ptr, mp.byte_size, 256);
+        if (rmp.valid()) {
+            vk_ple_model_proj_bda_ = rmp.bda;
+            vk_ple_proj_norm_bda_  = upload_f32_vec(ple_.direct_proj_norm());
+            if (ple_.direct_proj_norm().empty() || vk_ple_proj_norm_bda_ != 0) {
+                vk_ple_gpu_proj_ = true;
+            }
+        }
     }
 
     int32_t max_head_dim = 1;
@@ -1306,12 +1392,16 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         }
 
         // Device KV buffers for owning layers (compact SWA ring-buffer capacity + FP16 or 3-bit TurboQuant)
+        // Owning SWA layers size verify/staging buffers to kVkMaxBatch so batched prefill never clobbers cross-shared SWA slots.
         Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
         if (kv.owns_cache && upload_ok) {
             const size_t cache_bytes = cfg.kv_turboquant
                 ? (static_cast<size_t>(kv.kv_capacity) * static_cast<size_t>(kv.n_kv_heads) * Gemma4Config::tq3_slot_bytes(kv.head_dim))
                 : (static_cast<size_t>(kv.kv_capacity) * static_cast<size_t>(kv.n_kv_heads) * static_cast<size_t>(kv.head_dim) * kv_elem_bytes);
-            const size_t ver_elems   = static_cast<size_t>(DraftTree::kMaxNodes) *
+            const size_t ver_cap     = (lw.is_swa && cfg.sliding_window > 0)
+                ? static_cast<size_t>(std::max<int32_t>(DraftTree::kMaxNodes, kVkMaxBatch))
+                : static_cast<size_t>(DraftTree::kMaxNodes);
+            const size_t ver_elems   = ver_cap *
                                        static_cast<size_t>(kv.n_kv_heads) *
                                        static_cast<size_t>(kv.head_dim);
             const size_t ver_bytes   = ver_elems * sizeof(float);
@@ -1334,10 +1424,18 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         const size_t nexp_bytes  = max_b * static_cast<size_t>(std::max(1, cfg.n_experts)) * sizeof(float);
         const size_t topk_bytes  = max_b * static_cast<size_t>(std::max(1, cfg.top_k)) * sizeof(float);
         const size_t ple_bytes   = max_b * static_cast<size_t>(std::max(1, cfg.ple_dim)) * sizeof(float);
-        const size_t logit_bytes = max_b * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
+        const size_t logit_bytes = static_cast<size_t>(DraftTree::kMaxNodes) * static_cast<size_t>(cfg.vocab_size) * sizeof(float);
 
         vk_x_host_            = vk_host_arena_.alloc_zeroed(d_bytes, 256);
         vk_logits_host_       = vk_host_arena_.alloc_zeroed(logit_bytes, 256);
+        if (vk_ple_gpu_proj_ && ple_.has_direct_token_embd() && cfg.ple_dim > 0) {
+            const size_t ple_all_bytes = max_b * static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(cfg.ple_dim) * sizeof(float);
+            vk_ple_tok_staging_host_ = vk_host_arena_.alloc_zeroed(ple_all_bytes, 256);
+            vk_ple_tok_staging_      = vk_scratch_arena_.alloc_zeroed(ple_all_bytes, 256);
+            if (!vk_ple_tok_staging_host_.valid() || !vk_ple_tok_staging_.valid()) {
+                vk_ple_gpu_proj_ = false;
+            }
+        }
         vk_node_pos_host_     = vk_host_arena_.alloc_zeroed(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t), 256);
         vk_tree_mask_host_    = vk_host_arena_.alloc_zeroed(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t), 256);
         vk_causal_mask_host_  = vk_host_arena_.alloc_zeroed(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t), 256);
@@ -1371,6 +1469,10 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         vk_router_logits_ = vk_scratch_arena_.alloc_zeroed(nexp_bytes, 256);
         vk_router_probs_  = vk_scratch_arena_.alloc_zeroed(nexp_bytes, 256);
         const size_t moe_slot_mult    = use_vk_direct_moe ? static_cast<size_t>(std::max(1, cfg.top_k)) : 1ULL;
+        if (use_vk_direct_moe && cfg.n_experts > 0) {
+            vk_moe_exp_counts_ = vk_scratch_arena_.alloc_zeroed(static_cast<size_t>(cfg.n_experts) * sizeof(uint32_t), 256);
+            vk_moe_exp_slots_  = vk_scratch_arena_.alloc_zeroed(static_cast<size_t>(cfg.n_experts) * max_b * sizeof(uint32_t), 256);
+        }
         vk_moe_sg_        = vk_scratch_arena_.alloc_zeroed(moe_bytes, 256);
         vk_moe_su_        = vk_scratch_arena_.alloc_zeroed(moe_bytes, 256);
         vk_moe_act_       = vk_scratch_arena_.alloc_zeroed(moe_bytes * moe_slot_mult, 256);
@@ -1391,7 +1493,10 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         }
 
         vk_cb_ = rt_.alloc_command_buffer();
-        upload_ok = vk_x_host_.valid() && vk_logits_host_.valid() && vk_x_.valid() &&
+        if (!vk_ple_gpu_proj_ && ple_.is_direct_token_mode() && cfg.ple_dim > 0 && vk_ple_staging_.host_ptr == nullptr) {
+            upload_ok = false;
+        }
+        upload_ok = upload_ok && vk_x_host_.valid() && vk_logits_host_.valid() && vk_x_.valid() &&
                     vk_q_.valid() && vk_k_.valid() && vk_v_.valid() &&
                     vk_moe_batch_in_.valid() && vk_causal_mask_host_.valid() &&
                     vk_logits_.valid() && vk_cb_ != VK_NULL_HANDLE;
@@ -4087,10 +4192,74 @@ void Gemma4Runner::dispatch_gemma4_attn_vk(uint64_t q_bda,
     const uint32_t total_heads = batch * n_heads;
     if (total_heads == 0u) return;
 
+    // RDNA 3.5 Cooperative Matrix FP16 WMMA FlashAttention-2 for head_dim in {256, 512} & batch >= 16 (23.8 TFLOP/s!)
+    const bool is_tree   = (flags & 1u) != 0u;
+    const bool only_comm = (flags & 16u) != 0u;
+    if (batch >= 16u && !is_tree && !only_comm && rt_.caps().has_coop_matrix_f16 &&
+        (head_dim == 256u || head_dim == 512u)) {
+        const VkComputePipeline& fw = (head_dim == 256u) ? p_gemma4_attn_flash_wmma_256_ : p_gemma4_attn_flash_wmma_512_;
+        if (fw.valid()) {
+            PcGemma4AttnLean pcf{};
+            pcf.q_addr          = q_bda;
+            pcf.k_cache_addr    = k_cache_bda;
+            pcf.v_cache_addr    = v_cache_bda;
+            pcf.k_verify_addr   = k_verify_bda;
+            pcf.v_verify_addr   = v_verify_bda;
+            pcf.out_addr        = out_bda;
+            pcf.partial_ml_addr = 0ULL;
+            pcf.tree_mask_addr  = 0ULL;
+            pcf.node_pos_addr   = 0ULL;
+            pcf.n_heads         = n_heads;
+            pcf.n_kv_heads      = n_kv_heads;
+            pcf.head_dim        = head_dim;
+            pcf.base_pos        = base_pos;
+            pcf.batch           = batch;
+            pcf.sliding_window  = sliding_window;
+            pcf.flags           = flags;
+            pcf.n_splits        = 1u;
+            pcf.attn_scale      = attn_scale;
+            pcf.softcap         = softcap;
+            pcf.verify_node_idx = 0u;
+            pcf._pad            = 0u;
+            rt_.cmd_dispatch(vk_cb_, fw, &pcf, sizeof(pcf), (batch + 31u) / 32u, n_heads, 1u);
+            return;
+        }
+    }
+
+    // Tiled Flash-Prefill attention (Br=8, Bc=8, 8x KV reuse, 64x fewer barriers) for prefill batches >= 8
+    if (batch >= 8u && !is_tree && !only_comm && head_dim <= 512u) {
+        const VkComputePipeline& fp = (head_dim <= 256u) ? p_gemma4_attn_flash_256_ : p_gemma4_attn_flash_512_;
+        if (fp.valid()) {
+            PcGemma4AttnLean pcf{};
+            pcf.q_addr          = q_bda;
+            pcf.k_cache_addr    = k_cache_bda;
+            pcf.v_cache_addr    = v_cache_bda;
+            pcf.k_verify_addr   = k_verify_bda;
+            pcf.v_verify_addr   = v_verify_bda;
+            pcf.out_addr        = out_bda;
+            pcf.partial_ml_addr = 0ULL;
+            pcf.tree_mask_addr  = 0ULL;
+            pcf.node_pos_addr   = 0ULL;
+            pcf.n_heads         = n_heads;
+            pcf.n_kv_heads      = n_kv_heads;
+            pcf.head_dim        = head_dim;
+            pcf.base_pos        = base_pos;
+            pcf.batch           = batch;
+            pcf.sliding_window  = sliding_window;
+            pcf.flags           = flags;
+            pcf.n_splits        = 1u;
+            pcf.attn_scale      = attn_scale;
+            pcf.softcap         = softcap;
+            pcf.verify_node_idx = 0u;
+            pcf._pad            = 0u;
+            rt_.cmd_dispatch(vk_cb_, fp, &pcf, sizeof(pcf), (batch + 7u) / 8u, n_heads, 1u);
+            return;
+        }
+    }
+
     if (p_gemma4_attn_lean_.valid()) {
-        const bool is_tree = (flags & 1u) != 0u;
-        const bool only_comm = (flags & 16u) != 0u;
-        const uint32_t eff_end = (is_tree || only_comm) ? base_pos : (base_pos + batch);
+        const bool is_causal_stage = (flags & 8u) != 0u;
+        const uint32_t eff_end = (is_tree || is_causal_stage || only_comm) ? base_pos : (base_pos + batch);
         const uint32_t eff_len = (sliding_window > 0u) ? std::min<uint32_t>(eff_end, sliding_window) : eff_end;
 
         constexpr uint32_t kMaxLeanTasks = 1024u;
@@ -4182,6 +4351,54 @@ bool Gemma4Runner::dispatch_gemv_vk(VkCommandBuffer cb,
     if (!vk_active_ || w_bda == 0 || x_bda == 0 || y_bda == 0 || k <= 0 || n <= 0 || batch <= 0) return false;
     const uint32_t uk = static_cast<uint32_t>(k);
     const uint32_t un = static_cast<uint32_t>(n);
+    const uint32_t ub_all = static_cast<uint32_t>(batch);
+
+    // RDNA 3.5 Cooperative Matrix FP16 WMMA tiled prefill GEMM fast path (batch >= 16)
+    if (batch >= 16 && rt_.caps().has_coop_matrix_f16) {
+        if ((k % 32) == 0) {
+            if (type == GgmlType::Q4_0 && p_gemm_wmma_q4_0_.valid()) {
+                PcGemvXds pc{w_bda, x_bda, 0ULL, y_bda, uk, un, ub_all, flags};
+                rt_.cmd_dispatch(cb, p_gemm_wmma_q4_0_, &pc, sizeof(pc), (ub_all + 63u) / 64u, (un + 127u) / 128u, 1u);
+                return true;
+            }
+            if (type == GgmlType::F16 && p_gemm_wmma_f16_.valid()) {
+                PcGemvNoXds pc{w_bda, x_bda, y_bda, uk, un, ub_all, flags};
+                rt_.cmd_dispatch(cb, p_gemm_wmma_f16_, &pc, sizeof(pc), (ub_all + 63u) / 64u, (un + 127u) / 128u, 1u);
+                return true;
+            }
+            if (type == GgmlType::Q8_0 && p_gemm_wmma_q8_0_.valid()) {
+                PcGemvXds pc{w_bda, x_bda, 0ULL, y_bda, uk, un, ub_all, flags};
+                rt_.cmd_dispatch(cb, p_gemm_wmma_q8_0_, &pc, sizeof(pc), (ub_all + 63u) / 64u, (un + 127u) / 128u, 1u);
+                return true;
+            }
+            if (type == GgmlType::BF16 && p_gemm_wmma_bf16_.valid()) {
+                PcGemvNoXds pc{w_bda, x_bda, y_bda, uk, un, ub_all, flags};
+                rt_.cmd_dispatch(cb, p_gemm_wmma_bf16_, &pc, sizeof(pc), (ub_all + 63u) / 64u, (un + 63u) / 64u, 1u);
+                return true;
+            }
+            if (type == GgmlType::F32 && p_gemm_wmma_f32_.valid()) {
+                PcGemvNoXds pc{w_bda, x_bda, y_bda, uk, un, ub_all, flags};
+                rt_.cmd_dispatch(cb, p_gemm_wmma_f32_, &pc, sizeof(pc), (ub_all + 63u) / 64u, (un + 63u) / 64u, 1u);
+                return true;
+            }
+        }
+        if ((k % 256) == 0) {
+            const VkComputePipeline* wp = nullptr;
+            switch (type) {
+                case GgmlType::Q3_K: wp = &p_gemm_wmma_q3_k_; break;
+                case GgmlType::Q4_K: wp = &p_gemm_wmma_q4_k_; break;
+                case GgmlType::Q5_K: wp = &p_gemm_wmma_q5_k_; break;
+                case GgmlType::Q6_K: wp = &p_gemm_wmma_q6_k_; break;
+                default: break;
+            }
+            if (wp && wp->valid()) {
+                PcGemvXds pc{w_bda, x_bda, 0ULL, y_bda, uk, un, ub_all, flags};
+                rt_.cmd_dispatch(cb, *wp, &pc, sizeof(pc), (ub_all + 63u) / 64u, (un + 127u) / 128u, 1u);
+                return true;
+            }
+        }
+    }
+
     const uint32_t n_wg_4 = (un + 3u) / 4u;
     const bool use_2d = (type == GgmlType::Q4_0 || type == GgmlType::Q6_K || type == GgmlType::Q5_1);
 
@@ -4354,6 +4571,7 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                                         bool logits_all_tokens) {
 #if STRIX_HAS_VULKAN
     if (!vk_active_ || !initialized_ || batch <= 0 || batch > kVkMaxBatch) return false;
+    if ((is_tree_verify || logits_all_tokens) && batch > DraftTree::kMaxNodes) return false;
     if (!token_ids && !input_embeds) return false;
     const Gemma4Config& cfg = weights_.cfg;
     const int32_t d_model   = cfg.d_model;
@@ -4379,20 +4597,39 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
         }
     }
 
-    // 2. Direct PLE precomputation from x0 [batch, d_model] -> mapped staging
+    // 2. Direct PLE precomputation: GPU-accelerated Mode 0 when vk_ple_gpu_proj_ is active,
+    //    only dequantizing per_layer_token_embd rows on host (~0.03 ms/tok vs ~40 ms CPU matvec!)
     const bool has_direct_ple = ple_.is_direct_token_mode() && cfg.ple_dim > 0 && vk_ple_staging_.valid();
+    const size_t ple_stride   = static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(cfg.ple_dim);
+    const bool ple_use_gpu    = has_direct_ple && vk_ple_gpu_proj_;
+    const bool ple_has_tok    = ple_use_gpu && ple_.has_direct_token_embd() &&
+                                vk_ple_tok_staging_host_.valid() && vk_ple_tok_staging_.valid();
     if (has_direct_ple) {
-        const size_t ple_stride = static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(cfg.ple_dim);
-        for (int32_t b = 0; b < batch; ++b) {
-            const int32_t tid = token_ids ? token_ids[b] : -1;
-            const float* x0_b = x_host + static_cast<size_t>(b) * static_cast<size_t>(d_model);
-            float* ple_b      = ple_all_.data() + static_cast<size_t>(b) * ple_stride;
-            if (!ple_.compute_direct_token_inputs(tid, x0_b, ple_b, ple_tok_scratch_.data())) {
-                return false;
+        if (ple_use_gpu) {
+            if (ple_has_tok) {
+                float* tok_dst = static_cast<float*>(vk_ple_tok_staging_host_.host_ptr);
+                for (int32_t b = 0; b < batch; ++b) {
+                    const int32_t tid = token_ids ? token_ids[b] : -1;
+                    if (!ple_.dequant_direct_token_embd_row(tid, tok_dst + static_cast<size_t>(b) * ple_stride, 1.0f)) {
+                        return false;
+                    }
+                }
             }
+        } else {
+            if (ple_all_.size() < static_cast<size_t>(batch) * ple_stride) {
+                ple_all_.resize(static_cast<size_t>(batch) * ple_stride);
+            }
+            for (int32_t b = 0; b < batch; ++b) {
+                const int32_t tid = token_ids ? token_ids[b] : -1;
+                const float* x0_b = x_host + static_cast<size_t>(b) * static_cast<size_t>(d_model);
+                float* ple_b      = ple_all_.data() + static_cast<size_t>(b) * ple_stride;
+                if (!ple_.compute_direct_token_inputs(tid, x0_b, ple_b, ple_tok_scratch_.data())) {
+                    return false;
+                }
+            }
+            std::memcpy(vk_ple_staging_.host_ptr, ple_all_.data(),
+                        static_cast<size_t>(batch) * ple_stride * sizeof(float));
         }
-        std::memcpy(vk_ple_staging_.host_ptr, ple_all_.data(),
-                    static_cast<size_t>(batch) * ple_stride * sizeof(float));
     }
 
     if (is_tree_verify) {
@@ -4431,9 +4668,87 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
     const uint32_t u_bd = u_batch * u_d;
     bool deferred_swa_commit = false;
 
+    auto flush_deferred_swa = [&]() {
+        if (!deferred_swa_commit) return;
+        const uint32_t scat_sub = cfg.kv_fp16 ? 2u : 0u;
+        for (int32_t sl = 0; sl < cfg.n_layers; ++sl) {
+            const Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(sl)];
+            const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(sl)];
+            if (!kv.owns_cache || !lw.is_swa || cfg.sliding_window <= 0) continue;
+            const uint32_t total_kv_dim = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
+            const uint32_t swa_cap = static_cast<uint32_t>(kv.kv_capacity);
+            if (cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
+                PcGemma4Tq3Pack pcq{
+                    kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
+                    static_cast<uint32_t>(kv.n_kv_heads), static_cast<uint32_t>(kv.head_dim),
+                    u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0u, 0u, 0u
+                };
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
+                                 u_batch * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
+            } else {
+                const uint32_t total = u_batch * total_kv_dim;
+                PcGemma4Ops pcs{kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0,
+                                2u, scat_sub, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0.0f, 0.0f};
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (total + 255u) / 256u, 1u, 1u);
+            }
+        }
+        rt_.cmd_barrier_compute(vk_cb_);
+        deferred_swa_commit = false;
+    };
+
+    // Exact KV-shared tail pruning (e.g. Gemma 4 E4B shared_kv_layers=18):
+    // Layers > last_kv_own_layer do not own any KV cache. On non-tree prefill:
+    //   - If !compute_logits: flush SWA and skip all shared-KV tail layers (42.9% fewer layers!).
+    //   - If compute_logits && !logits_all_tokens && batch > 1: flush SWA and collapse to last token (cur_batch=1)!
+    int32_t last_kv_own_layer = -1;
+    for (int32_t sl = cfg.n_layers - 1; sl >= 0; --sl) {
+        if (kv_states_[static_cast<size_t>(sl)].owns_cache) {
+            last_kv_own_layer = sl;
+            break;
+        }
+    }
+    const bool allow_kv_tail_prune = !is_tree_verify && (!mtp_.loaded || mtp_.is_assistant) &&
+                                     last_kv_own_layer >= 0 && (last_kv_own_layer + 1 < cfg.n_layers);
+    bool     collapsed_to_last = false;
+    bool     pruned_tail_early = false;
+    int32_t  cur_batch         = batch;
+    uint32_t cur_u_batch       = u_batch;
+    uint32_t cur_u_bd          = u_bd;
+    int32_t  cur_base_pos      = base_pos;
+
     rt_.begin_cmd(vk_cb_, true);
     cmd_copy(vk_x_host_, vk_x_, static_cast<size_t>(u_bd) * sizeof(float));
+    if (ple_has_tok) {
+        cmd_copy(vk_ple_tok_staging_host_, vk_ple_tok_staging_,
+                 static_cast<size_t>(batch) * ple_stride * sizeof(float));
+    }
     rt_.cmd_barrier_transfer_to_compute(vk_cb_);
+
+    if (ple_use_gpu) {
+        const int32_t total_ple = cfg.n_layers * cfg.ple_dim;
+        if (!dispatch_gemv_vk(vk_cb_, ple_.direct_model_proj().type, vk_ple_model_proj_bda_,
+                              vk_x_.bda, vk_ple_staging_.bda, d_model, total_ple, 0u, batch)) {
+            rt_.end_cmd(vk_cb_);
+            return false;
+        }
+        rt_.cmd_barrier_compute(vk_cb_);
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d_model));
+        const float tok_scale  = std::sqrt(static_cast<float>(cfg.ple_dim)) * ple_.direct_tok_embd_scale();
+        PcPleDirect pcp0{
+            vk_ple_staging_.bda,
+            vk_ple_proj_norm_bda_,
+            ple_has_tok ? vk_ple_tok_staging_.bda : 0ULL,
+            vk_ple_staging_.bda,
+            0u,
+            static_cast<uint32_t>(cfg.ple_dim),
+            static_cast<uint32_t>(cfg.n_layers),
+            0u, 0u,
+            inv_sqrt_d, tok_scale, cfg.rms_eps
+        };
+        rt_.cmd_dispatch(vk_cb_, p_ple_direct_, &pcp0, sizeof(pcp0),
+                         u_batch * static_cast<uint32_t>(cfg.n_layers), 1u, 1u);
+        rt_.cmd_barrier_compute(vk_cb_);
+    }
 
     for (int32_t l = 0; l < cfg.n_layers; ++l) {
         const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(l)];
@@ -4446,23 +4761,23 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             ? (cfg.rope_dim_swa > 0 ? cfg.rope_dim_swa : lw.head_dim)
             : (cfg.rope_dim > 0 ? cfg.rope_dim : lw.head_dim));
         const uint64_t rf_bda        = (!lw.is_swa) ? vk_rope_freqs_bda_ : 0ULL;
-        const bool use_swa_staging   = (!is_tree_verify && batch > 1 && lw.is_swa && cfg.sliding_window > 0);
+        const bool use_swa_staging   = (!is_tree_verify && cur_batch > 1 && lw.is_swa && cfg.sliding_window > 0);
         const bool attn_use_tree     = is_tree_verify || use_swa_staging;
 
         // 1. Attention pre-norm + batched Q + per-head Q-norm + RoPE
-        cmd_rmsnorm(vk_x_.bda, lb.attn_norm, vk_attn_in_.bda, 0, u_d, u_batch);
+        cmd_rmsnorm(vk_x_.bda, lb.attn_norm, vk_attn_in_.bda, 0, u_d, cur_u_batch);
         rt_.cmd_barrier_compute(vk_cb_);
 
         dispatch_gemv_vk(vk_cb_, lw.attn_q.type, lw.attn_q.bda, vk_attn_in_.bda, vk_q_.bda,
-                         d_model, static_cast<int32_t>(total_q_dim), 0u, batch);
+                         d_model, static_cast<int32_t>(total_q_dim), 0u, cur_batch);
         rt_.cmd_barrier_compute(vk_cb_);
 
         {
             PcGemma4Ops pc{vk_q_.bda, lb.attn_q_norm, rf_bda, 0,
                            is_tree_verify ? vk_node_pos_host_.bda : 0ULL,
-                           1u, 3u, head_dim, n_heads, rope_dim, static_cast<uint32_t>(base_pos),
+                           1u, 3u, head_dim, n_heads, rope_dim, static_cast<uint32_t>(cur_base_pos),
                            cfg.rms_eps, freq_base};
-            rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc, sizeof(pc), u_batch * n_heads, 1u, 1u);
+            rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc, sizeof(pc), cur_u_batch * n_heads, 1u, 1u);
         }
 
         // 2. Batched K & V projections (unless cross-layer shared KV)
@@ -4470,13 +4785,13 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
         if (!lw.is_cross_kv_shared) {
             const uint32_t n_kv_heads   = static_cast<uint32_t>(lw.n_kv_heads);
             const uint32_t total_kv_dim = n_kv_heads * head_dim;
-            const uint32_t b_kv_dim     = u_batch * total_kv_dim;
+            const uint32_t b_kv_dim     = cur_u_batch * total_kv_dim;
 
             dispatch_gemv_vk(vk_cb_, lw.attn_k.type, lw.attn_k.bda, vk_attn_in_.bda, vk_k_.bda,
-                             d_model, static_cast<int32_t>(total_kv_dim), 0u, batch);
+                             d_model, static_cast<int32_t>(total_kv_dim), 0u, cur_batch);
             if (lw.attn_v.valid()) {
                 dispatch_gemv_vk(vk_cb_, lw.attn_v.type, lw.attn_v.bda, vk_attn_in_.bda, vk_v_.bda,
-                                 d_model, static_cast<int32_t>(total_kv_dim), 0u, batch);
+                                 d_model, static_cast<int32_t>(total_kv_dim), 0u, cur_batch);
                 rt_.cmd_barrier_compute(vk_cb_);
             } else {
                 // Intra-layer K=V: copy raw K before K-norm & V-norm
@@ -4488,12 +4803,12 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             {
                 PcGemma4Ops pck{vk_k_.bda, lb.attn_k_norm, rf_bda, 0,
                                 is_tree_verify ? vk_node_pos_host_.bda : 0ULL,
-                                1u, 3u, head_dim, n_kv_heads, rope_dim, static_cast<uint32_t>(base_pos),
+                                1u, 3u, head_dim, n_kv_heads, rope_dim, static_cast<uint32_t>(cur_base_pos),
                                 cfg.rms_eps, freq_base};
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pck, sizeof(pck), u_batch * n_kv_heads, 1u, 1u);
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pck, sizeof(pck), cur_u_batch * n_kv_heads, 1u, 1u);
                 PcGemma4Ops pcv{vk_v_.bda, 0, 0, 0, 0, 1u, 1u,
                                 head_dim, n_kv_heads, 0u, 0u, cfg.rms_eps, 1.0f};
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcv, sizeof(pcv), u_batch * n_kv_heads, 1u, 1u);
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcv, sizeof(pcv), cur_u_batch * n_kv_heads, 1u, 1u);
             }
             rt_.cmd_barrier_compute(vk_cb_);
 
@@ -4502,21 +4817,21 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 if (use_swa_staging) deferred_swa_commit = true;
                 const uint32_t ver_sub = cfg.kv_fp16 ? 4u : 0u; // round verify KV to FP16 when FP16 KV active -> exact B=1 == B=K+1 parity!
                 PcGemma4Ops pcs{vk_k_.bda, vk_v_.bda, kv.vk_k_verify.bda, kv.vk_v_verify.bda, 0,
-                                2u, ver_sub, total_kv_dim, u_batch, 0u, 0xFFFFFFFFu, 0.0f, 0.0f};
+                                2u, ver_sub, total_kv_dim, cur_u_batch, 0u, 0xFFFFFFFFu, 0.0f, 0.0f};
                 rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (b_kv_dim + 255u) / 256u, 1u, 1u);
             } else {
                 const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
                 if (cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
                     PcGemma4Tq3Pack pcq{
                         vk_k_.bda, vk_v_.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
-                        n_kv_heads, head_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos),
+                        n_kv_heads, head_dim, cur_u_batch, swa_cap, static_cast<uint32_t>(cur_base_pos),
                         0u, 0u, 0u
                     };
-                    rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq), u_batch * n_kv_heads, 1u, 1u);
+                    rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq), cur_u_batch * n_kv_heads, 1u, 1u);
                 } else {
                     const uint32_t scat_sub = cfg.kv_fp16 ? 2u : 0u;
                     PcGemma4Ops pcs{vk_k_.bda, vk_v_.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0,
-                                    2u, scat_sub, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0.0f, 0.0f};
+                                    2u, scat_sub, total_kv_dim, cur_u_batch, swa_cap, static_cast<uint32_t>(cur_base_pos), 0.0f, 0.0f};
                     rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (b_kv_dim + 255u) / 256u, 1u, 1u);
                 }
             }
@@ -4526,8 +4841,9 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             rt_.cmd_barrier_compute(vk_cb_);
         }
 
-        // 3. Parallel Batched Attention (SWA / Global + LeanAttention Stream-K + optional 3-bit TurboQuant)
+        // 3. Parallel Batched Attention (SWA / Global + WMMA FlashAttention-2 / LeanAttention Stream-K + optional 3-bit TurboQuant)
         const Gemma4LayerKvState& kv_src = kv_states_[static_cast<size_t>(kv_src_layer)];
+        const uint32_t attn_flags = is_tree_verify ? 1u : (use_swa_staging ? 8u : 0u);
         dispatch_gemma4_attn_vk(
             vk_q_.bda,
             kv_src.vk_k_cache.bda,
@@ -4535,16 +4851,15 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             attn_use_tree ? kv_src.vk_k_verify.bda : 0ULL,
             attn_use_tree ? kv_src.vk_v_verify.bda : 0ULL,
             vk_attn_out_.bda,
-            is_tree_verify ? vk_tree_mask_host_.bda
-                           : (use_swa_staging ? vk_causal_mask_host_.bda : 0ULL),
+            is_tree_verify ? vk_tree_mask_host_.bda : 0ULL,
             is_tree_verify ? vk_node_pos_host_.bda : 0ULL,
             n_heads,
             static_cast<uint32_t>(kv_src.n_kv_heads),
             static_cast<uint32_t>(kv_src.head_dim),
-            static_cast<uint32_t>(base_pos),
-            u_batch,
+            static_cast<uint32_t>(cur_base_pos),
+            cur_u_batch,
             (lw.is_swa && cfg.sliding_window > 0) ? static_cast<uint32_t>(cfg.sliding_window) : 0u,
-            attn_use_tree ? 1u : 0u,
+            attn_flags,
             1.0f,
             cfg.attn_logit_softcapping,
             0u);
@@ -4552,54 +4867,54 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
 
         // 4. Batched output proj + optional post_attention_norm + residual add
         dispatch_gemv_vk(vk_cb_, lw.attn_output.type, lw.attn_output.bda, vk_attn_out_.bda, vk_attn_proj_.bda,
-                         static_cast<int32_t>(total_q_dim), d_model, 0u, batch);
+                         static_cast<int32_t>(total_q_dim), d_model, 0u, cur_batch);
         rt_.cmd_barrier_compute(vk_cb_);
         if (lb.attn_post_norm != 0) {
-            cmd_rmsnorm(vk_attn_proj_.bda, lb.attn_post_norm, vk_attn_proj_.bda, 0, u_d, u_batch);
+            cmd_rmsnorm(vk_attn_proj_.bda, lb.attn_post_norm, vk_attn_proj_.bda, 0, u_d, cur_u_batch);
             rt_.cmd_barrier_compute(vk_cb_);
         }
-        cmd_add(vk_x_.bda, vk_attn_proj_.bda, vk_attn_res_.bda, u_bd);
+        cmd_add(vk_x_.bda, vk_attn_proj_.bda, vk_attn_res_.bda, cur_u_bd);
         rt_.cmd_barrier_compute(vk_cb_);
 
         // 5. Batched Dense FFN (GeLU-GLU)
         if (lw.ffn_gate.valid() && lw.ffn_up.valid() && lw.ffn_down.valid() && lw.ffn_dim > 0) {
             const uint32_t u_ffn = static_cast<uint32_t>(lw.ffn_dim);
-            const uint32_t u_bf  = u_batch * u_ffn;
-            cmd_rmsnorm(vk_attn_res_.bda, lb.ffn_norm, vk_ffn_in_.bda, 0, u_d, u_batch);
+            const uint32_t u_bf  = cur_u_batch * u_ffn;
+            cmd_rmsnorm(vk_attn_res_.bda, lb.ffn_norm, vk_ffn_in_.bda, 0, u_d, cur_u_batch);
             rt_.cmd_barrier_compute(vk_cb_);
-            dispatch_gemv_vk(vk_cb_, lw.ffn_gate.type, lw.ffn_gate.bda, vk_ffn_in_.bda, vk_ffn_gate_.bda, d_model, lw.ffn_dim, 0u, batch);
-            dispatch_gemv_vk(vk_cb_, lw.ffn_up.type,   lw.ffn_up.bda,   vk_ffn_in_.bda, vk_ffn_up_.bda,   d_model, lw.ffn_dim, 0u, batch);
+            dispatch_gemv_vk(vk_cb_, lw.ffn_gate.type, lw.ffn_gate.bda, vk_ffn_in_.bda, vk_ffn_gate_.bda, d_model, lw.ffn_dim, 0u, cur_batch);
+            dispatch_gemv_vk(vk_cb_, lw.ffn_up.type,   lw.ffn_up.bda,   vk_ffn_in_.bda, vk_ffn_up_.bda,   d_model, lw.ffn_dim, 0u, cur_batch);
             rt_.cmd_barrier_compute(vk_cb_);
-            PcGeglu pcg{vk_ffn_gate_.bda, vk_ffn_up_.bda, vk_ffn_act_.bda, 0u, u_ffn, u_batch, 0u};
+            PcGeglu pcg{vk_ffn_gate_.bda, vk_ffn_up_.bda, vk_ffn_act_.bda, 0u, u_ffn, cur_u_batch, 0u};
             rt_.cmd_dispatch(vk_cb_, p_geglu_, &pcg, sizeof(pcg), (u_bf + 255u) / 256u, 1u, 1u);
             rt_.cmd_barrier_compute(vk_cb_);
-            dispatch_gemv_vk(vk_cb_, lw.ffn_down.type, lw.ffn_down.bda, vk_ffn_act_.bda, vk_ffn_out_.bda, lw.ffn_dim, d_model, 0u, batch);
+            dispatch_gemv_vk(vk_cb_, lw.ffn_down.type, lw.ffn_down.bda, vk_ffn_act_.bda, vk_ffn_out_.bda, lw.ffn_dim, d_model, 0u, cur_batch);
             rt_.cmd_barrier_compute(vk_cb_);
             if (lb.ffn_post_norm_1 != 0) {
-                cmd_rmsnorm(vk_ffn_out_.bda, lb.ffn_post_norm_1, vk_ffn_out_.bda, 0, u_d, u_batch);
+                cmd_rmsnorm(vk_ffn_out_.bda, lb.ffn_post_norm_1, vk_ffn_out_.bda, 0, u_d, cur_u_batch);
                 rt_.cmd_barrier_compute(vk_cb_);
             }
         } else {
-            cmd_zero(vk_ffn_out_.bda, u_bd);
+            cmd_zero(vk_ffn_out_.bda, cur_u_bd);
             rt_.cmd_barrier_compute(vk_cb_);
         }
 
-        // 6. Optional Sparse MoE FFN (Direct GPU Q4_0 fast path with zero CPU syncs, or Tier-0 slab cache fallback)
+        // 6. Optional Sparse MoE FFN (Direct GPU Q4_0 WMMA / Grouped fast path with zero CPU syncs, or Tier-0 slab cache fallback)
         if (lw.has_moe && cfg.n_experts > 0 && cfg.top_k > 0) {
             const uint64_t pre2_bda = (lb.ffn_pre_norm_2 != 0) ? lb.ffn_pre_norm_2 : lb.ffn_norm;
             const float inv_sqrt_d  = 1.0f / std::sqrt(static_cast<float>(d_model));
-            cmd_rmsnorm(vk_attn_res_.bda, pre2_bda, vk_moe_in_.bda, 0, u_d, u_batch, 1.0f);
-            cmd_rmsnorm(vk_attn_res_.bda, 0, vk_router_in_.bda, lb.ffn_gate_inp_scale, u_d, u_batch, inv_sqrt_d);
+            cmd_rmsnorm(vk_attn_res_.bda, pre2_bda, vk_moe_in_.bda, 0, u_d, cur_u_batch, 1.0f);
+            cmd_rmsnorm(vk_attn_res_.bda, 0, vk_router_in_.bda, lb.ffn_gate_inp_scale, u_d, cur_u_batch, inv_sqrt_d);
             rt_.cmd_barrier_compute(vk_cb_);
             dispatch_gemv_vk(vk_cb_, GgmlType::F32, lb.ffn_gate_inp, vk_router_in_.bda, vk_router_logits_.bda,
-                             d_model, cfg.n_experts, 0u, batch);
+                             d_model, cfg.n_experts, 0u, cur_batch);
             rt_.cmd_barrier_compute(vk_cb_);
             {
                 PcGemma4Ops pcr{vk_router_logits_.bda, lb.ffn_gate_inp_bias,
                                 vk_topk_ids_host_.bda, vk_topk_wts_host_.bda, vk_router_probs_.bda,
                                 4u, 0u, static_cast<uint32_t>(cfg.n_experts),
-                                static_cast<uint32_t>(cfg.top_k), u_batch, 0u, 0.0f, 0.0f};
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcr, sizeof(pcr), u_batch, 1u, 1u);
+                                static_cast<uint32_t>(cfg.top_k), cur_u_batch, 0u, 0.0f, 0.0f};
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcr, sizeof(pcr), cur_u_batch, 1u, 1u);
             }
 
             if (lb.vk_direct_moe) {
@@ -4607,52 +4922,106 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 const uint32_t u_k     = static_cast<uint32_t>(cfg.top_k);
                 const uint32_t u_n_exp = static_cast<uint32_t>(cfg.n_experts);
                 const uint32_t u_mffn  = static_cast<uint32_t>(cfg.moe_ffn);
-                const uint32_t u_slots = u_batch * u_k;
+                const uint32_t u_slots = cur_u_batch * u_k;
                 const bool fused_gu    = lw.ffn_gate_up_exps.valid();
                 const uint64_t gu_half = fused_gu
                     ? static_cast<uint64_t>(cfg.moe_ffn) * ggml_row_bytes(lw.ffn_gate_up_exps.type, static_cast<uint64_t>(d_model))
                     : 0ULL;
 
-                // Pass 1: Fused Gate + Up + GeGLU across all (batch * top_k) slots
-                PcGemma4MoeQ4_0 pc0{
-                    fused_gu ? lw.ffn_gate_up_exps.bda : lw.ffn_gate_exps.bda,
-                    fused_gu ? 0ULL : lw.ffn_up_exps.bda,
-                    vk_moe_in_.bda,
-                    vk_moe_act_.bda,
-                    vk_topk_ids_host_.bda,
-                    vk_topk_wts_host_.bda,
-                    0ULL,
-                    fused_gu ? lw.gate_up_exp_stride : lw.gate_exp_stride,
-                    gu_half,
-                    u_d, u_mffn, u_k, u_n_exp, 0u, 0u
-                };
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_, &pc0, sizeof(pc0), (u_mffn + 3u) / 4u, u_slots, 1u);
-                rt_.cmd_barrier_compute(vk_cb_);
+                if (cur_batch >= 2 && p_gemma4_moe_q4_0_grp_.valid() &&
+                    vk_moe_exp_counts_.valid() && vk_moe_exp_slots_.valid()) {
+                    const bool use_moe_wmma = (cur_batch >= 16) && rt_.caps().has_coop_matrix_f16 &&
+                                              p_gemma4_moe_q4_0_wmma_.valid() &&
+                                              ((d_model % 32) == 0) && ((cfg.moe_ffn % 32) == 0);
+                    PcGemma4MoeQ4_0Grp pcg0{
+                        fused_gu ? lw.ffn_gate_up_exps.bda : lw.ffn_gate_exps.bda,
+                        fused_gu ? 0ULL : lw.ffn_up_exps.bda,
+                        vk_moe_in_.bda,
+                        vk_moe_act_.bda,
+                        vk_topk_ids_host_.bda,
+                        vk_topk_wts_host_.bda,
+                        0ULL,
+                        vk_moe_exp_counts_.bda,
+                        vk_moe_exp_slots_.bda,
+                        fused_gu ? lw.gate_up_exp_stride : lw.gate_exp_stride,
+                        gu_half,
+                        u_d, u_mffn, cur_u_batch, u_k, u_n_exp, static_cast<uint32_t>(kVkMaxBatch), 0u, 0u
+                    };
+                    // Pass 0: GPU bucket-group topk_ids -> exp_counts / exp_slots
+                    rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_grp_, &pcg0, sizeof(pcg0), 1u, 1u, 1u);
+                    rt_.cmd_barrier_compute(vk_cb_);
 
-                // Pass 2: Down projection * router_wt * down_scale across all (batch * top_k) slots
-                PcGemma4MoeQ4_0 pc1{
-                    lw.ffn_down_exps.bda,
-                    0ULL,
-                    vk_moe_act_.bda,
-                    vk_moe_exp_out_.bda,
-                    vk_topk_ids_host_.bda,
-                    vk_topk_wts_host_.bda,
-                    lb.ffn_down_exps_scale,
-                    lw.down_exp_stride,
-                    0ULL,
-                    u_mffn, u_d, u_k, u_n_exp, 1u, 0u
-                };
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_, &pc1, sizeof(pc1), (u_d + 3u) / 4u, u_slots, 1u);
-                rt_.cmd_barrier_compute(vk_cb_);
+                    // Pass 1: Grouped Fused Gate + Up + GeGLU (32x64x32 FP16 WMMA for batch>=16, else 8-tok scalar)
+                    pcg0.mode = 1u;
+                    if (use_moe_wmma) {
+                        rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_wmma_, &pcg0, sizeof(pcg0), (u_mffn + 63u) / 64u, u_n_exp, 1u);
+                    } else {
+                        rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_grp_, &pcg0, sizeof(pcg0), (u_mffn + 3u) / 4u, u_n_exp, 1u);
+                    }
+                    rt_.cmd_barrier_compute(vk_cb_);
 
-                // Pass 3: Reduce top_k slots -> moe_out [batch, d_model]
+                    // Pass 2: Grouped Down * router_wt * down_scale
+                    PcGemma4MoeQ4_0Grp pcg2{
+                        lw.ffn_down_exps.bda,
+                        0ULL,
+                        vk_moe_act_.bda,
+                        vk_moe_exp_out_.bda,
+                        vk_topk_ids_host_.bda,
+                        vk_topk_wts_host_.bda,
+                        lb.ffn_down_exps_scale,
+                        vk_moe_exp_counts_.bda,
+                        vk_moe_exp_slots_.bda,
+                        lw.down_exp_stride,
+                        0ULL,
+                        u_mffn, u_d, cur_u_batch, u_k, u_n_exp, static_cast<uint32_t>(kVkMaxBatch), 2u, 0u
+                    };
+                    if (use_moe_wmma) {
+                        rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_wmma_, &pcg2, sizeof(pcg2), (u_d + 63u) / 64u, u_n_exp, 1u);
+                    } else {
+                        rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_grp_, &pcg2, sizeof(pcg2), (u_d + 3u) / 4u, u_n_exp, 1u);
+                    }
+                    rt_.cmd_barrier_compute(vk_cb_);
+                } else {
+                    // Single-token decode fast path: 2x-unrolled per-slot Q4_0 MoE
+                    PcGemma4MoeQ4_0 pc0{
+                        fused_gu ? lw.ffn_gate_up_exps.bda : lw.ffn_gate_exps.bda,
+                        fused_gu ? 0ULL : lw.ffn_up_exps.bda,
+                        vk_moe_in_.bda,
+                        vk_moe_act_.bda,
+                        vk_topk_ids_host_.bda,
+                        vk_topk_wts_host_.bda,
+                        0ULL,
+                        fused_gu ? lw.gate_up_exp_stride : lw.gate_exp_stride,
+                        gu_half,
+                        u_d, u_mffn, u_k, u_n_exp, 0u, 0u
+                    };
+                    rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_, &pc0, sizeof(pc0), (u_mffn + 3u) / 4u, u_slots, 1u);
+                    rt_.cmd_barrier_compute(vk_cb_);
+
+                    PcGemma4MoeQ4_0 pc1{
+                        lw.ffn_down_exps.bda,
+                        0ULL,
+                        vk_moe_act_.bda,
+                        vk_moe_exp_out_.bda,
+                        vk_topk_ids_host_.bda,
+                        vk_topk_wts_host_.bda,
+                        lb.ffn_down_exps_scale,
+                        lw.down_exp_stride,
+                        0ULL,
+                        u_mffn, u_d, u_k, u_n_exp, 1u, 0u
+                    };
+                    rt_.cmd_dispatch(vk_cb_, p_gemma4_moe_q4_0_, &pc1, sizeof(pc1), (u_d + 3u) / 4u, u_slots, 1u);
+                    rt_.cmd_barrier_compute(vk_cb_);
+                }
+
+                // Pass 3: Reduce top_k slots -> moe_out [cur_batch, d_model]
                 PcGemma4Ops pc_comb{vk_moe_exp_out_.bda, 0, vk_moe_out_.bda, 0, 0,
-                                    5u, 0u, u_d, u_batch, u_k, 0u, 0.0f, 0.0f};
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc_comb, sizeof(pc_comb), (u_bd + 255u) / 256u, 1u, 1u);
+                                    5u, 0u, u_d, cur_u_batch, u_k, 0u, 0.0f, 0.0f};
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc_comb, sizeof(pc_comb), (cur_u_bd + 255u) / 256u, 1u, 1u);
                 rt_.cmd_barrier_compute(vk_cb_);
             } else {
                 rt_.cmd_barrier_host_read(vk_cb_);
-                cmd_copy(vk_moe_in_, vk_moe_in_host_, static_cast<size_t>(u_bd) * sizeof(float));
+                cmd_copy(vk_moe_in_, vk_moe_in_host_, static_cast<size_t>(cur_u_bd) * sizeof(float));
                 rt_.cmd_barrier_host_read(vk_cb_);
                 rt_.end_cmd(vk_cb_);
                 rt_.submit_and_wait(vk_cb_);
@@ -4669,9 +5038,9 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 struct ExpAssign { int32_t tok; float wt; };
                 struct UniqueExp { uint32_t eid; std::vector<ExpAssign> assigns; };
                 std::vector<UniqueExp> unique_exps;
-                unique_exps.reserve(static_cast<size_t>(batch) * static_cast<size_t>(u_k));
+                unique_exps.reserve(static_cast<size_t>(cur_batch) * static_cast<size_t>(u_k));
 
-                for (int32_t b = 0; b < batch; ++b) {
+                for (int32_t b = 0; b < cur_batch; ++b) {
                     for (uint32_t k = 0; k < u_k; ++k) {
                         const size_t flat = static_cast<size_t>(b) * u_k + k;
                         const uint32_t eid = tk_ids[flat];
@@ -4721,12 +5090,12 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                     }
                 }
 
-                std::fill_n(moe_out_.data(), static_cast<size_t>(u_bd), 0.0f);
+                std::fill_n(moe_out_.data(), static_cast<size_t>(cur_u_bd), 0.0f);
                 bool any_cpu_expert = false;
                 const float* moe_in_cpu = static_cast<const float*>(vk_moe_in_host_.host_ptr);
 
                 rt_.begin_cmd(vk_cb_, true);
-                cmd_zero(vk_moe_out_.bda, u_bd);
+                cmd_zero(vk_moe_out_.bda, cur_u_bd);
                 rt_.cmd_barrier_compute(vk_cb_);
 
                 const size_t gu_half_bytes = fused_gu
@@ -4810,58 +5179,84 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 }
 
                 if (any_cpu_expert) {
-                    std::memcpy(vk_moe_out_host_.host_ptr, moe_out_.data(), static_cast<size_t>(u_bd) * sizeof(float));
-                    cmd_add(vk_moe_out_.bda, vk_moe_out_host_.bda, vk_moe_out_.bda, u_bd);
+                    std::memcpy(vk_moe_out_host_.host_ptr, moe_out_.data(), static_cast<size_t>(cur_u_bd) * sizeof(float));
+                    cmd_add(vk_moe_out_.bda, vk_moe_out_host_.bda, vk_moe_out_.bda, cur_u_bd);
                     rt_.cmd_barrier_compute(vk_cb_);
                 }
             }
             if (lb.ffn_post_norm_2 != 0) {
-                cmd_rmsnorm(vk_moe_out_.bda, lb.ffn_post_norm_2, vk_moe_out_.bda, 0, u_d, u_batch);
+                cmd_rmsnorm(vk_moe_out_.bda, lb.ffn_post_norm_2, vk_moe_out_.bda, 0, u_d, cur_u_batch);
                 rt_.cmd_barrier_compute(vk_cb_);
             }
-            cmd_add(vk_ffn_out_.bda, vk_moe_out_.bda, vk_ffn_combined_.bda, u_bd);
+            cmd_add(vk_ffn_out_.bda, vk_moe_out_.bda, vk_ffn_combined_.bda, cur_u_bd);
             rt_.cmd_barrier_compute(vk_cb_);
         } else {
             rt_.cmd_barrier_host_read(vk_cb_);
-            cmd_copy(vk_ffn_out_, vk_ffn_combined_, static_cast<size_t>(u_bd) * sizeof(float));
+            cmd_copy(vk_ffn_out_, vk_ffn_combined_, static_cast<size_t>(cur_u_bd) * sizeof(float));
             rt_.cmd_barrier_transfer_to_compute(vk_cb_);
         }
 
         if (lb.ffn_post_norm != 0) {
-            cmd_rmsnorm(vk_ffn_combined_.bda, lb.ffn_post_norm, vk_ffn_combined_.bda, 0, u_d, u_batch);
+            cmd_rmsnorm(vk_ffn_combined_.bda, lb.ffn_post_norm, vk_ffn_combined_.bda, 0, u_d, cur_u_batch);
             rt_.cmd_barrier_compute(vk_cb_);
         }
-        cmd_add(vk_attn_res_.bda, vk_ffn_combined_.bda, vk_x_.bda, u_bd);
+        cmd_add(vk_attn_res_.bda, vk_ffn_combined_.bda, vk_x_.bda, cur_u_bd);
         rt_.cmd_barrier_compute(vk_cb_);
 
         // 7. Optional Batched Direct-PLE residual injection
         if (has_direct_ple) {
             if (const DirectPleLayerWeights* dpl = ple_.direct_layer(l)) {
                 const uint32_t u_ple = static_cast<uint32_t>(cfg.ple_dim);
-                dispatch_gemv_vk(vk_cb_, dpl->inp_gate.type, dpl->inp_gate.bda, vk_x_.bda, vk_ple_gate_.bda, d_model, cfg.ple_dim, 0u, batch);
+                dispatch_gemv_vk(vk_cb_, dpl->inp_gate.type, dpl->inp_gate.bda, vk_x_.bda, vk_ple_gate_.bda, d_model, cfg.ple_dim, 0u, cur_batch);
                 rt_.cmd_barrier_compute(vk_cb_);
                 PcPleDirect pcp1{vk_ple_gate_.bda, vk_ple_staging_.bda, vk_ple_gate_.bda, 0,
-                                 1u, u_ple, u_batch, static_cast<uint32_t>(l), static_cast<uint32_t>(cfg.n_layers),
+                                 1u, u_ple, cur_u_batch, static_cast<uint32_t>(l), static_cast<uint32_t>(cfg.n_layers),
                                  0.0f, 0.0f, cfg.rms_eps};
-                rt_.cmd_dispatch(vk_cb_, p_ple_direct_, &pcp1, sizeof(pcp1), (u_batch * u_ple + 255u) / 256u, 1u, 1u);
+                rt_.cmd_dispatch(vk_cb_, p_ple_direct_, &pcp1, sizeof(pcp1), (cur_u_batch * u_ple + 255u) / 256u, 1u, 1u);
                 rt_.cmd_barrier_compute(vk_cb_);
-                dispatch_gemv_vk(vk_cb_, dpl->proj.type, dpl->proj.bda, vk_ple_gate_.bda, vk_ple_proj_.bda, cfg.ple_dim, d_model, 0u, batch);
+                dispatch_gemv_vk(vk_cb_, dpl->proj.type, dpl->proj.bda, vk_ple_gate_.bda, vk_ple_proj_.bda, cfg.ple_dim, d_model, 0u, cur_batch);
                 rt_.cmd_barrier_compute(vk_cb_);
                 PcPleDirect pcp2{vk_ple_proj_.bda, lb.ple_post_norm, vk_x_.bda, 0,
-                                 2u, u_d, u_batch, 0u, 0u,
+                                 2u, u_d, cur_u_batch, 0u, 0u,
                                  1.0f, 0.0f, cfg.rms_eps};
-                rt_.cmd_dispatch(vk_cb_, p_ple_direct_, &pcp2, sizeof(pcp2), u_batch, 1u, 1u);
+                rt_.cmd_dispatch(vk_cb_, p_ple_direct_, &pcp2, sizeof(pcp2), cur_u_batch, 1u, 1u);
                 rt_.cmd_barrier_compute(vk_cb_);
             }
         }
 
         if (lw.has_output_scale) {
-            cmd_scale(vk_x_.bda, vk_x_.bda, u_bd, lw.output_scale);
+            cmd_scale(vk_x_.bda, vk_x_.bda, cur_u_bd, lw.output_scale);
             rt_.cmd_barrier_compute(vk_cb_);
         }
 
+        // Exact KV-shared tail pruning after the last KV-owning layer
+        if (allow_kv_tail_prune && l == last_kv_own_layer) {
+            flush_deferred_swa();
+            if (!compute_logits) {
+                pruned_tail_early = true;
+                break;
+            }
+            if (!logits_all_tokens && cur_batch > 1) {
+                const uint64_t x_row_bytes = static_cast<uint64_t>(d_model) * sizeof(float);
+                cmd_scale(vk_x_.bda + static_cast<uint64_t>(cur_batch - 1) * x_row_bytes,
+                          vk_x_.bda, u_d, 1.0f);
+                if (has_direct_ple) {
+                    const uint64_t ple_row_bytes = static_cast<uint64_t>(ple_stride) * sizeof(float);
+                    cmd_scale(vk_ple_staging_.bda + static_cast<uint64_t>(cur_batch - 1) * ple_row_bytes,
+                              vk_ple_staging_.bda, static_cast<uint32_t>(ple_stride), 1.0f);
+                }
+                rt_.cmd_barrier_compute(vk_cb_);
+                cur_base_pos      = base_pos + cur_batch - 1;
+                cur_batch         = 1;
+                cur_u_batch       = 1u;
+                cur_u_bd          = u_d;
+                collapsed_to_last = true;
+            }
+        }
+
         // Flush batched passes periodically so deep models (31B / 26B) stay well below 2s GPU TDR
-        if (batch > 1 && ((!lw.has_moe && ((l + 1) % 4 == 0)) || (lb.vk_direct_moe && ((l + 1) % 8 == 0))) && (l + 1) < cfg.n_layers) {
+        const int32_t tdr_cadence = (cur_batch >= 64) ? 4 : (lb.vk_direct_moe ? 8 : 4);
+        if (cur_batch > 1 && (!lw.has_moe || lb.vk_direct_moe) && ((l + 1) % tdr_cadence == 0) && (l + 1) < cfg.n_layers) {
             rt_.end_cmd(vk_cb_);
             rt_.submit_and_wait(vk_cb_);
             rt_.begin_cmd(vk_cb_, true);
@@ -4869,42 +5264,18 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
     }
 
     // Commit staged SWA prefill KV into ring buffers after all layers (including cross-layer shared SWA) complete
-    if (deferred_swa_commit) {
-        const uint32_t scat_sub = cfg.kv_fp16 ? 2u : 0u;
-        for (int32_t l = 0; l < cfg.n_layers; ++l) {
-            const Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
-            const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(l)];
-            if (!kv.owns_cache || !lw.is_swa || cfg.sliding_window <= 0) continue;
-            const uint32_t total_kv_dim = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
-            const uint32_t swa_cap = static_cast<uint32_t>(kv.kv_capacity);
-            if (cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
-                PcGemma4Tq3Pack pcq{
-                    kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
-                    static_cast<uint32_t>(kv.n_kv_heads), static_cast<uint32_t>(kv.head_dim),
-                    u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0u, 0u, 0u
-                };
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
-                                 u_batch * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
-            } else {
-                const uint32_t total = u_batch * total_kv_dim;
-                PcGemma4Ops pcs{kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0,
-                                2u, scat_sub, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0.0f, 0.0f};
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (total + 255u) / 256u, 1u, 1u);
-            }
-        }
-        rt_.cmd_barrier_compute(vk_cb_);
-    }
+    flush_deferred_swa();
 
     // 8. Final norm + LM head + optional final_logit_softcapping
     const int32_t logit_rows = logits_all_tokens ? batch : 1;
-    const bool capture_mtp   = mtp_.loaded;
+    const bool capture_mtp   = mtp_.loaded && !pruned_tail_early;
     const bool mtp_norm_all  = capture_mtp && mtp_.use_post_norm_hidden;
     if (mtp_norm_all) {
-        cmd_rmsnorm(vk_x_.bda, vk_output_norm_bda_, vk_out_norm_.bda, 0, u_d, u_batch);
+        cmd_rmsnorm(vk_x_.bda, vk_output_norm_bda_, vk_out_norm_.bda, 0, u_d, cur_u_batch);
         rt_.cmd_barrier_compute(vk_cb_);
     }
     if (compute_logits) {
-        const uint64_t x_last_off = logits_all_tokens
+        const uint64_t x_last_off = (logits_all_tokens || collapsed_to_last)
             ? 0ULL
             : (static_cast<uint64_t>(batch - 1) * static_cast<uint64_t>(d_model) * sizeof(float));
         const uint32_t u_lr = static_cast<uint32_t>(logit_rows);
@@ -4930,7 +5301,7 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
     if (capture_mtp) {
         rt_.cmd_barrier_host_read(vk_cb_);
         cmd_copy(mtp_.use_post_norm_hidden ? vk_out_norm_ : vk_x_, vk_x_host_,
-                 static_cast<size_t>(u_bd) * sizeof(float));
+                 static_cast<size_t>(cur_u_bd) * sizeof(float));
         rt_.cmd_barrier_host_read(vk_cb_);
     }
 
@@ -4942,13 +5313,23 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
         if (is_tree_verify) {
             std::memcpy(mtp_.last_verify_hidden.data(), h_src, static_cast<size_t>(u_bd) * sizeof(float));
         } else if (token_ids) {
-            for (int32_t b = 0; b < batch; ++b) {
-                const int32_t p = base_pos + b;
+            if (collapsed_to_last) {
+                const int32_t p = base_pos + batch - 1;
                 if (p >= 0 && p < cfg.max_seq_len) {
-                    mtp_.committed_toks[static_cast<size_t>(p)] = token_ids[b];
+                    mtp_.committed_toks[static_cast<size_t>(p)] = token_ids[batch - 1];
                     std::memcpy(mtp_.trunk_h_hist.data() + static_cast<size_t>(p) * d_model,
-                                h_src + static_cast<size_t>(b) * d_model,
+                                h_src,
                                 static_cast<size_t>(d_model) * sizeof(float));
+                }
+            } else {
+                for (int32_t b = 0; b < batch; ++b) {
+                    const int32_t p = base_pos + b;
+                    if (p >= 0 && p < cfg.max_seq_len) {
+                        mtp_.committed_toks[static_cast<size_t>(p)] = token_ids[b];
+                        std::memcpy(mtp_.trunk_h_hist.data() + static_cast<size_t>(p) * d_model,
+                                    h_src + static_cast<size_t>(b) * d_model,
+                                    static_cast<size_t>(d_model) * sizeof(float));
+                    }
                 }
             }
         }
@@ -5969,10 +6350,19 @@ bool Gemma4Runner::init_mtp_gpu_resources() {
         auto up_tv = [&](Gemma4TensorView& tv) -> bool {
             if (!tv.valid() || !gpu_gemv_supported(tv.type, static_cast<int32_t>(tv.ne[0]))) return false;
             // Ensure corresponding Vulkan GEMV pipeline is loaded for this tensor type
-            if (tv.type == GgmlType::F16  && !p_gemv_f16_.valid())  return false;
-            if (tv.type == GgmlType::Q4_0 && !p_gemv_q4_0_.valid()) return false;
-            if (tv.type == GgmlType::BF16 && !p_gemv_bf16_.valid()) return false;
-            if (tv.type == GgmlType::F32  && !p_gemv_f32_.valid())  return false;
+            switch (tv.type) {
+                case GgmlType::F32:  if (!p_gemv_f32_.valid())  return false; break;
+                case GgmlType::F16:  if (!p_gemv_f16_.valid())  return false; break;
+                case GgmlType::BF16: if (!p_gemv_bf16_.valid()) return false; break;
+                case GgmlType::Q3_K: if (!p_gemv_q3_k_.valid()) return false; break;
+                case GgmlType::Q4_0: if (!p_gemv_q4_0_.valid()) return false; break;
+                case GgmlType::Q4_K: if (!p_gemv_q4_k_.valid()) return false; break;
+                case GgmlType::Q5_1: if (!p_gemv_q5_1_.valid()) return false; break;
+                case GgmlType::Q5_K: if (!p_gemv_q5_k_.valid()) return false; break;
+                case GgmlType::Q6_K: if (!p_gemv_q6_k_.valid()) return false; break;
+                case GgmlType::Q8_0: if (!p_gemv_q8_0_.valid()) return false; break;
+                default: return false;
+            }
             VkBufferRef r = mtp_.vk_weight_arena.alloc_copy(tv.host_ptr, tv.byte_size, 256);
             if (!r.valid()) return false;
             tv.bda = r.bda;
@@ -6444,6 +6834,7 @@ bool Gemma4Runner::init_mtp_from_archive(std::string* err) {
             if (u32k.empty()) u32k = ar.get_u32_arr("gemma4-assistant.attention.head_count_kv");
             for (uint32_t v : u32k) kvh_pat.push_back(static_cast<int32_t>(v));
         }
+        const int32_t kvh_scalar = kvh_pat.empty() ? get_i32("attention.head_count_kv", 0) : 0;
 
         mtp_.assist_layers.resize(static_cast<size_t>(n_layers));
         for (int32_t i = 0; i < n_layers; ++i) {
@@ -6451,7 +6842,9 @@ bool Gemma4Runner::init_mtp_from_archive(std::string* err) {
             const std::string lp = "blk." + std::to_string(i) + ".";
             al.is_swa = (static_cast<size_t>(i) < swa_pat.size()) ? swa_pat[static_cast<size_t>(i)] : (i + 1 < n_layers);
             al.head_dim = al.is_swa ? hd_swa : hd_glob;
-            al.n_kv_heads = (static_cast<size_t>(i) < kvh_pat.size()) ? kvh_pat[static_cast<size_t>(i)] : (al.is_swa ? 8 : 2);
+            al.n_kv_heads = (static_cast<size_t>(i) < kvh_pat.size())
+                ? kvh_pat[static_cast<size_t>(i)]
+                : (kvh_scalar > 0 ? kvh_scalar : (al.is_swa ? 8 : 2));
             al.src_kv_layer = al.is_swa ? src_swa : src_glob;
 
             if (al.src_kv_layer < 0 || al.src_kv_layer >= cfg.n_layers) {

@@ -1894,7 +1894,532 @@ void test_vulkan_lean_attn_and_turboquant_parity() {
         EXPECT_TRUE(cos_d >= 0.97, "D3 E2E Gemma4Runner TQ3 post-commit decode cos >= 0.97 vs CPU F32");
     }
 }
+
+void test_phase_a_vulkan_prefill_kernels() {
+    std::printf("[test] PhaseA-1. Vulkan WMMA (Q4_0/F16), Flash-Prefill (F32/FP16/TQ3 + staged SWA), & Grouped MoE Parity...\n");
+    strix::VkRuntime rt;
+    std::string vk_err;
+    if (!rt.init(0, &vk_err)) {
+        std::printf("[skip] PhaseA-1. Vulkan device unavailable (%s).\n", vk_err.c_str());
+        return;
+    }
+
+    const std::string sdir = STRIX_DEFAULT_SHADER_DIR;
+    auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t x = 0;
+        std::memcpy(&x, &f, 4);
+        const uint32_t s = (x >> 16) & 0x8000u;
+        int32_t e = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t m = x & 0x007FFFFFu;
+        if (e <= 0) return static_cast<uint16_t>(s);
+        if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+        return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | ((m + 0x0FFFu) >> 13));
+    };
+    auto f16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (e == 0u) {
+            if (m == 0u) bits = s;
+            else {
+                e = 127u - 14u;
+                while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                bits = s | (e << 23) | (m << 13);
+            }
+        } else if (e == 31u) {
+            bits = s | 0x7F800000u | (m << 13);
+        } else {
+            bits = s | ((e + 112u) << 23) | (m << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, 4);
+        return out;
+    };
+
+    // 1. Direct WMMA Q4_0 & F16 unit parity on non-tile-multiple dims (B=73, N=135, K=128)
+    if (rt.caps().has_coop_matrix_f16) {
+        struct PcXds { uint64_t w, x, u, y; uint32_t K, N, B, flags; };
+        struct PcNoXds { uint64_t w, x, y; uint32_t K, N, B, flags; };
+        std::string perr;
+        auto p_q40 = rt.create_pipeline_from_file(sdir + "/gemm_wmma_q4_0.spv", sizeof(PcXds),   32, {}, &perr);
+        auto p_f16 = rt.create_pipeline_from_file(sdir + "/gemm_wmma_f16.spv",  sizeof(PcNoXds), 32, {}, &perr);
+        EXPECT_TRUE(p_q40.valid() && p_f16.valid(), "PhaseA WMMA Q4_0 and F16 pipelines loaded");
+        if (p_q40.valid() && p_f16.valid()) {
+            constexpr uint32_t B = 73u, N = 135u, K = 128u;
+            uint32_t rng = 0xA1B2C3D4u;
+            auto rf = [&](float sc) {
+                rng = rng * 1664525u + 1013904223u;
+                return (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * sc;
+            };
+            std::vector<float> X(B * K);
+            for (float& v : X) v = rf(1.2f);
+
+            // Build Q4_0 weights & exact dequantized reference
+            const uint32_t nb = K / 32u;
+            std::vector<uint8_t> Wq4(N * nb * 18u, 0u);
+            std::vector<float>   Wq4_ref(N * K, 0.0f);
+            std::vector<uint16_t> Wf16(N * K, 0u);
+            std::vector<float>    Wf16_ref(N * K, 0.0f);
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = Wq4.data() + (r * nb + b) * 18u;
+                    const uint16_t dh = f32_to_f16(0.05f + 0.02f * static_cast<float>((r + b) % 5u));
+                    const float d = f16_to_f32(dh);
+                    blk[0] = static_cast<uint8_t>(dh & 0xFFu);
+                    blk[1] = static_cast<uint8_t>(dh >> 8);
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        rng = rng * 1664525u + 1013904223u;
+                        const uint8_t lo = static_cast<uint8_t>((rng >> 16) & 0xFu);
+                        const uint8_t hi = static_cast<uint8_t>((rng >> 20) & 0xFu);
+                        blk[2u + j] = static_cast<uint8_t>(lo | (hi << 4));
+                        Wq4_ref[r * K + b * 32u + j]       = (static_cast<float>(lo) - 8.0f) * d;
+                        Wq4_ref[r * K + b * 32u + 16u + j] = (static_cast<float>(hi) - 8.0f) * d;
+                    }
+                }
+                for (uint32_t k = 0; k < K; ++k) {
+                    const uint16_t h = f32_to_f16(rf(0.6f));
+                    Wf16[r * K + k]     = h;
+                    Wf16_ref[r * K + k] = f16_to_f32(h);
+                }
+            }
+
+            std::vector<float> Yq4_ref(B * N, 0.0f), Yf16_ref(B * N, 0.0f);
+            for (uint32_t bi = 0; bi < B; ++bi) {
+                for (uint32_t ni = 0; ni < N; ++ni) {
+                    double sq = 0.0, sf = 0.0;
+                    for (uint32_t ki = 0; ki < K; ++ki) {
+                        sq += static_cast<double>(X[bi * K + ki]) * Wq4_ref[ni * K + ki];
+                        sf += static_cast<double>(X[bi * K + ki]) * Wf16_ref[ni * K + ki];
+                    }
+                    Yq4_ref[bi * N + ni]  = static_cast<float>(sq);
+                    Yf16_ref[bi * N + ni] = static_cast<float>(sf);
+                }
+            }
+
+            auto bx   = rt.alloc_buffer(X.size() * sizeof(float), true, false);
+            auto bwq4 = rt.alloc_buffer(Wq4.size(), true, false);
+            auto bwf  = rt.alloc_buffer(Wf16.size() * sizeof(uint16_t), true, false);
+            auto byq4 = rt.alloc_buffer(B * N * sizeof(float), true, false);
+            auto byf  = rt.alloc_buffer(B * N * sizeof(float), true, false);
+            rt.upload_to_buffer(bx,   X.data(),    X.size() * sizeof(float));
+            rt.upload_to_buffer(bwq4, Wq4.data(),  Wq4.size());
+            rt.upload_to_buffer(bwf,  Wf16.data(), Wf16.size() * sizeof(uint16_t));
+
+            VkCommandBuffer cb = rt.alloc_command_buffer();
+            rt.begin_cmd(cb, true);
+            PcXds pcq{bwq4.bda, bx.bda, 0ULL, byq4.bda, K, N, B, 0u};
+            rt.cmd_dispatch(cb, p_q40, &pcq, sizeof(pcq), (B + 63u) / 64u, (N + 127u) / 128u, 1u);
+            PcNoXds pcf{bwf.bda, bx.bda, byf.bda, K, N, B, 0u};
+            rt.cmd_dispatch(cb, p_f16, &pcf, sizeof(pcf), (B + 63u) / 64u, (N + 127u) / 128u, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            const auto* yq4 = static_cast<const float*>(byq4.host_ptr);
+            const auto* yf  = static_cast<const float*>(byf.host_ptr);
+            float max_q4 = 0.0f, max_f16 = 0.0f;
+            for (size_t i = 0; i < B * N; ++i) {
+                max_q4  = std::max(max_q4,  std::fabs(yq4[i] - Yq4_ref[i]));
+                max_f16 = std::max(max_f16, std::fabs(yf[i]  - Yf16_ref[i]));
+            }
+            const double cos_q4  = cosine_sim(yq4, Yq4_ref.data(), B * N);
+            const double cos_f16 = cosine_sim(yf,  Yf16_ref.data(), B * N);
+            std::printf("  [WMMA_Q4_0 B=%u N=%u K=%u] max_abs=%.3e cos=%.8f\n", B, N, K, max_q4, cos_q4);
+            std::printf("  [WMMA_F16  B=%u N=%u K=%u] max_abs=%.3e cos=%.8f\n", B, N, K, max_f16, cos_f16);
+            EXPECT_TRUE(max_q4 <= 2e-2f && cos_q4 >= 0.99999, "gemm_wmma_q4_0 matches exact CPU reference");
+            EXPECT_TRUE(max_f16 <= 2e-2f && cos_f16 >= 0.99999, "gemm_wmma_f16 matches exact CPU reference");
+
+            rt.free_command_buffer(cb);
+            rt.free_buffer(bx); rt.free_buffer(bwq4); rt.free_buffer(bwf);
+            rt.free_buffer(byq4); rt.free_buffer(byf);
+        }
+        rt.destroy_pipeline(p_q40);
+        rt.destroy_pipeline(p_f16);
+    }
+
+    // 2. Direct gemma4_attn_flash vs gemma4_attn_lean parity across F32/FP16/TQ3 + staged causal SWA (flags=8u)
+    {
+        struct PcTq3Pack {
+            uint64_t k_src_addr, v_src_addr, k_dst_addr, v_dst_addr, aux_idx_addr;
+            uint32_t n_kv_heads, head_dim, count, swa_cap, base_pos, sub_op, _pad0, _pad1;
+        };
+        struct PcAttnLean {
+            uint64_t q_addr, k_cache_addr, v_cache_addr, k_verify_addr, v_verify_addr, out_addr, partial_ml_addr, tree_mask_addr, node_pos_addr;
+            uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, n_splits;
+            float attn_scale, softcap;
+            uint32_t verify_node_idx, _pad;
+        };
+        std::string perr;
+        auto p_tq3_pack = rt.create_pipeline_from_file(sdir + "/gemma4_tq3_pack.spv", sizeof(PcTq3Pack), 0, {}, &perr);
+        for (uint32_t kv_mode = 0u; kv_mode <= 2u; ++kv_mode) {
+            for (int is_swa = 0; is_swa <= 1; ++is_swa) {
+                const uint32_t kH       = 4u;
+                const uint32_t kKvH     = 2u;
+                const uint32_t kHd      = is_swa ? 256u : 512u;
+                const uint32_t kBatch   = 40u;
+                const uint32_t kBasePos = 19u;
+                const uint32_t kSwa     = is_swa ? 48u : 0u;
+                const uint32_t kCap     = is_swa ? kSwa : (kBasePos + kBatch);
+                const uint32_t kFlags   = is_swa ? 8u : 0u;
+
+                auto p_lean  = rt.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcAttnLean), 0, {{0, kv_mode}}, &perr);
+                auto p_flash = rt.create_pipeline_from_file(sdir + "/gemma4_attn_flash.spv", sizeof(PcAttnLean), 32, {{0, kv_mode}, {1, is_swa ? 1u : 0u}}, &perr);
+                strix::VkComputePipeline p_flash_wmma{};
+                if (rt.caps().has_coop_matrix_f16) {
+                    p_flash_wmma = rt.create_pipeline_from_file(sdir + "/gemma4_attn_flash_wmma.spv", sizeof(PcAttnLean), 32, {{0, kv_mode}, {1, is_swa ? 1u : 0u}}, &perr);
+                    EXPECT_TRUE(p_flash_wmma.valid(), "PhaseA WMMA FlashAttention-2 pipeline loaded");
+                }
+                EXPECT_TRUE(p_lean.valid() && p_flash.valid(), "PhaseA lean and flash attention pipelines loaded");
+                if (!p_lean.valid() || !p_flash.valid()) continue;
+
+                uint32_t rng = 0x55AA1234u + kv_mode * 97u + static_cast<uint32_t>(is_swa) * 13u;
+                auto rf = [&]() {
+                    rng = rng * 1664525u + 1013904223u;
+                    return (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * 0.4f;
+                };
+                std::vector<float> qh(kBatch * kH * kHd);
+                std::vector<float> kf32(kCap * kKvH * kHd), vf32(kCap * kKvH * kHd);
+                std::vector<uint16_t> kf16(kCap * kKvH * kHd), vf16(kCap * kKvH * kHd);
+                std::vector<float> kver(kBatch * kKvH * kHd), vver(kBatch * kKvH * kHd);
+                for (float& x : qh) x = rf();
+                for (size_t i = 0; i < kf32.size(); ++i) {
+                    kf32[i] = rf(); vf32[i] = rf();
+                    kf16[i] = f32_to_f16(kf32[i]); vf16[i] = f32_to_f16(vf32[i]);
+                }
+                for (size_t i = 0; i < kver.size(); ++i) { kver[i] = rf(); vver[i] = rf(); }
+
+                const size_t q_bytes = qh.size() * sizeof(float);
+                const size_t kv_bytes = (kv_mode == 2u)
+                    ? (static_cast<size_t>(kCap) * kKvH * strix::Gemma4Config::tq3_slot_bytes(kHd))
+                    : (static_cast<size_t>(kCap) * kKvH * kHd * (kv_mode == 1u ? sizeof(uint16_t) : sizeof(float)));
+                auto b_q    = rt.alloc_buffer(q_bytes, true, false);
+                auto b_ks   = rt.alloc_buffer(kf32.size() * sizeof(float), true, false);
+                auto b_vs   = rt.alloc_buffer(vf32.size() * sizeof(float), true, false);
+                auto b_kc   = rt.alloc_buffer(kv_bytes, true, false);
+                auto b_vc   = rt.alloc_buffer(kv_bytes, true, false);
+                auto b_kv   = rt.alloc_buffer(kver.size() * sizeof(float), true, false);
+                auto b_vv   = rt.alloc_buffer(vver.size() * sizeof(float), true, false);
+                auto b_ol   = rt.alloc_buffer(q_bytes, true, false);
+                auto b_of   = rt.alloc_buffer(q_bytes, true, false);
+                auto b_ow   = rt.alloc_buffer(q_bytes, true, false);
+                rt.upload_to_buffer(b_q, qh.data(), q_bytes);
+                rt.upload_to_buffer(b_kv, kver.data(), kver.size() * sizeof(float));
+                rt.upload_to_buffer(b_vv, vver.data(), vver.size() * sizeof(float));
+                if (kv_mode == 0u) {
+                    rt.upload_to_buffer(b_kc, kf32.data(), kv_bytes);
+                    rt.upload_to_buffer(b_vc, vf32.data(), kv_bytes);
+                } else if (kv_mode == 1u) {
+                    rt.upload_to_buffer(b_kc, kf16.data(), kv_bytes);
+                    rt.upload_to_buffer(b_vc, vf16.data(), kv_bytes);
+                } else {
+                    rt.upload_to_buffer(b_ks, kf32.data(), kf32.size() * sizeof(float));
+                    rt.upload_to_buffer(b_vs, vf32.data(), vf32.size() * sizeof(float));
+                }
+
+                VkCommandBuffer cb = rt.alloc_command_buffer();
+                rt.begin_cmd(cb, true);
+                if (kv_mode == 2u) {
+                    PcTq3Pack pcp{b_ks.bda, b_vs.bda, b_kc.bda, b_vc.bda, 0ULL, kKvH, kHd, kCap, 0u, 0u, 0u, 0u, 0u};
+                    rt.cmd_dispatch(cb, p_tq3_pack, &pcp, sizeof(pcp), kCap * kKvH, 1u, 1u);
+                    rt.cmd_barrier_compute(cb);
+                }
+                PcAttnLean pcl{b_q.bda, b_kc.bda, b_vc.bda, is_swa ? b_kv.bda : 0ULL, is_swa ? b_vv.bda : 0ULL,
+                               b_ol.bda, 0ULL, 0ULL, 0ULL, kH, kKvH, kHd, kBasePos, kBatch, kSwa, kFlags, 1u, 1.0f, 50.0f, 0u, 0u};
+                rt.cmd_dispatch(cb, p_lean, &pcl, sizeof(pcl), kBatch * kH, 1u, 1u);
+                PcAttnLean pcf = pcl;
+                pcf.out_addr = b_of.bda;
+                rt.cmd_dispatch(cb, p_flash, &pcf, sizeof(pcf), (kBatch + 7u) / 8u, kH, 1u);
+                if (p_flash_wmma.valid()) {
+                    PcAttnLean pcw = pcl;
+                    pcw.out_addr = b_ow.bda;
+                    rt.cmd_dispatch(cb, p_flash_wmma, &pcw, sizeof(pcw), (kBatch + 31u) / 32u, kH, 1u);
+                }
+                rt.cmd_barrier_host_read(cb);
+                rt.end_cmd(cb);
+                rt.submit_and_wait(cb);
+
+                const auto* ol = static_cast<const float*>(b_ol.host_ptr);
+                const auto* of = static_cast<const float*>(b_of.host_ptr);
+                float max_d = 0.0f;
+                for (size_t i = 0; i < qh.size(); ++i) max_d = std::max(max_d, std::fabs(ol[i] - of[i]));
+                const double cos_f = cosine_sim(ol, of, qh.size());
+                std::printf("  [FlashAttn kv_mode=%u swa=%d hd=%u B=%u] max_abs=%.3e cos=%.8f\n",
+                            kv_mode, is_swa, kHd, kBatch, max_d, cos_f);
+                EXPECT_TRUE(max_d <= 5e-4f && cos_f >= 0.99999, "gemma4_attn_flash matches gemma4_attn_lean exactly");
+                if (p_flash_wmma.valid()) {
+                    const auto* ow = static_cast<const float*>(b_ow.host_ptr);
+                    float max_w = 0.0f;
+                    for (size_t i = 0; i < qh.size(); ++i) max_w = std::max(max_w, std::fabs(ol[i] - ow[i]));
+                    const double cos_w = cosine_sim(ol, ow, qh.size());
+                    std::printf("  [FlashAttnWMMA kv_mode=%u swa=%d hd=%u B=%u] max_abs=%.3e cos=%.8f\n",
+                                kv_mode, is_swa, kHd, kBatch, max_w, cos_w);
+                    EXPECT_TRUE(max_w <= 2e-3f && cos_w >= 0.9999, "gemma4_attn_flash_wmma matches gemma4_attn_lean");
+                }
+
+                rt.free_command_buffer(cb);
+                rt.free_buffer(b_q); rt.free_buffer(b_ks); rt.free_buffer(b_vs);
+                rt.free_buffer(b_kc); rt.free_buffer(b_vc); rt.free_buffer(b_kv); rt.free_buffer(b_vv);
+                rt.free_buffer(b_ol); rt.free_buffer(b_of); rt.free_buffer(b_ow);
+                rt.destroy_pipeline(p_lean);
+                rt.destroy_pipeline(p_flash);
+                rt.destroy_pipeline(p_flash_wmma);
+            }
+        }
+        rt.destroy_pipeline(p_tq3_pack);
+    }
+    rt.destroy();
+
+    // 3. End-to-end B=36 (>16) Q4_0 MoE prefill parity (WMMA Q4_0 + Grouped MoE Q4_0 + Flash-Prefill SWA/Global)
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    const auto q40_bytes = build_q4_0_moe_gemma4_gguf(vf);
+    strix::Gemma4LoadOptions opts_cpu{};
+    opts_cpu.force_cpu   = true;
+    opts_cpu.max_seq_len = 128;
+    opts_cpu.max_batch   = 64;
+
+    strix::Gemma4LoadOptions opts_vk = opts_cpu;
+    opts_vk.force_cpu   = false;
+    opts_vk.use_fp16_kv = true;
+    opts_vk.shader_dir  = STRIX_DEFAULT_SHADER_DIR;
+
+    strix::Gemma4Runner cpu, vk;
+    std::string err;
+    EXPECT_TRUE(cpu.init_from_buffer(opts_cpu, q40_bytes.data(), q40_bytes.size(), &err), "PhaseA MoE B=36 CPU init");
+    EXPECT_TRUE(vk.init_from_buffer(opts_vk, q40_bytes.data(), q40_bytes.size(), &err), "PhaseA MoE B=36 VK init");
+    if (vk.has_vulkan()) {
+        std::vector<int32_t> prompt36(36);
+        for (int32_t i = 0; i < 36; ++i) prompt36[static_cast<size_t>(i)] = (i * 7 + 3) % 60;
+        const int32_t vocab = cpu.config().vocab_size;
+        std::vector<float> lc(vocab), lv(vocab);
+        EXPECT_TRUE(cpu.prefill(prompt36.data(), 36, 0, lc.data(), true), "PhaseA MoE B=36 CPU prefill");
+        EXPECT_TRUE(vk.prefill(prompt36.data(), 36, 0, lv.data(), true), "PhaseA MoE B=36 VK prefill");
+        float max_d = 0.0f;
+        for (int32_t v = 0; v < vocab; ++v) max_d = std::max(max_d, std::fabs(lc[v] - lv[v]));
+        const double cos_m = cosine_sim(lc.data(), lv.data(), static_cast<size_t>(vocab));
+        std::printf("  [PhaseA MoE Q4_0 B=36 FP16-KV] max_abs=%.3e cos=%.6f\n", max_d, cos_m);
+        EXPECT_TRUE(cos_m >= 0.999 && max_d <= 5e-2f, "PhaseA MoE Q4_0 B=36 (WMMA+GrpMoE+FlashSWA) matches CPU");
+    }
+}
 #endif
+
+void test_phase_a_e4b_scalar_kv_and_ple_gpu_parity() {
+    std::printf("[test] PhaseA-2. Gemma 4 E4B (PLE=DIRECT F16+Q4_0, shared_kv=2, scalar assistant head_count_kv=2) Parity...\n");
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+
+    // E4B-style model: 4 layers ([SWA, Global, SWA-shared, Global-shared]), d=64, ffn=128, H=4, KVH=2,
+    // hd_swa=32, hd_glob=64, sliding_window=16, shared_kv_layers=2, ple_dim=32, F16 per_layer_model_proj!
+    constexpr int32_t kL = 4, kD = 64, kF = 128, kH = 4, kKv = 2, kHdS = 32, kHdG = 64, kPle = 32, kV = 64;
+    uint32_t rng = 0xE4B02026u;
+    auto rv = [&](size_t n, float sc) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            v[i] = (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * sc;
+        }
+        return v;
+    };
+    auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t x = 0;
+        std::memcpy(&x, &f, 4);
+        const uint32_t s = (x >> 16) & 0x8000u;
+        int32_t e = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t m = x & 0x007FFFFFu;
+        if (e <= 0) return static_cast<uint16_t>(s);
+        if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+        return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | ((m + 0x0FFFu) >> 13));
+    };
+    auto make_f16 = [&](size_t n, float sc) -> std::vector<uint8_t> {
+        std::vector<uint8_t> out(n * 2u);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float f = (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * sc;
+            const uint16_t h = f32_to_f16(f);
+            out[2u * i + 0u] = static_cast<uint8_t>(h & 0xFFu);
+            out[2u * i + 1u] = static_cast<uint8_t>(h >> 8);
+        }
+        return out;
+    };
+    auto make_q4_0 = [&](int32_t rows, int32_t cols) -> std::vector<uint8_t> {
+        const size_t nb = static_cast<size_t>(cols / 32);
+        std::vector<uint8_t> out(static_cast<size_t>(rows) * nb * 18u, 0u);
+        for (int32_t r = 0; r < rows; ++r) {
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* blk = out.data() + (static_cast<size_t>(r) * nb + b) * 18u;
+                const uint16_t dh = f32_to_f16(0.03f);
+                blk[0] = static_cast<uint8_t>(dh & 0xFFu);
+                blk[1] = static_cast<uint8_t>(dh >> 8);
+                for (size_t j = 0; j < 16u; ++j) {
+                    rng = rng * 1664525u + 1013904223u;
+                    blk[2u + j] = static_cast<uint8_t>((rng >> 16) & 0xFFu);
+                }
+            }
+        }
+        return out;
+    };
+    auto ones = [](size_t n, float val = 1.0f) { return std::vector<float>(n, val); };
+
+    std::vector<GgufKvDef> kvs;
+    kvs.push_back({"general.architecture", GgufKvDef::Str, "gemma4"});
+    kvs.push_back({"gemma4.block_count", GgufKvDef::U32, "", static_cast<uint32_t>(kL)});
+    kvs.push_back({"gemma4.embedding_length", GgufKvDef::U32, "", static_cast<uint32_t>(kD)});
+    kvs.push_back({"gemma4.embedding_length_per_layer_input", GgufKvDef::U32, "", static_cast<uint32_t>(kPle)});
+    kvs.push_back({"gemma4.feed_forward_length", GgufKvDef::U32, "", static_cast<uint32_t>(kF)});
+    kvs.push_back({"gemma4.attention.head_count", GgufKvDef::U32, "", static_cast<uint32_t>(kH)});
+    kvs.push_back({"gemma4.attention.head_count_kv", GgufKvDef::U32, "", static_cast<uint32_t>(kKv)});
+    kvs.push_back({"gemma4.attention.key_length_swa", GgufKvDef::U32, "", static_cast<uint32_t>(kHdS)});
+    kvs.push_back({"gemma4.attention.key_length", GgufKvDef::U32, "", static_cast<uint32_t>(kHdG)});
+    kvs.push_back({"gemma4.attention.sliding_window", GgufKvDef::U32, "", 16u});
+    kvs.push_back({"gemma4.attention.sliding_window_pattern", GgufKvDef::BoolArr, "", 0u, 0.0f, {true, false, true, false}});
+    kvs.push_back({"gemma4.attention.shared_kv_layers", GgufKvDef::U32, "", 2u});
+    kvs.push_back({"gemma4.attention.layer_norm_rms_epsilon", GgufKvDef::F32, "", 0u, 1e-6f});
+    kvs.push_back({"gemma4.final_logit_softcapping", GgufKvDef::F32, "", 0u, 30.0f});
+    kvs.push_back({"gemma4.rope.freq_base_swa", GgufKvDef::F32, "", 0u, 10000.0f});
+    kvs.push_back({"gemma4.rope.freq_base", GgufKvDef::F32, "", 0u, 1000000.0f});
+    kvs.push_back({"tokenizer.ggml.model", GgufKvDef::Str, "llama"});
+    kvs.push_back({"tokenizer.ggml.bos_token_id", GgufKvDef::U32, "", static_cast<uint32_t>(vf.bos_id)});
+    kvs.push_back({"tokenizer.ggml.eos_token_id", GgufKvDef::U32, "", static_cast<uint32_t>(vf.eos_id)});
+    kvs.push_back({"tokenizer.ggml.padding_token_id", GgufKvDef::U32, "", static_cast<uint32_t>(vf.pad_id)});
+    kvs.push_back({"tokenizer.ggml.tokens", GgufKvDef::StrArr, "", 0u, 0.0f, {}, vf.tokens});
+    kvs.push_back({"tokenizer.ggml.token_type", GgufKvDef::I32Arr, "", 0u, 0.0f, {}, {}, vf.types});
+
+    std::vector<GgufTensorDef> ts;
+    ts.push_back({"token_embd.weight", {kD, kV}, {}, 2u, make_q4_0(kV, kD)});
+    ts.push_back({"output_norm.weight", {kD}, ones(kD)});
+    ts.push_back({"per_layer_model_proj.weight", {kD, kL * kPle}, {}, 1u /* F16 */, make_f16(static_cast<size_t>(kD) * kL * kPle, 0.25f)});
+    ts.push_back({"per_layer_proj_norm.weight", {kPle}, ones(kPle, 0.95f)});
+    ts.push_back({"per_layer_token_embd.weight", {kL * kPle, kV}, {}, 1u /* F16 */, make_f16(static_cast<size_t>(kL * kPle) * kV, 0.25f)});
+    for (int32_t l = 0; l < kL; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const int32_t hd = (l % 2 == 0) ? kHdS : kHdG;
+        ts.push_back({p + "attn_norm.weight", {kD}, ones(kD)});
+        ts.push_back({p + "attn_q.weight", {kD, static_cast<uint64_t>(kH * hd)}, {}, 2u, make_q4_0(kH * hd, kD)});
+        if (l < 2) {
+            ts.push_back({p + "attn_k.weight", {kD, static_cast<uint64_t>(kKv * hd)}, {}, 2u, make_q4_0(kKv * hd, kD)});
+            if (l == 0) {
+                ts.push_back({p + "attn_v.weight", {kD, static_cast<uint64_t>(kKv * hd)}, {}, 2u, make_q4_0(kKv * hd, kD)});
+            }
+            ts.push_back({p + "attn_k_norm.weight", {static_cast<uint64_t>(hd)}, ones(hd)});
+        }
+        ts.push_back({p + "attn_output.weight", {static_cast<uint64_t>(kH * hd), kD}, {}, 2u, make_q4_0(kD, kH * hd)});
+        ts.push_back({p + "attn_q_norm.weight", {static_cast<uint64_t>(hd)}, ones(hd)});
+        ts.push_back({p + "post_attention_norm.weight", {kD}, ones(kD, 0.95f)});
+        ts.push_back({p + "ffn_norm.weight", {kD}, ones(kD)});
+        ts.push_back({p + "ffn_gate.weight", {kD, kF}, {}, 2u, make_q4_0(kF, kD)});
+        ts.push_back({p + "ffn_up.weight",   {kD, kF}, {}, 2u, make_q4_0(kF, kD)});
+        ts.push_back({p + "ffn_down.weight", {kF, kD}, {}, 2u, make_q4_0(kD, kF)});
+        ts.push_back({p + "post_ffw_norm.weight", {kD}, ones(kD, 0.95f)});
+        ts.push_back({p + "inp_gate.weight", {kD, kPle}, {}, 2u, make_q4_0(kPle, kD)});
+        ts.push_back({p + "proj.weight",     {kPle, kD}, {}, 2u, make_q4_0(kD, kPle)});
+        ts.push_back({p + "post_norm.weight", {kD}, ones(kD, 0.9f)});
+        ts.push_back({p + "layer_output_scale.weight", {1}, {0.9f}});
+    }
+    const std::vector<uint8_t> e4b_bytes = serialize_gguf_v3(kvs, ts);
+
+    // Build gemma4-assistant sidecar with SCALAR attention.head_count_kv=2 (exact mtp-gemma-4-E4B-it-F16.gguf schema!)
+    constexpr int32_t kDa = 32, kFfnA = 64;
+    std::vector<GgufKvDef> akvs;
+    akvs.push_back({"general.architecture", GgufKvDef::Str, "gemma4-assistant"});
+    akvs.push_back({"gemma4-assistant.block_count", GgufKvDef::U32, "", 2u});
+    akvs.push_back({"gemma4-assistant.embedding_length", GgufKvDef::U32, "", static_cast<uint32_t>(kDa)});
+    akvs.push_back({"gemma4-assistant.embedding_length_out", GgufKvDef::U32, "", static_cast<uint32_t>(kD)});
+    akvs.push_back({"gemma4-assistant.feed_forward_length", GgufKvDef::U32, "", static_cast<uint32_t>(kFfnA)});
+    akvs.push_back({"gemma4-assistant.attention.head_count", GgufKvDef::U32, "", static_cast<uint32_t>(kH)});
+    akvs.push_back({"gemma4-assistant.attention.head_count_kv", GgufKvDef::U32, "", static_cast<uint32_t>(kKv)}); // SCALAR!
+    akvs.push_back({"gemma4-assistant.attention.sliding_window_pattern", GgufKvDef::BoolArr, "", 0u, 0.0f, {true, false}});
+    akvs.push_back({"gemma4-assistant.attention.sliding_window", GgufKvDef::U32, "", 16u});
+    akvs.push_back({"gemma4-assistant.attention.key_length_swa", GgufKvDef::U32, "", static_cast<uint32_t>(kHdS)});
+    akvs.push_back({"gemma4-assistant.attention.key_length", GgufKvDef::U32, "", static_cast<uint32_t>(kHdG)});
+    akvs.push_back({"gemma4-assistant.rope.dimension_count_swa", GgufKvDef::U32, "", static_cast<uint32_t>(kHdS)});
+    akvs.push_back({"gemma4-assistant.rope.dimension_count", GgufKvDef::U32, "", static_cast<uint32_t>(kHdG)});
+    akvs.push_back({"gemma4-assistant.rope.freq_base_swa", GgufKvDef::F32, "", 0u, 10000.0f});
+    akvs.push_back({"gemma4-assistant.rope.freq_base", GgufKvDef::F32, "", 0u, 1000000.0f});
+    akvs.push_back({"gemma4-assistant.attention.layer_norm_rms_epsilon", GgufKvDef::F32, "", 0u, 1e-6f});
+    akvs.push_back({"gemma4-assistant.attention_scale", GgufKvDef::F32, "", 0u, 1.0f});
+
+    std::vector<GgufTensorDef> ats = {
+        {"nextn.pre_projection.weight",  {2 * kD, kDa}, {}, 1u, make_f16(static_cast<size_t>(2 * kD) * kDa, 0.25f)},
+        {"nextn.post_projection.weight", {kDa, kD},     {}, 1u, make_f16(static_cast<size_t>(kDa) * kD, 0.25f)},
+        {"output_norm.weight",           {kDa},         ones(kDa)},
+        {"token_embd.weight",            {kDa, kV},     {}, 1u, make_f16(static_cast<size_t>(kDa) * kV, 0.25f)},
+    };
+    for (int32_t l = 0; l < 2; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const int32_t hd = (l == 0) ? kHdS : kHdG;
+        ats.push_back({p + "attn_norm.weight",           {kDa}, ones(kDa)});
+        ats.push_back({p + "attn_q.weight",              {kDa, static_cast<uint64_t>(kH * hd)}, {}, 1u, make_f16(static_cast<size_t>(kDa) * kH * hd, 0.25f)});
+        ats.push_back({p + "attn_q_norm.weight",         {static_cast<uint64_t>(hd)}, ones(hd)});
+        ats.push_back({p + "attn_output.weight",         {static_cast<uint64_t>(kH * hd), kDa}, {}, 1u, make_f16(static_cast<size_t>(kH * hd) * kDa, 0.25f)});
+        ats.push_back({p + "post_attention_norm.weight", {kDa}, ones(kDa, 0.95f)});
+        ats.push_back({p + "ffn_norm.weight",            {kDa}, ones(kDa)});
+        ats.push_back({p + "ffn_gate.weight",            {kDa, kFfnA}, {}, 1u, make_f16(static_cast<size_t>(kDa) * kFfnA, 0.25f)});
+        ats.push_back({p + "ffn_up.weight",              {kDa, kFfnA}, {}, 1u, make_f16(static_cast<size_t>(kDa) * kFfnA, 0.25f)});
+        ats.push_back({p + "ffn_down.weight",            {kFfnA, kDa}, {}, 1u, make_f16(static_cast<size_t>(kFfnA) * kDa, 0.25f)});
+        ats.push_back({p + "post_ffw_norm.weight",       {kDa}, ones(kDa, 0.95f)});
+    }
+    const std::vector<uint8_t> e4b_assist_bytes = serialize_gguf_v3(akvs, ats);
+
+    strix::Gemma4LoadOptions opts_cpu{};
+    opts_cpu.force_cpu         = true;
+    opts_cpu.max_seq_len       = 128;
+    opts_cpu.max_batch         = 64;
+    opts_cpu.use_mtp_shortlist = false;
+
+    strix::Gemma4Runner cpu_e4b;
+    std::string err;
+    EXPECT_TRUE(cpu_e4b.init_from_buffer(opts_cpu, e4b_bytes.data(), e4b_bytes.size(), &err), "E4B CPU init");
+    EXPECT_TRUE(cpu_e4b.load_mtp_sidecar_buffer(e4b_assist_bytes.data(), e4b_assist_bytes.size(), &err),
+                "E4B scalar head_count_kv=2 gemma4-assistant load (CPU)");
+    EXPECT_TRUE(cpu_e4b.has_mtp(), "E4B CPU has_mtp() == true");
+
+    std::vector<int32_t> prompt40(40);
+    for (int32_t i = 0; i < 40; ++i) prompt40[static_cast<size_t>(i)] = (i * 5 + 11) % 60;
+    std::vector<float> lc(kV);
+    EXPECT_TRUE(cpu_e4b.prefill(prompt40.data(), 40, 0, lc.data(), true), "E4B CPU 40-tok prefill");
+
+#if STRIX_HAS_VULKAN
+    strix::Gemma4LoadOptions opts_vk = opts_cpu;
+    opts_vk.force_cpu   = false;
+    opts_vk.use_fp16_kv = true;
+    opts_vk.shader_dir  = STRIX_DEFAULT_SHADER_DIR;
+    strix::Gemma4Runner vk_e4b;
+    if (vk_e4b.init_from_buffer(opts_vk, e4b_bytes.data(), e4b_bytes.size(), &err) && vk_e4b.has_vulkan()) {
+        EXPECT_TRUE(vk_e4b.load_mtp_sidecar_buffer(e4b_assist_bytes.data(), e4b_assist_bytes.size(), &err),
+                    "E4B scalar head_count_kv=2 gemma4-assistant load (Vulkan)");
+        EXPECT_TRUE(vk_e4b.has_mtp_gpu(), "E4B Vulkan scalar head_count_kv=2 gemma4-assistant has_mtp_gpu() == true");
+        std::vector<float> lv(kV);
+        EXPECT_TRUE(vk_e4b.prefill(prompt40.data(), 40, 0, lv.data(), true),
+                    "E4B Vulkan 40-tok prefill (GPU PLE=DIRECT F16 + WMMA + FlashSWA + shared_kv=2)");
+        float max_d = 0.0f;
+        for (int32_t v = 0; v < kV; ++v) max_d = std::max(max_d, std::fabs(lc[v] - lv[v]));
+        const double cos_e4b = cosine_sim(lc.data(), lv.data(), static_cast<size_t>(kV));
+        std::printf("  [PhaseA E4B PLE=DIRECT GPU B=40] max_abs=%.3e cos=%.6f\n", max_d, cos_e4b);
+        EXPECT_TRUE(cos_e4b >= 0.999 && max_d <= 5e-2f,
+                    "E4B Vulkan GPU PLE=DIRECT + FlashSWA + shared_kv=2 matches CPU (cos >= 0.999)");
+
+        // Verify greedy decode with scalar-KV F16 assistant MTP active on Vulkan GPU
+        cpu_e4b.reset();
+        vk_e4b.reset();
+        cpu_e4b.set_mtp_depth(3);
+        vk_e4b.set_mtp_depth(3);
+        strix_gen_params_t gp{};
+        gp.max_tokens  = 8;
+        gp.temperature = 0.0f;
+        gp.top_k       = 1;
+        std::vector<int32_t> tc, tv;
+        auto cb = [](int32_t tok, const char*, void* ud) -> int {
+            static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+            return 0;
+        };
+        strix_metrics_t mv{};
+        cpu_e4b.generate(prompt40.data(), 20, gp, cb, &tc, nullptr);
+        vk_e4b.generate(prompt40.data(), 20, gp, cb, &tv, &mv);
+        EXPECT_TRUE(!tc.empty() && tc == tv && mv.mtp_rounds > 0,
+                    "E4B Vulkan GPU PLE=DIRECT + scalar-KV F16 assistant MTP greedy decode == CPU");
+    }
+#endif
+}
 
 } // namespace
 
@@ -1946,12 +2471,14 @@ int main() {
 #if STRIX_HAS_VULKAN
     test_vulkan_vs_cpu_parity();
     test_vulkan_lean_attn_and_turboquant_parity();
+    test_phase_a_vulkan_prefill_kernels();
 #endif
 #if STRIX_HAS_METAL && defined(__APPLE__)
     test_metal_vs_cpu_parity();
 #endif
     test_gemma4_sidecar_mtp_parity();
     test_gemma4_assistant_mtp_parity();
+    test_phase_a_e4b_scalar_kv_and_ple_gpu_parity();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_gemma4_runner all checks passed!\n");
