@@ -755,10 +755,10 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
             return;
         }
 
-        // Phase 5A Hybrid Precision: Wave32 INT8 DP4A for Q3_K/Q4_K/Q5_K/Q6_K (and B>5 or K==256 Q8_0), Direct FP32 for B<=5 Q8_0!
+        // Phase 5A Hybrid Precision: Wave32 INT8 DP4A for Q3_K/Q4_K/Q5_K/Q6_K (and B>5, K==256, or pre-quantized x_f32_bda==0ul Q8_0), Direct FP32 for B<=5 Q8_0 when FP32 input is provided!
         // Outlier-sensitive hc_down_inject, ffn_gate_inp (router), and output.weight pass x_q8_q_bda == 0ul -> strictly Direct FP32!
-        const bool use_dp4a = rt->caps().has_dp4a && (x_q8_q_bda != 0ul) && (x_q8_ds_bda != 0ul) && ((K & 31u) == 0u)
-                              && ((qt != 3u) || (batch > 5u && K >= 256u) || (K == 256u));
+        const bool use_dp4a = should_use_dp4a_linear(rt->caps().has_dp4a, qt, K, batch,
+                                                     x_f32_bda, x_q8_q_bda, x_q8_ds_bda);
         if (use_dp4a && x_f32_bda != 0ul) {
             impl_->ensure_q8(cb, x_f32_bda, x_q8_q_bda, x_q8_ds_bda, K, batch);
         }
@@ -766,6 +766,17 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
         // Non-coopmat / pre-quantized Q8_1 large-batch DP4A tiled GEMM (BM=32, BN=64, BK=32, <=4.5 KiB LDS):
         // Replaces up to 64x B=8 GEMV dispatches on RDNA2 (.101) with a single tiled DP4A GEMM launch!
         if (use_dp4a && batch >= 16u && impl_->gemm_dp4a_q[qt].valid() && k_ok_wmma) {
+            if (w.bda == 0ul || x_q8_q_bda == 0ul || x_q8_ds_bda == 0ul || y_f32_bda == 0ul) {
+                std::fprintf(stderr,
+                             "[strix][ERROR] cmd_linear(dp4a_gemm) null BDA guard triggered (type=%u qt=%u K=%u N=%u B=%u w=0x%llx xq=0x%llx xds=0x%llx y=0x%llx)\n",
+                             static_cast<unsigned>(w.type), qt, K, N, batch,
+                             static_cast<unsigned long long>(w.bda),
+                             static_cast<unsigned long long>(x_q8_q_bda),
+                             static_cast<unsigned long long>(x_q8_ds_bda),
+                             static_cast<unsigned long long>(y_f32_bda));
+                std::fflush(stderr);
+                return;
+            }
             PcGemvQ pc{w.bda, x_q8_q_bda, x_q8_ds_bda, y_f32_bda, K, N, batch, 0u};
             rt->cmd_dispatch(cb, impl_->gemm_dp4a_q[qt], &pc, sizeof(pc), (batch + 31u) >> 5, (N + 63u) >> 6, 1u);
             return;
@@ -780,6 +791,17 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
         const uint32_t gy = (qt == 2u) ? ((wg_total + 32767u) / 32768u) : 1u;
         const uint64_t x_in   = use_dp4a ? x_q8_q_bda  : x_f32_bda;
         const uint64_t xds_in = use_dp4a ? x_q8_ds_bda : 0ul;
+        if (w.bda == 0ul || x_in == 0ul || y_f32_bda == 0ul || (use_dp4a && xds_in == 0ul)) {
+            std::fprintf(stderr,
+                         "[strix][ERROR] cmd_linear null BDA guard triggered (type=%u qt=%u K=%u N=%u B=%u use_dp4a=%d w=0x%llx x=0x%llx xds=0x%llx y=0x%llx)\n",
+                         static_cast<unsigned>(w.type), qt, K, N, batch, use_dp4a ? 1 : 0,
+                         static_cast<unsigned long long>(w.bda),
+                         static_cast<unsigned long long>(x_in),
+                         static_cast<unsigned long long>(xds_in),
+                         static_cast<unsigned long long>(y_f32_bda));
+            std::fflush(stderr);
+            return;
+        }
         const auto& p1 = use_dp4a ? impl_->gemv_q_dp4a_b1[qt] : impl_->gemv_q_b1[qt];
         const auto& p3 = use_dp4a ? impl_->gemv_q_dp4a_b3[qt] : impl_->gemv_q_b3[qt];
         const auto& p5 = use_dp4a ? impl_->gemv_q_dp4a_b5[qt] : impl_->gemv_q_b5[qt];
@@ -813,6 +835,15 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
 
     if (qt == 5u && rt->caps().has_dp4a && impl_->gemv_q2_k[0].valid() &&
         (x_q8_q_bda != 0ul) && (x_q8_ds_bda != 0ul) && ((K & 255u) == 0u)) {
+        if (w.bda == 0ul || y_f32_bda == 0ul) {
+            std::fprintf(stderr,
+                         "[strix][ERROR] cmd_linear(q2_k) null BDA guard triggered (K=%u N=%u B=%u w=0x%llx y=0x%llx)\n",
+                         K, N, batch,
+                         static_cast<unsigned long long>(w.bda),
+                         static_cast<unsigned long long>(y_f32_bda));
+            std::fflush(stderr);
+            return;
+        }
         if (x_f32_bda != 0ul) {
             impl_->ensure_q8(cb, x_f32_bda, x_q8_q_bda, x_q8_ds_bda, K, batch);
         }
@@ -846,6 +877,16 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
     }
 
     // BF16 or F32 dense linear
+    if (w.bda == 0ul || x_f32_bda == 0ul || y_f32_bda == 0ul) {
+        std::fprintf(stderr,
+                     "[strix][ERROR] cmd_linear(dense) null BDA guard triggered (type=%u K=%u N=%u B=%u w=0x%llx x_f32=0x%llx y=0x%llx)\n",
+                     static_cast<unsigned>(w.type), K, N, batch,
+                     static_cast<unsigned long long>(w.bda),
+                     static_cast<unsigned long long>(x_f32_bda),
+                     static_cast<unsigned long long>(y_f32_bda));
+        std::fflush(stderr);
+        return;
+    }
     if (w.type == GgmlType::BF16) {
         if (batch >= 16u && impl_->gemm_wmma_bf16.valid() && (K & 31u) == 0u) {
             PcGemvF pc{w.bda, x_f32_bda, y_f32_bda, K, N, batch, 0u};
@@ -1413,15 +1454,16 @@ void VkKernelDispatch::cmd_moe_router(VkCommandBuffer cb, const Qwen4LayerWeight
     const uint32_t SF = uint32_t(cfg.shared_ffn);
     const uint32_t qg = ggml_to_qtype(lw.ffn_gate_exps.type);
     const uint32_t qu = ggml_to_qtype(lw.ffn_up_exps.type);
+    const uint32_t qd = ggml_to_qtype(lw.ffn_down_exps.type);
     const uint32_t qsg = ggml_to_qtype(lw.ffn_gate_shexp.type);
     const uint32_t qsu = ggml_to_qtype(lw.ffn_up_shexp.type);
+    const uint32_t qsd = ggml_to_qtype(lw.ffn_down_shexp.type);
     const bool use_wmma_moe = (batch >= 32u) && rt->caps().has_coop_matrix_f16;
     const bool use_dp4a_prefill_moe = can_use_dp4a_prefill_moe(rt, lw, cfg, batch);
     const bool has_had_down = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
-    const bool b1_dp4a_ok = (batch == 1u) && impl_->use_moe_b1_fused && rt->caps().has_dp4a &&
-        (qg < 5u && qu < 5u && qsg < 5u && qsu < 5u) && ((D & 255u) == 0u);
-    const bool use_fused_q8_gate_up = !use_wmma_moe && !has_had_down && ((F & 31u) == 0u) && ((SF & 31u) == 0u) &&
-        ((batch > 1u) || b1_dp4a_ok);
+    const bool use_fused_q8_gate_up = can_use_fused_q8_gate_up(
+        rt->caps().has_dp4a, use_wmma_moe, has_had_down, impl_->use_moe_b1_fused,
+        D, F, SF, batch, qg, qu, qd, qsg, qsu, qsd);
     const bool b1_parallel_sh_q8 = (batch == 1u) && impl_->use_shared_overlap && use_fused_q8_gate_up;
     const uint32_t chunk = (batch == 1u) ? 1u : ((batch <= 3u) ? 3u : ((batch <= 5u) ? 5u : 8u));
 
@@ -1550,10 +1592,9 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
     const uint32_t chunk = (batch == 1u) ? 1u : ((batch <= 3u) ? 3u : ((batch <= 5u) ? 5u : 8u));
     const uint32_t chunk_idx = (batch <= 3u) ? 0u : ((batch <= 5u) ? 1u : 2u);
     const bool has_had_down = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
-    const bool b1_dp4a_ok = (batch == 1u) && impl_->use_moe_b1_fused && rt->caps().has_dp4a &&
-        (qg < 5u && qu < 5u && qsg < 5u && qsu < 5u) && ((D & 255u) == 0u);
-    const bool use_fused_q8_gate_up = !use_wmma_moe && !has_had_down && ((F & 31u) == 0u) && ((SF & 31u) == 0u) &&
-        ((batch > 1u) || b1_dp4a_ok);
+    const bool use_fused_q8_gate_up = can_use_fused_q8_gate_up(
+        rt->caps().has_dp4a, use_wmma_moe, has_had_down, impl_->use_moe_b1_fused,
+        D, F, SF, batch, qg, qu, qd, qsg, qsu, qsd);
     const bool b1_parallel_sh_q8 = (batch == 1u) && impl_->use_shared_overlap && use_fused_q8_gate_up;
 
     // 1. Barrier: ensure moe_router outputs (and indirect_cmd when batch > 1, or shared_gate_up at B==1) are visible!

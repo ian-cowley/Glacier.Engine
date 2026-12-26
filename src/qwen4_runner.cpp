@@ -2932,7 +2932,7 @@ int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_
 }
 
 bool Qwen4Runner::eval_lm_head_from_final_hidden(float* out_logits) {
-    if (!initialized_) return false;
+    if (!initialized_ || rt_.is_device_lost()) return false;
     if (nemochonk_) return nemochonk_->eval_lm_head_from_final_hidden(out_logits);
 #if !STRIX_HAS_VULKAN
     (void)out_logits;
@@ -2946,6 +2946,7 @@ bool Qwen4Runner::eval_lm_head_from_final_hidden(float* out_logits) {
     rt_.cmd_barrier_host_read(work_cb_);
     rt_.end_cmd(work_cb_);
     rt_.submit_and_wait(work_cb_);
+    if (rt_.is_device_lost()) return false;
     if (out_logits) {
         std::memcpy(out_logits, sc.logits.host_ptr, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
     }
@@ -3400,7 +3401,7 @@ void Qwen4Runner::record_prerecorded_single_cb() {
 
 bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits,
                           bool compute_logits, PrefillCoordHook* coord_hook) {
-    if (!initialized_ || !tokens || n_tokens <= 0) return false;
+    if (!initialized_ || rt_.is_device_lost() || !tokens || n_tokens <= 0) return false;
     if (nemochonk_) {
         (void)coord_hook;
         const bool ok = nemochonk_->prefill(tokens, n_tokens, start_pos, out_logits, compute_logits);
@@ -3532,6 +3533,10 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
                 rt_.cmd_barrier_host_read(work_cb_);
                 rt_.end_cmd(work_cb_);
                 rt_.submit_and_wait(work_cb_);
+                if (rt_.is_device_lost()) {
+                    ple_.wait_prefetch_batch();
+                    return false;
+                }
                 rt_.begin_cmd(work_cb_, true);
                 rt_.cmd_barrier_transfer_to_compute(work_cb_);
             }
@@ -3627,6 +3632,7 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
         rt_.end_cmd(work_cb_);
         rt_.submit_and_wait(work_cb_);
         ple_.wait_prefetch_batch();
+        if (rt_.is_device_lost()) return false;
 
         const int32_t chunk_start_pos = start_pos + offset;
         offset += chunk;
@@ -3713,6 +3719,7 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
 }
 
 int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_logits, bool compute_full_lmhead) {
+    if (rt_.is_device_lost()) return -1;
     if (nemochonk_) {
         const int32_t tok = nemochonk_->forward_single(token_id, pos, out_logits, compute_full_lmhead);
         cur_pos_ = nemochonk_->current_pos();
@@ -3802,6 +3809,7 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
         rt_.end_cmd(work_cb_);
         rt_.submit_and_wait(work_cb_);
     }
+    if (rt_.is_device_lost()) return -1;
 
     cur_pos_ = pos + 1;
     high_water_pos_ = std::max(high_water_pos_, cur_pos_);
@@ -3829,7 +3837,7 @@ int32_t Qwen4Runner::forward_single_latent(const float* soft_embed,
                                            float* out_logits,
                                            bool compute_full_lmhead,
                                            float* out_hidden) {
-    if (!initialized_ || !soft_embed) return -1;
+    if (!initialized_ || !soft_embed || rt_.is_device_lost()) return -1;
 #if !STRIX_HAS_VULKAN
     (void)pos; (void)out_logits; (void)compute_full_lmhead; (void)out_hidden;
     return -1;
@@ -3897,6 +3905,7 @@ int32_t Qwen4Runner::forward_single_latent(const float* soft_embed,
         rt_.end_cmd(work_cb_);
         rt_.submit_and_wait(work_cb_);
     }
+    if (rt_.is_device_lost()) return -1;
 
     cur_pos_ = pos + 1;
     high_water_pos_ = std::max(high_water_pos_, cur_pos_);
@@ -3926,7 +3935,7 @@ bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
                                       int32_t n_nodes,
                                       int32_t start_pos,
                                       bool compute_full_lmhead) {
-    if (!initialized_ || n_nodes <= 0 || n_nodes > weights_.cfg.max_verify_k) return false;
+    if (!initialized_ || rt_.is_device_lost() || n_nodes <= 0 || n_nodes > weights_.cfg.max_verify_k) return false;
     if (nemochonk_) {
         return nemochonk_->forward_verify_tree(tokens, parents, node_pos, n_nodes, start_pos, compute_full_lmhead);
     }
@@ -3977,7 +3986,7 @@ bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
     if (opts_.use_prerecorded_cb && single_cb_valid_ && compute_full_lmhead &&
         n_nodes >= 2 && n_nodes <= kMaxPreRecVerifyK) {
         rt_.submit_and_wait(verify_cb_[n_nodes - 2]);
-        return true;
+        return !rt_.is_device_lost();
     }
 
     rt_.begin_cmd(work_cb_, true);
@@ -4020,7 +4029,7 @@ bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
     rt_.cmd_barrier_host_read(work_cb_);
     rt_.end_cmd(work_cb_);
     rt_.submit_and_wait(work_cb_);
-    return true;
+    return !rt_.is_device_lost();
 #endif
 }
 
@@ -4028,7 +4037,7 @@ bool Qwen4Runner::commit_verify_path(const int32_t* tokens,
                                      const int32_t* accept_nodes,
                                      int32_t n_accept,
                                      int32_t start_pos) {
-    if (!initialized_ || n_accept <= 0) return false;
+    if (!initialized_ || rt_.is_device_lost() || n_accept <= 0) return false;
     if (nemochonk_) {
         const bool ok = nemochonk_->commit_verify_path(tokens, accept_nodes, n_accept, start_pos);
         cur_pos_ = nemochonk_->current_pos();
@@ -4185,6 +4194,7 @@ bool Qwen4Runner::commit_verify_path(const int32_t* tokens,
     rt_.end_cmd(work_cb_);
     rt_.submit_and_wait(work_cb_);
     ctrl->flags = 0u;
+    if (rt_.is_device_lost()) return false;
 
     cur_pos_ = start_pos + n_accept;
     high_water_pos_ = std::max(high_water_pos_, cur_pos_);
@@ -4206,7 +4216,7 @@ bool Qwen4Runner::mtp_draft_step(int32_t token_id,
                                  int32_t* out_top2,
                                  float* out_top1_prob,
                                  float* out_top2_prob) {
-    if (!initialized_ || !weights_.has_mtp_layer) return false;
+    if (!initialized_ || rt_.is_device_lost() || !weights_.has_mtp_layer) return false;
     if (nemochonk_) {
         const bool ok = nemochonk_->mtp_draft_step(token_id, mtp_pos, h_in_slot, h_out_slot,
                                                    out_top1, out_top2, out_top1_prob, out_top2_prob);
@@ -4323,6 +4333,7 @@ bool Qwen4Runner::mtp_draft_step(int32_t token_id,
         record_mtp_cb(work_cb_, /*one_time=*/true, /*use_ctrl=*/false);
         rt_.submit_and_wait(work_cb_);
     }
+    if (rt_.is_device_lost()) return false;
     high_water_pos_ = std::max(high_water_pos_, mtp_pos + 1);
 
     if (use_cpu_sl) {

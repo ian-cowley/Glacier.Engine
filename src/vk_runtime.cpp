@@ -414,6 +414,15 @@ VkRuntime::~VkRuntime() {
     destroy();
 }
 
+void VkRuntime::mark_device_lost(const char* op, VkResult res) noexcept {
+    if (!device_lost_.exchange(true, std::memory_order_acq_rel)) {
+        std::fprintf(stderr,
+                     "[strix][FATAL] Vulkan device lost during %s (VkResult=%d). Refusing further GPU submits.\n",
+                     op ? op : "unknown", static_cast<int>(res));
+        std::fflush(stderr);
+    }
+}
+
 #if !STRIX_HAS_VULKAN
 
 bool VkRuntime::init(int /*device_ordinal*/, std::string* err, bool /*allow_dozen_override*/) {
@@ -439,6 +448,7 @@ void VkRuntime::destroy() {
     transfer_fence_ = VK_NULL_HANDLE;
     pfn_get_bda_ = nullptr;
     pfn_get_fence_status_ = nullptr;
+    device_lost_.store(false, std::memory_order_release);
     caps_ = {};
 }
 
@@ -514,6 +524,7 @@ void VkRuntime::wait_idle() {}
 
 bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_override) {
     destroy();
+    device_lost_.store(false, std::memory_order_release);
 
     uint32_t loader_api = VK_API_VERSION_1_1;
     if (vkEnumerateInstanceVersion(&loader_api) != VK_SUCCESS) {
@@ -977,6 +988,7 @@ void VkRuntime::destroy() {
     has_dedicated_transfer_queue_ = false;
     pfn_get_bda_ = nullptr;
     pfn_get_fence_status_ = nullptr;
+    device_lost_.store(false, std::memory_order_release);
     caps_ = {};
 }
 
@@ -1259,7 +1271,7 @@ bool VkRuntime::submit_async_copy_regions(TransferStagingBuffer& slot,
                                           const size_t* sizes,
                                           uint32_t count,
                                           uint64_t timeline_signal_value) {
-    if (device_ == VK_NULL_HANDLE || transfer_queue_ == VK_NULL_HANDLE || !slot.valid() || !dst.valid()) {
+    if (is_device_lost() || device_ == VK_NULL_HANDLE || transfer_queue_ == VK_NULL_HANDLE || !slot.valid() || !dst.valid()) {
         return false;
     }
     if (count == 0) return true;
@@ -1308,7 +1320,9 @@ bool VkRuntime::submit_async_copy_regions(TransferStagingBuffer& slot,
         return false;
     }
 
-    if (vkResetFences(device_, 1, &slot.fence) != VK_SUCCESS) {
+    const VkResult reset_res = vkResetFences(device_, 1, &slot.fence);
+    if (reset_res != VK_SUCCESS) {
+        if (reset_res == VK_ERROR_DEVICE_LOST) mark_device_lost("vkResetFences(transfer)", reset_res);
         return false;
     }
 
@@ -1338,6 +1352,7 @@ bool VkRuntime::submit_async_copy_regions(TransferStagingBuffer& slot,
         res = vkQueueSubmit(transfer_queue_, 1, &si, slot.fence);
     }
     if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) mark_device_lost("vkQueueSubmit(transfer)", res);
         return false;
     }
     slot.in_flight = true;
@@ -1345,24 +1360,46 @@ bool VkRuntime::submit_async_copy_regions(TransferStagingBuffer& slot,
 }
 
 bool VkRuntime::poll_transfer_fence(TransferStagingBuffer& slot) {
+    if (is_device_lost()) {
+        slot.in_flight = false;
+        return false;
+    }
     if (!slot.in_flight) return true;
     if (device_ == VK_NULL_HANDLE || slot.fence == VK_NULL_HANDLE) return false;
     PFN_vkGetFenceStatus get_status = pfn_get_fence_status_ ? pfn_get_fence_status_ : vkGetFenceStatus;
-    if (get_status(device_, slot.fence) == VK_SUCCESS) {
+    const VkResult st = get_status(device_, slot.fence);
+    if (st == VK_SUCCESS) {
         slot.in_flight = false;
         return true;
+    }
+    if (st == VK_ERROR_DEVICE_LOST) {
+        slot.in_flight = false;
+        mark_device_lost("vkGetFenceStatus(transfer)", st);
     }
     return false;
 }
 
 bool VkRuntime::wait_transfer_fence(TransferStagingBuffer& slot, uint64_t timeout_ns) {
+    if (is_device_lost()) {
+        slot.in_flight = false;
+        return false;
+    }
     if (!slot.in_flight) return true;
     if (device_ == VK_NULL_HANDLE || slot.fence == VK_NULL_HANDLE) return false;
     wait_fence(slot.fence, timeout_ns);
+    if (is_device_lost()) {
+        slot.in_flight = false;
+        return false;
+    }
     PFN_vkGetFenceStatus get_status = pfn_get_fence_status_ ? pfn_get_fence_status_ : vkGetFenceStatus;
-    if (get_status(device_, slot.fence) == VK_SUCCESS) {
+    const VkResult st = get_status(device_, slot.fence);
+    if (st == VK_SUCCESS) {
         slot.in_flight = false;
         return true;
+    }
+    if (st == VK_ERROR_DEVICE_LOST) {
+        slot.in_flight = false;
+        mark_device_lost("vkGetFenceStatus(wait_transfer)", st);
     }
     return false;
 }
@@ -1726,18 +1763,29 @@ void VkRuntime::set_fence_spin_us(uint64_t us) {
 }
 
 double VkRuntime::submit_and_wait(VkCommandBuffer cb, VkFence fence) {
+    if (is_device_lost() || device_ == VK_NULL_HANDLE || queue_ == VK_NULL_HANDLE) {
+        return 0.0;
+    }
     VkFence f = (fence != VK_NULL_HANDLE) ? fence : default_fence_;
     auto t0 = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(compute_queue_mutex_);
-        vkResetFences(device_, 1, &f);
+        const VkResult r_reset = vkResetFences(device_, 1, &f);
+        if (r_reset != VK_SUCCESS) {
+            if (r_reset == VK_ERROR_DEVICE_LOST) mark_device_lost("vkResetFences", r_reset);
+            return 0.0;
+        }
 
         VkSubmitInfo si{};
         si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers    = &cb;
 
-        vkQueueSubmit(queue_, 1, &si, f);
+        const VkResult r_sub = vkQueueSubmit(queue_, 1, &si, f);
+        if (r_sub != VK_SUCCESS) {
+            if (r_sub == VK_ERROR_DEVICE_LOST) mark_device_lost("vkQueueSubmit", r_sub);
+            return 0.0;
+        }
     }
     wait_fence(f, UINT64_MAX);
     auto t1 = std::chrono::steady_clock::now();
@@ -1745,23 +1793,34 @@ double VkRuntime::submit_and_wait(VkCommandBuffer cb, VkFence fence) {
 }
 
 void VkRuntime::submit_async(VkCommandBuffer cb, VkFence fence) {
+    if (is_device_lost() || device_ == VK_NULL_HANDLE || queue_ == VK_NULL_HANDLE) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(compute_queue_mutex_);
-    vkResetFences(device_, 1, &fence);
+    const VkResult r_reset = vkResetFences(device_, 1, &fence);
+    if (r_reset != VK_SUCCESS) {
+        if (r_reset == VK_ERROR_DEVICE_LOST) mark_device_lost("vkResetFences(async)", r_reset);
+        return;
+    }
     VkSubmitInfo si{};
     si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers    = &cb;
-    vkQueueSubmit(queue_, 1, &si, fence);
+    const VkResult r_sub = vkQueueSubmit(queue_, 1, &si, fence);
+    if (r_sub == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost("vkQueueSubmit(async)", r_sub);
+    }
 }
 
 void VkRuntime::wait_fence(VkFence fence, uint64_t timeout_ns) {
-    if (device_ == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) {
+    if (is_device_lost() || device_ == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) {
         return;
     }
 
     // Legacy kernel-sleep path when STRIX_FENCE_SPIN_US=0 or zero timeout.
     if (fence_spin_ns_ == 0ULL || timeout_ns == 0ULL) {
-        vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
+        const VkResult wr = vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
+        if (wr == VK_ERROR_DEVICE_LOST) mark_device_lost("vkWaitForFences", wr);
         return;
     }
 
@@ -1770,6 +1829,7 @@ void VkRuntime::wait_fence(VkFence fence, uint64_t timeout_ns) {
     // Fast path: check once before reading the clock.
     VkResult st = get_status(device_, fence);
     if (st == VK_SUCCESS || st != VK_NOT_READY) {
+        if (st == VK_ERROR_DEVICE_LOST) mark_device_lost("vkGetFenceStatus", st);
         return;
     }
 
@@ -1789,29 +1849,33 @@ void VkRuntime::wait_fence(VkFence fence, uint64_t timeout_ns) {
 
         st = get_status(device_, fence);
         if (st == VK_SUCCESS || st != VK_NOT_READY) {
+            if (st == VK_ERROR_DEVICE_LOST) mark_device_lost("vkGetFenceStatus(spin)", st);
             return;
         }
 
         const auto now = std::chrono::steady_clock::now();
         if (now >= spin_deadline) {
+            VkResult wr = VK_SUCCESS;
             if (timeout_ns == UINT64_MAX) {
-                vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+                wr = vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
             } else {
                 const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - spin_start).count();
                 if (elapsed_ns < 0) {
-                    vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
+                    wr = vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
                 } else if (static_cast<uint64_t>(elapsed_ns) < timeout_ns) {
-                    vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns - static_cast<uint64_t>(elapsed_ns));
+                    wr = vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns - static_cast<uint64_t>(elapsed_ns));
                 }
             }
+            if (wr == VK_ERROR_DEVICE_LOST) mark_device_lost("vkWaitForFences(fallback)", wr);
             return;
         }
     }
 }
 
 void VkRuntime::wait_idle() {
-    if (device_ != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device_);
+    if (device_ != VK_NULL_HANDLE && !is_device_lost()) {
+        const VkResult r = vkDeviceWaitIdle(device_);
+        if (r == VK_ERROR_DEVICE_LOST) mark_device_lost("vkDeviceWaitIdle", r);
     }
 }
 

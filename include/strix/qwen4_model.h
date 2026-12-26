@@ -400,6 +400,60 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
 void reset_qwen4_state(VkRuntime& rt, Qwen4Scratch& scratch);
 
 // ============================================================================
+// Pure Vulkan Dispatch Policy Helpers (unit-testable without a Vulkan ICD)
+// ============================================================================
+inline bool should_use_dp4a_linear(bool has_dp4a,
+                                   uint32_t qt,
+                                   uint32_t k,
+                                   uint32_t batch,
+                                   uint64_t x_f32_bda,
+                                   uint64_t x_q8_q_bda,
+                                   uint64_t x_q8_ds_bda) noexcept {
+    if (!has_dp4a || qt >= 5u || x_q8_q_bda == 0ul || x_q8_ds_bda == 0ul || ((k & 31u) != 0u)) {
+        return false;
+    }
+    // Phase 5A Hybrid Precision prefers direct FP32 for B<=5 Q8_0 (qt==3) when FP32 activations
+    // are supplied. When x_f32_bda == 0ul (caller supplied pre-quantized Q8_1 activations, e.g.
+    // fused-Q8 shared_gate_up -> ffn_down_shexp), we MUST use DP4A so we never read BDA 0x0.
+    return (x_f32_bda == 0ul) || (qt != 3u) || (batch > 5u && k >= 256u) || (k == 256u);
+}
+
+inline bool can_use_fused_q8_gate_up(bool has_dp4a,
+                                     bool use_wmma_moe,
+                                     bool has_had_down,
+                                     bool use_moe_b1_fused,
+                                     uint32_t d,
+                                     uint32_t f,
+                                     uint32_t sf,
+                                     uint32_t batch,
+                                     uint32_t qg,
+                                     uint32_t qu,
+                                     uint32_t qd,
+                                     uint32_t qsg,
+                                     uint32_t qsu,
+                                     uint32_t qsd) noexcept {
+    if (use_wmma_moe || has_had_down || !has_dp4a) {
+        return false;
+    }
+    if (((f & 31u) != 0u) || ((sf & 31u) != 0u)) {
+        return false;
+    }
+    // Both routed and shared down projections must accept pre-quantized Q8_1 DP4A inputs so
+    // cmd_linear(ffn_down_shexp, x_f32_bda=0ul, ...) can never fall through to FP32/BF16 with 0x0.
+    const bool routed_down_ok = (qd < 5u) && ((qd == 3u) || ((f & 255u) == 0u));
+    const bool shared_down_ok =
+        ((qsd < 5u) && ((qsd == 3u) || ((sf & 255u) == 0u))) ||
+        ((qsd == 5u) && ((sf & 255u) == 0u));
+    if (!routed_down_ok || !shared_down_ok) {
+        return false;
+    }
+    if (batch > 1u) {
+        return true;
+    }
+    return use_moe_b1_fused && (qg < 5u && qu < 5u && qsg < 5u && qsu < 5u) && ((d & 255u) == 0u);
+}
+
+// ============================================================================
 // Vulkan Kernel Dispatch Interface
 // Implemented by vk-kernels (@host-probe) in src/vk_kernels.cpp + shaders/*.comp
 // ============================================================================
