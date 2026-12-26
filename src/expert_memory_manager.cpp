@@ -11,6 +11,7 @@
 #include <malloc.h>
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -454,6 +455,37 @@ uint64_t query_os_available_ram_bytes() noexcept {
 #endif
 }
 
+size_t release_mmap_interior_pages(const void* ptr, size_t byte_size, bool is_file_mmap) noexcept {
+    if (!is_file_mmap || ptr == nullptr || byte_size == 0) {
+        return 0;
+    }
+#if defined(__linux__)
+    const long raw_pg = ::sysconf(_SC_PAGESIZE);
+    const size_t page_size = (raw_pg > 0) ? static_cast<size_t>(raw_pg) : 4096ULL;
+    if (page_size == 0 || (page_size & (page_size - 1ULL)) != 0ULL) {
+        return 0;
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr > std::numeric_limits<uintptr_t>::max() - byte_size) {
+        return 0;
+    }
+    const uintptr_t end_addr = addr + byte_size;
+    if (addr > std::numeric_limits<uintptr_t>::max() - (page_size - 1ULL)) {
+        return 0;
+    }
+    const uintptr_t aligned_start = (addr + (page_size - 1ULL)) & ~(page_size - 1ULL);
+    const uintptr_t aligned_end   = end_addr & ~(page_size - 1ULL);
+    if (aligned_end <= aligned_start) {
+        return 0;
+    }
+    const size_t len = static_cast<size_t>(aligned_end - aligned_start);
+    if (::madvise(reinterpret_cast<void*>(aligned_start), len, MADV_DONTNEED) == 0) {
+        return len;
+    }
+#endif
+    return 0;
+}
+
 ExpertMemoryBudgets compute_expert_memory_budgets(const ExpertMemoryConfig& cfg,
                                                   bool has_large_rebar_uma,
                                                   uint64_t device_local_bytes) noexcept {
@@ -549,12 +581,14 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
     slot_size_bytes_ = align_up_size(cfg.slot_size_bytes, kSlotAlignmentBytes);
 
     telemetry_.tier0_hits.store(0, std::memory_order_relaxed);
+    telemetry_.tier0_misses.store(0, std::memory_order_relaxed);
     telemetry_.tier1_hits.store(0, std::memory_order_relaxed);
     telemetry_.tier2_reads.store(0, std::memory_order_relaxed);
     telemetry_.cpu_split_events.store(0, std::memory_order_relaxed);
     telemetry_.evictions.store(0, std::memory_order_relaxed);
     telemetry_.dma_promotions.store(0, std::memory_order_relaxed);
     telemetry_.profile_seeded.store(0, std::memory_order_relaxed);
+    telemetry_.host_bytes_released.store(0, std::memory_order_relaxed);
 
     bool has_rebar = false;
     uint64_t dev_local = 0;
@@ -804,6 +838,7 @@ void ExpertMemoryManager::shutdown() {
         tier0_host_slabs_.clear();
         tier0_slots_.clear();
         key_to_tier0_.clear();
+        miss_tracker_.clear();
 
         tier1_vk_arena_ = {};
         tier1_host_arena_.reset();
@@ -1164,9 +1199,9 @@ bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSlice
 
     if (need_seed_upload) {
         std::vector<uint8_t> tmp;
-        const uint8_t* ptr = src.host_ptr;
+        const uint8_t* ptr = (src.part_count == 0u) ? src.host_ptr : nullptr;
         size_t sz = src.byte_size;
-        if (!ptr) {
+        if (!ptr && src.part_count == 0u) {
             tmp.resize(sz);
             if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
                 if (err) *err = "Failed reading seeded Tier 2 expert slice";
@@ -1174,18 +1209,25 @@ bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSlice
             }
             ptr = tmp.data();
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = key_to_tier0_.find(key);
-        if (it != key_to_tier0_.end() && it->second == seed_slot_idx) {
-            Tier0Slot& slot = tier0_slots_[seed_slot_idx];
-            if (slot.seeded_pending_load) {
-                if (!upload_tier0_slot_sync(slot, ptr, sz)) {
-                    if (err) *err = "Failed uploading seeded expert to Tier 0";
-                    return false;
+        bool uploaded = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = key_to_tier0_.find(key);
+            if (it != key_to_tier0_.end() && it->second == seed_slot_idx) {
+                Tier0Slot& slot = tier0_slots_[seed_slot_idx];
+                if (slot.seeded_pending_load) {
+                    if (!upload_tier0_source_sync(slot, src, ptr, sz)) {
+                        if (err) *err = "Failed uploading seeded expert to Tier 0";
+                        return false;
+                    }
+                    slot.seeded_pending_load = false;
+                    slot.tier = ExpertResidencyTier::Tier0Device;
+                    uploaded = true;
                 }
-                slot.seeded_pending_load = false;
-                slot.tier = ExpertResidencyTier::Tier0Device;
             }
+        }
+        if (uploaded) {
+            maybe_release_source_host_pages(src);
         }
     }
     return true;
@@ -1315,6 +1357,14 @@ bool ExpertMemoryManager::load_source_bytes_unlocked(const ExpertSliceSource& sr
                                                      size_t max_bytes,
                                                      size_t* out_bytes) {
     if (!src.valid() || !dst || max_bytes < src.byte_size) return false;
+    if (src.part_count > 0u) {
+        auto* dst_u8 = static_cast<uint8_t*>(dst);
+        for (uint32_t i = 0; i < src.part_count; ++i) {
+            std::memcpy(dst_u8 + src.parts[i].dst_offset, src.parts[i].host_ptr, src.parts[i].byte_size);
+        }
+        if (out_bytes) *out_bytes = src.byte_size;
+        return true;
+    }
     if (src.host_ptr != nullptr) {
         std::memcpy(dst, src.host_ptr, src.byte_size);
         if (out_bytes) *out_bytes = src.byte_size;
@@ -1340,6 +1390,56 @@ bool ExpertMemoryManager::upload_tier0_slot_sync(Tier0Slot& slot, const void* sr
         return true;
     }
     return false;
+}
+
+bool ExpertMemoryManager::upload_tier0_source_sync(Tier0Slot& slot,
+                                                   const ExpertSliceSource& src,
+                                                   const void* materialized_bytes,
+                                                   size_t bytes) {
+    if (src.part_count > 0u) {
+        if (src.byte_size == 0 || src.byte_size > slot_size_bytes_) return false;
+        // Fast path: copy each packed sub-tensor directly into slab offset (zero intermediate copy!)
+        if (slot.host_ptr != nullptr) {
+            auto* dst = static_cast<uint8_t*>(slot.host_ptr);
+            for (uint32_t i = 0; i < src.part_count; ++i) {
+                std::memcpy(dst + src.parts[i].dst_offset, src.parts[i].host_ptr, src.parts[i].byte_size);
+            }
+            return true;
+        }
+#if STRIX_HAS_VULKAN
+        if (vk_ && vk_->device() != VK_NULL_HANDLE && slot.slab_idx < tier0_slabs_.size()) {
+            std::lock_guard<std::mutex> xlk(vk_transfer_mu_);
+            for (uint32_t i = 0; i < src.part_count; ++i) {
+                if (!vk_->upload_to_buffer(tier0_slabs_[slot.slab_idx],
+                                           src.parts[i].host_ptr,
+                                           src.parts[i].byte_size,
+                                           slot.offset_in_slab + src.parts[i].dst_offset)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+#endif
+        return false;
+    }
+    return upload_tier0_slot_sync(slot, materialized_bytes, bytes);
+}
+
+void ExpertMemoryManager::maybe_release_source_host_pages(const ExpertSliceSource& src) noexcept {
+    if (!cfg_.release_host_pages_on_upload || !src.is_file_mmap) {
+        return;
+    }
+    size_t released = 0;
+    if (src.part_count > 0u) {
+        for (uint32_t i = 0; i < src.part_count; ++i) {
+            released += release_mmap_interior_pages(src.parts[i].host_ptr, src.parts[i].byte_size, true);
+        }
+    } else if (src.host_ptr != nullptr) {
+        released += release_mmap_interior_pages(src.host_ptr, src.byte_size, true);
+    }
+    if (released > 0) {
+        telemetry_.host_bytes_released.fetch_add(static_cast<uint64_t>(released), std::memory_order_relaxed);
+    }
 }
 
 void ExpertMemoryManager::retire_completed_staging_locked() {
@@ -1768,6 +1868,7 @@ void ExpertMemoryManager::wait_and_resolve(uint32_t layer,
         if (out_slot_bdas) out_slot_bdas[i] = 0;
         if (out_miss_indices) out_miss_indices[misses] = i;
         ++misses;
+        telemetry_.tier0_misses.fetch_add(1, std::memory_order_relaxed);
 
         if (key_to_tier1_.find(key) != key_to_tier1_.end()) {
             telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
@@ -1808,9 +1909,9 @@ uint32_t ExpertMemoryManager::promote_to_tier0(ExpertKey key, uint64_t* out_bda)
     }
 
     std::vector<uint8_t> tmp;
-    const uint8_t* ptr = src.host_ptr;
+    const uint8_t* ptr = (src.part_count == 0u) ? src.host_ptr : nullptr;
     size_t sz = src.byte_size;
-    if (!ptr) {
+    if (!ptr && src.part_count == 0u) {
         tmp.resize(sz);
         if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
             return UINT32_MAX;
@@ -1818,43 +1919,194 @@ uint32_t ExpertMemoryManager::promote_to_tier0(ExpertKey key, uint64_t* out_bda)
         ptr = tmp.data();
     }
 
-    std::unique_lock<std::mutex> lk(mu_);
-    // Re-check if another thread promoted or started DMA for `key` while we loaded bytes.
-    auto it_re = key_to_tier0_.find(key);
-    if (it_re != key_to_tier0_.end()) {
-        Tier0Slot& sr = tier0_slots_[it_re->second];
-        if (sr.tier == ExpertResidencyTier::InFlightDma && sr.inflight_ring_idx != UINT32_MAX) {
-            const uint32_t ridx = sr.inflight_ring_idx;
-            wait_staging_slot_locked(ridx, lk);
-            it_re = key_to_tier0_.find(key);
-        }
+    uint32_t final_slot = UINT32_MAX;
+    bool did_upload = false;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        // Re-check if another thread promoted or started DMA for `key` while we loaded bytes.
+        auto it_re = key_to_tier0_.find(key);
         if (it_re != key_to_tier0_.end()) {
-            Tier0Slot& sr2 = tier0_slots_[it_re->second];
-            if (sr2.tier == ExpertResidencyTier::Tier0Device && !sr2.seeded_pending_load) {
-                if (out_bda) *out_bda = sr2.bda;
-                return it_re->second;
+            Tier0Slot& sr = tier0_slots_[it_re->second];
+            if (sr.tier == ExpertResidencyTier::InFlightDma && sr.inflight_ring_idx != UINT32_MAX) {
+                const uint32_t ridx = sr.inflight_ring_idx;
+                wait_staging_slot_locked(ridx, lk);
+                it_re = key_to_tier0_.find(key);
+            }
+            if (it_re != key_to_tier0_.end()) {
+                Tier0Slot& sr2 = tier0_slots_[it_re->second];
+                if (sr2.tier == ExpertResidencyTier::Tier0Device && !sr2.seeded_pending_load) {
+                    if (out_bda) *out_bda = sr2.bda;
+                    return it_re->second;
+                }
             }
         }
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0);
+        if (slot_idx == UINT32_MAX) {
+            return UINT32_MAX;
+        }
+        Tier0Slot& s = tier0_slots_[slot_idx];
+        if (!upload_tier0_source_sync(s, src, ptr, sz)) {
+            key_to_tier0_.erase(key);
+            s.occupied = false;
+            s.key = {};
+            return UINT32_MAX;
+        }
+        s.tier = ExpertResidencyTier::Tier0Device;
+        s.seeded_pending_load = false;
+        s.inflight_ring_idx = UINT32_MAX;
+        s.inflight_seq = 0;
+        s.last_step = current_step_;
+        if (out_bda) *out_bda = s.bda;
+        telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+        final_slot = slot_idx;
+        did_upload = true;
     }
-    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0);
-    if (slot_idx == UINT32_MAX) {
+    if (did_upload) {
+        maybe_release_source_host_pages(src);
+    }
+    return final_slot;
+}
+
+uint32_t ExpertMemoryManager::admit_and_promote_to_tier0(ExpertKey key, uint64_t* out_bda, bool pin_on_success) {
+    if (out_bda) *out_bda = 0;
+    if (!initialized_ || tier0_slots_.empty() || is_layer_forced_cpu(key.layer())) {
         return UINT32_MAX;
     }
-    Tier0Slot& s = tier0_slots_[slot_idx];
-    if (!upload_tier0_slot_sync(s, ptr, sz)) {
-        key_to_tier0_.erase(key);
-        s.occupied = false;
-        s.key = {};
-        return UINT32_MAX;
+
+    ExpertSliceSource src{};
+    double init_freq = 1.0;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it0 = key_to_tier0_.find(key);
+        if (it0 != key_to_tier0_.end()) {
+            Tier0Slot& s = tier0_slots_[it0->second];
+            if (s.tier == ExpertResidencyTier::InFlightDma && s.inflight_ring_idx != UINT32_MAX) {
+                const uint32_t ridx = s.inflight_ring_idx;
+                wait_staging_slot_locked(ridx, lk);
+                it0 = key_to_tier0_.find(key);
+            }
+            if (it0 != key_to_tier0_.end()) {
+                Tier0Slot& s2 = tier0_slots_[it0->second];
+                if (s2.tier == ExpertResidencyTier::Tier0Device && !s2.seeded_pending_load) {
+                    if (pin_on_success) ++s2.pin_count;
+                    s2.freq += 1.0;
+                    s2.last_step = current_step_;
+                    if (out_bda) *out_bda = s2.bda;
+                    return it0->second;
+                }
+            }
+        }
+
+        auto sit = sources_.find(key);
+        if (sit == sources_.end()) return UINT32_MAX;
+
+        // Strata N-hit admission filter: during cold fill (pool not yet full), admit immediately.
+        // Once Tier 0 is full, require `admission_min_hits` decayed misses before evicting a hot slab.
+        const bool pool_full = (key_to_tier0_.size() >= tier0_slots_.size());
+        if (pool_full && cfg_.admission_min_hits > 1u) {
+            if (miss_tracker_.size() >= 65536u && miss_tracker_.find(key) == miss_tracker_.end()) {
+                const double tau = std::max(1.0, cfg_.lfu_decay_tau);
+                for (auto mit = miss_tracker_.begin(); mit != miss_tracker_.end(); ) {
+                    const uint64_t dt = (current_step_ >= mit->second.last_step)
+                        ? (current_step_ - mit->second.last_step) : 0ULL;
+                    const double dec = mit->second.count * std::exp2(-static_cast<double>(dt) / tau);
+                    if (dec < 0.25) {
+                        mit = miss_tracker_.erase(mit);
+                    } else {
+                        ++mit;
+                    }
+                }
+            }
+            MissEntry& me = miss_tracker_[key];
+            const double tau = std::max(1.0, cfg_.lfu_decay_tau);
+            if (me.last_step > 0 && current_step_ >= me.last_step) {
+                const uint64_t dt = current_step_ - me.last_step;
+                me.count = me.count * std::exp2(-static_cast<double>(dt) / tau) + 1.0;
+            } else {
+                me.count += 1.0;
+            }
+            me.last_step = current_step_;
+            if (me.count + 1e-9 < static_cast<double>(cfg_.admission_min_hits)) {
+                return UINT32_MAX;
+            }
+            // W-TinyLFU / Strata frequency-gated eviction: never evict a resident slab whose
+            // recency-decayed score is strictly higher than the candidate's decayed miss frequency!
+            const uint32_t candidate_victim = select_tier0_victim_locked();
+            if (candidate_victim == UINT32_MAX) {
+                return UINT32_MAX;
+            }
+            if (tier0_slots_[candidate_victim].occupied) {
+                const double victim_score = compute_eviction_score(tier0_slots_[candidate_victim]);
+                if (me.count + 1e-9 < victim_score) {
+                    return UINT32_MAX;
+                }
+            }
+            init_freq = me.count;
+            miss_tracker_.erase(key);
+        }
+        src = sit->second;
     }
-    s.tier = ExpertResidencyTier::Tier0Device;
-    s.seeded_pending_load = false;
-    s.inflight_ring_idx = UINT32_MAX;
-    s.inflight_seq = 0;
-    s.last_step = current_step_;
-    if (out_bda) *out_bda = s.bda;
-    telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
-    return slot_idx;
+
+    std::vector<uint8_t> tmp;
+    const uint8_t* ptr = (src.part_count == 0u) ? src.host_ptr : nullptr;
+    size_t sz = src.byte_size;
+    if (!ptr && src.part_count == 0u) {
+        tmp.resize(sz);
+        if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+            return UINT32_MAX;
+        }
+        ptr = tmp.data();
+    }
+
+    uint32_t final_slot = UINT32_MAX;
+    bool did_upload = false;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it_re = key_to_tier0_.find(key);
+        if (it_re != key_to_tier0_.end()) {
+            Tier0Slot& sr = tier0_slots_[it_re->second];
+            if (sr.tier == ExpertResidencyTier::InFlightDma && sr.inflight_ring_idx != UINT32_MAX) {
+                const uint32_t ridx = sr.inflight_ring_idx;
+                wait_staging_slot_locked(ridx, lk);
+                it_re = key_to_tier0_.find(key);
+            }
+            if (it_re != key_to_tier0_.end()) {
+                Tier0Slot& sr2 = tier0_slots_[it_re->second];
+                if (sr2.tier == ExpertResidencyTier::Tier0Device && !sr2.seeded_pending_load) {
+                    if (pin_on_success) ++sr2.pin_count;
+                    if (out_bda) *out_bda = sr2.bda;
+                    return it_re->second;
+                }
+            }
+        }
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_freq);
+        if (slot_idx == UINT32_MAX) {
+            return UINT32_MAX;
+        }
+        Tier0Slot& s = tier0_slots_[slot_idx];
+        if (!upload_tier0_source_sync(s, src, ptr, sz)) {
+            key_to_tier0_.erase(key);
+            s.occupied = false;
+            s.key = {};
+            return UINT32_MAX;
+        }
+        s.tier = ExpertResidencyTier::Tier0Device;
+        s.seeded_pending_load = false;
+        s.inflight_ring_idx = UINT32_MAX;
+        s.inflight_seq = 0;
+        s.last_step = current_step_;
+        if (pin_on_success) {
+            ++s.pin_count;
+        }
+        if (out_bda) *out_bda = s.bda;
+        telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
+        final_slot = slot_idx;
+        did_upload = true;
+    }
+    if (did_upload) {
+        maybe_release_source_host_pages(src);
+    }
+    return final_slot;
 }
 
 void ExpertMemoryManager::release_pins(uint32_t layer, const uint32_t* expert_ids, uint32_t k) {
@@ -2040,24 +2292,28 @@ void* ExpertMemoryManager::slot_host_ptr(uint32_t slot_idx) const noexcept {
 
 ExpertMemoryTelemetry ExpertMemoryManager::telemetry() const noexcept {
     ExpertMemoryTelemetry t{};
-    t.tier0_hits       = telemetry_.tier0_hits.load(std::memory_order_relaxed);
-    t.tier1_hits       = telemetry_.tier1_hits.load(std::memory_order_relaxed);
-    t.tier2_reads      = telemetry_.tier2_reads.load(std::memory_order_relaxed);
-    t.cpu_split_events = telemetry_.cpu_split_events.load(std::memory_order_relaxed);
-    t.evictions        = telemetry_.evictions.load(std::memory_order_relaxed);
-    t.dma_promotions   = telemetry_.dma_promotions.load(std::memory_order_relaxed);
-    t.profile_seeded   = telemetry_.profile_seeded.load(std::memory_order_relaxed);
+    t.tier0_hits          = telemetry_.tier0_hits.load(std::memory_order_relaxed);
+    t.tier0_misses        = telemetry_.tier0_misses.load(std::memory_order_relaxed);
+    t.tier1_hits          = telemetry_.tier1_hits.load(std::memory_order_relaxed);
+    t.tier2_reads         = telemetry_.tier2_reads.load(std::memory_order_relaxed);
+    t.cpu_split_events    = telemetry_.cpu_split_events.load(std::memory_order_relaxed);
+    t.evictions           = telemetry_.evictions.load(std::memory_order_relaxed);
+    t.dma_promotions      = telemetry_.dma_promotions.load(std::memory_order_relaxed);
+    t.profile_seeded      = telemetry_.profile_seeded.load(std::memory_order_relaxed);
+    t.host_bytes_released = telemetry_.host_bytes_released.load(std::memory_order_relaxed);
     return t;
 }
 
 void ExpertMemoryManager::reset_telemetry() noexcept {
     telemetry_.tier0_hits.store(0, std::memory_order_relaxed);
+    telemetry_.tier0_misses.store(0, std::memory_order_relaxed);
     telemetry_.tier1_hits.store(0, std::memory_order_relaxed);
     telemetry_.tier2_reads.store(0, std::memory_order_relaxed);
     telemetry_.cpu_split_events.store(0, std::memory_order_relaxed);
     telemetry_.evictions.store(0, std::memory_order_relaxed);
     telemetry_.dma_promotions.store(0, std::memory_order_relaxed);
     telemetry_.profile_seeded.store(0, std::memory_order_relaxed);
+    telemetry_.host_bytes_released.store(0, std::memory_order_relaxed);
 }
 
 bool ExpertMemoryManager::save_profile(const std::string& path, std::string* err) const {

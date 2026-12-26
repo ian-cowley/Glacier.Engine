@@ -473,6 +473,18 @@ if((STRIX_HAS_AVX512 OR STRIX_HAS_NEON) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/
     add_test(NAME test_expert_memory_manager COMMAND test_expert_memory_manager)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expert_slab_cache.cpp")
+    enable_testing()
+    add_executable(test_expert_slab_cache tests/test_expert_slab_cache.cpp)
+    target_include_directories(test_expert_slab_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_expert_slab_cache PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_expert_slab_cache PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_expert_slab_cache PRIVATE strix_core Threads::Threads)
+    add_test(NAME test_expert_slab_cache COMMAND test_expert_slab_cache)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_dispatch_policy.cpp")
     enable_testing()
     add_executable(test_vk_dispatch_policy tests/test_vk_dispatch_policy.cpp)

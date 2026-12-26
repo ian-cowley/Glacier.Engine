@@ -151,7 +151,8 @@ struct Qwen4LayerWeights {
     int32_t layer_idx    = 0;
     bool    is_recurrent = true;
     bool    has_ple      = false;
-    bool    routed_moe_on_cpu = false; // true for tail moe_cpu_layers (ffn_*_exps host-only, bda == 0)
+    bool    routed_moe_on_cpu       = false; // true for tail moe_cpu_layers (ffn_*_exps host-only, bda == 0)
+    bool    routed_moe_dynamic_slab = false; // true for Strata per-expert dynamic VRAM slab cache (ffn_*_exps host-mmap, GPU-hits in Tier 0 slabs)
     int32_t gdn_slot     = -1; // 0..29 for DeltaNet layers
     int32_t qsa_slot     = -1; // 0..9 for trunk QSA, 10 for MTP blk.40
 
@@ -369,7 +370,7 @@ struct Qwen4Scratch {
     VkBufferRef lm_extrema_ids;    // [max_verify_k, 4096] uint32 (Two-Stage Chunk-Extrema LM head)
     VkBufferRef lm_extrema_vals;   // [max_verify_k, 4096] F32
 
-    // Host-cached staging buffer for Tiered CPU-MoE (allocated only when cfg.moe_cpu_layers > 0)
+    // Host-cached staging buffer for Tiered CPU-MoE (allocated only when cfg.moe_cpu_layers > 0 or dynamic slab active)
     struct MoeCpuXferLayout {
         size_t mixed_off        = 0;
         size_t topk_ids_off     = 0;
@@ -382,7 +383,22 @@ struct Qwen4Scratch {
     };
     VkBufferRef      moe_cpu_xfer{};
     MoeCpuXferLayout moe_cpu_layout{};
+
+    // Dynamic per-expert VRAM slab dispatch descriptors (allocated only when --expert-vram-mb > 0)
+    VkBufferRef      moe_slab_descs{};      // host-visible MoeSlabHitDesc[max_batch * top_k]
+    VkBufferRef      moe_slab_tok_ranges{}; // host-visible uint32_t[max_batch * 2] (start, count)
+    VkBufferRef      moe_slab_cpu_out{};    // host-visible float[max_batch * d_model] (CPU-miss partial sum)
 };
+
+// Per-active GPU-hit expert descriptor matching shaders/moe_slab_dispatch.comp std430 layout.
+struct alignas(8) MoeSlabHitDesc {
+    uint64_t gate_bda = 0;
+    uint64_t up_bda   = 0;
+    uint64_t down_bda = 0;
+    uint32_t tok_idx  = 0;
+    float    weight   = 0.0f;
+};
+static_assert(sizeof(MoeSlabHitDesc) == 32, "MoeSlabHitDesc must be 32 bytes (matches GLSL std430)");
 
 // Loader entry points implemented in src/gguf_loader.cpp
 bool load_qwen4_weights(VkRuntime& rt,
@@ -558,6 +574,12 @@ public:
     // batch == 1 uses direct BDA Wave32 MoE GEMV; batch > 1 uses token-grouped MoE + vkCmdDispatchIndirect.
     void cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
                      const Qwen4Config& cfg, uint32_t batch);
+
+    // Strata dynamic per-expert VRAM slab MoE dispatch: executes GPU-hit experts directly from
+    // their dynamic Tier 0 slab BDAs + shared expert + optional CPU-miss partial sum -> proj_out.
+    void cmd_moe_slab_dispatch(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
+                               const Qwen4Config& cfg, uint32_t batch, uint32_t n_hits,
+                               bool has_cpu_miss, bool router_already_q8);
 
     // --- Native MTP Input Prep (blk.40) ---
     // e_norm = RMSNorm(emb, enorm); h_norm[c] = RMSNorm(h[c], hnorm[c]); res_hc[c] = [e_norm; h_norm[c]] @ eh_proj.

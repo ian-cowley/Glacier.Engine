@@ -300,6 +300,23 @@ struct PcMoeDown {
 };
 static_assert(sizeof(PcMoeDown) == 112);
 
+struct PcMoeSlab {
+    uint64_t descs_addr;
+    uint64_t xq_addr;
+    uint64_t xds_addr;
+    uint64_t out_addr;
+    uint64_t aux0_addr;
+    uint64_t aux1_addr;
+    uint64_t aux2_addr;
+    uint64_t aux3_addr;
+    uint64_t cpu_miss_addr;
+    uint32_t K;
+    uint32_t N;
+    uint32_t B;
+    uint32_t n_hits;
+};
+static_assert(sizeof(PcMoeSlab) == 88);
+
 struct PcLmShortlist {
     uint64_t w_addr;
     uint64_t xq_addr;
@@ -454,6 +471,8 @@ struct VkKernelDispatch::Impl {
     std::unordered_map<uint32_t, VkComputePipeline> moe_gate_up;
     // Keyed by (qsh << 4) | qd (MODE=0 fully fused B=1 routed+shared+combine)
     std::unordered_map<uint32_t, VkComputePipeline> moe_down_single;
+    // Keyed by (mode << 8) | (qa << 4) | qb (Strata dynamic per-expert VRAM slab dispatch)
+    std::unordered_map<uint32_t, VkComputePipeline> moe_slab_pipes;
     // [chunkIdx: 0=3, 1=5, 2=8][qtype 0..4] (MODE=1 grouped indirect)
     VkComputePipeline moe_down_grp[3][5];
     VkComputePipeline moe_down_wmma[5];         // MODE=3 FP16 WMMA prefill (B >= 32)
@@ -518,6 +537,23 @@ struct VkKernelDispatch::Impl {
         return ins->second;
     }
 
+    const VkComputePipeline& get_moe_slab(uint32_t qa, uint32_t qb, uint32_t mode) {
+        std::lock_guard<std::mutex> lk(pipe_cache_mu);
+        const uint32_t key = (mode << 8) | (qa << 4) | qb;
+        auto it = moe_slab_pipes.find(key);
+        if (it != moe_slab_pipes.end()) return it->second;
+        VkComputePipeline p;
+        std::string err;
+        if (!load_pipe(p, "moe_slab_dispatch", sizeof(PcMoeSlab), sg32,
+                       {{0, qa}, {1, qb}, {2, mode}}, &err) ||
+            p.pipeline == VK_NULL_HANDLE) {
+            static const VkComputePipeline kNull{};
+            return kNull;
+        }
+        auto [ins, _] = moe_slab_pipes.emplace(key, std::move(p));
+        return ins->second;
+    }
+
     void destroy_all() {
         if (!rt) return;
         auto d = [&](VkComputePipeline& p) { rt->destroy_pipeline(p); };
@@ -557,6 +593,8 @@ struct VkKernelDispatch::Impl {
         moe_gate_up.clear();
         for (auto& kv : moe_down_single) d(kv.second);
         moe_down_single.clear();
+        for (auto& kv : moe_slab_pipes) d(kv.second);
+        moe_slab_pipes.clear();
         d(lm_head_shortlist); d(argmax); d(fwht);
     }
 };
@@ -1772,6 +1810,207 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
         pc.N          = D;
         pc.B          = batch;
         rt->cmd_dispatch(cb, impl_->moe_combine, &pc, sizeof(pc), (batch * D + 127u) >> 7);
+    }
+}
+
+void VkKernelDispatch::cmd_moe_slab_dispatch(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
+                                             const Qwen4Config& cfg, uint32_t batch, uint32_t n_hits,
+                                             bool has_cpu_miss, bool router_already_q8) {
+    auto* rt = impl_->rt;
+    const uint32_t D   = static_cast<uint32_t>(cfg.d_model);
+    const uint32_t F   = static_cast<uint32_t>(cfg.moe_ffn);
+    const uint32_t SF  = static_cast<uint32_t>(cfg.shared_ffn);
+    const uint32_t qg  = ggml_to_qtype(lw.ffn_gate_exps.type);
+    const uint32_t qu  = ggml_to_qtype(lw.ffn_up_exps.type);
+    const uint32_t qd  = ggml_to_qtype(lw.ffn_down_exps.type);
+    const uint32_t qsg = ggml_to_qtype(lw.ffn_gate_shexp.type);
+    const uint32_t qsu = ggml_to_qtype(lw.ffn_up_shexp.type);
+    const uint32_t qsd = ggml_to_qtype(lw.ffn_down_shexp.type);
+
+    const bool has_had_down   = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
+    const bool use_fused_q8   = !has_had_down && ((F & 31u) == 0u);
+    const bool use_wmma_moe   = (batch >= 32u) && rt->caps().has_coop_matrix_f16;
+    const bool use_dp4a_pref  = can_use_dp4a_prefill_moe(rt, lw, cfg, batch);
+    const bool router_fused_q8 = can_use_fused_q8_gate_up(
+        rt->caps().has_dp4a, use_wmma_moe, has_had_down, impl_->use_moe_b1_fused,
+        D, F, SF, batch, qg, qu, qd, qsg, qsu, qsd);
+    const uint32_t chunk = (batch == 1u) ? 1u : ((batch <= 3u) ? 3u : ((batch <= 5u) ? 5u : 8u));
+    const uint64_t cpu_miss_bda = (has_cpu_miss && sc.moe_slab_cpu_out.valid()) ? sc.moe_slab_cpu_out.bda : 0ul;
+
+    // Ensure Q8_1 activations of sc.mixed are valid (already quantized by cmd_moe_router when !use_wmma_moe)
+    if (!router_already_q8) {
+        cmd_quantize_q8_1(cb, sc.mixed.bda, sc.q8_act_q.bda, sc.q8_act_ds.bda, D, batch);
+        rt->cmd_barrier_compute(cb);
+    }
+
+    auto dispatch_shared_gate_up_f32 = [&]() {
+        PcMoeGateUp pc{};
+        pc.wg_addr     = lw.ffn_gate_shexp.bda;
+        pc.wu_addr     = lw.ffn_up_shexp.bda;
+        pc.xq_addr     = use_wmma_moe ? sc.mixed.bda : sc.q8_act_q.bda;
+        pc.xds_addr    = use_wmma_moe ? 0ul : sc.q8_act_ds.bda;
+        pc.out_addr    = sc.sh_act_f32.bda;
+        pc.out_ds_addr = 0ul;
+        pc.K           = D;
+        pc.N           = SF;
+        pc.B           = batch;
+        if (use_wmma_moe) {
+            rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qsg, qsu, 4u, 1u, 0u), &pc, sizeof(pc),
+                             (SF + 63u) >> 6, (batch + 31u) >> 5, 1u);
+        } else if (use_dp4a_pref) {
+            rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qsg, qsu, 9u, 1u, 1u), &pc, sizeof(pc),
+                             (SF + 63u) >> 6, (batch + 31u) >> 5, 1u);
+        } else {
+            rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qsg, qsu, 2u, chunk, 1u),
+                             &pc, sizeof(pc), (SF + 3u) >> 2, (batch + chunk - 1u) / chunk, 1u);
+        }
+    };
+
+    const bool can_fuse_b1 = (batch == 1u) && (SF == F) && (qg < 5u) && (qu < 5u) && (qd < 5u) && (qsd < 5u);
+    if (can_fuse_b1) {
+        // Fast B=1 single-token decode path:
+        //   Dispatch 1: Slab Gate+Up+SwiGLU(+Q8_1) for all GPU hits + parallel sh_act quantize
+        //   Dispatch 2: Fused all-hits Slab Down + Shared Down + optional CPU-miss add -> proj_out!
+        if (n_hits > 0u) {
+            PcMoeSlab pc{};
+            pc.descs_addr = sc.moe_slab_descs.bda;
+            pc.xq_addr    = sc.q8_act_q.bda;
+            pc.xds_addr   = sc.q8_act_ds.bda;
+            pc.out_addr   = use_fused_q8 ? sc.moe_act_q8_q.bda : sc.moe_act_f32.bda;
+            pc.aux0_addr  = use_fused_q8 ? sc.moe_act_q8_ds.bda : 0ul;
+            pc.K          = D;
+            pc.N          = F;
+            pc.B          = 1u;
+            pc.n_hits     = n_hits;
+            if (use_fused_q8) {
+                rt->cmd_dispatch(cb, impl_->get_moe_slab(qg, qu, 3u), &pc, sizeof(pc), F >> 5, n_hits, 1u);
+            } else {
+                rt->cmd_dispatch(cb, impl_->get_moe_slab(qg, qu, 0u), &pc, sizeof(pc), (F + 3u) >> 2, n_hits, 1u);
+            }
+        }
+        if (!impl_->use_shared_overlap) {
+            dispatch_shared_gate_up_f32();
+            rt->cmd_barrier_compute(cb);
+        }
+        if (has_had_down) {
+            if (impl_->use_shared_overlap) {
+                rt->cmd_barrier_compute(cb);
+            }
+            if (n_hits > 0u) {
+                cmd_fwht(cb, sc.moe_act_f32.bda, F, n_hits * F);
+            }
+            cmd_fwht(cb, sc.sh_act_f32.bda, SF, SF);
+            rt->cmd_barrier_compute(cb);
+            if (n_hits > 0u) {
+                cmd_quantize_q8_1(cb, sc.moe_act_f32.bda, sc.moe_act_q8_q.bda, sc.moe_act_q8_ds.bda, F, n_hits);
+            }
+            cmd_quantize_q8_1(cb, sc.sh_act_f32.bda, sc.sh_act_q8_q.bda, sc.sh_act_q8_ds.bda, SF, 1u);
+        } else {
+            // If shared overlap already wrote sc.sh_act_f32 in cmd_moe_router, quantize in parallel with MODE 3!
+            // (If router wrote sh_act_q8 instead because !b1_parallel_sh_q8, note that at B=1 router only writes
+            //  sh_act_q8 when !use_shared_overlap, or when b1_parallel_sh_q8 is false i.e. !use_fused_q8_gate_up,
+            //  in which case sh_act_f32 was written!)
+            cmd_quantize_q8_1(cb, sc.sh_act_f32.bda, sc.sh_act_q8_q.bda, sc.sh_act_q8_ds.bda, SF, 1u);
+            if (n_hits > 0u && !use_fused_q8) {
+                rt->cmd_barrier_compute(cb);
+                cmd_quantize_q8_1(cb, sc.moe_act_f32.bda, sc.moe_act_q8_q.bda, sc.moe_act_q8_ds.bda, F, n_hits);
+            }
+        }
+        rt->cmd_barrier_compute(cb);
+
+        PcMoeSlab pc{};
+        pc.descs_addr    = sc.moe_slab_descs.bda;
+        pc.xq_addr       = sc.moe_act_q8_q.bda;
+        pc.xds_addr      = sc.moe_act_q8_ds.bda;
+        pc.out_addr      = sc.proj_out.bda;
+        pc.aux0_addr     = lw.ffn_down_shexp.bda;
+        pc.aux1_addr     = sc.sh_act_q8_q.bda;
+        pc.aux2_addr     = sc.sh_act_q8_ds.bda;
+        pc.aux3_addr     = sc.shared_gate.bda;
+        pc.cpu_miss_addr = cpu_miss_bda;
+        pc.K             = F;
+        pc.N             = D;
+        pc.B             = 1u;
+        pc.n_hits        = n_hits;
+        rt->cmd_dispatch(cb, impl_->get_moe_slab(qd, qsd, 4u), &pc, sizeof(pc), (D + 3u) >> 2, 1u, 1u);
+        return;
+    }
+
+    // General B >= 1 path (DFlash2 verify B=2..8, Prefill B=16..512, or non-DP4A shared expert)
+    const bool sh_down_already = impl_->use_shared_overlap && (batch > 1u) && (use_wmma_moe || router_fused_q8);
+    if (n_hits > 0u) {
+        PcMoeSlab pc{};
+        pc.descs_addr = sc.moe_slab_descs.bda;
+        pc.xq_addr    = sc.q8_act_q.bda;
+        pc.xds_addr   = sc.q8_act_ds.bda;
+        pc.out_addr   = use_fused_q8 ? sc.moe_act_q8_q.bda : sc.moe_act_f32.bda;
+        pc.aux0_addr  = use_fused_q8 ? sc.moe_act_q8_ds.bda : 0ul;
+        pc.K          = D;
+        pc.N          = F;
+        pc.B          = batch;
+        pc.n_hits     = n_hits;
+        if (use_fused_q8) {
+            rt->cmd_dispatch(cb, impl_->get_moe_slab(qg, qu, 3u), &pc, sizeof(pc), F >> 5, n_hits, 1u);
+        } else {
+            rt->cmd_dispatch(cb, impl_->get_moe_slab(qg, qu, 0u), &pc, sizeof(pc), (F + 3u) >> 2, n_hits, 1u);
+        }
+    }
+    if (!sh_down_already && !impl_->use_shared_overlap) {
+        dispatch_shared_gate_up_f32();
+    }
+    if (n_hits > 0u || (!sh_down_already && !impl_->use_shared_overlap)) {
+        rt->cmd_barrier_compute(cb);
+    }
+
+    if (has_had_down) {
+        if (n_hits > 0u) {
+            cmd_fwht(cb, sc.moe_act_f32.bda, F, n_hits * F);
+        }
+        if (!sh_down_already && (!impl_->use_shared_overlap || !use_wmma_moe)) {
+            cmd_fwht(cb, sc.sh_act_f32.bda, SF, batch * SF);
+        }
+        rt->cmd_barrier_compute(cb);
+    }
+
+    if (n_hits > 0u && !use_fused_q8) {
+        cmd_quantize_q8_1(cb, sc.moe_act_f32.bda, sc.moe_act_q8_q.bda, sc.moe_act_q8_ds.bda, F, n_hits);
+        rt->cmd_barrier_compute(cb);
+    }
+
+    if (n_hits > 0u) {
+        PcMoeSlab pc{};
+        pc.descs_addr = sc.moe_slab_descs.bda;
+        pc.xq_addr    = sc.moe_act_q8_q.bda;
+        pc.xds_addr   = sc.moe_act_q8_ds.bda;
+        pc.out_addr   = sc.moe_down.bda;
+        pc.K          = F;
+        pc.N          = D;
+        pc.B          = batch;
+        pc.n_hits     = n_hits;
+        rt->cmd_dispatch(cb, impl_->get_moe_slab(qd, 0u, 1u), &pc, sizeof(pc), (D + 3u) >> 2, n_hits, 1u);
+    }
+    if (!sh_down_already) {
+        cmd_linear(cb, lw.ffn_down_shexp, sc.sh_act_f32.bda,
+                   sc.sh_act_q8_q.bda, sc.sh_act_q8_ds.bda, sc.sh_down.bda, batch, false);
+    }
+    if (n_hits > 0u || !sh_down_already) {
+        rt->cmd_barrier_compute(cb);
+    }
+
+    {
+        PcMoeSlab pc{};
+        pc.descs_addr    = sc.moe_slab_descs.bda;
+        pc.out_addr      = sc.proj_out.bda;
+        pc.aux0_addr     = sc.moe_down.bda;
+        pc.aux1_addr     = sc.sh_down.bda;
+        pc.aux2_addr     = sc.moe_slab_tok_ranges.bda;
+        pc.aux3_addr     = sc.shared_gate.bda;
+        pc.cpu_miss_addr = cpu_miss_bda;
+        pc.K             = F;
+        pc.N             = D;
+        pc.B             = batch;
+        pc.n_hits        = n_hits;
+        rt->cmd_dispatch(cb, impl_->get_moe_slab(0u, 0u, 2u), &pc, sizeof(pc), (batch * D + 127u) >> 7, 1u, 1u);
     }
 }
 

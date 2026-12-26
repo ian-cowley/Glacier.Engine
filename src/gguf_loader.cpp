@@ -1105,6 +1105,7 @@ bool load_layer_weights(VkMegaArena& arena,
                         int qsa_slot,
                         bool is_mtp,
                         bool cpu_routed_moe,
+                        bool dynamic_slab_moe,
                         Qwen4LayerWeights& lw,
                         std::string* err) {
     const std::string pfx = "blk." + std::to_string(il) + ".";
@@ -1112,12 +1113,13 @@ bool load_layer_weights(VkMegaArena& arena,
         if (err) *err = "Negative layer index";
         return false;
     }
-    lw.layer_idx         = il;
-    lw.is_recurrent      = (!is_mtp && il < static_cast<int>(cfg.is_recurrent.size())) ? cfg.is_recurrent[il] : false;
-    lw.has_ple           = (!is_mtp && il == cfg.ple.ple_layer && arch.find_tensor(pfx + "ple_key.weight") != nullptr);
-    lw.routed_moe_on_cpu = (!is_mtp && cpu_routed_moe);
-    lw.gdn_slot          = lw.is_recurrent ? gdn_slot : -1;
-    lw.qsa_slot          = lw.is_recurrent ? -1 : qsa_slot;
+    lw.layer_idx               = il;
+    lw.is_recurrent            = (!is_mtp && il < static_cast<int>(cfg.is_recurrent.size())) ? cfg.is_recurrent[il] : false;
+    lw.has_ple                 = (!is_mtp && il == cfg.ple.ple_layer && arch.find_tensor(pfx + "ple_key.weight") != nullptr);
+    lw.routed_moe_on_cpu       = (!is_mtp && cpu_routed_moe);
+    lw.routed_moe_dynamic_slab = (!is_mtp && !cpu_routed_moe && dynamic_slab_moe);
+    lw.gdn_slot                = lw.is_recurrent ? gdn_slot : -1;
+    lw.qsa_slot                = lw.is_recurrent ? -1 : qsa_slot;
 
     // Hyper-Connections (pre-attn + pre-ffn)
     lw.hc_attn_norm        = upload_tensor(arena, arch, pfx + "hc_attn_norm.weight", true, err);
@@ -1192,9 +1194,10 @@ bool load_layer_weights(VkMegaArena& arena,
             !lw.idx_q_norm.valid() || !lw.idx_k_norm.valid()) return false;
     }
 
-    // MoE FFN + Shared Expert (keep ffn_*_exps host-resident when lw.routed_moe_on_cpu == true!)
+    // MoE FFN + Shared Expert (keep ffn_*_exps host-resident when CPU-MoE or dynamic VRAM slab cache is active!)
     lw.ffn_gate_inp       = upload_tensor(arena, arch, pfx + "ffn_gate_inp.weight", true, err);
-    if (lw.routed_moe_on_cpu) {
+    const bool host_routed_moe = lw.routed_moe_on_cpu || lw.routed_moe_dynamic_slab;
+    if (host_routed_moe) {
         lw.ffn_gate_exps  = bind_host_tensor(arch, pfx + "ffn_gate_exps.weight", true, err);
         lw.ffn_up_exps    = bind_host_tensor(arch, pfx + "ffn_up_exps.weight", true, err);
         lw.ffn_down_exps  = bind_host_tensor(arch, pfx + "ffn_down_exps.weight", true, err);
@@ -1207,7 +1210,7 @@ bool load_layer_weights(VkMegaArena& arena,
     lw.ffn_gate_shexp     = upload_tensor(arena, arch, pfx + "ffn_gate_shexp.weight", true, err);
     lw.ffn_up_shexp       = upload_tensor(arena, arch, pfx + "ffn_up_shexp.weight", true, err);
     lw.ffn_down_shexp     = upload_tensor(arena, arch, pfx + "ffn_down_shexp.weight", true, err);
-    const bool routed_ok = lw.routed_moe_on_cpu
+    const bool routed_ok = host_routed_moe
         ? (lw.ffn_gate_exps.host_ptr != nullptr && lw.ffn_up_exps.host_ptr != nullptr && lw.ffn_down_exps.host_ptr != nullptr)
         : (lw.ffn_gate_exps.valid() && lw.ffn_up_exps.valid() && lw.ffn_down_exps.valid());
     if (!lw.ffn_gate_inp.valid() || !routed_ok || !lw.ffn_gate_inp_shexp.valid() ||
@@ -1429,19 +1432,25 @@ bool load_qwen4_weights(VkRuntime& rt,
         return false;
     }
 
-    // Upload all 40 trunk layers (tail moe_cpu_layers keep routed experts on host CPU)
+    // Upload all 40 trunk layers:
+    // - tail moe_cpu_layers keep routed experts on host CPU
+    // - when --expert-vram-mb / --vram-expert-mb > 0, ALL trunk layers keep routed experts on host mmap
+    //   and stream hot experts into the unified ExpertMemoryManager dynamic VRAM slab pool!
     out_weights.layers.resize(c.n_layers);
     int gdn_slot = 0;
     int qsa_slot = 0;
     const int32_t first_cpu_layer = c.n_layers - c.moe_cpu_layers;
+    const bool dynamic_slab_all = (opts.vram_expert_budget_mb > 0u);
     for (int il = 0; il < c.n_layers; ++il) {
-        bool is_recr = c.is_recurrent[il];
-        bool cpu_moe = (c.moe_cpu_layers > 0 && il >= first_cpu_layer);
+        bool is_recr  = c.is_recurrent[il];
+        bool cpu_moe  = (c.moe_cpu_layers > 0 && il >= first_cpu_layer);
+        bool slab_moe = dynamic_slab_all && !cpu_moe;
         if (!load_layer_weights(out_weights.weight_arena, a, c, il,
                                 is_recr ? gdn_slot : -1,
                                 is_recr ? -1 : qsa_slot,
                                 /*is_mtp=*/false,
                                 cpu_moe,
+                                slab_moe,
                                 out_weights.layers[il], err)) {
             return false;
         }
@@ -1456,6 +1465,7 @@ bool load_qwen4_weights(VkRuntime& rt,
         if (!load_layer_weights(out_weights.weight_arena, a, c, c.n_layers,
                                 -1, qsa_slot, /*is_mtp=*/true,
                                 /*cpu_routed_moe=*/false,
+                                /*dynamic_slab_moe=*/false,
                                 out_weights.mtp_layer, err)) {
             return false;
         }

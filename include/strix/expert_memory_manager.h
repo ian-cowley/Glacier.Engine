@@ -120,38 +120,57 @@ using MoeCpuFallbackFn = std::function<void(const MoeCpuFallbackRequest&)>;
 // Expert Source Descriptor & Memory Budget Configuration
 // ============================================================================
 
+struct ExpertSlicePart {
+    const uint8_t* host_ptr   = nullptr; // Host pointer to this sub-tensor slice
+    size_t         byte_size  = 0;       // Byte length of this sub-tensor slice
+    size_t         dst_offset = 0;       // 256B-aligned destination offset within Tier 0 slab
+};
+
 struct ExpertSliceSource {
-    const uint8_t* host_ptr    = nullptr; // Non-null if host-resident/mmap'd
-    int32_t        shard_id    = -1;      // Registered Tier 2 shard ID if disk-backed
-    uint64_t       abs_offset  = 0;       // Byte offset inside shard file (need not be 4K-aligned)
-    size_t         byte_size   = 0;       // Exact byte size of expert slice
-    uint64_t       aux_tag     = 0;       // Optional caller metadata (e.g. HTQ1 vs HTQ2 flag)
+    const uint8_t*  host_ptr     = nullptr; // Non-null if single-slice host-resident/mmap'd
+    int32_t         shard_id     = -1;      // Registered Tier 2 shard ID if disk-backed
+    uint64_t        abs_offset   = 0;       // Byte offset inside shard file (need not be 4K-aligned)
+    size_t          byte_size    = 0;       // Exact byte size (single-slice or total packed slab span)
+    uint64_t        aux_tag      = 0;       // Optional caller metadata (e.g. HTQ1 vs HTQ2 flag)
+    bool            is_file_mmap = false;   // True ONLY for read-only file-backed mmap (safe for MADV_DONTNEED)
+    uint32_t        part_count   = 0;       // 0 = single-slice; 1..3 = packed multi-part [gate|up|down] slab
+    ExpertSlicePart parts[3]{};
 
     bool valid() const noexcept {
+        if (part_count > 0u) {
+            if (part_count > 3u || byte_size == 0) return false;
+            for (uint32_t i = 0; i < part_count; ++i) {
+                if (parts[i].host_ptr == nullptr || parts[i].byte_size == 0) return false;
+                if (parts[i].dst_offset > byte_size || parts[i].byte_size > byte_size - parts[i].dst_offset) return false;
+            }
+            return true;
+        }
         return byte_size > 0 && (host_ptr != nullptr || shard_id >= 0);
     }
 };
 
 struct ExpertMemoryConfig {
-    uint32_t         arena_budget_mb         = 0;     // 0 = env STRIX_ARENA_BUDGET_MB or auto (avail_ram - 4096 MiB)
-    uint32_t         vram_expert_budget_mb   = 0;     // 0 = auto; >0 = explicit Tier 0 budget in MiB
-    uint32_t         enable_async_prefetch   = 1;     // 1 = async DMA staging ring; 0 = synchronous
-    std::string      gmoe_profile_path;               // Optional .gmoe.profile hot-expert seed file
-    int32_t          moe_cpu_layers          = 0;     // Tail layers forced to CPU/Tier 1 (compatibility override)
-    int32_t          total_layers            = 0;     // Total trunk MoE layers
-    int32_t          experts_per_layer       = 0;     // Routed experts per layer
-    size_t           slot_size_bytes         = 0;     // Max expert bytes across routed experts (aligned up to 256B)
-    bool             is_unified_memory       = false; // True on APUs / Apple Silicon UMA
-    bool             uma_shared_alias        = false; // Alias Tier 0 and Tier 1 on large-ReBAR UMA / Metal shared
-    uint64_t         trunk_resident_bytes    = 0;     // Trunk non-expert resident DRAM footprint (for UMA cap)
-    uint64_t         kv_cache_bytes          = 0;     // KV + state DRAM footprint (for UMA cap)
-    uint64_t         avail_ram_override_bytes = 0;    // 0 = query OS; >0 = deterministic override for testing
-    uint32_t         staging_ring_size       = 3;     // Double/multi-buffered DMA staging slots (clamped 2..4)
-    uint32_t         max_experts_per_staging = 16;    // Staging slot capacity in expert slots
-    uint32_t         bounce_cache_slots      = 16;    // Bounded LRU of 4 KiB-aligned Tier 2 bounce buffers
-    double           lfu_decay_tau           = 64.0;  // Half-life tau (in steps) for LFU+LRU eviction score
-    bool             allow_host_tier0_fallback = true;// Allow host-backed Tier 0 pool when vk == nullptr (tests/CPU)
-    MoeCpuFallbackFn cpu_fallback;                    // Injected CPU fallback delegate
+    uint32_t         arena_budget_mb              = 0;     // 0 = env STRIX_ARENA_BUDGET_MB or auto (avail_ram - 4096 MiB)
+    uint32_t         vram_expert_budget_mb        = 0;     // 0 = auto; >0 = explicit Tier 0 budget in MiB
+    uint32_t         enable_async_prefetch        = 1;     // 1 = async DMA staging ring; 0 = synchronous
+    std::string      gmoe_profile_path;                    // Optional .gmoe.profile hot-expert seed file
+    int32_t          moe_cpu_layers               = 0;     // Tail layers forced to CPU/Tier 1 (compatibility override)
+    int32_t          total_layers                 = 0;     // Total trunk MoE layers
+    int32_t          experts_per_layer            = 0;     // Routed experts per layer
+    size_t           slot_size_bytes              = 0;     // Max expert bytes across routed experts (aligned up to 256B)
+    bool             is_unified_memory            = false; // True on APUs / Apple Silicon UMA
+    bool             uma_shared_alias             = false; // Alias Tier 0 and Tier 1 on large-ReBAR UMA / Metal shared
+    uint64_t         trunk_resident_bytes         = 0;     // Trunk non-expert resident DRAM footprint (for UMA cap)
+    uint64_t         kv_cache_bytes               = 0;     // KV + state DRAM footprint (for UMA cap)
+    uint64_t         avail_ram_override_bytes     = 0;     // 0 = query OS; >0 = deterministic override for testing
+    uint32_t         staging_ring_size            = 3;     // Double/multi-buffered DMA staging slots (clamped 2..4)
+    uint32_t         max_experts_per_staging      = 16;    // Staging slot capacity in expert slots
+    uint32_t         bounce_cache_slots           = 16;    // Bounded LRU of 4 KiB-aligned Tier 2 bounce buffers
+    double           lfu_decay_tau                = 64.0;  // Half-life tau (in steps) for LFU+LRU eviction score
+    bool             allow_host_tier0_fallback    = true;  // Allow host-backed Tier 0 pool when vk == nullptr (tests/CPU)
+    bool             release_host_pages_on_upload = true;  // Release strictly-interior file-mmap host pages (Linux MADV_DONTNEED)
+    uint32_t         admission_min_hits           = 1;     // 1 = promote on first miss; 2+ = Strata N-hit filter once pool is full
+    MoeCpuFallbackFn cpu_fallback;                         // Injected CPU fallback delegate
 };
 
 struct ExpertMemoryBudgets {
@@ -168,17 +187,30 @@ struct ExpertMemoryBudgets {
 };
 
 struct ExpertMemoryTelemetry {
-    uint64_t tier0_hits       = 0;
-    uint64_t tier1_hits       = 0;
-    uint64_t tier2_reads      = 0;
-    uint64_t cpu_split_events = 0;
-    uint64_t evictions        = 0;
-    uint64_t dma_promotions   = 0;
-    uint64_t profile_seeded   = 0;
+    uint64_t tier0_hits          = 0;
+    uint64_t tier0_misses        = 0;
+    uint64_t tier1_hits          = 0;
+    uint64_t tier2_reads         = 0;
+    uint64_t cpu_split_events    = 0;
+    uint64_t evictions           = 0;
+    uint64_t dma_promotions      = 0;
+    uint64_t profile_seeded      = 0;
+    uint64_t host_bytes_released = 0;
+
+    double hit_rate() const noexcept {
+        const uint64_t total = tier0_hits + tier0_misses;
+        return (total > 0ULL) ? (static_cast<double>(tier0_hits) / static_cast<double>(total)) : 0.0;
+    }
 };
 
 // Queries OS physical available RAM (GlobalMemoryStatusEx on Windows, sysctl/sysconf on POSIX).
 uint64_t query_os_available_ram_bytes() noexcept;
+
+// Releases strictly interior whole OS pages of a read-only file-backed mmap region via
+// madvise(MADV_DONTNEED) on Linux so RSS drops immediately after VRAM slab upload.
+// Strictly refuses non-mmap pointers (never zeroes anonymous heap buffers) and never
+// touches partial boundary pages shared with adjacent tensors. Returns advised bytes.
+size_t release_mmap_interior_pages(const void* ptr, size_t byte_size, bool is_file_mmap) noexcept;
 
 // Computes Tier 0 / Tier 1 budgets enforcing the 4096 MiB OS headroom floor and single UMA combined cap.
 ExpertMemoryBudgets compute_expert_memory_budgets(const ExpertMemoryConfig& cfg,
@@ -244,6 +276,13 @@ public:
     // Synchronously promote an expert into Tier 0 if a slot can be allocated/evicted.
     // Returns assigned Tier 0 slot index, or UINT32_MAX if pool is exhausted/all pinned.
     uint32_t promote_to_tier0(ExpertKey key, uint64_t* out_bda = nullptr);
+
+    // Strata N-hit admission filter + synchronous Tier 0 promotion:
+    // - During cold fill (resident < capacity) or when admission_min_hits <= 1, promotes immediately.
+    // - Once full, increments a recency-decayed miss counter for `key` and promotes only when
+    //   decayed count >= admission_min_hits (preventing one-off rare tokens from thrashing hot slabs).
+    // - When `pin_on_success` is true, increments pin_count on the returned Tier 0 slot.
+    uint32_t admit_and_promote_to_tier0(ExpertKey key, uint64_t* out_bda = nullptr, bool pin_on_success = false);
 
     // Release active-layer pins acquired during `wait_and_resolve`.
     void release_pins(uint32_t layer, const uint32_t* expert_ids, uint32_t k);
@@ -353,6 +392,8 @@ private:
     double   compute_eviction_score(const Tier0Slot& slot) const noexcept;
     bool     load_source_bytes_unlocked(const ExpertSliceSource& src, void* dst, size_t max_bytes, size_t* out_bytes);
     bool     upload_tier0_slot_sync(Tier0Slot& slot, const void* src_bytes, size_t bytes);
+    bool     upload_tier0_source_sync(Tier0Slot& slot, const ExpertSliceSource& src, const void* materialized_bytes, size_t bytes);
+    void     maybe_release_source_host_pages(const ExpertSliceSource& src) noexcept;
     void     retire_completed_staging_locked();
     bool     wait_staging_slot_locked(uint32_t ring_idx, std::unique_lock<std::mutex>& lk);
     uint8_t* ensure_tier1_cached_locked(ExpertKey key, const ExpertSliceSource& src, size_t* out_bytes);
@@ -371,6 +412,13 @@ private:
     std::vector<std::unique_ptr<uint8_t, AlignedDeleter>> tier0_host_slabs_;
     std::vector<Tier0Slot> tier0_slots_;
     std::unordered_map<ExpertKey, uint32_t, ExpertKeyHash> key_to_tier0_;
+
+    // Decaying miss frequency tracker for Strata N-hit admission filter once Tier 0 is full
+    struct MissEntry {
+        double   count     = 0.0;
+        uint64_t last_step = 0;
+    };
+    std::unordered_map<ExpertKey, MissEntry, ExpertKeyHash> miss_tracker_;
 
     // Tier 1 pinned host arena
     VkBufferRef tier1_vk_arena_{};
@@ -405,12 +453,14 @@ private:
     // Telemetry
     struct AtomicTelemetry {
         std::atomic<uint64_t> tier0_hits{0};
+        std::atomic<uint64_t> tier0_misses{0};
         std::atomic<uint64_t> tier1_hits{0};
         std::atomic<uint64_t> tier2_reads{0};
         std::atomic<uint64_t> cpu_split_events{0};
         std::atomic<uint64_t> evictions{0};
         std::atomic<uint64_t> dma_promotions{0};
         std::atomic<uint64_t> profile_seeded{0};
+        std::atomic<uint64_t> host_bytes_released{0};
     } telemetry_{};
 };
 

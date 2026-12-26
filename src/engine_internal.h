@@ -146,9 +146,13 @@ struct Qwen4CpuMoeView {
     GgmlType       sh_gate_type    = GgmlType::F32;
     GgmlType       sh_up_type      = GgmlType::F32;
     GgmlType       sh_down_type    = GgmlType::F32;
-    const uint8_t* gate_shexp      = nullptr;
-    const uint8_t* up_shexp        = nullptr;
-    const uint8_t* down_shexp      = nullptr;
+    const uint8_t* gate_shexp       = nullptr;
+    const uint8_t* up_shexp         = nullptr;
+    const uint8_t* down_shexp       = nullptr;
+    size_t         slab_gate_off    = 0;
+    size_t         slab_up_off      = 0;
+    size_t         slab_down_off    = 0;
+    size_t         slab_total_bytes = 0;
 };
 
 // ============================================================================
@@ -473,7 +477,12 @@ private:
     std::vector<float>     ple_conv_backup_;              // [9 * 8192] = 288 KB
     std::vector<float>     gdn_conv_backup_;              // [30 * 3 * 8192] = 2.9 MB
     bool init_expert_memory(std::string* err);
+    void release_pending_slab_pins();
 
+    bool                   dynamic_slab_mode_    = false;
+    uint32_t               pending_slab_layer_   = UINT32_MAX;
+    std::vector<uint32_t>  pending_slab_pins_;
+    std::vector<float>     slab_miss_wts_;
     std::vector<uint8_t>   qsa_k_tmp_;                    // scratch for compacting accepted tree KV cells
     std::vector<uint8_t>   qsa_v_tmp_;
     std::vector<uint16_t>  qsa_idx_tmp_;

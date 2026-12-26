@@ -318,20 +318,38 @@ std::string format_hybrid_banner(const Spec& spec) {
     }
 }
 
+inline std::string format_expert_cache_log_suffix(const strix::ExpertMemoryManager* emgr) {
+    if (!emgr || !emgr->is_initialized()) return "";
+    const auto t = emgr->telemetry();
+    const uint64_t total = t.tier0_hits + t.tier0_misses;
+    char buf[160];
+    std::snprintf(buf, sizeof(buf),
+                  " exp_hit=%.1f%%(%llu/%llu,ev=%llu,slabs=%u/%u)",
+                  100.0 * t.hit_rate(),
+                  static_cast<unsigned long long>(t.tier0_hits),
+                  static_cast<unsigned long long>(total),
+                  static_cast<unsigned long long>(t.evictions),
+                  emgr->tier0_resident_count(),
+                  emgr->tier0_capacity());
+    return std::string(buf);
+}
+
 template <typename Spec>
-void log_local_req_stats(uint64_t               req_seq,
-                         const strix_metrics_t& metrics,
-                         int32_t                cache_n,
-                         const Spec&            spec,
-                         const std::string&     finish_reason,
-                         const std::string&     member_id) {
+void log_local_req_stats(uint64_t                          req_seq,
+                         const strix_metrics_t&            metrics,
+                         int32_t                           cache_n,
+                         const Spec&                       spec,
+                         const std::string&                finish_reason,
+                         const std::string&                member_id,
+                         const strix::ExpertMemoryManager* emgr = nullptr) {
     const auto& st = spec.stats();
     const double cache_pct = (metrics.prompt_tokens > 0)
         ? (100.0 * static_cast<double>(cache_n) / static_cast<double>(metrics.prompt_tokens))
         : 0.0;
     const std::string tag = member_id.empty() ? "" : (" [" + member_id + "]");
+    const std::string exp_sfx = format_expert_cache_log_suffix(emgr);
     if constexpr (HasDflashBreakdownStats<std::decay_t<decltype(st)>> && HasHybridSpec<Spec>) {
-        std::printf("[strix-serve]%s req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) df=%lld(%lld/%lld) blk40=%lld(%lld/%lld) router=%s finish=%s\n",
+        std::printf("[strix-serve]%s req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) df=%lld(%lld/%lld) blk40=%lld(%lld/%lld) router=%s%s finish=%s\n",
                     tag.c_str(),
                     static_cast<unsigned long long>(req_seq),
                     metrics.prompt_tokens, cache_n, cache_pct,
@@ -343,9 +361,10 @@ void log_local_req_stats(uint64_t               req_seq,
                     static_cast<long long>(st.dflash_rounds), static_cast<long long>(st.dflash_accepted), static_cast<long long>(st.dflash_drafted),
                     static_cast<long long>(st.blk40_rounds), static_cast<long long>(st.blk40_accepted), static_cast<long long>(st.blk40_drafted),
                     spec.hybrid_router().state_name(),
+                    exp_sfx.c_str(),
                     finish_reason.c_str());
     } else {
-        std::printf("[strix-serve]%s req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) finish=%s\n",
+        std::printf("[strix-serve]%s req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld)%s finish=%s\n",
                     tag.c_str(),
                     static_cast<unsigned long long>(req_seq),
                     metrics.prompt_tokens, cache_n, cache_pct,
@@ -354,6 +373,7 @@ void log_local_req_stats(uint64_t               req_seq,
                     metrics.prefill_ms,
                     static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
                     static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                    exp_sfx.c_str(),
                     finish_reason.c_str());
     }
     std::fflush(stdout);
@@ -3271,7 +3291,8 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         std::fflush(stdout);
     } else {
 #if STRIX_HAS_VULKAN
-        log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_log);
+        log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_log,
+                            &ctx.engine.runner.expert_memory_manager());
 #endif
     }
 
@@ -3839,7 +3860,8 @@ bool handle_local_chat_http(ServerContext&      ctx,
         std::fflush(stdout);
     } else {
 #if STRIX_HAS_VULKAN
-        log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_hdr);
+        log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_hdr,
+                            &ctx.engine.runner.expert_memory_manager());
 #endif
     }
     return true;
@@ -4282,9 +4304,38 @@ void dispatch_http_request(ServerContext&           ctx,
             return;
         }
 #endif
-        sink.send_json(200,
-            std::string("{\"status\":\"ok\",\"version\":\"") + STRIX_VERSION_STRING
-            + "\",\"abi_version\":" + std::to_string(STRIX_ABI_VERSION) + "}");
+        std::string body = std::string("{\"status\":\"ok\",\"version\":\"") + STRIX_VERSION_STRING
+                         + "\",\"abi_version\":" + std::to_string(STRIX_ABI_VERSION);
+#if STRIX_HAS_VULKAN
+        if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h) {
+            const auto& emgr = ctx.engine.runner.expert_memory_manager();
+            if (emgr.is_initialized()) {
+                const auto et = emgr.telemetry();
+                char ebuf[384];
+                std::snprintf(ebuf, sizeof(ebuf),
+                              ",\"expert_cache_hit_rate\":%.6f,"
+                              "\"expert_cache\":{\"enabled\":true,\"budget_mb\":%u,\"hit_rate\":%.6f,"
+                              "\"hits\":%llu,\"misses\":%llu,\"evictions\":%llu,\"dma_promotions\":%llu,"
+                              "\"cpu_splits\":%llu,\"slabs_used\":%u,\"slabs_total\":%u,\"host_released_mb\":%.2f}",
+                              et.hit_rate(),
+                              emgr.config().vram_expert_budget_mb,
+                              et.hit_rate(),
+                              static_cast<unsigned long long>(et.tier0_hits),
+                              static_cast<unsigned long long>(et.tier0_misses),
+                              static_cast<unsigned long long>(et.evictions),
+                              static_cast<unsigned long long>(et.dma_promotions),
+                              static_cast<unsigned long long>(et.cpu_split_events),
+                              emgr.tier0_resident_count(),
+                              emgr.tier0_capacity(),
+                              static_cast<double>(et.host_bytes_released) / (1024.0 * 1024.0));
+                body += ebuf;
+            } else {
+                body += ",\"expert_cache\":{\"enabled\":false}";
+            }
+        }
+#endif
+        body += "}";
+        sink.send_json(200, body);
         return;
     }
 
@@ -4616,7 +4667,7 @@ int main(int argc, char** argv) {
             std::printf(
                 "Usage: %s -m <trunk.gguf> [--engram <ple.gguf>] [--shortlist <bin>] [--team <team.json>] "
                 "[--host 127.0.0.1] [--port 8080] [--ctx 16384] [--batch 512] "
-                "[--arena-mb N] [--vram-expert-mb N] [--gmoe-profile <path>] [--no-async-prefetch] "
+                "[--arena-mb N] [--expert-vram-mb N | --vram-expert-mb N] [--gmoe-profile <path>] [--no-async-prefetch] "
                 "[--moe-cpu-layers N] [--kv fp16|int8] [--num-loops K] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
                 argv[0]);
             return 0;
@@ -4679,7 +4730,7 @@ int main(int argc, char** argv) {
         else if (a == "--moe-cpu-layers")         opts.moe_cpu_layers = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--vram-budget-gb")         opts.vram_budget_gb = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
         else if (a == "--arena-mb")               opts.arena_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
-        else if (a == "--vram-expert-mb")         opts.vram_expert_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
+        else if (a == "--vram-expert-mb" || a == "--expert-vram-mb") opts.vram_expert_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--gmoe-profile")           opts.gmoe_profile_path = next_val();
         else if (a == "--no-async-prefetch")      opts.enable_async_prefetch = false;
         else if (a == "--bf16-gdn")               opts.use_bf16_deltanet_state = true;
@@ -5040,12 +5091,17 @@ int main(int argc, char** argv) {
             ? std::string("OFF")
             : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
         const char* arch_label = engine.runner.is_nemochonk() ? "NemoChonk-95B-A7B" : "Qwen4-35B-A3B";
-        std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+        const auto& emgr_b = engine.runner.expert_memory_manager();
+        const std::string exp_slab_banner = (opts.vram_expert_budget_mb > 0u && emgr_b.is_initialized())
+            ? (", ExpSlab=" + std::to_string(opts.vram_expert_budget_mb) + "MB(cap=" + std::to_string(emgr_b.tier0_capacity()) + ")")
+            : std::string("");
+        std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d%s, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                     host.c_str(), port,
                     arch_label,
                     opts.use_int8_kv ? "INT8" : "FP16",
                     engine.runner.config().max_batch,
                     engine.runner.config().moe_cpu_layers,
+                    exp_slab_banner.c_str(),
                     opts.use_mtp ? "ON" : "OFF",
                     mtp_adaptive ? "(adaptive)" : "",
                     engine.runner.dflash2().valid() ? (engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K)" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0)" : "ON(BF16)")) : "OFF",
