@@ -577,6 +577,57 @@ int run_unit_tests() {
         std::printf("[PASS] Ouro adaptive early-exit depth & KV/GDP state propagation (per_loop & last_loop)\n");
     }
 
+#if STRIX_HAS_METAL
+    // 7. Ouro adaptive early-exit Metal 4 vs CPU parity (per_loop & last_loop)
+    if (strix::MetalRuntime::is_available()) {
+        strix::Dory2Runner mtl_ouro;
+        strix::Dory2LoadOptions mtl_opts{};
+        mtl_opts.force_cpu   = false;
+        mtl_opts.max_seq_len = 128;
+        CHECK(mtl_ouro.init_from_buffer(mtl_opts, gguf.data(), gguf.size(), &err),
+              ("Metal Ouro init failed: " + err).c_str());
+        CHECK(mtl_ouro.has_metal(), "Metal Ouro backend must be active");
+
+        for (int kv_mode = 0; kv_mode <= 1; ++kv_mode) {
+            CHECK(cpu_runner.set_num_loops(4, kv_mode, &err), "cpu set_num_loops(4) for Metal Ouro");
+            CHECK(mtl_ouro.set_num_loops(4, kv_mode, &err), "mtl set_num_loops(4) for Metal Ouro");
+
+            // (a) Permissive tau=10.0, min_loops=2 -> exits at loop 2, propagates KV & GDP states identically to CPU!
+            cpu_runner.set_early_exit(10.0f, 2);
+            mtl_ouro.set_early_exit(10.0f, 2);
+            cpu_runner.reset();
+            mtl_ouro.reset();
+            std::vector<float> c_early(static_cast<size_t>(spec.vocab_size));
+            std::vector<float> m_early(static_cast<size_t>(spec.vocab_size));
+            CHECK(cpu_runner.prefill(prompt.data(), static_cast<int32_t>(prompt.size()), 0, c_early.data(), true), "cpu Ouro prefill");
+            CHECK(mtl_ouro.prefill(prompt.data(), static_cast<int32_t>(prompt.size()), 0, m_early.data(), true), "mtl Ouro prefill");
+            const int32_t tc = cpu_runner.forward_single(5, static_cast<int32_t>(prompt.size()), c_early.data(), true);
+            const int32_t tm = mtl_ouro.forward_single(5, static_cast<int32_t>(prompt.size()), m_early.data(), true);
+            const float diff_e = max_abs_diff(c_early, m_early);
+            const double cos_e = cosine_similarity(c_early, m_early);
+            const auto ms = mtl_ouro.adaptive_stats();
+            std::printf("  [PARITY Metal Ouro kv_mode=%d early(min=2)] tok=%d/%d avg_loops=%.2f early=%.0f%% max_abs=%.2e cos=%.8f\n",
+                        kv_mode, tc, tm, ms.avg_loops(), 100.0 * ms.early_exit_rate(), diff_e, cos_e);
+            CHECK(tc == tm && diff_e < 1e-4f && cos_e > 0.99999, "Metal Ouro early-exit parity vs CPU failed");
+            CHECK(ms.early_exits == ms.tokens_processed && std::fabs(ms.avg_loops() - 2.0) < 1e-6,
+                  "Metal Ouro adaptive stats must record early exits at min_loops=2");
+
+            // (b) Follow-up full-depth K=4 token (tau=0) validates propagated KV/GDP states match CPU!
+            cpu_runner.set_early_exit(0.0f, 2);
+            mtl_ouro.set_early_exit(0.0f, 2);
+            const int32_t tc2 = cpu_runner.forward_single(tc, static_cast<int32_t>(prompt.size()) + 1, c_early.data(), true);
+            const int32_t tm2 = mtl_ouro.forward_single(tm, static_cast<int32_t>(prompt.size()) + 1, m_early.data(), true);
+            const float diff_f = max_abs_diff(c_early, m_early);
+            const double cos_f = cosine_similarity(c_early, m_early);
+            std::printf("  [PARITY Metal Ouro kv_mode=%d followup(K=4)] tok=%d/%d max_abs=%.2e cos=%.8f\n",
+                        kv_mode, tc2, tm2, diff_f, cos_f);
+            CHECK(tc2 == tm2 && diff_f < 1e-4f && cos_f > 0.99999 && mtl_ouro.adaptive_stats().last_token_loops == 4,
+                  "Metal Ouro follow-up full-depth token parity vs CPU failed");
+        }
+        std::printf("[PASS] Metal 4 Ouro adaptive early-exit depth & KV/GDP state propagation parity\n");
+    }
+#endif
+
     return 0;
 }
 
@@ -588,6 +639,8 @@ int run_gguf_cli(int argc, char** argv) {
     int32_t kv_mode    = -1;
     int32_t max_tokens = 32;
     int32_t max_seq    = 4096;
+    float   early_tau  = 0.0f;
+    int32_t min_loops  = 2;
     bool    force_cpu  = false;
     bool    sweep_k    = false;
     bool    raw_prompt = false;
@@ -608,6 +661,8 @@ int run_gguf_cli(int argc, char** argv) {
         else if (a == "--raw-prompt")          raw_prompt       = true;
         else if (a == "--max-tokens" || a == "-n") max_tokens   = std::atoi(next().c_str());
         else if (a == "--ctx")                 max_seq          = std::atoi(next().c_str());
+        else if (a == "--early-exit-tau")      early_tau        = static_cast<float>(std::atof(next().c_str()));
+        else if (a == "--min-loops")           min_loops        = std::atoi(next().c_str());
         else if (a == "--cpu")                 force_cpu        = true;
         else if (a == "--sweep-k")             sweep_k          = true;
         else if (a == "--dump-logits")         dump_logits_path = next();
@@ -615,10 +670,12 @@ int run_gguf_cli(int argc, char** argv) {
 
     strix::Dory2Runner runner;
     strix::Dory2LoadOptions opts{};
-    opts.max_seq_len   = max_seq;
-    opts.num_loops     = num_loops;
-    opts.kv_cache_mode = kv_mode;
-    opts.force_cpu     = force_cpu;
+    opts.max_seq_len          = max_seq;
+    opts.num_loops            = num_loops;
+    opts.kv_cache_mode        = kv_mode;
+    opts.early_exit_tau       = early_tau;
+    opts.early_exit_min_loops = min_loops;
+    opts.force_cpu            = force_cpu;
 
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
@@ -675,10 +732,16 @@ int run_gguf_cli(int argc, char** argv) {
             ofs.write(reinterpret_cast<const char*>(l0.data()), static_cast<std::streamsize>(l0.size() * sizeof(float)));
         }
 
+        runner.reset_adaptive_stats();
         runner.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, &st, &m);
-        std::printf("[dory2-cli] K=%d (%s) | pp=%.1f t/s (%.1fms, %d tok) | tg=%.1f t/s (%.1fms, %d tok)\n",
+        const auto astats = runner.adaptive_stats();
+        std::printf("[dory2-cli] K=%d (%s, tau=%.3f, min=%d) | avg_loops=%.2f (early=%.1f%%) | pp=%.1f t/s (%.1fms, %d tok) | tg=%.1f t/s (%.1fms, %d tok)\n",
                     runner.config().num_loops,
                     strix::dory2_kv_cache_mode_name(runner.config().kv_cache_mode),
+                    runner.config().early_exit_tau,
+                    runner.config().early_exit_min_loops,
+                    astats.avg_loops(),
+                    100.0 * astats.early_exit_rate(),
                     m.prefill_tok_per_sec, m.prefill_ms, m.prompt_tokens,
                     m.decode_tok_per_sec, m.decode_ms, m.generated_tokens);
         std::printf("  OUT_IDS:");

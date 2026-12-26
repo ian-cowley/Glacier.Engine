@@ -477,6 +477,7 @@ private:
     MetalBufferRef                  mtl_cur_{};
     MetalBufferRef                  mtl_input_h_{};
     MetalBufferRef                  mtl_state_{};
+    MetalBufferRef                  mtl_prev_state_{};
     MetalBufferRef                  mtl_loop_input_{};
     MetalBufferRef                  mtl_residual_{};
     MetalBufferRef                  mtl_normed_{};

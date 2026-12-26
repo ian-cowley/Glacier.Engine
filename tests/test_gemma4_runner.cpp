@@ -1176,6 +1176,43 @@ void test_metal_vs_cpu_parity() {
     check_case("Dense+PLE+SWA/Global+K=V+shared_kv", build_dense_ple_gemma4_gguf(vf));
     check_case("MoE-26B-A4B-DualFFN", build_moe_26b_style_gemma4_gguf(vf));
     check_case("MoE-26B-A4B-Q4_0-K=V", build_q4_0_moe_gemma4_gguf(vf));
+
+    // Verify Metal 4 FlatQuant + STRIXE2 pipelines and Strata/Fate expert slab cache telemetry under tight budget
+    {
+        const auto moe_bytes = build_moe_26b_style_gemma4_gguf(vf);
+        strix::Gemma4LoadOptions opts_cpu{};
+        opts_cpu.force_cpu = true;
+        opts_cpu.max_seq_len = 64;
+        opts_cpu.max_batch = 16;
+        strix::Gemma4LoadOptions opts_tight = opts_cpu;
+        opts_tight.force_cpu = false;
+        opts_tight.vram_expert_budget_mb = 1u;
+        opts_tight.moe_cpu_layers = 2;
+        strix::Gemma4Runner cpu_r, mtl_r;
+        std::string err;
+        EXPECT_TRUE(cpu_r.init_from_buffer(opts_cpu, moe_bytes.data(), moe_bytes.size(), &err), "Strata/Fate CPU init");
+        EXPECT_TRUE(mtl_r.init_from_buffer(opts_tight, moe_bytes.data(), moe_bytes.size(), &err), "Strata/Fate Metal init");
+        if (mtl_r.has_metal()) {
+            EXPECT_TRUE(mtl_r.has_metal_flatquant_strixe2(), "Metal 4 FlatQuant + STRIXE2 pipelines ready");
+            const int32_t prompt[4] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello};
+            std::vector<float> lc(cpu_r.config().vocab_size), lm(cpu_r.config().vocab_size);
+            EXPECT_TRUE(cpu_r.prefill(prompt, 4, 0, lc.data(), true), "Strata/Fate CPU prefill");
+            EXPECT_TRUE(mtl_r.prefill(prompt, 4, 0, lm.data(), true), "Strata/Fate Metal prefill");
+            const int32_t gc = cpu_r.forward_single(vf.tok_world, 4, lc.data(), true);
+            const int32_t gm = mtl_r.forward_single(vf.tok_world, 4, lm.data(), true);
+            float diff = 0.0f;
+            for (size_t i = 0; i < lc.size(); ++i) diff = std::max(diff, std::fabs(lc[i] - lm[i]));
+            const auto tel = mtl_r.metal_expert_pool_telemetry();
+            std::printf("  [Metal Strata/Fate MoE] greedy=%d/%d max_diff=%.3e cap=%u res=%u hits=%llu misses=%llu fate_pf=%llu fate_hits=%llu\n",
+                        gc, gm, diff, tel.capacity, tel.resident,
+                        static_cast<unsigned long long>(tel.hits),
+                        static_cast<unsigned long long>(tel.misses),
+                        static_cast<unsigned long long>(tel.fate_prefetches),
+                        static_cast<unsigned long long>(tel.fate_hits));
+            EXPECT_TRUE(gc == gm && diff <= 1e-3f && tel.capacity > 0u && tel.hits > 0ULL && tel.fate_prefetches > 0ULL,
+                        "Strata/Fate tight-budget Metal MoE parity, hits & Fate prefetch active");
+        }
+    }
 }
 #endif
 
