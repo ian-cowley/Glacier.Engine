@@ -31,13 +31,35 @@ struct Gemma4MoeCombineParams {
 struct Gemma4MoeGemvParams {
     uint K;                // input features
     uint N;                // output rows per expert
-    uint batch;            // tokens B (1..16)
+    uint batch;            // tokens B (1..64)
     uint top_k;            // active experts per token
     uint exp_stride_elems; // stride between experts in buffer element units
     uint x_per_slot;       // 0: X[b, K], 1: X[slot, K]
     uint n_experts;        // bounds check on topk_ids[slot]
-    uint _pad;
+    uint max_per_exp;      // stride per expert in exp_slots[] (for grouped kernel)
 };
+
+// GPU-side expert bucket grouping for batch >= 2 (MTP verify & prefill):
+// Groups all (tok, k) slots sharing the same expert ID so each active expert's weights are read ONCE.
+kernel void gemma4_moe_group_experts(
+    constant Gemma4MoeGemvParams& pc [[buffer(0)]],
+    const device uint*            T  [[buffer(1)]], // topk_ids [batch * top_k]
+    device uint*          exp_counts [[buffer(2)]], // [n_experts]
+    device uint*          exp_slots  [[buffer(3)]], // [n_experts * max_per_exp]
+    uint eid                         [[thread_position_in_grid]])
+{
+    if (eid >= pc.n_experts) return;
+    uint total_slots = pc.batch * pc.top_k;
+    uint cnt = 0u;
+    uint base = eid * pc.max_per_exp;
+    for (uint s = 0u; s < total_slots; ++s) {
+        if (T[s] == eid && cnt < pc.max_per_exp) {
+            exp_slots[base + cnt] = s;
+            ++cnt;
+        }
+    }
+    exp_counts[eid] = cnt;
+}
 
 // Deterministic weighted reduction across top_k experts (zero atomics, exact CPU summation order)
 kernel void gemma4_moe(
@@ -121,8 +143,24 @@ inline uint moe_read_u32_from_u16(const device ushort* W, uint u16off) {
 }
 
 // ---------------------------------------------------------------------------
-// Q4_0 MoE Indirect GEMV (W is const device ushort*, exp_stride_elems = bytes / 2)
+// Q4_0 MoE Indirect Shift-Free 4-Row/Simdgroup GEMV (W is const device ushort*, exp_stride_elems = bytes / 2)
+// Dispatch: gx = (N + 15) / 16, gy = batch * top_k, threads = 128 (16 rows/TG, ~24 regs/thread).
 // ---------------------------------------------------------------------------
+inline float moe_q4_0_halfblk_dot_noshift(const device ushort* blk, float sumy, thread const float* yl, uint qs_off) {
+    float d = float(as_type<half>(blk[0]));
+    const device ushort* qs = blk + 1u + qs_off;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        ushort q = qs[i];
+        a0 += yl[i * 2u + 0u] * float(q & 0x000Fu);
+        a1 += yl[i * 2u + 1u] * float(q & 0x0F00u);
+        a2 += yl[i * 2u + 8u] * float(q & 0x00F0u);
+        a3 += yl[i * 2u + 9u] * float(q & 0xF000u);
+    }
+    return d * (fma(sumy, -8.0f, (a0 + a1) + (a2 + a3)));
+}
+
 kernel void gemma4_moe_gemv_q4_0(
     constant Gemma4MoeGemvParams& pc [[buffer(0)]],
     const device ushort*          W  [[buffer(1)]],
@@ -133,64 +171,158 @@ kernel void gemma4_moe_gemv_q4_0(
     uint  sg                         [[simdgroup_index_in_threadgroup]],
     uint  lane                       [[thread_index_in_simdgroup]])
 {
-    uint row  = tgid.x * 4u + sg;
+    uint row0 = tgid.x * 16u + sg * 4u;
     uint slot = tgid.y;
-    if (row >= pc.N || slot >= pc.batch * pc.top_k) return;
+    if (row0 >= pc.N || slot >= pc.batch * pc.top_k) return;
+    bool has1 = (row0 + 1u) < pc.N;
+    bool has2 = (row0 + 2u) < pc.N;
+    bool has3 = (row0 + 3u) < pc.N;
 
     uint eid = T[slot];
     if (eid >= pc.n_experts) {
-        if (lane == 0u) Y[ulong(slot) * ulong(pc.N) + ulong(row)] = 0.0f;
+        if (lane == 0u) {
+            ulong ybase = ulong(slot) * ulong(pc.N) + ulong(row0);
+            Y[ybase + 0ul] = 0.0f;
+            if (has1) Y[ybase + 1ul] = 0.0f;
+            if (has2) Y[ybase + 2ul] = 0.0f;
+            if (has3) Y[ybase + 3ul] = 0.0f;
+        }
         return;
     }
 
-    uint nb32  = pc.K >> 5;
-    uint k4    = pc.K >> 2;
-    uint x_row = (pc.x_per_slot != 0u) ? slot : (slot / pc.top_k);
-    const device float4* X4 = ((const device float4*)X) + ulong(x_row) * ulong(k4);
-    const device ushort* w_row = W + ulong(eid) * ulong(pc.exp_stride_elems) + ulong(row) * ulong(nb32) * 9ul;
+    uint nb32        = pc.K >> 5;
+    ulong row_stride = ulong(nb32) * 9ul;
+    uint x_row       = (pc.x_per_slot != 0u) ? slot : (slot / pc.top_k);
+    uint ix          = lane >> 1;
+    uint il          = (lane & 1u) * 8u;
+    uint qs_off      = (lane & 1u) * 4u;
 
-    float acc = 0.0f;
-    if (nb32 > 16u) {
-        for (uint blk = lane; blk < nb32; blk += 32u) {
-            uint bo = blk * 9u;
-            float d = float(as_type<half>(w_row[bo]));
-            uint xoff = blk * 8u;
+    const device float*  yb = X + ulong(x_row) * ulong(pc.K) + ulong(ix * 32u + il);
+    const device ushort* w0 = W + ulong(eid) * ulong(pc.exp_stride_elems) + ulong(row0) * row_stride;
+    const device ushort* w1 = has1 ? (w0 + row_stride) : w0;
+    const device ushort* w2 = has2 ? (w1 + row_stride) : w0;
+    const device ushort* w3 = has3 ? (w2 + row_stride) : w0;
 
-            float4 wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3;
-            moe_unpack_q4_0_4bytes(uint(w_row[bo + 1u]) | (uint(w_row[bo + 2u]) << 16), wl0, wh0);
-            moe_unpack_q4_0_4bytes(uint(w_row[bo + 3u]) | (uint(w_row[bo + 4u]) << 16), wl1, wh1);
-            moe_unpack_q4_0_4bytes(uint(w_row[bo + 5u]) | (uint(w_row[bo + 6u]) << 16), wl2, wh2);
-            moe_unpack_q4_0_4bytes(uint(w_row[bo + 7u]) | (uint(w_row[bo + 8u]) << 16), wl3, wh3);
-
-            float s = dot(wl0, X4[xoff + 0u]) + dot(wh0, X4[xoff + 4u])
-                    + dot(wl1, X4[xoff + 1u]) + dot(wh1, X4[xoff + 5u])
-                    + dot(wl2, X4[xoff + 2u]) + dot(wh2, X4[xoff + 6u])
-                    + dot(wl3, X4[xoff + 3u]) + dot(wh3, X4[xoff + 7u]);
-            acc += d * s;
+    float sumf0 = 0.0f, sumf1 = 0.0f, sumf2 = 0.0f, sumf3 = 0.0f;
+    float yl[16];
+    for (uint ib = ix; ib < nb32; ib += 16u) {
+        float sumy0 = 0.0f, sumy1 = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; i += 2u) {
+            float y_l0 = yb[i +  0u];
+            float y_l1 = yb[i +  1u];
+            float y_h0 = yb[i + 16u];
+            float y_h1 = yb[i + 17u];
+            sumy0 += y_l0 + y_l1;
+            sumy1 += y_h0 + y_h1;
+            yl[i + 0u] = y_l0;
+            yl[i + 1u] = y_l1 * (1.0f / 256.0f);
+            yl[i + 8u] = y_h0 * (1.0f / 16.0f);
+            yl[i + 9u] = y_h1 * (1.0f / 4096.0f);
         }
-    } else {
-        uint blk0  = lane >> 1;
-        uint halfB = lane & 1u;
-        uint wOff  = 1u + halfB * 4u;
-        uint jOff  = halfB * 2u;
-        for (uint blk = blk0; blk < nb32; blk += 16u) {
-            uint bo = blk * 9u;
-            float d = float(as_type<half>(w_row[bo]));
-            uint xoff = blk * 8u + jOff;
-
-            float4 wl0, wh0, wl1, wh1;
-            moe_unpack_q4_0_4bytes(uint(w_row[bo + wOff + 0u]) | (uint(w_row[bo + wOff + 1u]) << 16), wl0, wh0);
-            moe_unpack_q4_0_4bytes(uint(w_row[bo + wOff + 2u]) | (uint(w_row[bo + wOff + 3u]) << 16), wl1, wh1);
-
-            float s = dot(wl0, X4[xoff + 0u]) + dot(wh0, X4[xoff + 4u])
-                    + dot(wl1, X4[xoff + 1u]) + dot(wh1, X4[xoff + 5u]);
-            acc += d * s;
-        }
+        float sumy = sumy0 + sumy1;
+        ulong bo = ulong(ib) * 9ul;
+        sumf0 += moe_q4_0_halfblk_dot_noshift(w0 + bo, sumy, yl, qs_off);
+        if (has1) sumf1 += moe_q4_0_halfblk_dot_noshift(w1 + bo, sumy, yl, qs_off);
+        if (has2) sumf2 += moe_q4_0_halfblk_dot_noshift(w2 + bo, sumy, yl, qs_off);
+        if (has3) sumf3 += moe_q4_0_halfblk_dot_noshift(w3 + bo, sumy, yl, qs_off);
+        yb += 32u * 16u;
     }
 
-    float res = simd_sum(acc);
+    float r0 = simd_sum(sumf0);
+    float r1 = has1 ? simd_sum(sumf1) : 0.0f;
+    float r2 = has2 ? simd_sum(sumf2) : 0.0f;
+    float r3 = has3 ? simd_sum(sumf3) : 0.0f;
     if (lane == 0u) {
-        Y[ulong(slot) * ulong(pc.N) + ulong(row)] = res;
+        ulong ybase = ulong(slot) * ulong(pc.N) + ulong(row0);
+        Y[ybase + 0ul] = r0;
+        if (has1) Y[ybase + 1ul] = r1;
+        if (has2) Y[ybase + 2ul] = r2;
+        if (has3) Y[ybase + 3ul] = r3;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q4_0 GPU-Grouped Multi-Token Shift-Free 4-Row/Simdgroup Expert GEMV
+// Active expert weights stay hot in L1/L2 across all assigned slots with zero register spill.
+// Dispatch: gx = (N + 15) / 16, gy = n_experts, threads = 128.
+// ---------------------------------------------------------------------------
+kernel void gemma4_moe_gemv_q4_0_grouped(
+    constant Gemma4MoeGemvParams& pc [[buffer(0)]],
+    const device ushort*          W  [[buffer(1)]],
+    const device float*           X  [[buffer(2)]],
+    const device uint*    exp_counts [[buffer(3)]],
+    const device uint*    exp_slots  [[buffer(4)]],
+    device float*                 Y  [[buffer(5)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint  sg                         [[simdgroup_index_in_threadgroup]],
+    uint  lane                       [[thread_index_in_simdgroup]])
+{
+    uint row0 = tgid.x * 16u + sg * 4u;
+    uint eid  = tgid.y;
+    if (row0 >= pc.N || eid >= pc.n_experts) return;
+
+    uint cnt = exp_counts[eid];
+    if (cnt == 0u) return;
+
+    bool has1 = (row0 + 1u) < pc.N;
+    bool has2 = (row0 + 2u) < pc.N;
+    bool has3 = (row0 + 3u) < pc.N;
+
+    uint nb32        = pc.K >> 5;
+    ulong row_stride = ulong(nb32) * 9ul;
+    uint ix          = lane >> 1;
+    uint il          = (lane & 1u) * 8u;
+    uint qs_off      = (lane & 1u) * 4u;
+
+    const device ushort* w0 = W + ulong(eid) * ulong(pc.exp_stride_elems) + ulong(row0) * row_stride;
+    const device ushort* w1 = has1 ? (w0 + row_stride) : w0;
+    const device ushort* w2 = has2 ? (w1 + row_stride) : w0;
+    const device ushort* w3 = has3 ? (w2 + row_stride) : w0;
+    uint slot_base = eid * pc.max_per_exp;
+
+    float yl[16];
+    for (uint ci = 0u; ci < cnt; ++ci) {
+        uint slot  = exp_slots[slot_base + ci];
+        uint x_row = (pc.x_per_slot != 0u) ? slot : (slot / pc.top_k);
+        const device float* yb = X + ulong(x_row) * ulong(pc.K) + ulong(ix * 32u + il);
+
+        float sumf0 = 0.0f, sumf1 = 0.0f, sumf2 = 0.0f, sumf3 = 0.0f;
+        for (uint ib = ix; ib < nb32; ib += 16u) {
+            float sumy0 = 0.0f, sumy1 = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; i += 2u) {
+                float y_l0 = yb[i +  0u];
+                float y_l1 = yb[i +  1u];
+                float y_h0 = yb[i + 16u];
+                float y_h1 = yb[i + 17u];
+                sumy0 += y_l0 + y_l1;
+                sumy1 += y_h0 + y_h1;
+                yl[i + 0u] = y_l0;
+                yl[i + 1u] = y_l1 * (1.0f / 256.0f);
+                yl[i + 8u] = y_h0 * (1.0f / 16.0f);
+                yl[i + 9u] = y_h1 * (1.0f / 4096.0f);
+            }
+            float sumy = sumy0 + sumy1;
+            ulong bo = ulong(ib) * 9ul;
+            sumf0 += moe_q4_0_halfblk_dot_noshift(w0 + bo, sumy, yl, qs_off);
+            if (has1) sumf1 += moe_q4_0_halfblk_dot_noshift(w1 + bo, sumy, yl, qs_off);
+            if (has2) sumf2 += moe_q4_0_halfblk_dot_noshift(w2 + bo, sumy, yl, qs_off);
+            if (has3) sumf3 += moe_q4_0_halfblk_dot_noshift(w3 + bo, sumy, yl, qs_off);
+            yb += 32u * 16u;
+        }
+
+        float r0 = simd_sum(sumf0);
+        float r1 = has1 ? simd_sum(sumf1) : 0.0f;
+        float r2 = has2 ? simd_sum(sumf2) : 0.0f;
+        float r3 = has3 ? simd_sum(sumf3) : 0.0f;
+        if (lane == 0u) {
+            ulong ybase = ulong(slot) * ulong(pc.N) + ulong(row0);
+            Y[ybase + 0ul] = r0;
+            if (has1) Y[ybase + 1ul] = r1;
+            if (has2) Y[ybase + 2ul] = r2;
+            if (has3) Y[ybase + 3ul] = r3;
+        }
     }
 }
 

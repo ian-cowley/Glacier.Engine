@@ -1,9 +1,9 @@
-// Apple Silicon Metal Compute Kernel: Q4_0 Direct-FP32 GEMV (18 B / 32 weights, simdgroup width 32)
-// Exact GGML Q4_0 layout: fp16 scale d (2 B) + 16 packed uint8 nibble bytes (low=0..15, high=16..31),
-// dequantized as (int(q) - 8) * d.
+// Apple Silicon Metal Compute Kernel: Q4_0 Shift-Free 4-Row/Simdgroup GEMV (18 B / 32 weights)
+// Uses 2 lanes/block (16 blocks/step) + shift-free masked nibble dot product (1, 1/16, 1/256, 1/4096 pre-scaled X)
+// across 4 output rows per simdgroup (16 rows/TG) with batch mapped to tgid.z (zero register spill for any B!).
 // Threadgroup memory audit: 0 bytes (<= 32,768 bytes Apple Silicon cap).
-// Dispatch: n_wg = (N + 3) / 4, threadgroups = (min(n_wg, 32768), (n_wg + 32767) / 32768, 1),
-//           threadsPerThreadgroup = (128, 1, 1) (4 simdgroups x 32 lanes).
+// Dispatch: n_wg = (N + 15) / 16, threadgroups = (min(n_wg, 32768), (n_wg + 32767) / 32768, B),
+//           threadsPerThreadgroup = (128, 1, 1) (4 simdgroups x 32 lanes, 4 rows/simdgroup = 16 rows/TG).
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -12,23 +12,23 @@ using namespace metal;
 struct GemvQ40Params {
     uint K;      // multiple of 32
     uint N;
-    uint B;      // 1..8
+    uint B;      // batch size (mapped via tgid.z)
     uint flags;  // bit 0: accumulate (+=)
 };
 
-inline void unpack_q4_0_4bytes(uint qw, thread float4& wl, thread float4& wh) {
-    wl = float4(
-        float(int(qw & 0x0Fu)         - 8),
-        float(int((qw >> 8)  & 0x0Fu) - 8),
-        float(int((qw >> 16) & 0x0Fu) - 8),
-        float(int((qw >> 24) & 0x0Fu) - 8)
-    );
-    wh = float4(
-        float(int((qw >> 4)  & 0x0Fu) - 8),
-        float(int((qw >> 12) & 0x0Fu) - 8),
-        float(int((qw >> 20) & 0x0Fu) - 8),
-        float(int((qw >> 28) & 0x0Fu) - 8)
-    );
+inline float q4_0_halfblk_dot_noshift(const device ushort* blk, float sumy, thread const float* yl, uint qs_off) {
+    float d = float(as_type<half>(blk[0]));
+    const device ushort* qs = blk + 1u + qs_off;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        ushort q = qs[i];
+        a0 += yl[i * 2u + 0u] * float(q & 0x000Fu);
+        a1 += yl[i * 2u + 1u] * float(q & 0x0F00u);
+        a2 += yl[i * 2u + 8u] * float(q & 0x00F0u);
+        a3 += yl[i * 2u + 9u] * float(q & 0xF000u);
+    }
+    return d * (fma(sumy, -8.0f, (a0 + a1) + (a2 + a3)));
 }
 
 kernel void gemv_q4_0(
@@ -40,70 +40,72 @@ kernel void gemv_q4_0(
     uint  sg                   [[simdgroup_index_in_threadgroup]],
     uint  lane                 [[thread_index_in_simdgroup]])
 {
-    uint row = (tgid.x + tgid.y * 32768u) * 4u + sg;
-    if (row >= pc.N || pc.B == 0u) return;
+    uint row0 = (tgid.x + tgid.y * 32768u) * 16u + sg * 4u;
+    uint bi   = tgid.z;
+    if (row0 >= pc.N || bi >= pc.B) return;
 
-    uint B    = min(pc.B, 8u);
     uint nb32 = pc.K >> 5;
-    uint k4   = pc.K >> 2;
+    ulong row_stride = ulong(nb32) * 9ul;
 
-    const device ushort* w_row = W + ulong(row) * ulong(nb32) * 9ul;
-    const device float4* X4    = (const device float4*)X;
+    bool has1 = (row0 + 1u) < pc.N;
+    bool has2 = (row0 + 2u) < pc.N;
+    bool has3 = (row0 + 3u) < pc.N;
 
-    float acc[8];
-    for (uint bi = 0u; bi < 8u; ++bi) acc[bi] = 0.0f;
+    const device ushort* w0 = W + ulong(row0) * row_stride;
+    const device ushort* w1 = has1 ? (w0 + row_stride) : w0;
+    const device ushort* w2 = has2 ? (w1 + row_stride) : w0;
+    const device ushort* w3 = has3 ? (w2 + row_stride) : w0;
 
-    if (nb32 > 16u) {
-        for (uint blk = lane; blk < nb32; blk += 32u) {
-            uint bo = blk * 9u;
-            float d = float(as_type<half>(w_row[bo]));
-            uint xoff = blk * 8u;
+    uint ix     = lane >> 1;          // 0..15 (block within 16-block stride)
+    uint il     = (lane & 1u) * 8u;   // 0 or 8 (element offset within half-block)
+    uint qs_off = (lane & 1u) * 4u;   // 0 or 4 (ushort offset within 8-ushort qs)
 
-            float4 wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3;
-            unpack_q4_0_4bytes(uint(w_row[bo + 1u]) | (uint(w_row[bo + 2u]) << 16), wl0, wh0);
-            unpack_q4_0_4bytes(uint(w_row[bo + 3u]) | (uint(w_row[bo + 4u]) << 16), wl1, wh1);
-            unpack_q4_0_4bytes(uint(w_row[bo + 5u]) | (uint(w_row[bo + 6u]) << 16), wl2, wh2);
-            unpack_q4_0_4bytes(uint(w_row[bo + 7u]) | (uint(w_row[bo + 8u]) << 16), wl3, wh3);
+    const device float* yb = X + ulong(bi) * ulong(pc.K) + ulong(ix * 32u + il);
 
-            for (uint bi = 0u; bi < B; ++bi) {
-                uint xb = bi * k4 + xoff;
-                float s = dot(wl0, X4[xb + 0u]) + dot(wh0, X4[xb + 4u])
-                        + dot(wl1, X4[xb + 1u]) + dot(wh1, X4[xb + 5u])
-                        + dot(wl2, X4[xb + 2u]) + dot(wh2, X4[xb + 6u])
-                        + dot(wl3, X4[xb + 3u]) + dot(wh3, X4[xb + 7u]);
-                acc[bi] += d * s;
-            }
+    float sumf0 = 0.0f, sumf1 = 0.0f, sumf2 = 0.0f, sumf3 = 0.0f;
+    float yl[16];
+
+    for (uint ib = ix; ib < nb32; ib += 16u) {
+        float sumy0 = 0.0f, sumy1 = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; i += 2u) {
+            float y_l0 = yb[i +  0u];
+            float y_l1 = yb[i +  1u];
+            float y_h0 = yb[i + 16u];
+            float y_h1 = yb[i + 17u];
+            sumy0 += y_l0 + y_l1;
+            sumy1 += y_h0 + y_h1;
+            yl[i + 0u] = y_l0;
+            yl[i + 1u] = y_l1 * (1.0f / 256.0f);
+            yl[i + 8u] = y_h0 * (1.0f / 16.0f);
+            yl[i + 9u] = y_h1 * (1.0f / 4096.0f);
         }
-    } else {
-        // Small K (<= 512): split each 32-weight block across 2 lanes (16 weights/lane)
-        uint blk0  = lane >> 1;
-        uint halfB = lane & 1u;
-        uint wOff  = 1u + halfB * 4u;
-        uint jOff  = halfB * 2u;
-        for (uint blk = blk0; blk < nb32; blk += 16u) {
-            uint bo = blk * 9u;
-            float d = float(as_type<half>(w_row[bo]));
-            uint xoff = blk * 8u + jOff;
-
-            float4 wl0, wh0, wl1, wh1;
-            unpack_q4_0_4bytes(uint(w_row[bo + wOff + 0u]) | (uint(w_row[bo + wOff + 1u]) << 16), wl0, wh0);
-            unpack_q4_0_4bytes(uint(w_row[bo + wOff + 2u]) | (uint(w_row[bo + wOff + 3u]) << 16), wl1, wh1);
-
-            for (uint bi = 0u; bi < B; ++bi) {
-                uint xb = bi * k4 + xoff;
-                float s = dot(wl0, X4[xb + 0u]) + dot(wh0, X4[xb + 4u])
-                        + dot(wl1, X4[xb + 1u]) + dot(wh1, X4[xb + 5u]);
-                acc[bi] += d * s;
-            }
-        }
+        float sumy = sumy0 + sumy1;
+        ulong bo = ulong(ib) * 9ul;
+        sumf0 += q4_0_halfblk_dot_noshift(w0 + bo, sumy, yl, qs_off);
+        if (has1) sumf1 += q4_0_halfblk_dot_noshift(w1 + bo, sumy, yl, qs_off);
+        if (has2) sumf2 += q4_0_halfblk_dot_noshift(w2 + bo, sumy, yl, qs_off);
+        if (has3) sumf3 += q4_0_halfblk_dot_noshift(w3 + bo, sumy, yl, qs_off);
+        yb += 32u * 16u;
     }
 
-    for (uint bi = 0u; bi < B; ++bi) {
-        float s = simd_sum(acc[bi]);
-        if (lane == 0u) {
-            uint yidx = bi * pc.N + row;
-            if ((pc.flags & 1u) != 0u) Y[yidx] += s;
-            else                       Y[yidx]  = s;
+    float r0 = simd_sum(sumf0);
+    float r1 = has1 ? simd_sum(sumf1) : 0.0f;
+    float r2 = has2 ? simd_sum(sumf2) : 0.0f;
+    float r3 = has3 ? simd_sum(sumf3) : 0.0f;
+
+    if (lane == 0u) {
+        ulong y0 = ulong(bi) * ulong(pc.N) + ulong(row0);
+        if ((pc.flags & 1u) != 0u) {
+            Y[y0 + 0ul] += r0;
+            if (has1) Y[y0 + 1ul] += r1;
+            if (has2) Y[y0 + 2ul] += r2;
+            if (has3) Y[y0 + 3ul] += r3;
+        } else {
+            Y[y0 + 0ul] = r0;
+            if (has1) Y[y0 + 1ul] = r1;
+            if (has2) Y[y0 + 2ul] = r2;
+            if (has3) Y[y0 + 3ul] = r3;
         }
     }
 }

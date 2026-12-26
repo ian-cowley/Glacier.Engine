@@ -1289,6 +1289,159 @@ void test_gemma4_sidecar_mtp_parity() {
 #endif
 }
 
+void test_gemma4_assistant_mtp_parity() {
+    std::printf("[test] 5. Gemma4Runner gemma4-assistant shared-KV MTP (CPU & Metal draft/greedy parity)...\n");
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    const std::vector<uint8_t> base_bytes = build_dense_ple_gemma4_gguf(vf);
+
+    // Base model: d_target=16, vocab=64, SWA(hd=8, kvh=1, swa=4), Global(hd=16, kvh=1)
+    constexpr int32_t d_t = 16, d_a = 8, n_heads = 2, n_kv = 1, hd_swa = 8, hd_glob = 16, ffn = 16, vocab = 64;
+    uint32_t rng = 0x77C0FFEEu;
+    auto rand_vec = [&](size_t n, float scale = 0.2f) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            v[i] = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * scale;
+        }
+        return v;
+    };
+    auto ones_vec = [&](size_t n, float val = 1.0f) { return std::vector<float>(n, val); };
+
+    std::vector<GgufKvDef> kvs;
+    auto add_str  = [&](const std::string& k, const std::string& v) { kvs.push_back({k, GgufKvDef::Str, v}); };
+    auto add_u32  = [&](const std::string& k, uint32_t v) { kvs.push_back({k, GgufKvDef::U32, "", v}); };
+    auto add_f32  = [&](const std::string& k, float v) { kvs.push_back({k, GgufKvDef::F32, "", 0u, v}); };
+    auto add_barr = [&](const std::string& k, std::vector<bool> v) { kvs.push_back({k, GgufKvDef::BoolArr, "", 0u, 0.0f, std::move(v)}); };
+    auto add_iarr = [&](const std::string& k, std::vector<int32_t> v) { kvs.push_back({k, GgufKvDef::I32Arr, "", 0u, 0.0f, {}, {}, std::move(v)}); };
+
+    add_str("general.architecture", "gemma4-assistant");
+    add_u32("gemma4-assistant.block_count", 2u);
+    add_u32("gemma4-assistant.embedding_length", static_cast<uint32_t>(d_a));
+    add_u32("gemma4-assistant.embedding_length_out", static_cast<uint32_t>(d_t));
+    add_u32("gemma4-assistant.feed_forward_length", static_cast<uint32_t>(ffn));
+    add_u32("gemma4-assistant.attention.head_count", static_cast<uint32_t>(n_heads));
+    add_iarr("gemma4-assistant.attention.head_count_kv", {n_kv, n_kv});
+    add_barr("gemma4-assistant.attention.sliding_window_pattern", {true, false});
+    add_u32("gemma4-assistant.attention.sliding_window", 4u);
+    add_u32("gemma4-assistant.attention.shared_kv_layers", 2u);
+    add_u32("gemma4-assistant.attention.key_length_swa", static_cast<uint32_t>(hd_swa));
+    add_u32("gemma4-assistant.attention.key_length", static_cast<uint32_t>(hd_glob));
+    add_u32("gemma4-assistant.rope.dimension_count_swa", static_cast<uint32_t>(hd_swa));
+    add_u32("gemma4-assistant.rope.dimension_count", static_cast<uint32_t>(hd_glob));
+    add_f32("gemma4-assistant.rope.freq_base_swa", 10000.0f);
+    add_f32("gemma4-assistant.rope.freq_base", 1000000.0f);
+    add_f32("gemma4-assistant.attention.layer_norm_rms_epsilon", 1e-6f);
+    add_f32("gemma4-assistant.attention_scale", 1.0f);
+
+    std::vector<float> rf(hd_glob / 2);
+    for (int32_t i = 0; i < hd_glob / 2; ++i) rf[static_cast<size_t>(i)] = 1.0f + 0.1f * static_cast<float>(i);
+
+    std::vector<GgufTensorDef> ts = {
+        {"nextn.pre_projection.weight",  {2 * d_t, d_a},  rand_vec(2 * d_t * d_a)},
+        {"nextn.post_projection.weight", {d_a, d_t},      rand_vec(d_a * d_t)},
+        {"output_norm.weight",           {d_a},           ones_vec(d_a)},
+        {"token_embd.weight",            {d_a, vocab},    rand_vec(d_a * vocab)},
+        {"rope_freqs.weight",            {hd_glob / 2},   rf},
+    };
+    for (int32_t l = 0; l < 2; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const int32_t hd = (l == 0) ? hd_swa : hd_glob;
+        ts.push_back({p + "attn_norm.weight",           {d_a},                   ones_vec(d_a)});
+        ts.push_back({p + "attn_q.weight",              {d_a, static_cast<uint64_t>(n_heads * hd)}, rand_vec(d_a * n_heads * hd)});
+        ts.push_back({p + "attn_q_norm.weight",         {static_cast<uint64_t>(hd)}, ones_vec(hd)});
+        ts.push_back({p + "attn_output.weight",         {static_cast<uint64_t>(n_heads * hd), d_a}, rand_vec(n_heads * hd * d_a)});
+        ts.push_back({p + "post_attention_norm.weight", {d_a},                   ones_vec(d_a, 0.9f)});
+        ts.push_back({p + "ffn_norm.weight",            {d_a},                   ones_vec(d_a)});
+        ts.push_back({p + "ffn_gate.weight",            {d_a, ffn},              rand_vec(d_a * ffn)});
+        ts.push_back({p + "ffn_up.weight",              {d_a, ffn},              rand_vec(d_a * ffn)});
+        ts.push_back({p + "ffn_down.weight",            {ffn, d_a},              rand_vec(ffn * d_a)});
+        ts.push_back({p + "post_ffw_norm.weight",       {d_a},                   ones_vec(d_a, 0.95f)});
+        ts.push_back({p + "layer_output_scale.weight",  {1},                     {0.85f}});
+    }
+    const std::vector<uint8_t> assist_bytes = serialize_gguf_v3(kvs, ts);
+
+    strix::Gemma4LoadOptions opts{};
+    opts.max_seq_len       = 64;
+    opts.max_batch         = 16;
+    opts.force_cpu         = true;
+    opts.use_mtp_shortlist = false;
+
+    strix::Gemma4Runner base_cpu, assist_cpu;
+    std::string err;
+    EXPECT_TRUE(base_cpu.init_from_buffer(opts, base_bytes.data(), base_bytes.size(), &err), "assist base CPU init");
+    EXPECT_TRUE(assist_cpu.init_from_buffer(opts, base_bytes.data(), base_bytes.size(), &err), "assist runner CPU init");
+    EXPECT_TRUE(assist_cpu.load_mtp_sidecar_buffer(assist_bytes.data(), assist_bytes.size(), &err), "load gemma4-assistant sidecar");
+    EXPECT_TRUE(assist_cpu.has_mtp(), "assist_cpu.has_mtp() == true");
+    assist_cpu.set_mtp_depth(4);
+
+    const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+    strix_gen_params_t gp{};
+    gp.max_tokens  = 12;
+    gp.temperature = 0.0f;
+    gp.top_k       = 1;
+
+    std::vector<int32_t> toks_base, toks_assist;
+    auto cb = [](int32_t tok, const char*, void* ud) -> int {
+        static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+        return 0;
+    };
+    strix_metrics_t met_a{};
+    base_cpu.generate(prompt, 6, gp, cb, &toks_base, nullptr);
+    assist_cpu.generate(prompt, 6, gp, cb, &toks_assist, &met_a);
+    EXPECT_TRUE(!toks_base.empty() && toks_base == toks_assist, "CPU greedy decode gemma4-assistant == base");
+    EXPECT_TRUE(met_a.mtp_rounds > 0, "gemma4-assistant executed >= 1 draft round");
+
+    // Verify exact draft chain determinism on CPU and Metal
+    EXPECT_TRUE(assist_cpu.prefill(prompt, 6, 0, nullptr, true), "assist CPU prefill for draft check");
+    strix::DraftTree cpu_tree{};
+    EXPECT_TRUE(assist_cpu.mtp_draft_chain(vf.tok_model, 6, 5, &cpu_tree) && cpu_tree.num_nodes == 5,
+                "assist CPU drafts 4 tokens (5 nodes)");
+
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    {
+        strix::Gemma4LoadOptions opts_mtl = opts;
+        opts_mtl.force_cpu = false;
+        opts_mtl.use_mtp_shortlist = false;
+        strix::Gemma4Runner assist_mtl;
+        if (assist_mtl.init_from_buffer(opts_mtl, base_bytes.data(), base_bytes.size(), &err) && assist_mtl.has_metal()) {
+            EXPECT_TRUE(assist_mtl.load_mtp_sidecar_buffer(assist_bytes.data(), assist_bytes.size(), &err),
+                        "load gemma4-assistant sidecar (Metal)");
+            assist_mtl.set_mtp_depth(4);
+            EXPECT_TRUE(assist_mtl.prefill(prompt, 6, 0, nullptr, true), "assist Metal prefill for draft check");
+            strix::DraftTree mtl_tree{};
+            EXPECT_TRUE(assist_mtl.mtp_draft_chain(vf.tok_model, 6, 5, &mtl_tree) && mtl_tree.num_nodes == cpu_tree.num_nodes,
+                        "assist Metal drafts matching node count");
+            bool draft_eq = (mtl_tree.num_nodes == cpu_tree.num_nodes);
+            for (int32_t i = 0; i < cpu_tree.num_nodes && draft_eq; ++i) {
+                if (mtl_tree.token_ids[i] != cpu_tree.token_ids[i]) draft_eq = false;
+            }
+            EXPECT_TRUE(draft_eq, "gemma4-assistant Metal draft tokens == CPU draft tokens");
+
+            std::vector<int32_t> toks_mtl;
+            strix_metrics_t met_mtl{};
+            assist_mtl.generate(prompt, 6, gp, cb, &toks_mtl, &met_mtl);
+            EXPECT_TRUE(toks_mtl == toks_base, "Metal greedy decode gemma4-assistant (full) == CPU base");
+            EXPECT_TRUE(met_mtl.mtp_rounds > 0, "Metal gemma4-assistant executed >= 1 draft round");
+        }
+        strix::Gemma4LoadOptions opts_mtl_sl = opts_mtl;
+        opts_mtl_sl.use_mtp_shortlist  = true;
+        opts_mtl_sl.mtp_shortlist_rows = 32;
+        strix::Gemma4Runner assist_mtl_sl;
+        if (assist_mtl_sl.init_from_buffer(opts_mtl_sl, base_bytes.data(), base_bytes.size(), &err) && assist_mtl_sl.has_metal()) {
+            EXPECT_TRUE(assist_mtl_sl.load_mtp_sidecar_buffer(assist_bytes.data(), assist_bytes.size(), &err),
+                        "load gemma4-assistant sidecar (Metal shortlist=32)");
+            EXPECT_TRUE(assist_mtl_sl.mtp_shortlist_size() == 32, "Metal gemma4-assistant shortlist_size == 32");
+            assist_mtl_sl.set_mtp_depth(4);
+            std::vector<int32_t> toks_mtl_sl;
+            strix_metrics_t met_mtl_sl{};
+            assist_mtl_sl.generate(prompt, 6, gp, cb, &toks_mtl_sl, &met_mtl_sl);
+            EXPECT_TRUE(toks_mtl_sl == toks_base, "Metal greedy decode gemma4-assistant (shortlist=32) == CPU base");
+            EXPECT_TRUE(met_mtl_sl.mtp_rounds > 0, "Metal gemma4-assistant shortlist executed >= 1 draft round");
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -1320,6 +1473,7 @@ int main() {
     test_metal_vs_cpu_parity();
 #endif
     test_gemma4_sidecar_mtp_parity();
+    test_gemma4_assistant_mtp_parity();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_gemma4_runner all checks passed!\n");
