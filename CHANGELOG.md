@@ -2,6 +2,50 @@
 
 All notable changes to `Glacier.Engine` *(formerly `Glacier.Strix`)* are documented here chronologically.
 
+## 2026-12-26
+
+### Added
+- **Vulkan Mamba-2 State-Rollback Verification + `FlatQuant` Kronecker & `STRIXE2` Cold-Expert Slabs (`PR #67`, `a62b606`):**
+  - Added `shaders/nemotron_h_mamba2_verify.comp` (4-mode Wave32 BDA shader with 128 B `PcMamba2Verify` + 16×uint8 `path_idx` packing) and wired `supports_mamba_rollback()`, `forward_verify_chain_vulkan()`, and `commit_verify_prefix_vulkan()` into `NemotronHRunner` for 100% API and numerical parity with Metal 4 (`PR #63`). Verified bit-exact (`0.000e+00`, `cosSim = 1.000000`) across all 16 pure-rollback, partial-commit, and full-commit checks plus `16/16` exact lossless speculative `generate()` parity on AMD Radeon 890M RADV.
+  - Added `shaders/flatquant_kronecker.comp` (Wave32 $Y = P_L X P_R^T$ / $P_L^T X P_R$ rotation in 32 KiB LDS with race-free in-place support; verified `0.000e+00` forward and `5.722e-06` round-trip parity at `32x64=2048` on RADV), frozen v1 `flatquant.kronecker.*` GGUF metadata + `STRIXE2` (`kStrixeFlagHasExpertIdMap | kStrixeFlagFlatQuantAbsorbed`, combined and split cold-only offset) helpers in `include/strix/htq2_format.h`, and `ExpertMemoryManager::register_strixe2_cold_layer()` (`ExpertSlabQuantTag`, live `mixed_bit_htq2_slabs` / `strixe2_cold_registered` telemetry). Verified end-to-end against staged `OLMoE-1B-7B` Colab `STRIXE2` artifacts (`16` layers / `608` cold HTQ2 experts).
+- **Vulkan True 3-bit `TurboQuant` KV & `LeanAttention` Stream-K Split-Sequence Decode (`PR #65`, `077d26c`):**
+  - Added `shaders/gemma4_tq3_pack.comp`, `shaders/gemma4_attn_lean.comp`, and `shaders/gemma4_attn_reduce.comp` implementing orthonormal Rademacher FWHT 2-bit Beta Lloyd-Max MSE + 1-bit QJL unbiased residual `K` and 3-bit rotated `V` (single post-loop inverse FWHT) with Stream-K split-sequence online-softmax decode on Vulkan RADV (`--kv tq3`).
+  - Reduced `Gemma 4 26B-A4B QAT + F16 MTP` 32K KV cache to `165.62–181.25 MiB` (`-98.86%` vs naive F32, `5.07x` smaller than FP16-SWA) and lifted `evo-200` `NIAH_4K` (`+11.9%`), `NIAH_8K` (`+14.8%`), and Gauntlet v2.0 score to `67/70 (95.71%, rubric=0.9774)`.
+- **Apple Metal 4 Mamba-2 Chunk-Parallel State-Rollback Verification (`PR #63`, `f11557d`):**
+  - Added read-only verify + compact transition capture (`verify_conv_in`, `verify_dA`, `verify_x_dt`, `verify_B`, ~45× smaller than `K` full SSM copies) and O(1) conv / single-pass FMA SSM prefix commit kernels in Metal 4 `NemotronHRunner`, enabling lossless Prompt-Lookup speculative decoding on `Cascade-3-30B-A3B`.
+- **Apple Metal 4 True 3-bit `TurboQuant` KV & `LeanAttention` Stream-K Decode (`PR #61`, `7866086`):**
+  - Added Metal 4 3-bit `TurboQuant` (Beta Lloyd-Max + QJL + FWHT) KV compression (`176.88 MiB` on `Gemma 4 26B-A4B`, `-98.88%` vs naive F32) and Stream-K split-sequence decode (`Gemma 4 26B-A4B --kv tq3` `63/70` Gauntlet v2.0 on Apple M6, `+24.3%` avg decode, `NIAH_SYNTH_32K` PASS).
+- **Fate Cross-Layer MoE Prefetch, Shallow-Favoring Slab Retention & Ouro Adaptive Early-Exit (`PR #59`, `0ef9922`):**
+  - Added zero-weight Fate cross-layer MoE router prefetch (`rt_.submit_async` true CPU-GPU overlap, AVX2+F16C `Q8_0`/`F32`/`BF16`/`F16`, `56.91%` recall@8, exact `3/3` greedy parity) and shallow-favoring Tier 0 eviction bias (`shallow_retention_bias=0.35`) in `ExpertMemoryManager` + `Qwen4Runner`.
+  - Added Ouro adaptive early-exit depth (`--dory2-early-exit-tau`, `--dory2-min-loops`) with forward `PerLoop` KV and Gated DeltaProduct propagation in `Dory2Runner`.
+- **Apple Metal 4 Neural Accelerators `matmul2d` Flash-Prefill & Native `nemotron_h_moe` (`PR #57`, `ac113cd`):**
+  - Added Metal 4 `mpp::tensor_ops::matmul2d` FlashAttention-2 and `Q4_0` prefill GEMM (`Gemma 4 12B` M6 prefill `96.2 -> 400.9 tok/s` `4.17x`, `NIAH_SYNTH_32K` `>720s -> 58.9s`, `64/70` Gauntlet v2.0 in `2.01x` less wall time) plus native Metal 4 `nemotron_h_moe` execution (`Cascade-3-30B-A3B`).
+- **Vulkan Gemma 4 Direct-GPU MoE, Shared-KV F16 Assistant MTP & Compact FP16 SWA Ring KV (`PR #55`, `823c65c`):**
+  - Added Wave32 Vulkan `Q4_0`/F16/direct-MoE shaders (`gemma4_moe_q4_0.comp`), shared-KV F16 assistant MTP (`onlyCommitted` guard), and compact FP16 SWA ring-buffer KV (`Gemma 4 31B` `-94.03%` KV, `2.01x` code speedup; `26B-A4B` `25.4–28.4 tok/s`).
+- **Strata Dynamic Per-Expert LFU/LRU VRAM Slab Cache & `MADV_DONTNEED` Release (`PR #53`, `9094442`):**
+  - Added Strata-style per-expert dynamic LFU/LRU VRAM slab caching with N-hit admission filter, `MADV_DONTNEED` strictly-interior file-mmap host page release (`~15.9 GiB` freed on `Qwen4-35B-A3B`), `/health` slab hit-rate telemetry, and `can_fuse_b1` guard on `SF == F`.
+- **Native Vulkan `nemotron_h_moe` Runner (`PR #51`, `794dfac`):**
+  - Added `src/nemotron_h_runner.{h,cpp}`, `shaders/nemotron_h_mamba2.comp`, `shaders/nemotron_h_moe.comp`, and `shaders/nemotron_h_ops.comp` supporting NVIDIA `Cascade-3-30B-A3B` (23 Mamba-2 + 23 ReLU² MoE + 6 NoPE GQA Attention layers + `Q5_0` WMMA prefill).
+- **Apple Metal 4 `gemma4-assistant` Shared-KV MTP & High-Throughput Kernels (`PR #49`, `f3a49db`):**
+  - Added shared-KV `gemma4-assistant` F16 MTP drafter and high-throughput Metal 4 `Q4_0`/F16/attention kernels on Apple Silicon.
+
+### Fixed
+- **Vulkan RADV Null-BDA GPUVM Fault & `VK_ERROR_DEVICE_LOST` Guard (`PR #47`, `526a921`):**
+  - Eliminated null-BDA `Q8_0` read fault in `batch 2..5` MoE shared-down dispatch and added `VK_ERROR_DEVICE_LOST` sticky detection returning clean HTTP `503` instead of hanging or crashing.
+
+## 2026-12-25
+
+### Added & Fixed
+- **Native Dory 2.0 Looped-Transformer Loader & Runner (`PR #45`, `2b81dce`):**
+  - Added `src/dory2_runner.{h,cpp}` supporting `dory2` GGUF metadata (`dory2.num_loops`, `dory2.recurrent_kv_cache_mode`), hybrid Attention + Gated DeltaProduct recurrent layers, configurable `--num-loops` (`K=1..4`), and CPU/Metal 4 execution.
+- **Apple Metal 4 Gemma 4 `Q4_0` GEMV, Zero-Copy UMA Aliasing & GPU-Indirect MoE (`PR #43`, `2f48214`):**
+  - Fixed Gemma 4 Apple M6 performance and memory footprint with native `Q4_0` Metal GEMV, zero-copy UMA buffer aliasing, and GPU-indirect MoE dispatch.
+
+## 2026-12-23
+
+### Security
+- **RFC-5737 Example & Fixture Sanitization (`PR #41`, `babe932`):** Sanitized `team.example.json`, header comments, and test fixture IPs to RFC-5737 documentation ranges.
+
 ## v0.2.0 (2026-12-22)
 
 ### Added & Changed
