@@ -1,0 +1,243 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Authentic 3-bit TurboQuant KV Packer (arXiv:2504.19874 + QJL arXiv:2406.03482):
+//   - Key (K):   Orthonormal Rademacher+FWHT rotation Pi_1 -> 2-bit optimal Beta/Gaussian Lloyd-Max
+//                quantization -> residual r = y - y_hat -> second orthonormal rotation Pi_2 ->
+//                1-bit QJL sign(Pi_2(r)) for mathematically UNBIASED inner-product estimation!
+//   - Value (V): Orthonormal Rademacher+FWHT rotation Pi_1 -> 3-bit optimal 8-level Lloyd-Max
+//                stored in branchless 2-bit-low + 1-bit-high bitplanes (inverse-rotated once after
+//                attention accumulation via linearity of Pi_1^{-1}).
+//   - Slot layout per (pos, kv_head) for power-of-two head_dim D <= 512 (3*D/8 + 8 bytes):
+//       word[0]                   : packHalf2x16(vec2(sigma, r_norm))  [V: r_norm = 0]
+//       word[1]                   : reserved (0u, 8-byte alignment)
+//       word[2 .. 2 + D/16 - 1]   : 2-bit indices (16 coords / uint32)
+//       word[2 + D/16 .. +D/32-1] : 1-bit QJL signs (K) or high bitplane (V) (32 coords / uint32)
+//   - Dispatch: gx = count * n_kv_heads, local_size_x = 128
+//   - sub_op == 0: scatter from k_src/v_src [count, n_kv_heads, head_dim] F32 -> k_dst/v_dst TQ3
+//   - sub_op == 1: commit DraftTree verify nodes accept_nodes[count] -> k_dst/v_dst TQ3 at start_pos + tok
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t k_src_addr;      // [count (or 16 verify), n_kv_heads, head_dim] F32
+    uint64_t v_src_addr;      // [count (or 16 verify), n_kv_heads, head_dim] F32
+    uint64_t k_dst_addr;      // [kv_cap, n_kv_heads, slot_words] uint32 TQ3
+    uint64_t v_dst_addr;      // [kv_cap, n_kv_heads, slot_words] uint32 TQ3
+    uint64_t aux_idx_addr;    // sub_op==0: optional node_pos [count]; sub_op==1: accept_nodes [count]
+    uint     n_kv_heads;
+    uint     head_dim;        // power-of-two in {64, 128, 256, 512}
+    uint     count;           // batch or n_accept
+    uint     swa_cap;         // 0 = linear, >0 = ring capacity
+    uint     base_pos;        // starting sequence position
+    uint     sub_op;          // 0 = scatter, 1 = commit
+    uint     _pad0;
+    uint     _pad1;
+} pc;
+
+shared float sBuf[512];
+shared float sRes[512];
+shared uint  sIdx[512];
+shared float sSgRed[8];
+
+float rademacherSign(uint seed, uint idx) {
+    uint h = seed ^ (idx * 0x27D4EB2Fu);
+    h ^= h >> 15u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+float wgSum(float v, uint t) {
+    float sg = subgroupAdd(v);
+    uint lane = gl_SubgroupInvocationID;
+    uint sgId = gl_SubgroupID;
+    if (lane == 0u) sSgRed[sgId] = sg;
+    barrier();
+    float tot = 0.0;
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) tot += sSgRed[i];
+    barrier();
+    return tot;
+}
+
+void fwhtShared(uint hd, uint t) {
+    uint halfHd = hd >> 1u;
+    for (uint step = 1u; step < hd; step <<= 1u) {
+        barrier();
+        for (uint p = t; p < halfHd; p += 128u) {
+            uint blk = p / step;
+            uint off = p - blk * step;
+            uint i0  = blk * (step << 1u) + off;
+            uint i1  = i0 + step;
+            float a = sBuf[i0];
+            float b = sBuf[i1];
+            sBuf[i0] = a + b;
+            sBuf[i1] = a - b;
+        }
+    }
+    barrier();
+    float invSqrt = inversesqrt(float(hd));
+    for (uint d = t; d < hd; d += 128u) {
+        sBuf[d] *= invSqrt;
+    }
+    barrier();
+}
+
+// Optimal 2-bit N(0,1) Lloyd-Max centroids & decision boundaries
+const float C2[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+
+uint quantize2Bit(float u) {
+    if (u < 0.0) {
+        return (u < -0.9815988) ? 0u : 1u;
+    }
+    return (u < 0.9815988) ? 2u : 3u;
+}
+
+// Optimal 3-bit N(0,1) 8-level Lloyd-Max quantizer
+uint quantize3Bit(float u) {
+    if (u < 0.0) {
+        if (u < -1.0499573) return (u < -1.7479275) ? 0u : 1u;
+        return (u < -0.5005497) ? 2u : 3u;
+    } else {
+        if (u < 1.0499573) return (u < 0.5005497) ? 4u : 5u;
+        return (u < 1.7479275) ? 6u : 7u;
+    }
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint t  = gl_LocalInvocationID.x;
+    uint nKvH = pc.n_kv_heads;
+    uint tok  = wg / nKvH;
+    uint kvh  = wg - tok * nKvH;
+    if (tok >= pc.count) return;
+
+    uint hd = pc.head_dim;
+    uint srcTok = (pc.sub_op == 1u) ? U32ROBuf(pc.aux_idx_addr).d[tok] : tok;
+    uint dstPos = (pc.sub_op == 0u && pc.aux_idx_addr != 0ul)
+        ? U32ROBuf(pc.aux_idx_addr).d[tok]
+        : (pc.base_pos + tok);
+    uint dstSlot = (pc.swa_cap > 0u) ? (dstPos % pc.swa_cap) : dstPos;
+
+    uint srcOff    = (srcTok * nKvH + kvh) * hd;
+    uint words2Bit = hd >> 4u;             // D / 16
+    uint words1Bit = hd >> 5u;             // D / 32
+    uint slotWords = 2u + words2Bit + words1Bit; // (3*D/8 + 8) / 4
+    uint dstBase   = (dstSlot * nKvH + kvh) * slotWords;
+
+    F32ROBuf KS = F32ROBuf(pc.k_src_addr);
+    F32ROBuf VS = F32ROBuf(pc.v_src_addr);
+    U32Buf   KD = U32Buf(pc.k_dst_addr);
+    U32Buf   VD = U32Buf(pc.v_dst_addr);
+
+    // ========================================================================
+    // 1. Pack Key K: Pi_1(k) -> 2-bit Lloyd-Max + Pi_2(r) -> 1-bit QJL sign
+    // ========================================================================
+    uint seedK1 = 0x9E3779B9u ^ (kvh * 0x85EBCA6Bu);
+    uint seedK2 = 0x517CC1B7u ^ (kvh * 0xC2B2AE35u);
+
+    float ssK = 0.0;
+    for (uint d = t; d < hd; d += 128u) {
+        float x = KS.d[srcOff + d];
+        ssK += x * x;
+        sBuf[d] = x * rademacherSign(seedK1, d);
+    }
+    float normK  = sqrt(wgSum(ssK, t));
+    float sigmaK = normK * inversesqrt(float(hd));
+    float invSigK = (sigmaK > 1e-12) ? (1.0 / sigmaK) : 0.0;
+
+    fwhtShared(hd, t); // sBuf now holds y = Pi_1(k)
+
+    float ssR = 0.0;
+    for (uint d = t; d < hd; d += 128u) {
+        float y = sBuf[d];
+        uint  q = quantize2Bit(y * invSigK);
+        sIdx[d] = q;
+        float r = y - sigmaK * C2[q];
+        ssR += r * r;
+        sRes[d] = r * rademacherSign(seedK2, d);
+    }
+    float rNormK = sqrt(wgSum(ssR, t));
+
+    // Write 2-bit packed indices for K (16 coords per uint32)
+    for (uint w = t; w < words2Bit; w += 128u) {
+        uint base = w << 4u;
+        uint packed = 0u;
+        for (uint j = 0u; j < 16u; ++j) {
+            packed |= (sIdx[base + j] & 3u) << (j * 2u);
+        }
+        KD.d[dstBase + 2u + w] = packed;
+    }
+
+    // Move signed residual into sBuf for second orthonormal FWHT Pi_2(r)
+    for (uint d = t; d < hd; d += 128u) {
+        sBuf[d] = sRes[d];
+    }
+    fwhtShared(hd, t); // sBuf now holds z = Pi_2(r)
+
+    // Write 1-bit QJL signs (32 coords per uint32) + header word
+    for (uint w = t; w < words1Bit; w += 128u) {
+        uint base = w << 5u;
+        uint packed = 0u;
+        for (uint j = 0u; j < 32u; ++j) {
+            if (sBuf[base + j] >= 0.0) packed |= (1u << j);
+        }
+        KD.d[dstBase + 2u + words2Bit + w] = packed;
+    }
+    if (t == 0u) {
+        KD.d[dstBase + 0u] = packHalf2x16(vec2(sigmaK, rNormK));
+        KD.d[dstBase + 1u] = 0u;
+    }
+    // Wait for all threads to finish reading K's sBuf/sIdx before Value V reuses shared memory!
+    barrier();
+
+    // ========================================================================
+    // 2. Pack Value V: Pi_1(v) -> 3-bit 8-level Lloyd-Max bitplanes (lo2 + hi1)
+    // ========================================================================
+    uint seedV1 = 0x243F6A88u ^ (kvh * 0x9E3779B9u);
+
+    float ssV = 0.0;
+    for (uint d = t; d < hd; d += 128u) {
+        float x = VS.d[srcOff + d];
+        ssV += x * x;
+        sBuf[d] = x * rademacherSign(seedV1, d);
+    }
+    float normV   = sqrt(wgSum(ssV, t));
+    float sigmaV  = normV * inversesqrt(float(hd));
+    float invSigV = (sigmaV > 1e-12) ? (1.0 / sigmaV) : 0.0;
+
+    fwhtShared(hd, t); // sBuf now holds Pi_1(v)
+
+    for (uint d = t; d < hd; d += 128u) {
+        sIdx[d] = quantize3Bit(sBuf[d] * invSigV);
+    }
+    barrier();
+
+    for (uint w = t; w < words2Bit; w += 128u) {
+        uint base = w << 4u;
+        uint packed = 0u;
+        for (uint j = 0u; j < 16u; ++j) {
+            packed |= (sIdx[base + j] & 3u) << (j * 2u);
+        }
+        VD.d[dstBase + 2u + w] = packed;
+    }
+    for (uint w = t; w < words1Bit; w += 128u) {
+        uint base = w << 5u;
+        uint packed = 0u;
+        for (uint j = 0u; j < 32u; ++j) {
+            packed |= ((sIdx[base + j] >> 2u) & 1u) << j;
+        }
+        VD.d[dstBase + 2u + words2Bit + w] = packed;
+    }
+    if (t == 0u) {
+        VD.d[dstBase + 0u] = packHalf2x16(vec2(sigmaV, 0.0));
+        VD.d[dstBase + 1u] = 0u;
+    }
+}

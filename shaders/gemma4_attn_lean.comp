@@ -1,0 +1,377 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Gemma 4 LeanAttention Stream-K Split-Sequence Decode + 3-bit TurboQuant KV Shader:
+//   - KV_MODE == 0: F32 KV cache
+//   - KV_MODE == 1: FP16 (uint16_t) KV cache
+//   - KV_MODE == 2: Authentic 3-bit TurboQuant KV (2-bit Beta Lloyd-Max + 1-bit QJL unbiased K;
+//                   3-bit 8-level Lloyd-Max rotated V with single post-loop Pi_1^{-1} inverse FWHT!)
+//   - Stream-K split-sequence execution (arXiv:2405.10480):
+//       Dispatch: gx = batch * n_heads * n_splits, local_size_x = 128
+//       * When n_splits == 1: writes final normalized output directly to out_addr (zero merge pass!).
+//       * When n_splits > 1 : each split sp in [0, n_splits) processes a contiguous KV chunk and
+//         writes unnormalized (already un-rotated for TQ3) partial_o[head_idx * n_splits + sp, hd]
+//         and partial_ml[(head_idx * n_splits + sp) * 2 + {0:m, 1:l}] for gemma4_attn_reduce.comp!
+//   - Wave32 subgroupAdd reduction replaces 7-barrier shared tree with 1-barrier 4-subgroup reduce.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint KV_MODE = 0u; // 0 = F32, 1 = FP16, 2 = TQ3
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16ROBuf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;           // [batch, n_heads, head_dim] F32
+    uint64_t k_cache_addr;     // [kv_cap, n_kv_heads, ...] (F32 / F16 / TQ3)
+    uint64_t v_cache_addr;     // [kv_cap, n_kv_heads, ...] (F32 / F16 / TQ3)
+    uint64_t k_verify_addr;    // [16, n_kv_heads, head_dim] F32 (when flags & 1 != 0)
+    uint64_t v_verify_addr;    // [16, n_kv_heads, head_dim] F32 (when flags & 1 != 0)
+    uint64_t out_addr;         // n_splits==1: final [batch, n_heads, hd]; n_splits>1: partial_o [batch*n_heads*n_splits, hd]
+    uint64_t partial_ml_addr;  // n_splits>1: [batch*n_heads*n_splits, 2] F32 (m, l)
+    uint64_t tree_mask_addr;   // [16] uint32 ancestor_mask (when flags & 1 != 0)
+    uint64_t node_pos_addr;    // [16] uint32 node_pos (optional; 0 -> base_pos + node)
+    uint     n_heads;
+    uint     n_kv_heads;
+    uint     head_dim;
+    uint     base_pos;
+    uint     batch;
+    uint     sliding_window;   // 0 = global, >0 = SWA window & ring capacity
+    uint     flags;            // bit 0: is_tree_verify, bit 1: single_verify_node, bit 4 (16u): onlyCommitted
+    uint     n_splits;         // Stream-K split count (>= 1)
+    float    attn_scale;       // 1.0f for Gemma 4
+    float    softcap;          // >0 = logit softcap (e.g. 50.0f), 0 = disabled
+    uint     verify_node_idx;  // when (flags & 2u) != 0
+    uint     _pad;
+} pc;
+
+shared float sSgRed[8];
+shared vec2  sSgRed2[8];
+shared float sFwht[512];
+
+const float C2[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+const float C3[8] = float[8](
+    -2.1519457, -1.3439093, -0.7560053, -0.2450942,
+     0.2450942,  0.7560053,  1.3439093,  2.1519457
+);
+
+float rademacherSign(uint seed, uint idx) {
+    uint h = seed ^ (idx * 0x27D4EB2Fu);
+    h ^= h >> 15u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+float wgSum(float v) {
+    float sg = subgroupAdd(v);
+    uint lane = gl_SubgroupInvocationID;
+    uint sgId = gl_SubgroupID;
+    if (lane == 0u) sSgRed[sgId] = sg;
+    barrier();
+    float tot = 0.0;
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) tot += sSgRed[i];
+    barrier();
+    return tot;
+}
+
+vec2 wgSum2(vec2 v) {
+    vec2 sg = subgroupAdd(v);
+    uint lane = gl_SubgroupInvocationID;
+    uint sgId = gl_SubgroupID;
+    if (lane == 0u) sSgRed2[sgId] = sg;
+    barrier();
+    vec2 tot = vec2(0.0);
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) tot += sSgRed2[i];
+    barrier();
+    return tot;
+}
+
+void fwhtShared(uint hd, uint t) {
+    uint halfHd = hd >> 1u;
+    for (uint step = 1u; step < hd; step <<= 1u) {
+        barrier();
+        for (uint p = t; p < halfHd; p += 128u) {
+            uint blk = p / step;
+            uint off = p - blk * step;
+            uint i0  = blk * (step << 1u) + off;
+            uint i1  = i0 + step;
+            float a = sFwht[i0];
+            float b = sFwht[i1];
+            sFwht[i0] = a + b;
+            sFwht[i1] = a - b;
+        }
+    }
+    barrier();
+    float invSqrt = inversesqrt(float(hd));
+    for (uint d = t; d < hd; d += 128u) {
+        sFwht[d] *= invSqrt;
+    }
+    barrier();
+}
+
+float readKvScalar(uint64_t baseAddr, uint idx) {
+    if (KV_MODE == 1u) {
+        return unpackHalf2x16(uint(U16ROBuf(baseAddr).d[idx])).x;
+    }
+    return F32ROBuf(baseAddr).d[idx];
+}
+
+float applySoftcap(float s) {
+    if (pc.softcap <= 0.0) return s;
+    float r = s / pc.softcap;
+    if (r > 15.0) return pc.softcap;
+    if (r < -15.0) return -pc.softcap;
+    return pc.softcap * tanh(r);
+}
+
+void main() {
+    uint t       = gl_LocalInvocationID.x; // 0..127
+    uint nSplits = max(1u, pc.n_splits);
+    uint wg      = gl_WorkGroupID.x;
+    uint headIdx = wg / nSplits;           // 0 .. batch * n_heads - 1
+    uint sp      = wg - headIdx * nSplits; // 0 .. n_splits - 1
+
+    uint tok = headIdx / pc.n_heads;
+    uint qh  = headIdx - tok * pc.n_heads;
+    if (tok >= pc.batch) return;
+
+    uint groupSize     = max(1u, pc.n_heads / pc.n_kv_heads);
+    uint kvh           = qh / groupSize;
+    uint hd            = pc.head_dim;
+    bool isTree        = (pc.flags & 1u) != 0u;
+    bool isSingleNode  = (pc.flags & 2u) != 0u;
+    bool onlyCommitted = (pc.flags & 16u) != 0u;
+    uint maskIdx       = isSingleNode ? pc.verify_node_idx : tok;
+
+    uint qPos = onlyCommitted ? pc.base_pos : (pc.base_pos + maskIdx);
+    if (isTree && pc.node_pos_addr != 0ul) {
+        qPos = U32ROBuf(pc.node_pos_addr).d[maskIdx];
+    }
+
+    uint winStart = 0u;
+    if (pc.sliding_window > 0u && (qPos + 1u) > pc.sliding_window) {
+        winStart = (qPos + 1u) - pc.sliding_window;
+    }
+    uint committedEnd = (isTree || onlyCommitted) ? pc.base_pos : (qPos + 1u);
+    uint totalComm    = (committedEnd > winStart) ? (committedEnd - winStart) : 0u;
+
+    // Partition committed KV range [winStart .. committedEnd) evenly across nSplits
+    uint chunk   = (totalComm + nSplits - 1u) / nSplits;
+    uint spStart = winStart + min(totalComm, sp * chunk);
+    uint spEnd   = winStart + min(totalComm, (sp + 1u) * chunk);
+
+    F32ROBuf Q  = F32ROBuf(pc.q_addr);
+    F32Buf   YO = F32Buf(pc.out_addr);
+
+    uint qOff = (tok * pc.n_heads + qh) * hd;
+    float qv[4];
+    float qRot[4];
+    float qQjl[4];
+    float acc[4];
+    float accVer[4];
+    for (uint s = 0u; s < 4u; ++s) {
+        uint d = t + s * 128u;
+        qv[s]     = (d < hd) ? (Q.d[qOff + d] * pc.attn_scale) : 0.0;
+        qRot[s]   = 0.0;
+        qQjl[s]   = 0.0;
+        acc[s]    = 0.0;
+        accVer[s] = 0.0;
+    }
+
+    uint seedK1 = 0x9E3779B9u ^ (kvh * 0x85EBCA6Bu);
+    uint seedK2 = 0x517CC1B7u ^ (kvh * 0xC2B2AE35u);
+    uint seedV1 = 0x243F6A88u ^ (kvh * 0x9E3779B9u);
+
+    // Pre-rotate query vector once for TQ3 (qRot = Pi_1(q), qQjl = Pi_2(qRot))
+    if (KV_MODE == 2u) {
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) sFwht[d] = qv[s] * rademacherSign(seedK1, d);
+        }
+        fwhtShared(hd, t);
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) {
+                qRot[s]  = sFwht[d];
+                sFwht[d] = qRot[s] * rademacherSign(seedK2, d);
+            }
+        }
+        fwhtShared(hd, t);
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) qQjl[s] = sFwht[d];
+        }
+    }
+
+    float mVal = -1e30;
+    float lVal = 0.0;
+
+    // 1. Attend over this split's committed KV slice [spStart .. spEnd)
+    if (KV_MODE == 2u) {
+        U32ROBuf KC = U32ROBuf(pc.k_cache_addr);
+        U32ROBuf VC = U32ROBuf(pc.v_cache_addr);
+        uint words2Bit = hd >> 4u;
+        uint words1Bit = hd >> 5u;
+        uint slotWords = 2u + words2Bit + words1Bit;
+        float qjlConst = sqrt(1.57079632679 / float(hd)); // sqrt(pi / (2 * hd))
+
+        for (uint p = spStart; p < spEnd; ++p) {
+            uint slot    = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+            uint kvBase  = (slot * pc.n_kv_heads + kvh) * slotWords;
+            vec2 kScales = unpackHalf2x16(KC.d[kvBase + 0u]);
+            float sigK   = kScales.x;
+            float rNormK = kScales.y;
+
+            float dotMse = 0.0;
+            float dotQjl = 0.0;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) {
+                    uint w2 = KC.d[kvBase + 2u + (d >> 4u)];
+                    uint q2 = (w2 >> ((d & 15u) * 2u)) & 3u;
+                    dotMse += qRot[s] * C2[q2];
+
+                    uint w1 = KC.d[kvBase + 2u + words2Bit + (d >> 5u)];
+                    float sgn = (((w1 >> (d & 31u)) & 1u) != 0u) ? 1.0 : -1.0;
+                    dotQjl += qQjl[s] * sgn;
+                }
+            }
+            vec2 dots      = wgSum2(vec2(dotMse, dotQjl));
+            float rawScore = sigK * dots.x + (qjlConst * rNormK) * dots.y;
+            float score    = applySoftcap(rawScore);
+            float mNew     = max(mVal, score);
+            float alpha    = exp(mVal - mNew);
+            float w        = exp(score - mNew);
+            lVal = lVal * alpha + w;
+
+            float sigV = unpackHalf2x16(VC.d[kvBase + 0u]).x;
+            float wSigV = w * sigV;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) {
+                    uint w2 = VC.d[kvBase + 2u + (d >> 4u)];
+                    uint w1 = VC.d[kvBase + 2u + words2Bit + (d >> 5u)];
+                    uint q3 = ((w2 >> ((d & 15u) * 2u)) & 3u) | (((w1 >> (d & 31u)) & 1u) << 2u);
+                    acc[s] = acc[s] * alpha + wSigV * C3[q3];
+                }
+            }
+            mVal = mNew;
+        }
+    } else {
+        for (uint p = spStart; p < spEnd; ++p) {
+            uint slot  = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+            uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
+
+            float dotP = 0.0;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) {
+                    dotP += qv[s] * readKvScalar(pc.k_cache_addr, kvOff + d);
+                }
+            }
+            float score = applySoftcap(wgSum(dotP));
+            float mNew  = max(mVal, score);
+            float alpha = exp(mVal - mNew);
+            float w     = exp(score - mNew);
+            lVal = lVal * alpha + w;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) {
+                    acc[s] = acc[s] * alpha + w * readKvScalar(pc.v_cache_addr, kvOff + d);
+                }
+            }
+            mVal = mNew;
+        }
+    }
+
+    // 2. Split 0 also attends over active DraftTree verify nodes [0 .. nNodes - 1] (unrotated F32)
+    if (sp == 0u && isTree && pc.k_verify_addr != 0ul && pc.v_verify_addr != 0ul) {
+        uint mask = (pc.tree_mask_addr != 0ul && maskIdx < 16u) ? U32ROBuf(pc.tree_mask_addr).d[maskIdx] : 0xFFFFu;
+        F32ROBuf KV = F32ROBuf(pc.k_verify_addr);
+        F32ROBuf VV = F32ROBuf(pc.v_verify_addr);
+        uint nNodes = min(isSingleNode ? (maskIdx + 1u) : pc.batch, 16u);
+        for (uint rel = 0u; rel < nNodes; ++rel) {
+            if (((mask >> rel) & 1u) == 0u) continue;
+            uint rPos = (pc.node_pos_addr != 0ul) ? U32ROBuf(pc.node_pos_addr).d[rel] : (pc.base_pos + rel);
+            if (rPos < winStart) continue;
+
+            uint kvOff = (rel * pc.n_kv_heads + kvh) * hd;
+            float dotP = 0.0;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) {
+                    dotP += qv[s] * KV.d[kvOff + d];
+                }
+            }
+            float score = applySoftcap(wgSum(dotP));
+            float mNew  = max(mVal, score);
+            float alpha = exp(mVal - mNew);
+            float w     = exp(score - mNew);
+            lVal = lVal * alpha + w;
+            if (KV_MODE == 2u) {
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint d = t + s * 128u;
+                    if (d < hd) {
+                        acc[s]    = acc[s] * alpha;
+                        accVer[s] = accVer[s] * alpha + w * VV.d[kvOff + d];
+                    }
+                }
+            } else {
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint d = t + s * 128u;
+                    if (d < hd) {
+                        acc[s] = acc[s] * alpha + w * VV.d[kvOff + d];
+                    }
+                }
+            }
+            mVal = mNew;
+        }
+    }
+
+    // 3. For TQ3, apply inverse orthogonal transform Pi_1^{-1} ONCE to accumulated rotated Value vector
+    //    and add any unrotated verify contribution (exact by linearity of Pi_1^{-1}!)
+    if (KV_MODE == 2u && lVal > 0.0) {
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) sFwht[d] = acc[s];
+        }
+        fwhtShared(hd, t);
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) {
+                acc[s] = sFwht[d] * rademacherSign(seedV1, d) + accVer[s];
+            }
+        }
+    }
+
+    // 4. Write final output (n_splits == 1) or Stream-K partial state (n_splits > 1)
+    if (nSplits == 1u) {
+        float invL = (lVal > 0.0) ? (1.0 / lVal) : 0.0;
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) {
+                YO.d[qOff + d] = acc[s] * invL;
+            }
+        }
+    } else {
+        uint poOff = wg * hd;
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) {
+                YO.d[poOff + d] = acc[s];
+            }
+        }
+        if (t == 0u) {
+            F32Buf ML = F32Buf(pc.partial_ml_addr);
+            ML.d[wg * 2u + 0u] = mVal;
+            ML.d[wg * 2u + 1u] = lVal;
+        }
+    }
+}

@@ -67,6 +67,12 @@ struct Gemma4Config {
     int32_t max_batch                  = 512;
     int32_t max_verify_k               = DraftTree::kMaxNodes;
     bool    kv_fp16                    = false;
+    bool    kv_turboquant              = false;
+
+    static constexpr size_t tq3_slot_bytes(int32_t head_dim) noexcept {
+        // 2 uint32 header (8 B: fp16 sigma + fp16 r_norm + pad) + D/4 B (2-bit) + D/8 B (1-bit QJL/hi)
+        return (head_dim > 0) ? (8ULL + (static_cast<size_t>(head_dim) * 3ULL) / 8ULL) : 8ULL;
+    }
 
     static bool from_archive(const GgufArchive& archive,
                              int32_t max_seq_len,
@@ -190,11 +196,11 @@ struct Gemma4LoadOptions {
     int32_t     moe_cpu_layers        = 0;
     std::string gmoe_profile_path;
     bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan/Metal (2x smaller than F32 on top of SWA ring)
-    bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Metal 4 (~5.2x smaller than FP16)
+    bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Vulkan/Metal (~5.1-5.2x smaller than FP16)
     bool        force_cpu             = false;
 };
 
-// Telemetry describing Gemma 4 compact SWA ring-buffer & FP16 KV memory footprint vs naive full-context F32.
+// Telemetry describing Gemma 4 compact SWA ring-buffer & FP16 / 3-bit TurboQuant KV memory footprint vs naive full-context F32.
 struct Gemma4KvMemoryStats {
     uint64_t actual_kv_bytes           = 0;
     uint64_t naive_full_ctx_fp32_bytes = 0;
@@ -206,6 +212,7 @@ struct Gemma4KvMemoryStats {
     int32_t  max_seq_len               = 0;
     bool     kv_fp16                   = false;
     bool     kv_turboquant             = false;
+    bool     lean_attn_streamk         = false;
     bool     host_kv_released          = false;
 
     double savings_pct() const noexcept {
@@ -761,6 +768,10 @@ private:
     VkComputePipeline p_geglu_{};
     VkComputePipeline p_ple_direct_{};
     VkComputePipeline p_gemma4_attn_{};
+    VkComputePipeline p_gemma4_attn_f32_{};
+    VkComputePipeline p_gemma4_attn_lean_{};
+    VkComputePipeline p_gemma4_attn_reduce_{};
+    VkComputePipeline p_gemma4_tq3_pack_{};
     VkComputePipeline p_gemma4_ops_{};
     VkComputePipeline p_gemma4_moe_q4_0_{};
     VkComputePipeline p_gemv_f32_{};
@@ -823,12 +834,34 @@ private:
     VkBufferRef       vk_ple_proj_{};
     VkBufferRef       vk_out_norm_{};
     VkBufferRef       vk_logits_{};
+    VkBufferRef       vk_lean_o_{};
+    VkBufferRef       vk_lean_ml_{};
     uint64_t          vk_output_norm_bda_ = 0;
     uint64_t          vk_rope_freqs_bda_  = 0;
     std::vector<LayerGpuBdAs> vk_layer_bdas_;
     bool              vk_active_         = false;
     bool              vk_all_moe_direct_ = false;
     bool              vk_shaders_ready_  = false;
+    bool              vk_lean_attn_active_ = false;
+
+    void dispatch_gemma4_attn_vk(uint64_t q_bda,
+                                 uint64_t k_cache_bda,
+                                 uint64_t v_cache_bda,
+                                 uint64_t k_verify_bda,
+                                 uint64_t v_verify_bda,
+                                 uint64_t out_bda,
+                                 uint64_t tree_mask_bda,
+                                 uint64_t node_pos_bda,
+                                 uint32_t n_heads,
+                                 uint32_t n_kv_heads,
+                                 uint32_t head_dim,
+                                 uint32_t base_pos,
+                                 uint32_t batch,
+                                 uint32_t sliding_window,
+                                 uint32_t flags,
+                                 float    attn_scale,
+                                 float    softcap,
+                                 uint32_t verify_node_idx = 0u);
 
     bool init_metal_resources(const Gemma4LoadOptions& opts);
     void destroy_metal_resources();
