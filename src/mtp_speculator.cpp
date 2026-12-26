@@ -880,6 +880,7 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
                                   void* user_data,
                                   strix_metrics_t* out_metrics) {
     if (!prompt_tokens || n_prompt <= 0) return -1;
+    if (runner.is_device_lost()) return -2;
 
     speculator.reset_stats();
     rng_state = gen.seed != 0 ? gen.seed : 0x9E3779B97F4A7C15ULL;
@@ -1180,6 +1181,7 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
         maybe_force_close_think();
     }
     const double t_d1 = now_ms();
+    if (runner.is_device_lost()) return -2;
 
     // Seed rolling cross-turn prompt-lookup pool with prompt tail (up to 2048 tokens) + this turn's generated tokens.
     if (speculator.prompt_lookup_enabled()) {

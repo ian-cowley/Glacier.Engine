@@ -36,6 +36,7 @@ struct VkPhysicalDeviceMemoryProperties {
 };
 #endif
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -367,6 +368,10 @@ public:
     void wait_fence(VkFence fence, uint64_t timeout_ns = UINT64_MAX);
     void wait_idle();
 
+    // Latch set on VK_ERROR_DEVICE_LOST so callers fail fast instead of serving corrupted/empty output.
+    bool is_device_lost() const noexcept { return device_lost_.load(std::memory_order_acquire); }
+    void mark_device_lost(const char* op, VkResult res) noexcept;
+
     // Active user-space fence spin-wait window in microseconds (0 = legacy vkWaitForFences).
     // Initialized in init() from STRIX_FENCE_SPIN_US (default: 1500 us).
     uint64_t fence_spin_us() const { return fence_spin_ns_ / 1000ULL; }
@@ -398,6 +403,7 @@ private:
     PFN_vkGetBufferDeviceAddress     pfn_get_bda_          = nullptr;
     PFN_vkGetFenceStatus             pfn_get_fence_status_ = nullptr;
     uint64_t                         fence_spin_ns_        = 1500ULL * 1000ULL;
+    std::atomic<bool>                device_lost_{false};
     mutable std::mutex               compute_queue_mutex_{};
     mutable std::mutex               transfer_mutex_{};
 };

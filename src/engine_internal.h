@@ -221,6 +221,7 @@ public:
     NemochonkRunner* nemochonk() { return nemochonk_.get(); }
     const NemochonkRunner* nemochonk() const { return nemochonk_.get(); }
     VkRuntime&        vk_rt() { return rt_; }
+    bool              is_device_lost() const { return rt_.is_device_lost(); }
     VkKernelDispatch& vk_dispatch() { return vk_; }
     const Qwen4Weights& weights() const { return weights_; }
     const Qwen4Config&  config() const { return weights_.cfg; }

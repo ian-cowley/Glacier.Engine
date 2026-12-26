@@ -3026,8 +3026,24 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         ctx.dory2->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
     } else {
 #if STRIX_HAS_VULKAN
+        if (ctx.engine.runner.is_device_lost()) {
+            out.ok            = false;
+            out.status_code   = 503;
+            out.error         = "Vulkan GPU device lost (VK_ERROR_DEVICE_LOST)";
+            out.response_json = "{\"error\":{\"message\":\"Vulkan GPU device lost (VK_ERROR_DEVICE_LOST); restart required\",\"type\":\"server_error\"}}";
+            return out;
+        }
         ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
-        ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+        const int32_t gen_rc = ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+        if (ctx.engine.runner.is_device_lost() || gen_rc < 0) {
+            out.ok            = false;
+            out.status_code   = 503;
+            out.error         = ctx.engine.runner.is_device_lost()
+                ? "Vulkan GPU device lost (VK_ERROR_DEVICE_LOST)"
+                : "Inference generation failed";
+            out.response_json = "{\"error\":{\"message\":\"" + json_escape(out.error) + "\",\"type\":\"server_error\"}}";
+            return out;
+        }
 #else
         (void)lease;
         out.ok = false;
@@ -3220,6 +3236,15 @@ bool handle_local_chat_http(ServerContext&      ctx,
     gp.max_think_tokens = p.max_think_tokens;
 
     strix_metrics_t metrics{};
+
+#if STRIX_HAS_VULKAN
+    if (!ctx.is_gemma4 && !ctx.is_dory2 && ctx.engine.runner.is_device_lost()) {
+        sink.send_json(503,
+            "{\"error\":{\"message\":\"Vulkan GPU device lost (VK_ERROR_DEVICE_LOST); restart required\",\"type\":\"server_error\"}}",
+            member_id_hdr);
+        return false;
+    }
+#endif
 
     if (!sink.begin_stream(200, "text/event-stream", /*is_sse=*/true, member_id_hdr)) {
         return false;
@@ -3540,12 +3565,22 @@ bool handle_local_chat_http(ServerContext&      ctx,
 #if STRIX_HAS_VULKAN
         ctx.engine.round_flush_cb = flush_cb;
         ctx.engine.round_flush_ud = &sctx;
+        int32_t gen_rc = 0;
         {
             ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
-            ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+            gen_rc = ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
         }
         ctx.engine.round_flush_cb = nullptr;
         ctx.engine.round_flush_ud = nullptr;
+        if (ctx.engine.runner.is_device_lost() || gen_rc < 0) {
+            const char* err_msg = ctx.engine.runner.is_device_lost()
+                ? "Vulkan GPU device lost (VK_ERROR_DEVICE_LOST); restart required"
+                : "Inference generation failed";
+            sink.write_stream_chunk(
+                std::string("data: {\"error\":{\"message\":\"") + err_msg + "\",\"type\":\"server_error\"}}\n\n"
+                + "data: [DONE]\n\n");
+            return false;
+        }
 #else
         (void)lease;
 #endif
@@ -4084,6 +4119,13 @@ void dispatch_http_request(ServerContext&           ctx,
     }
 
     if (req.path == "/health") {
+#if STRIX_HAS_VULKAN
+        if (!ctx.is_gemma4 && !ctx.is_dory2 && ctx.engine.runner.is_device_lost()) {
+            sink.send_json(503,
+                "{\"status\":\"error\",\"error\":{\"message\":\"Vulkan GPU device lost (VK_ERROR_DEVICE_LOST); restart required\",\"type\":\"server_error\"}}");
+            return;
+        }
+#endif
         sink.send_json(200,
             std::string("{\"status\":\"ok\",\"version\":\"") + STRIX_VERSION_STRING
             + "\",\"abi_version\":" + std::to_string(STRIX_ABI_VERSION) + "}");
