@@ -2,12 +2,14 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_ARB_gpu_shader_int64 : require
 
-// Deterministic non-atomic combine across topk weighted expert partials: out[b, K] = sum_{e=0..topk-1} partial[b*topk+e, K].
+// Deterministic non-atomic combine across topk weighted expert partials:
+//   flags & 1 == 0: out[b, K]  = sum_{e=0..topk-1} partial[b*topk+e, K]
+//   flags & 1 != 0: out[b, K] += sum_{e=0..topk-1} partial[b*topk+e, K] (mixed-bit slab accumulate)
 // Dispatch: gx = ceil(K / 256), gy = B, gz = 1 (local_size_x = 256).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32OutBuf { float d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t partial_addr; // float [B * topk, K]
@@ -15,7 +17,7 @@ layout(push_constant) uniform PC {
     uint K;
     uint B;
     uint topk;
-    uint _pad;
+    uint flags;            // bit 0: accumulate (+=) into out_addr instead of overwrite
 } pc;
 
 void main() {
@@ -29,5 +31,11 @@ void main() {
     for (uint e = 0u; e < pc.topk; ++e) {
         acc += P.d[(base_pair + e) * pc.K + k];
     }
-    F32OutBuf(pc.out_addr).d[b * pc.K + k] = acc;
+    F32OutBuf Out = F32OutBuf(pc.out_addr);
+    uint dst = b * pc.K + k;
+    if ((pc.flags & 1u) != 0u) {
+        Out.d[dst] += acc;
+    } else {
+        Out.d[dst] = acc;
+    }
 }

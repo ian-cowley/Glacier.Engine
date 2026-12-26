@@ -1544,6 +1544,32 @@ void Qwen4Runner::destroy() {
         rt_.free_buffer(scratch_.moe_slab_cpu_out);
         scratch_.moe_slab_cpu_out = {};
     }
+    if (scratch_.htq2_x_rot.valid()) {
+        rt_.free_buffer(scratch_.htq2_x_rot);
+        scratch_.htq2_x_rot = {};
+    }
+    if (scratch_.htq2_mid.valid()) {
+        rt_.free_buffer(scratch_.htq2_mid);
+        scratch_.htq2_mid = {};
+    }
+    if (scratch_.htq2_partial.valid()) {
+        rt_.free_buffer(scratch_.htq2_partial);
+        scratch_.htq2_partial = {};
+    }
+    if (scratch_.htq2_groups.valid()) {
+        rt_.free_buffer(scratch_.htq2_groups);
+        scratch_.htq2_groups = {};
+    }
+    if (flatquant_factors_buf_.valid()) {
+        rt_.free_buffer(flatquant_factors_buf_);
+        flatquant_factors_buf_ = {};
+    }
+    has_strixe2_cold_    = false;
+    strixe2_cold_layers_ = 0u;
+    flatquant_factors_   = {};
+    htq2_cpu_slice_scratch_.clear();
+    htq2_cpu_x_rot_.clear();
+    htq2_cpu_mid_.clear();
     clear_prefix_cache();
     {
         std::lock_guard<std::mutex> lk(prefix_meta_mu_);
@@ -3537,15 +3563,29 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
             }
         }
 
-        // Build per-hit GPU slab descriptor list + CPU-miss weight mask
-        auto* descs      = static_cast<MoeSlabHitDesc*>(sc.moe_slab_descs.host_ptr);
-        auto* tok_ranges = static_cast<uint32_t*>(sc.moe_slab_tok_ranges.host_ptr);
+        // Build per-hit GPU slab descriptor list (Native GGUF) + HTQ2 cold-expert groups (STRIXE2)
+        // + CPU-miss lists (Native GGUF vs STRIXE2 HTQ2).
+        auto* descs       = static_cast<MoeSlabHitDesc*>(sc.moe_slab_descs.host_ptr);
+        auto* tok_ranges  = static_cast<uint32_t*>(sc.moe_slab_tok_ranges.host_ptr);
+        auto* htq2_groups = (has_strixe2_cold_ && sc.htq2_groups.valid())
+            ? static_cast<StrixExpertGroup*>(sc.htq2_groups.host_ptr)
+            : nullptr;
         const size_t total_pairs = ffn_b * static_cast<size_t>(u_topk);
         if (slab_miss_wts_.size() < total_pairs) {
             slab_miss_wts_.resize(total_pairs);
         }
-        uint32_t n_gpu_hits   = 0u;
-        uint32_t n_cpu_misses = 0u;
+        struct Htq2CpuMissItem {
+            uint32_t tok_idx;
+            uint32_t expert_id;
+            float    weight;
+        };
+        std::vector<Htq2CpuMissItem> htq2_cpu_misses;
+        uint32_t n_gpu_hits        = 0u;
+        uint32_t n_htq2_gpu_hits   = 0u;
+        uint32_t n_htq2_groups     = 0u;
+        uint32_t n_native_cpu_miss = 0u;
+        const uint64_t kHtq2Tag = static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2);
+
         for (uint32_t b = 0; b < ffn_batch; ++b) {
             const uint32_t start_h = n_gpu_hits;
             const uint32_t ak = std::min<uint32_t>(u_topk, topk_ak_ptr[b]);
@@ -3559,15 +3599,50 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                 const int16_t ui = exp_to_u[eid];
                 const uint64_t bda = (ui >= 0) ? slot_bdas[ui] : 0ul;
                 if (bda != 0ul) {
-                    MoeSlabHitDesc& d = descs[n_gpu_hits++];
-                    d.gate_bda = bda + view.slab_gate_off;
-                    d.up_bda   = bda + view.slab_up_off;
-                    d.down_bda = bda + view.slab_down_off;
-                    d.tok_idx  = b;
-                    d.weight   = w;
+                    const uint32_t slot_idx = resolved_slots[ui];
+                    const bool is_htq2_slab = has_strixe2_cold_ && (htq2_groups != nullptr) &&
+                                              (slot_idx != UINT32_MAX) &&
+                                              (expert_mgr_.slot_aux_tag(slot_idx) == kHtq2Tag);
+                    if (is_htq2_slab) {
+                        // Append into deduplicated StrixExpertGroup (max 5 tokens per group, slab BDA in _pad0/_pad1)
+                        uint32_t g_found = n_htq2_groups;
+                        for (uint32_t g = 0u; g < n_htq2_groups; ++g) {
+                            if (htq2_groups[g].expert_id == eid && htq2_groups[g].count < 5u) {
+                                g_found = g;
+                                break;
+                            }
+                        }
+                        if (g_found == n_htq2_groups) {
+                            StrixExpertGroup& grp = htq2_groups[n_htq2_groups++];
+                            std::memset(&grp, 0, sizeof(grp));
+                            grp.expert_id = eid;
+                            grp.count     = 0u;
+                            grp._pad0     = static_cast<uint32_t>(bda & 0xFFFFFFFFull);
+                            grp._pad1     = static_cast<uint32_t>(bda >> 32);
+                        }
+                        StrixExpertGroup& dst = htq2_groups[g_found];
+                        const uint32_t slot = dst.count++;
+                        dst.pair_idx[slot] = static_cast<uint32_t>(p);
+                        dst.tok_idx[slot]  = b;
+                        dst.weight[slot]   = w;
+                        ++n_htq2_gpu_hits;
+                    } else {
+                        MoeSlabHitDesc& d = descs[n_gpu_hits++];
+                        d.gate_bda = bda + view.slab_gate_off;
+                        d.up_bda   = bda + view.slab_up_off;
+                        d.down_bda = bda + view.slab_down_off;
+                        d.tok_idx  = b;
+                        d.weight   = w;
+                    }
                 } else {
-                    slab_miss_wts_[p] = w;
-                    ++n_cpu_misses;
+                    const bool is_htq2_miss = has_strixe2_cold_ &&
+                        (expert_mgr_.get_expert_aux_tag(ExpertKey::make(u_layer, eid)) == kHtq2Tag);
+                    if (is_htq2_miss) {
+                        htq2_cpu_misses.push_back(Htq2CpuMissItem{b, eid, w});
+                    } else {
+                        slab_miss_wts_[p] = w;
+                        ++n_native_cpu_miss;
+                    }
                 }
             }
             tok_ranges[b * 2u + 0u] = start_h;
@@ -3575,11 +3650,52 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         }
 
         // Compute ONLY the unpromoted cold-miss subset on CPU (0 work when all experts are GPU hits!)
-        if (n_cpu_misses > 0u) {
+        const bool has_any_cpu_miss = (n_native_cpu_miss > 0u) || !htq2_cpu_misses.empty();
+        if (has_any_cpu_miss) {
             expert_mgr_.record_cpu_split();
             auto* cpu_out = static_cast<float*>(sc.moe_slab_cpu_out.host_ptr);
-            run_qwen4_cpu_moe_routed_only(lw, &view, cfg, mixed_ptr, topk_ids_ptr,
-                                          slab_miss_wts_.data(), topk_ak_ptr, cpu_out, ffn_batch);
+            const size_t D = static_cast<size_t>(cfg.d_model);
+            if (n_native_cpu_miss > 0u) {
+                run_qwen4_cpu_moe_routed_only(lw, &view, cfg, mixed_ptr, topk_ids_ptr,
+                                              slab_miss_wts_.data(), topk_ak_ptr, cpu_out, ffn_batch);
+            } else {
+                std::memset(cpu_out, 0, ffn_b * D * sizeof(float));
+            }
+            if (!htq2_cpu_misses.empty()) {
+                const FlatQuantLayerFactors* fq_lf = lw.strixe2_flatquant_absorbed
+                    ? flatquant_factors_.for_layer(u_layer) : nullptr;
+                htq2_cpu_x_rot_.resize(ffn_b * D);
+                std::vector<uint8_t> tok_rot_ready(ffn_b, 0u);
+                std::vector<float> tmp_fq;
+                for (const auto& item : htq2_cpu_misses) {
+                    const uint32_t tb = item.tok_idx;
+                    float* x_rot_b = htq2_cpu_x_rot_.data() + static_cast<size_t>(tb) * D;
+                    if (!tok_rot_ready[tb]) {
+                        const float* x_in_b = mixed_ptr + static_cast<size_t>(tb) * D;
+                        if (fq_lf && fq_lf->valid()) {
+                            tmp_fq.resize(D);
+                            flatquant_kronecker_apply_cpu(x_in_b, fq_lf->p_l.data(), fq_lf->p_r.data(),
+                                                          fq_lf->kron_m, fq_lf->kron_n, tmp_fq.data(), /*inverse=*/false);
+                            wht64_vector(tmp_fq.data(), x_rot_b, D);
+                        } else {
+                            wht64_vector(x_in_b, x_rot_b, D);
+                        }
+                        tok_rot_ready[tb] = 1u;
+                    }
+                    const uint8_t* exp_blob = expert_mgr_.acquire_host_slice(
+                        ExpertKey::make(u_layer, item.expert_id), htq2_cpu_slice_scratch_);
+                    if (exp_blob) {
+                        htq2_soa_expert_forward_cpu(exp_blob,
+                                                    static_cast<uint32_t>(cfg.d_model),
+                                                    static_cast<uint32_t>(cfg.moe_ffn),
+                                                    x_rot_b,
+                                                    item.weight,
+                                                    /*swiglu_limit=*/1e30f,
+                                                    cpu_out + static_cast<size_t>(tb) * D,
+                                                    htq2_cpu_mid_);
+                    }
+                }
+            }
         }
 
         // Stage Layer L's hidden state h_L (8-16 KiB, ~0.2 us) so Layer L+1 executes Fate prediction
@@ -3612,7 +3728,12 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         rt_.cmd_barrier_transfer_to_compute(cb);
         const bool router_q8_ready = !((ffn_batch >= 32u) && rt_.caps().has_coop_matrix_f16);
         vk_.cmd_moe_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_gpu_hits,
-                                  n_cpu_misses > 0u, router_q8_ready);
+                                  has_any_cpu_miss, router_q8_ready);
+        if (n_htq2_groups > 0u) {
+            rt_.cmd_barrier_compute(cb);
+            vk_.cmd_htq2_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_htq2_groups, n_htq2_gpu_hits,
+                                       /*accumulate_into_proj_out=*/true, /*swiglu_limit=*/1e30f);
+        }
         rt_.cmd_barrier_compute(cb);
     } else if (forced_cpu_moe || use_expert_mgr) {
         const bool gpu_shared = forced_cpu_moe && vk_.shared_overlap_enabled();
@@ -5530,11 +5651,13 @@ void Qwen4Runner::release_pending_slab_pins() {
 }
 
 bool Qwen4Runner::init_expert_memory(std::string* err) {
-    dynamic_slab_mode_ = (opts_.vram_expert_budget_mb > 0u);
+    const bool want_strixe2 = !opts_.strixe2_cold_dir.empty();
+    dynamic_slab_mode_ = (opts_.vram_expert_budget_mb > 0u || want_strixe2);
     const bool need_expert_mgr = (weights_.cfg.moe_cpu_layers > 0 ||
                                   opts_.arena_budget_mb > 0 ||
                                   opts_.vram_expert_budget_mb > 0 ||
-                                  !opts_.gmoe_profile_path.empty());
+                                  !opts_.gmoe_profile_path.empty() ||
+                                  want_strixe2);
     if (!need_expert_mgr) {
         return true;
     }
@@ -5606,6 +5729,113 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             max_exp_bytes = std::max<size_t>(max_exp_bytes, static_cast<size_t>(view.down_exp_stride));
         }
     }
+
+    // Phase B: Pre-scan STRIXE2 cold-expert sidecar directory so slot_size_bytes and FlatQuant factors
+    // are validated BEFORE ExpertMemoryManager allocates Tier-0 VRAM slabs.
+    struct Strixe2LayerPlan {
+        int32_t     layer_idx          = -1;
+        std::string path;
+        uint32_t    n_cold             = 0u;
+        size_t      stride_bytes       = 0u;
+        bool        flatquant_absorbed = false;
+    };
+    std::vector<Strixe2LayerPlan> strixe2_plans;
+    bool any_flatquant_absorbed = false;
+    if (want_strixe2) {
+        if ((weights_.cfg.d_model % 64) != 0 || (weights_.cfg.moe_ffn % 64) != 0) {
+            if (err) *err = "STRIXE2 HTQ2 requires d_model and moe_ffn to be multiples of 64";
+            return false;
+        }
+        const std::filesystem::path dir(opts_.strixe2_cold_dir);
+        std::error_code ec;
+        if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
+            if (err) *err = "STRIXE2 cold-expert directory not found: " + opts_.strixe2_cold_dir;
+            return false;
+        }
+        for (int32_t il = 0; il < n_layers; ++il) {
+            char f0[64], f1[64], f2[64];
+            std::snprintf(f0, sizeof(f0), "layer_%02d_cold.strixe", il);
+            std::snprintf(f1, sizeof(f1), "layer_%02d_cold.strixe2", il);
+            std::snprintf(f2, sizeof(f2), "layer_%d_cold.strixe", il);
+            std::filesystem::path found;
+            for (const char* cand : {f0, f1, f2}) {
+                const auto p = dir / cand;
+                if (std::filesystem::exists(p, ec) && !ec) { found = p; break; }
+            }
+            if (found.empty()) continue;
+
+            uint8_t hpage[kStrixeHeaderPageBytes]{};
+            std::ifstream ifs(found, std::ios::binary);
+            if (!ifs) {
+                if (err) *err = "Failed to open STRIXE2 cold file: " + found.string();
+                return false;
+            }
+            ifs.read(reinterpret_cast<char*>(hpage), static_cast<std::streamsize>(sizeof(hpage)));
+            const size_t got = static_cast<size_t>(ifs.gcount());
+            Strixe2HeaderInfo probe{};
+            if (!parse_strixe2_header(hpage, got, probe, err)) {
+                return false;
+            }
+            if (!probe.is_v2_soa) {
+                if (err) *err = "STRIXE2 sidecar must be v2 SoA format: " + found.string();
+                return false;
+            }
+            if (probe.header.dim != static_cast<uint32_t>(weights_.cfg.d_model) ||
+                probe.header.inter_dim != static_cast<uint32_t>(weights_.cfg.moe_ffn)) {
+                if (err) {
+                    *err = "STRIXE2 dimension mismatch in " + found.string() +
+                           " (file=" + std::to_string(probe.header.dim) + "x" + std::to_string(probe.header.inter_dim) +
+                           ", model=" + std::to_string(weights_.cfg.d_model) + "x" + std::to_string(weights_.cfg.moe_ffn) + ")";
+                }
+                return false;
+            }
+            max_exp_bytes = std::max<size_t>(max_exp_bytes, static_cast<size_t>(probe.header.expert_stride_bytes));
+            any_flatquant_absorbed = any_flatquant_absorbed || probe.flatquant_absorbed;
+            strixe2_plans.push_back(Strixe2LayerPlan{
+                il, found.string(), probe.header.n_cold_experts,
+                static_cast<size_t>(probe.header.expert_stride_bytes), probe.flatquant_absorbed
+            });
+        }
+        if (strixe2_plans.empty()) {
+            if (err) *err = "No layer_XX_cold.strixe files found in --strixe2-dir: " + opts_.strixe2_cold_dir;
+            return false;
+        }
+
+        // Load FlatQuant Kronecker factors (explicit --flatquant-factors > <strixe2-dir>/flatquant_factors.safetensors > GGUF)
+        flatquant_factors_ = {};
+        std::string fq_path = opts_.flatquant_factors_path;
+        if (fq_path.empty()) {
+            const auto auto_sf = dir / "flatquant_factors.safetensors";
+            if (std::filesystem::exists(auto_sf, ec) && !ec) {
+                fq_path = auto_sf.string();
+            }
+        }
+        if (!fq_path.empty()) {
+            if (!load_flatquant_factors_safetensors(fq_path, static_cast<uint32_t>(weights_.cfg.d_model),
+                                                    flatquant_factors_, err)) {
+                return false;
+            }
+        } else {
+            (void)load_flatquant_factors_from_gguf(weights_.archive, static_cast<uint32_t>(n_layers),
+                                                   static_cast<uint32_t>(weights_.cfg.d_model),
+                                                   flatquant_factors_, nullptr);
+        }
+
+        // Fail fast if any STRIXE2 layer has kStrixeFlagFlatQuantAbsorbed set without valid P_L/P_R factors!
+        if (any_flatquant_absorbed) {
+            for (const auto& plan : strixe2_plans) {
+                if (plan.flatquant_absorbed &&
+                    flatquant_factors_.for_layer(static_cast<uint32_t>(plan.layer_idx)) == nullptr) {
+                    if (err) {
+                        *err = "STRIXE2 layer " + std::to_string(plan.layer_idx) +
+                               " has kStrixeFlagFlatQuantAbsorbed set, but no matching FlatQuant P_L/P_R factors were found";
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
     if (max_exp_bytes == 0) {
         max_exp_bytes = 1ULL << 20;
     }
@@ -5652,8 +5882,15 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
     }
 
     ExpertMemoryConfig emc{};
-    emc.arena_budget_mb              = opts_.arena_budget_mb;
-    emc.vram_expert_budget_mb        = opts_.vram_expert_budget_mb;
+    emc.arena_budget_mb = opts_.arena_budget_mb;
+    if (opts_.vram_expert_budget_mb > 0u) {
+        emc.vram_expert_budget_mb = opts_.vram_expert_budget_mb;
+    } else if (want_strixe2) {
+        // Standalone --strixe2-dir without explicit --vram-expert-mb: size a practical slab cache budget
+        const uint64_t total_exps = static_cast<uint64_t>(std::max(1, n_layers)) * static_cast<uint64_t>(std::max(1, n_exp));
+        const uint64_t all_mb = (total_exps * align256(max_exp_bytes) + (1ULL << 20) - 1ULL) >> 20;
+        emc.vram_expert_budget_mb = static_cast<uint32_t>(std::clamp<uint64_t>(all_mb, 256ULL, 8192ULL));
+    }
     emc.enable_async_prefetch        = opts_.enable_async_prefetch ? 1u : 0u;
     emc.gmoe_profile_path            = opts_.gmoe_profile_path;
     emc.moe_cpu_layers               = weights_.cfg.moe_cpu_layers;
@@ -5724,6 +5961,118 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         }
     }
 
+    // Phase B: Register STRIXE2 cold-expert slices (overriding cold expert IDs with ExpertSlabQuantTag::Strixe2Htq2),
+    // upload FlatQuant Kronecker P_L/P_R factor matrices, and allocate HTQ2 GPU scratch.
+    if (!strixe2_plans.empty()) {
+        // Compute contiguous GPU buffer size for all required FlatQuant factors (global + per-layer)
+        size_t fq_buf_bytes = 0u;
+        size_t global_pl_off = 0u, global_pr_off = 0u;
+        const bool has_global_fq = flatquant_factors_.global.valid();
+        if (has_global_fq) {
+            global_pl_off = fq_buf_bytes;
+            fq_buf_bytes += align256(flatquant_factors_.global.p_l.size() * sizeof(float));
+            global_pr_off = fq_buf_bytes;
+            fq_buf_bytes += align256(flatquant_factors_.global.p_r.size() * sizeof(float));
+        }
+        std::vector<size_t> layer_pl_off(static_cast<size_t>(n_layers), SIZE_MAX);
+        std::vector<size_t> layer_pr_off(static_cast<size_t>(n_layers), SIZE_MAX);
+        for (const auto& plan : strixe2_plans) {
+            if (!plan.flatquant_absorbed) continue;
+            const uint32_t ul = static_cast<uint32_t>(plan.layer_idx);
+            if (ul < flatquant_factors_.layers.size() && flatquant_factors_.layers[ul].valid()) {
+                layer_pl_off[ul] = fq_buf_bytes;
+                fq_buf_bytes += align256(flatquant_factors_.layers[ul].p_l.size() * sizeof(float));
+                layer_pr_off[ul] = fq_buf_bytes;
+                fq_buf_bytes += align256(flatquant_factors_.layers[ul].p_r.size() * sizeof(float));
+            }
+        }
+        if (fq_buf_bytes > 0u) {
+            flatquant_factors_buf_ = rt_.alloc_buffer(fq_buf_bytes, /*host_cached=*/false, /*device_only=*/false);
+            if (!flatquant_factors_buf_.valid() || !flatquant_factors_buf_.host_ptr) {
+                if (err) *err = "Failed to allocate GPU buffer for FlatQuant Kronecker P_L/P_R factors";
+                return false;
+            }
+            auto* dst_base = static_cast<uint8_t*>(flatquant_factors_buf_.host_ptr);
+            std::memset(dst_base, 0, fq_buf_bytes);
+            if (has_global_fq) {
+                std::memcpy(dst_base + global_pl_off, flatquant_factors_.global.p_l.data(),
+                            flatquant_factors_.global.p_l.size() * sizeof(float));
+                std::memcpy(dst_base + global_pr_off, flatquant_factors_.global.p_r.data(),
+                            flatquant_factors_.global.p_r.size() * sizeof(float));
+            }
+            for (const auto& plan : strixe2_plans) {
+                const uint32_t ul = static_cast<uint32_t>(plan.layer_idx);
+                if (layer_pl_off[ul] != SIZE_MAX) {
+                    const auto& lf = flatquant_factors_.layers[ul];
+                    std::memcpy(dst_base + layer_pl_off[ul], lf.p_l.data(), lf.p_l.size() * sizeof(float));
+                    std::memcpy(dst_base + layer_pr_off[ul], lf.p_r.data(), lf.p_r.size() * sizeof(float));
+                }
+            }
+        }
+
+        uint32_t total_cold_registered = 0u;
+        uint32_t fq_absorbed_layers = 0u;
+        uint32_t sample_m = 0u, sample_n = 0u;
+        for (const auto& plan : strixe2_plans) {
+            uint32_t reg_cnt = 0u;
+            bool fq_abs = false;
+            if (!expert_mgr_.register_strixe2_cold_layer(plan.path,
+                                                         static_cast<uint32_t>(plan.layer_idx),
+                                                         &reg_cnt, &fq_abs, err)) {
+                return false;
+            }
+            auto& lw = weights_.layers[static_cast<size_t>(plan.layer_idx)];
+            lw.strixe2_cold_count         = reg_cnt;
+            lw.strixe2_expert_stride      = plan.stride_bytes;
+            lw.strixe2_flatquant_absorbed = fq_abs;
+            if (fq_abs) {
+                const uint32_t ul = static_cast<uint32_t>(plan.layer_idx);
+                const FlatQuantLayerFactors* lf = flatquant_factors_.for_layer(ul);
+                if (!lf || !lf->valid() || !flatquant_factors_buf_.valid()) {
+                    if (err) *err = "Internal error: missing uploaded FlatQuant factors for absorbed layer";
+                    return false;
+                }
+                lw.flatquant_kron_m = lf->kron_m;
+                lw.flatquant_kron_n = lf->kron_n;
+                if (layer_pl_off[ul] != SIZE_MAX) {
+                    lw.flatquant_pl_bda = flatquant_factors_buf_.bda + layer_pl_off[ul];
+                    lw.flatquant_pr_bda = flatquant_factors_buf_.bda + layer_pr_off[ul];
+                } else {
+                    lw.flatquant_pl_bda = flatquant_factors_buf_.bda + global_pl_off;
+                    lw.flatquant_pr_bda = flatquant_factors_buf_.bda + global_pr_off;
+                }
+                sample_m = lf->kron_m;
+                sample_n = lf->kron_n;
+                ++fq_absorbed_layers;
+            }
+            total_cold_registered += reg_cnt;
+        }
+
+        const size_t B    = static_cast<size_t>(std::max(1, weights_.cfg.max_batch));
+        const size_t D    = static_cast<size_t>(std::max(1, weights_.cfg.d_model));
+        const size_t F    = static_cast<size_t>(std::max(1, weights_.cfg.moe_ffn));
+        const size_t topk = static_cast<size_t>(std::max(1, weights_.cfg.top_k));
+        scratch_.htq2_x_rot   = rt_.alloc_buffer(B * D * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
+        scratch_.htq2_mid     = rt_.alloc_buffer(B * topk * F * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
+        scratch_.htq2_partial = rt_.alloc_buffer(B * topk * D * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
+        scratch_.htq2_groups  = rt_.alloc_buffer(B * topk * sizeof(StrixExpertGroup), /*host_cached=*/true, /*device_only=*/false);
+        if (!scratch_.htq2_x_rot.valid() || !scratch_.htq2_mid.valid() ||
+            !scratch_.htq2_partial.valid() || !scratch_.htq2_groups.valid() ||
+            !scratch_.htq2_groups.host_ptr) {
+            if (err) *err = "Failed to allocate Vulkan HTQ2/FlatQuant scratch buffers";
+            return false;
+        }
+
+        has_strixe2_cold_    = true;
+        strixe2_cold_layers_ = static_cast<uint32_t>(strixe2_plans.size());
+        std::fprintf(stderr,
+                     "[strix-strixe2] Mixed-bit cold-expert HTQ2 active: layers=%u/%d, cold_experts=%u, "
+                     "flatquant_absorbed=%u (kron=%ux%u, factors_buf=%.1f KiB)\n",
+                     strixe2_cold_layers_, n_layers, total_cold_registered,
+                     fq_absorbed_layers, sample_m, sample_n,
+                     static_cast<double>(fq_buf_bytes) / 1024.0);
+    }
+
     if (dynamic_slab_mode_) {
         const uint64_t total_exps = static_cast<uint64_t>(std::max(1, n_layers)) * static_cast<uint64_t>(std::max(1, n_exp));
         const double pct = 100.0 * static_cast<double>(expert_mgr_.tier0_capacity()) / static_cast<double>(total_exps);
@@ -5732,7 +6081,7 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         std::fprintf(stderr,
                      "[strix-slab] Dynamic VRAM expert slab cache active: budget=%u MiB, slot=%.2f MiB, "
                      "capacity=%u/%llu experts (%.1f%%), admission=%u-hit, tau=%.0f, shallow_bias=%.2f, fate_prefetch=%s(router=%s), MADV_DONTNEED=ON\n",
-                     opts_.vram_expert_budget_mb,
+                     emc.vram_expert_budget_mb,
                      static_cast<double>(expert_mgr_.slot_size_bytes()) / (1024.0 * 1024.0),
                      expert_mgr_.tier0_capacity(),
                      static_cast<unsigned long long>(total_exps),

@@ -4,6 +4,7 @@
 #include "strix/dflash2.h"
 #include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
+#include "strix/htq2_format.h"
 #include "strix/ple_engram.h"
 #include "strix/qwen4_model.h"
 #include "strix/speculative_drafter.h"
@@ -483,6 +484,13 @@ private:
     void release_pending_slab_pins();
 
     bool                   dynamic_slab_mode_    = false;
+    bool                   has_strixe2_cold_     = false;
+    uint32_t               strixe2_cold_layers_  = 0u;
+    FlatQuantFactorSet     flatquant_factors_{};
+    VkBufferRef            flatquant_factors_buf_{};
+    std::vector<uint8_t>   htq2_cpu_slice_scratch_;
+    std::vector<float>     htq2_cpu_x_rot_;
+    std::vector<float>     htq2_cpu_mid_;
     uint32_t               pending_slab_layer_   = UINT32_MAX;
     std::vector<uint32_t>  pending_slab_pins_;
     std::vector<float>     slab_miss_wts_;
