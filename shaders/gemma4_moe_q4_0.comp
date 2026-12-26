@@ -1,0 +1,223 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Gemma 4 Direct-GPU Sparse MoE Q4_0 Compute Shader (zero CPU-GPU syncs, 2x latency-hiding unroll):
+//   mode == 0: Fused Gate + Up + GeGLU activation across all (batch * top_k) expert slots.
+//              Dispatch: gx = (moe_ffn + 3) / 4, gy = batch * top_k, gz = 1, local_size_x = 128.
+//   mode == 1: Down projection * router_weight[slot] * down_scale[eid] across all (batch * top_k) slots.
+//              Dispatch: gx = (d_model + 3) / 4, gy = batch * top_k, gz = 1, local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_gate_addr;     // mode0: fused gate_up or split gate | mode1: down_exps
+    uint64_t w_up_addr;       // mode0: split up (0 if fused)       | mode1: unused
+    uint64_t x_addr;          // mode0: [batch, K] F32              | mode1: [batch*top_k, K] F32
+    uint64_t y_addr;          // [batch*top_k, N] F32
+    uint64_t ids_addr;        // [batch*top_k] uint32 expert IDs
+    uint64_t wts_addr;        // [batch*top_k] float router weights
+    uint64_t down_scale_addr; // [n_experts] float or 0
+    uint64_t exp_stride;      // byte stride between experts in w_gate_addr (and w_up_addr if split)
+    uint64_t up_off_bytes;    // mode0 fused: moe_ffn * row_bytes; split: 0
+    uint     K;               // multiple of 32
+    uint     N;
+    uint     top_k;
+    uint     n_experts;
+    uint     mode;            // 0 = fused gate+up+GeGLU, 1 = down * wt * scale
+    uint     _pad;
+} pc;
+
+float gelu_tanh(float x) {
+    if (x > 10.0) return x;
+    if (x < -10.0) return 0.0;
+    const float kSqrt2OverPi = 0.7978845608028654;
+    float arg = kSqrt2OverPi * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(arg));
+}
+
+float dotQ4Half(u16vec4 v, vec4 xlo0, vec4 xlo1, vec4 xhi0, vec4 xhi1) {
+    uint p0 = uint(v.x) | (uint(v.y) << 16);
+    uint p1 = uint(v.z) | (uint(v.w) << 16);
+    vec4 lo0 = vec4(float(p0 & 0xFu), float((p0 >> 8) & 0xFu), float((p0 >> 16) & 0xFu), float((p0 >> 24) & 0xFu)) - 8.0;
+    vec4 hi0 = vec4(float((p0 >> 4) & 0xFu), float((p0 >> 12) & 0xFu), float((p0 >> 20) & 0xFu), float((p0 >> 28) & 0xFu)) - 8.0;
+    vec4 lo1 = vec4(float(p1 & 0xFu), float((p1 >> 8) & 0xFu), float((p1 >> 16) & 0xFu), float((p1 >> 24) & 0xFu)) - 8.0;
+    vec4 hi1 = vec4(float((p1 >> 4) & 0xFu), float((p1 >> 12) & 0xFu), float((p1 >> 20) & 0xFu), float((p1 >> 28) & 0xFu)) - 8.0;
+    return dot(lo0, xlo0) + dot(lo1, xlo1) + dot(hi0, xhi0) + dot(hi1, xhi1);
+}
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row  = gl_WorkGroupID.x * 4u + warp;
+    if (row >= pc.N) return;
+
+    uint slot = gl_WorkGroupID.y;
+    uint eid  = U32ROBuf(pc.ids_addr).d[slot];
+    float wt  = F32ROBuf(pc.wts_addr).d[slot];
+    F32Buf Y  = F32Buf(pc.y_addr);
+
+    if (eid >= pc.n_experts || wt <= 0.0) {
+        if (lane == 0u) Y.d[slot * pc.N + row] = 0.0;
+        return;
+    }
+
+    uint nb32 = pc.K >> 5;
+    uint64_t rowBytes = uint64_t(nb32) * 18ul;
+
+    if (pc.mode == 0u) {
+        uint tok = slot / pc.top_k;
+        Vec4Buf X4 = Vec4Buf(pc.x_addr + uint64_t(tok) * uint64_t(pc.K) * 4ul);
+        uint64_t gAddr = pc.w_gate_addr + uint64_t(eid) * pc.exp_stride + uint64_t(row) * rowBytes;
+        uint64_t uBase = (pc.w_up_addr != 0ul) ? pc.w_up_addr : (pc.w_gate_addr + pc.up_off_bytes);
+        uint64_t uAddr = uBase + uint64_t(eid) * pc.exp_stride + uint64_t(row) * rowBytes;
+        U16Buf WG = U16Buf(gAddr);
+        U16Buf WU = U16Buf(uAddr);
+
+        float accG = 0.0;
+        float accU = 0.0;
+        if (nb32 >= 32u) {
+            uint blk = lane;
+            for (; blk + 32u < nb32; blk += 64u) {
+                uint bo0 = blk * 9u;
+                uint bo1 = (blk + 32u) * 9u;
+                float dg0 = unpackHalf2x16(uint(WG.d[bo0])).x;
+                float du0 = unpackHalf2x16(uint(WU.d[bo0])).x;
+                float dg1 = unpackHalf2x16(uint(WG.d[bo1])).x;
+                float du1 = unpackHalf2x16(uint(WU.d[bo1])).x;
+                u16vec4 g0a = U16x4Buf(gAddr + uint64_t(bo0 + 1u) * 2ul).d[0];
+                u16vec4 g0b = U16x4Buf(gAddr + uint64_t(bo0 + 5u) * 2ul).d[0];
+                u16vec4 u0a = U16x4Buf(uAddr + uint64_t(bo0 + 1u) * 2ul).d[0];
+                u16vec4 u0b = U16x4Buf(uAddr + uint64_t(bo0 + 5u) * 2ul).d[0];
+                u16vec4 g1a = U16x4Buf(gAddr + uint64_t(bo1 + 1u) * 2ul).d[0];
+                u16vec4 g1b = U16x4Buf(gAddr + uint64_t(bo1 + 5u) * 2ul).d[0];
+                u16vec4 u1a = U16x4Buf(uAddr + uint64_t(bo1 + 1u) * 2ul).d[0];
+                u16vec4 u1b = U16x4Buf(uAddr + uint64_t(bo1 + 5u) * 2ul).d[0];
+
+                uint xb0 = blk * 8u;
+                vec4 x0 = X4.d[xb0 + 0u]; vec4 x1 = X4.d[xb0 + 1u];
+                vec4 x2 = X4.d[xb0 + 2u]; vec4 x3 = X4.d[xb0 + 3u];
+                vec4 x4 = X4.d[xb0 + 4u]; vec4 x5 = X4.d[xb0 + 5u];
+                vec4 x6 = X4.d[xb0 + 6u]; vec4 x7 = X4.d[xb0 + 7u];
+                accG = fma(dg0, dotQ4Half(g0a, x0, x1, x4, x5) + dotQ4Half(g0b, x2, x3, x6, x7), accG);
+                accU = fma(du0, dotQ4Half(u0a, x0, x1, x4, x5) + dotQ4Half(u0b, x2, x3, x6, x7), accU);
+
+                uint xb1 = (blk + 32u) * 8u;
+                vec4 y0 = X4.d[xb1 + 0u]; vec4 y1 = X4.d[xb1 + 1u];
+                vec4 y2 = X4.d[xb1 + 2u]; vec4 y3 = X4.d[xb1 + 3u];
+                vec4 y4 = X4.d[xb1 + 4u]; vec4 y5 = X4.d[xb1 + 5u];
+                vec4 y6 = X4.d[xb1 + 6u]; vec4 y7 = X4.d[xb1 + 7u];
+                accG = fma(dg1, dotQ4Half(g1a, y0, y1, y4, y5) + dotQ4Half(g1b, y2, y3, y6, y7), accG);
+                accU = fma(du1, dotQ4Half(u1a, y0, y1, y4, y5) + dotQ4Half(u1b, y2, y3, y6, y7), accU);
+            }
+            if (blk < nb32) {
+                uint bo = blk * 9u;
+                uint xb = blk * 8u;
+                vec4 x0 = X4.d[xb + 0u]; vec4 x1 = X4.d[xb + 1u];
+                vec4 x2 = X4.d[xb + 2u]; vec4 x3 = X4.d[xb + 3u];
+                vec4 x4 = X4.d[xb + 4u]; vec4 x5 = X4.d[xb + 5u];
+                vec4 x6 = X4.d[xb + 6u]; vec4 x7 = X4.d[xb + 7u];
+
+                float dg = unpackHalf2x16(uint(WG.d[bo])).x;
+                u16vec4 g0 = U16x4Buf(gAddr + uint64_t(bo + 1u) * 2ul).d[0];
+                u16vec4 g1 = U16x4Buf(gAddr + uint64_t(bo + 5u) * 2ul).d[0];
+                accG = fma(dg, dotQ4Half(g0, x0, x1, x4, x5) + dotQ4Half(g1, x2, x3, x6, x7), accG);
+
+                float du = unpackHalf2x16(uint(WU.d[bo])).x;
+                u16vec4 u0 = U16x4Buf(uAddr + uint64_t(bo + 1u) * 2ul).d[0];
+                u16vec4 u1 = U16x4Buf(uAddr + uint64_t(bo + 5u) * 2ul).d[0];
+                accU = fma(du, dotQ4Half(u0, x0, x1, x4, x5) + dotQ4Half(u1, x2, x3, x6, x7), accU);
+            }
+        } else {
+            uint blk0  = lane >> 1;
+            uint halfB = lane & 1u;
+            uint wOff  = 1u + halfB * 4u;
+            uint xqOff = halfB * 2u;
+            for (uint blk = blk0; blk < nb32; blk += 16u) {
+                uint bo = blk * 9u;
+                uint xb = blk * 8u + xqOff;
+                vec4 x0 = X4.d[xb + 0u]; vec4 x1 = X4.d[xb + 1u];
+                vec4 x4 = X4.d[xb + 4u]; vec4 x5 = X4.d[xb + 5u];
+
+                float dg = unpackHalf2x16(uint(WG.d[bo])).x;
+                u16vec4 gv = U16x4Buf(gAddr + uint64_t(bo + wOff) * 2ul).d[0];
+                accG = fma(dg, dotQ4Half(gv, x0, x1, x4, x5), accG);
+
+                float du = unpackHalf2x16(uint(WU.d[bo])).x;
+                u16vec4 uv = U16x4Buf(uAddr + uint64_t(bo + wOff) * 2ul).d[0];
+                accU = fma(du, dotQ4Half(uv, x0, x1, x4, x5), accU);
+            }
+        }
+        float gSum = subgroupAdd(accG);
+        float uSum = subgroupAdd(accU);
+        if (lane == 0u) {
+            Y.d[slot * pc.N + row] = gelu_tanh(gSum) * uSum;
+        }
+        return;
+    }
+
+    // Mode 1: down_proj * router_weight * optional expert down_scale
+    if (pc.down_scale_addr != 0ul) {
+        wt *= F32ROBuf(pc.down_scale_addr).d[eid];
+    }
+    Vec4Buf X4 = Vec4Buf(pc.x_addr + uint64_t(slot) * uint64_t(pc.K) * 4ul);
+    uint64_t wAddr = pc.w_gate_addr + uint64_t(eid) * pc.exp_stride + uint64_t(row) * rowBytes;
+    U16Buf W = U16Buf(wAddr);
+
+    float acc = 0.0;
+    if (nb32 >= 32u) {
+        float sum0 = 0.0, sum1 = 0.0;
+        uint blk = lane;
+        for (; blk + 32u < nb32; blk += 64u) {
+            uint bo0 = blk * 9u;
+            uint bo1 = (blk + 32u) * 9u;
+            float wd0 = unpackHalf2x16(uint(W.d[bo0])).x;
+            float wd1 = unpackHalf2x16(uint(W.d[bo1])).x;
+            u16vec4 a0 = U16x4Buf(wAddr + uint64_t(bo0 + 1u) * 2ul).d[0];
+            u16vec4 a1 = U16x4Buf(wAddr + uint64_t(bo0 + 5u) * 2ul).d[0];
+            u16vec4 b0 = U16x4Buf(wAddr + uint64_t(bo1 + 1u) * 2ul).d[0];
+            u16vec4 b1 = U16x4Buf(wAddr + uint64_t(bo1 + 5u) * 2ul).d[0];
+            uint xb0 = blk * 8u;
+            uint xb1 = (blk + 32u) * 8u;
+            sum0 = fma(wd0, dotQ4Half(a0, X4.d[xb0 + 0u], X4.d[xb0 + 1u], X4.d[xb0 + 4u], X4.d[xb0 + 5u])
+                          + dotQ4Half(a1, X4.d[xb0 + 2u], X4.d[xb0 + 3u], X4.d[xb0 + 6u], X4.d[xb0 + 7u]), sum0);
+            sum1 = fma(wd1, dotQ4Half(b0, X4.d[xb1 + 0u], X4.d[xb1 + 1u], X4.d[xb1 + 4u], X4.d[xb1 + 5u])
+                          + dotQ4Half(b1, X4.d[xb1 + 2u], X4.d[xb1 + 3u], X4.d[xb1 + 6u], X4.d[xb1 + 7u]), sum1);
+        }
+        if (blk < nb32) {
+            uint bo = blk * 9u;
+            uint xb = blk * 8u;
+            float wd = unpackHalf2x16(uint(W.d[bo])).x;
+            u16vec4 v0 = U16x4Buf(wAddr + uint64_t(bo + 1u) * 2ul).d[0];
+            u16vec4 v1 = U16x4Buf(wAddr + uint64_t(bo + 5u) * 2ul).d[0];
+            sum0 = fma(wd, dotQ4Half(v0, X4.d[xb + 0u], X4.d[xb + 1u], X4.d[xb + 4u], X4.d[xb + 5u])
+                         + dotQ4Half(v1, X4.d[xb + 2u], X4.d[xb + 3u], X4.d[xb + 6u], X4.d[xb + 7u]), sum0);
+        }
+        acc = sum0 + sum1;
+    } else {
+        uint blk0  = lane >> 1;
+        uint halfB = lane & 1u;
+        uint wOff  = 1u + halfB * 4u;
+        uint xqOff = halfB * 2u;
+        for (uint blk = blk0; blk < nb32; blk += 16u) {
+            uint bo = blk * 9u;
+            uint xb = blk * 8u + xqOff;
+            float wd = unpackHalf2x16(uint(W.d[bo])).x;
+            u16vec4 v = U16x4Buf(wAddr + uint64_t(bo + wOff) * 2ul).d[0];
+            float s = dotQ4Half(v, X4.d[xb + 0u], X4.d[xb + 1u], X4.d[xb + 4u], X4.d[xb + 5u]);
+            acc = fma(wd, s, acc);
+        }
+    }
+    float s = subgroupAdd(acc) * wt;
+    if (lane == 0u) {
+        Y.d[slot * pc.N + row] = s;
+    }
+}

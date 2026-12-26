@@ -189,7 +189,28 @@ struct Gemma4LoadOptions {
     uint32_t    enable_async_prefetch = 1;
     int32_t     moe_cpu_layers        = 0;
     std::string gmoe_profile_path;
+    bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan (2x smaller than F32 on top of SWA ring)
     bool        force_cpu             = false;
+};
+
+// Telemetry describing Gemma 4 compact SWA ring-buffer & FP16 KV memory footprint vs naive full-context F32.
+struct Gemma4KvMemoryStats {
+    uint64_t actual_kv_bytes           = 0;
+    uint64_t naive_full_ctx_fp32_bytes = 0;
+    uint64_t host_kv_bytes             = 0;
+    int32_t  swa_layers                = 0;
+    int32_t  global_layers             = 0;
+    int32_t  shared_kv_layers          = 0;
+    int32_t  sliding_window            = 0;
+    int32_t  max_seq_len               = 0;
+    bool     kv_fp16                   = false;
+    bool     host_kv_released          = false;
+
+    double savings_pct() const noexcept {
+        return naive_full_ctx_fp32_bytes > 0
+            ? (100.0 * (1.0 - static_cast<double>(actual_kv_bytes) / static_cast<double>(naive_full_ctx_fp32_bytes)))
+            : 0.0;
+    }
 };
 
 // Lightweight standalone Gemma 4 NextN / Assistant MTP sidecar weights & runtime state.
@@ -213,6 +234,12 @@ struct Gemma4MtpAssistantLayer {
     Gemma4TensorView   ffn_gate;
     Gemma4TensorView   ffn_up;
     Gemma4TensorView   ffn_down;
+
+    uint64_t           vk_attn_norm_bda      = 0;
+    uint64_t           vk_attn_q_norm_bda    = 0;
+    uint64_t           vk_attn_post_norm_bda = 0;
+    uint64_t           vk_ffn_norm_bda       = 0;
+    uint64_t           vk_ffn_post_norm_bda  = 0;
 
 #if STRIX_HAS_METAL
     MetalBufferRef     mtl_attn_norm{};
@@ -320,6 +347,25 @@ struct Gemma4MtpState {
     uint64_t    vk_attn_q_norm_bda      = 0;
     uint64_t    vk_attn_k_norm_bda      = 0;
     uint64_t    vk_ffn_norm_bda         = 0;
+    // Gemma 4 Assistant Vulkan BDA / scratch buffers
+    uint64_t    vk_assist_output_norm_bda = 0;
+    uint64_t    vk_assist_rope_freqs_bda  = 0;
+    VkBufferRef vk_assist_xh_host{};
+    VkBufferRef vk_assist_h_next_host{};
+    VkBufferRef vk_assist_xh{};
+    VkBufferRef vk_assist_x{};
+    VkBufferRef vk_assist_attn_in{};
+    VkBufferRef vk_assist_q{};
+    VkBufferRef vk_assist_attn_out{};
+    VkBufferRef vk_assist_attn_proj{};
+    VkBufferRef vk_assist_attn_res{};
+    VkBufferRef vk_assist_ffn_in{};
+    VkBufferRef vk_assist_ffn_gate{};
+    VkBufferRef vk_assist_ffn_up{};
+    VkBufferRef vk_assist_ffn_act{};
+    VkBufferRef vk_assist_ffn_out{};
+    VkBufferRef vk_assist_out_norm{};
+    VkBufferRef vk_assist_h_next{};
     bool        vk_ready                = false;
 
 #if STRIX_HAS_METAL
@@ -426,8 +472,10 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool has_vulkan() const noexcept { return vk_active_; }
+    bool has_vulkan_direct_moe() const noexcept { return vk_all_moe_direct_; }
     bool has_metal() const noexcept { return mtl_active_; }
     bool has_vulkan_verify_shaders() const noexcept { return vk_shaders_ready_; }
+    Gemma4KvMemoryStats kv_memory_stats() const noexcept;
     const char* execution_backend() const noexcept {
         if (mtl_active_) return "Metal";
         return vk_active_ ? "Vulkan" : (vk_shaders_ready_ ? "CPU (Vulkan verify shaders ready)" : "CPU");
@@ -479,6 +527,13 @@ public:
     bool load_mtp_sidecar(const std::string& mtp_path, std::string* err = nullptr);
     bool load_mtp_sidecar_buffer(const uint8_t* data, size_t size, std::string* err = nullptr);
     bool has_mtp() const noexcept { return mtp_.loaded; }
+    bool has_mtp_gpu() const noexcept {
+        return mtp_.vk_ready
+#if STRIX_HAS_METAL && defined(__APPLE__)
+            || mtp_.mtl_ready
+#endif
+            ;
+    }
     void set_mtp_depth(int32_t depth) noexcept {
         mtp_.depth = depth > 0 ? depth : 1;
         if (mtp_drafter_) mtp_drafter_->set_max_depth(mtp_.depth);
@@ -607,6 +662,7 @@ private:
     bool mtp_step_vulkan(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
     bool mtp_step_metal(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
     bool mtp_assistant_step_cpu(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
+    bool mtp_assistant_step_vulkan(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
     bool mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
     bool mtp_step_dispatch(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
 
@@ -686,9 +742,11 @@ private:
         uint64_t ffn_gate_inp       = 0;
         uint64_t ffn_gate_inp_bias  = 0;
         uint64_t ffn_gate_inp_scale = 0;
-        uint64_t ffn_post_norm_2    = 0;
-        uint64_t ffn_post_norm      = 0;
-        uint64_t ple_post_norm      = 0;
+        uint64_t ffn_post_norm_2     = 0;
+        uint64_t ffn_post_norm       = 0;
+        uint64_t ple_post_norm       = 0;
+        uint64_t ffn_down_exps_scale = 0;
+        bool     vk_direct_moe       = false;
     };
 
     VkRuntime         rt_{};
@@ -702,17 +760,23 @@ private:
     VkComputePipeline p_ple_direct_{};
     VkComputePipeline p_gemma4_attn_{};
     VkComputePipeline p_gemma4_ops_{};
+    VkComputePipeline p_gemma4_moe_q4_0_{};
     VkComputePipeline p_gemv_f32_{};
+    VkComputePipeline p_gemv_f16_{};
     VkComputePipeline p_gemv_bf16_{};
     VkComputePipeline p_gemv_q3_k_{};
+    VkComputePipeline p_gemv_q4_0_{};
     VkComputePipeline p_gemv_q4_k_{};
     VkComputePipeline p_gemv_q5_1_{};
     VkComputePipeline p_gemv_q5_k_{};
     VkComputePipeline p_gemv_q6_k_{};
     VkComputePipeline p_gemv_q8_0_{};
     VkComputePipeline p_gemv_f32_b8_{};
+    VkComputePipeline p_gemv_f16_b8_{};
     VkComputePipeline p_gemv_bf16_b8_{};
     VkComputePipeline p_gemv_q3_k_b8_{};
+    VkComputePipeline p_gemv_q4_0_b4_{};
+    VkComputePipeline p_gemv_q4_0_b8_{};
     VkComputePipeline p_gemv_q4_k_b8_{};
     VkComputePipeline p_gemv_q5_1_b8_{};
     VkComputePipeline p_gemv_q5_k_b8_{};
@@ -760,8 +824,9 @@ private:
     uint64_t          vk_output_norm_bda_ = 0;
     uint64_t          vk_rope_freqs_bda_  = 0;
     std::vector<LayerGpuBdAs> vk_layer_bdas_;
-    bool              vk_active_        = false;
-    bool              vk_shaders_ready_ = false;
+    bool              vk_active_         = false;
+    bool              vk_all_moe_direct_ = false;
+    bool              vk_shaders_ready_  = false;
 
     bool init_metal_resources(const Gemma4LoadOptions& opts);
     void destroy_metal_resources();
