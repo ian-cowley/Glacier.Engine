@@ -192,9 +192,45 @@ struct Gemma4LoadOptions {
     bool        force_cpu             = false;
 };
 
-// Lightweight standalone Gemma 4 NextN MTP sidecar weights & runtime state.
+// Lightweight standalone Gemma 4 NextN / Assistant MTP sidecar weights & runtime state.
+struct Gemma4MtpAssistantLayer {
+    bool               is_swa           = true;
+    int32_t            n_kv_heads       = 8;
+    int32_t            head_dim         = 256;
+    int32_t            ffn_dim          = 8192;
+    int32_t            src_kv_layer     = -1;
+    bool               has_output_scale = false;
+    float              output_scale     = 1.0f;
+
+    std::vector<float> attn_norm;
+    std::vector<float> attn_q_norm;
+    std::vector<float> attn_post_norm;
+    std::vector<float> ffn_norm;
+    std::vector<float> ffn_post_norm;
+
+    Gemma4TensorView   attn_q;
+    Gemma4TensorView   attn_output;
+    Gemma4TensorView   ffn_gate;
+    Gemma4TensorView   ffn_up;
+    Gemma4TensorView   ffn_down;
+
+#if STRIX_HAS_METAL
+    MetalBufferRef     mtl_attn_norm{};
+    MetalBufferRef     mtl_attn_q_norm{};
+    MetalBufferRef     mtl_attn_post_norm{};
+    MetalBufferRef     mtl_ffn_norm{};
+    MetalBufferRef     mtl_ffn_post_norm{};
+    MetalBufferRef     mtl_attn_q{};
+    MetalBufferRef     mtl_attn_output{};
+    MetalBufferRef     mtl_ffn_gate{};
+    MetalBufferRef     mtl_ffn_up{};
+    MetalBufferRef     mtl_ffn_down{};
+#endif
+};
+
 struct Gemma4MtpState {
     bool        loaded               = false;
+    bool        is_assistant         = false; // True for Google's 4-layer shared-KV `gemma4-assistant` GGUF
     int32_t     block_idx            = -1;
     int32_t     n_heads              = 0;
     int32_t     n_kv_heads           = 0;
@@ -208,6 +244,26 @@ struct Gemma4MtpState {
     bool        v_norm               = true;
     bool        use_post_norm_hidden = true;
     bool        use_swiglu           = false;
+
+    // Gemma 4 Assistant (shared-KV multi-layer F16 MTP) parameters & weights
+    int32_t     assist_d_model            = 0;
+    int32_t     assist_n_layers           = 0;
+    int32_t     assist_n_heads            = 0;
+    int32_t     assist_ffn_dim            = 0;
+    int32_t     assist_sliding_window     = 1024;
+    float       assist_rope_freq_base     = 1000000.0f;
+    float       assist_rope_freq_base_swa = 10000.0f;
+    int32_t     assist_rope_dim           = 512;
+    int32_t     assist_rope_dim_swa       = 256;
+    int32_t     assist_src_swa_layer      = -1;
+    int32_t     assist_src_global_layer   = -1;
+
+    std::vector<float>                   assist_output_norm;
+    std::vector<float>                   assist_rope_freqs;
+    Gemma4TensorView                     assist_pre_proj;
+    Gemma4TensorView                     assist_post_proj;
+    Gemma4TensorView                     assist_tok_embd; // Assistant's tied LM head [assist_d_model, vocab_size]
+    std::vector<Gemma4MtpAssistantLayer> assist_layers;
 
     std::vector<float>    enorm;
     std::vector<float>    hnorm;
@@ -289,6 +345,27 @@ struct Gemma4MtpState {
     MetalBufferRef mtl_eh_in{};
     MetalBufferRef mtl_emb_in{};
     MetalBufferRef mtl_h_in{};
+    // Gemma 4 Assistant Metal UMA buffers (zero-copy mmap + compact scratch)
+    std::vector<MetalBufferRef> mtl_mmap_files;
+    MetalBufferRef mtl_assist_output_norm{};
+    MetalBufferRef mtl_assist_rope_freqs{};
+    MetalBufferRef mtl_assist_pre_proj{};
+    MetalBufferRef mtl_assist_post_proj{};
+    MetalBufferRef mtl_assist_tok_embd{};
+    MetalBufferRef mtl_assist_xh{};
+    MetalBufferRef mtl_assist_x{};
+    MetalBufferRef mtl_assist_attn_in{};
+    MetalBufferRef mtl_assist_q{};
+    MetalBufferRef mtl_assist_attn_out{};
+    MetalBufferRef mtl_assist_attn_proj{};
+    MetalBufferRef mtl_assist_attn_res{};
+    MetalBufferRef mtl_assist_ffn_in{};
+    MetalBufferRef mtl_assist_ffn_gate{};
+    MetalBufferRef mtl_assist_ffn_up{};
+    MetalBufferRef mtl_assist_ffn_act{};
+    MetalBufferRef mtl_assist_ffn_out{};
+    MetalBufferRef mtl_assist_out_norm{};
+    MetalBufferRef mtl_assist_h_next{};
     bool           mtl_ready = false;
 #endif
 
@@ -486,7 +563,9 @@ private:
     bool init_vulkan_resources(const Gemma4LoadOptions& opts);
     void destroy_vulkan_resources();
     // Optional Vulkan compute pipelines & staging (when STRIX_HAS_VULKAN == 1)
-    static constexpr int32_t kVkMaxBatch = 16;
+    static constexpr int32_t kVkMaxBatch  = 16;
+    // Apple Silicon Metal batched prefill limit (uses tiled simdgroup_matrix GEMM + causal SWA staging)
+    static constexpr int32_t kMtlMaxBatch = 64;
 
     bool dispatch_gemv_vk(VkCommandBuffer cb,
                           GgmlType type,
@@ -527,6 +606,8 @@ private:
     bool mtp_step_cpu(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
     bool mtp_step_vulkan(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
     bool mtp_step_metal(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
+    bool mtp_assistant_step_cpu(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
+    bool mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
     bool mtp_step_dispatch(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
 
     Gemma4LoadOptions            opts_{};
@@ -790,17 +871,21 @@ private:
     MetalComputePipeline mp_gemma4_attn_{};
     MetalComputePipeline mp_gemma4_ops_{};
     MetalComputePipeline mp_gemv_f32_{};
+    MetalComputePipeline mp_gemv_f16_{};
     MetalComputePipeline mp_gemv_bf16_{};
     MetalComputePipeline mp_gemv_q4_0_{};
+    MetalComputePipeline mp_gemm_q4_0_{};
     MetalComputePipeline mp_gemv_q4_k_{};
     MetalComputePipeline mp_gemv_q5_1_{};
     MetalComputePipeline mp_gemv_q5_k_{};
     MetalComputePipeline mp_gemv_q6_k_{};
     MetalComputePipeline mp_gemv_q8_0_{};
     MetalComputePipeline mp_moe_combine_{};
+    MetalComputePipeline mp_moe_group_{};
     MetalComputePipeline mp_moe_f32_{};
     MetalComputePipeline mp_moe_bf16_{};
     MetalComputePipeline mp_moe_q4_0_{};
+    MetalComputePipeline mp_moe_q4_0_grouped_{};
     MetalComputePipeline mp_moe_q4_k_{};
     MetalComputePipeline mp_moe_q5_1_{};
     MetalComputePipeline mp_moe_q5_k_{};
@@ -829,6 +914,8 @@ private:
     MetalBufferRef       mtl_router_probs_{};
     MetalBufferRef       mtl_topk_ids_{};
     MetalBufferRef       mtl_topk_wts_{};
+    MetalBufferRef       mtl_moe_exp_counts_{};
+    MetalBufferRef       mtl_moe_exp_slots_{};
     MetalBufferRef       mtl_moe_sg_{};
     MetalBufferRef       mtl_moe_su_{};
     MetalBufferRef       mtl_moe_gu_{};

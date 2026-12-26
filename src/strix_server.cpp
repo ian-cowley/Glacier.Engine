@@ -3128,15 +3128,23 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
        << ",\"predicted_ms\":" << metrics.decode_ms
        << ",\"prompt_per_second\":" << metrics.prefill_tok_per_sec
        << ",\"predicted_per_second\":" << metrics.decode_tok_per_sec
+       << ",\"mtp_rounds\":" << metrics.mtp_rounds
+       << ",\"mtp_accepted_tokens\":" << metrics.mtp_accepted_tokens
+       << ",\"mtp_mean_accept_len\":" << metrics.mtp_mean_accept_len
+       << ",\"mtp_accept_rate\":" << metrics.mtp_accept_rate
        << ",\"cache_n\":" << cache_n << "}}";
 
     if (ctx.is_gemma4) {
         const std::string tag = member_id_log.empty() ? "" : (" [" + member_id_log + "]");
-        std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+        std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms mtp=%lld/%lld(%.1f%%) finish=%s\n",
                     tag.c_str(), static_cast<unsigned long long>(p.req_seq),
                     metrics.prompt_tokens, metrics.prefill_tok_per_sec,
                     metrics.generated_tokens, metrics.decode_tok_per_sec,
-                    metrics.prefill_ms, finish_reason.c_str());
+                    metrics.prefill_ms,
+                    static_cast<long long>(metrics.mtp_accepted_tokens),
+                    static_cast<long long>(metrics.mtp_rounds),
+                    metrics.mtp_accept_rate * 100.0,
+                    finish_reason.c_str());
         std::fflush(stdout);
     } else if (ctx.is_dory2 && ctx.dory2) {
         const std::string tag = member_id_log.empty() ? "" : (" [" + member_id_log + "]");
@@ -3656,6 +3664,10 @@ bool handle_local_chat_http(ServerContext&      ctx,
          << ",\"predicted_ms\":" << metrics.decode_ms
          << ",\"prompt_per_second\":" << metrics.prefill_tok_per_sec
          << ",\"predicted_per_second\":" << metrics.decode_tok_per_sec
+         << ",\"mtp_rounds\":" << metrics.mtp_rounds
+         << ",\"mtp_accepted_tokens\":" << metrics.mtp_accepted_tokens
+         << ",\"mtp_mean_accept_len\":" << metrics.mtp_mean_accept_len
+         << ",\"mtp_accept_rate\":" << metrics.mtp_accept_rate
          << ",\"cache_n\":" << cache_n << "}}\n\n"
          << "data: [DONE]\n\n";
     sink.write_stream_chunk(tail.str());
@@ -3666,11 +3678,15 @@ bool handle_local_chat_http(ServerContext&      ctx,
     }
     if (is_g4) {
         const std::string tag = member_id_hdr.empty() ? "" : (" [" + member_id_hdr + "]");
-        std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+        std::printf("[strix-serve]%s req#%llu arch=gemma4 prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms mtp=%lld/%lld(%.1f%%) finish=%s\n",
                     tag.c_str(), static_cast<unsigned long long>(p.req_seq),
                     metrics.prompt_tokens, metrics.prefill_tok_per_sec,
                     metrics.generated_tokens, metrics.decode_tok_per_sec,
-                    metrics.prefill_ms, finish_reason.c_str());
+                    metrics.prefill_ms,
+                    static_cast<long long>(metrics.mtp_accepted_tokens),
+                    static_cast<long long>(metrics.mtp_rounds),
+                    metrics.mtp_accept_rate * 100.0,
+                    finish_reason.c_str());
         std::fflush(stdout);
     } else if (is_d2) {
         const std::string tag = member_id_hdr.empty() ? "" : (" [" + member_id_hdr + "]");
@@ -4404,6 +4420,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> allowed_cors_origins;
     bool        prefix_cache = true;
     bool        mtp_adaptive = false;
+    bool        mtp_depth_explicit = false;
+    int32_t     mtp_shortlist_rows = -1; // < 0 = auto, 0 = full vocab, > 0 = explicit shortlist rows
     int         prompt_lookup_flag = -1; // -1 = auto (ON by default when use_mtp=true), 0 = OFF, 1 = ON
     int         hybrid_router_flag = -1; // -1 = auto (ON when both DFlash2 and MTP loaded), 0 = OFF, 1 = ON
     int32_t     lookup_max = 6;
@@ -4503,7 +4521,9 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" || a == "-c")       opts.max_seq_len = std::atoi(next_val().c_str());
         else if (a == "--batch" || a == "-b")     opts.max_batch = std::atoi(next_val().c_str());
         else if (a == "--mtp")                    opts.use_mtp = (std::atoi(next_val().c_str()) != 0);
-        else if (a == "--mtp-depth")              opts.mtp_depth = std::atoi(next_val().c_str());
+        else if (a == "--mtp-depth")              { opts.mtp_depth = std::atoi(next_val().c_str()); mtp_depth_explicit = true; }
+        else if (a == "--mtp-shortlist-rows")     mtp_shortlist_rows = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--mtp-full-lmhead")        mtp_shortlist_rows = 0;
         else if (a == "--mtp-adaptive")           { opts.use_mtp = true; mtp_adaptive = true; }
         else if (a == "--prompt-lookup")          prompt_lookup_flag = 1;
         else if (a == "--no-prompt-lookup")       prompt_lookup_flag = 0;
@@ -4619,14 +4639,22 @@ int main(int argc, char** argv) {
         gopts.shader_dir            = opts.shader_dir;
         if (opts.use_mtp && !opts.mtp_gguf_path.empty()) {
             gopts.mtp_gguf_path = opts.mtp_gguf_path;
-            gopts.mtp_depth     = opts.mtp_depth > 0 ? opts.mtp_depth : 2;
+            gopts.mtp_depth     = mtp_depth_explicit ? (opts.mtp_depth > 0 ? opts.mtp_depth : 1) : 3;
         }
-        gopts.use_mtp_shortlist     = opts.use_shortlist_lmhead;
+        if (mtp_shortlist_rows == 0) {
+            gopts.use_mtp_shortlist = false;
+        } else if (mtp_shortlist_rows > 0) {
+            gopts.use_mtp_shortlist  = true;
+            gopts.mtp_shortlist_rows = mtp_shortlist_rows;
+        } else {
+            gopts.use_mtp_shortlist  = false;
+        }
         gopts.arena_budget_mb       = opts.arena_budget_mb;
         gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
         gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
         gopts.moe_cpu_layers        = opts.moe_cpu_layers;
         gopts.gmoe_profile_path     = opts.gmoe_profile_path;
+        gopts.force_cpu             = force_cpu;
 
         std::string err;
         if (!srv_ctx.gemma4->init(gopts, model_path, &err)) {
@@ -4663,7 +4691,12 @@ int main(int argc, char** argv) {
                 mm_ar.close();
             }
         }
-        if (enable_prompt_lookup) {
+        // When a neural MTP sidecar (--mtp-gguf) is loaded, do not auto-override it with
+        // heuristic n-gram prompt lookup unless the caller explicitly passed --prompt-lookup.
+        const bool g4_enable_lookup = (prompt_lookup_flag >= 0)
+            ? (prompt_lookup_flag != 0)
+            : (enable_prompt_lookup && !srv_ctx.gemma4->has_mtp());
+        if (g4_enable_lookup) {
             srv_ctx.gemma4_lookup = std::make_unique<strix::PromptLookupDrafter>();
             srv_ctx.gemma4_lookup->set_config(2, lookup_max, false, 3);
             const auto* g4 = srv_ctx.gemma4.get();

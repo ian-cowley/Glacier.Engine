@@ -372,7 +372,8 @@ int main() {
         };
 
         for (uint32_t kK : {704u, 256u}) {
-            constexpr uint32_t kN = 64, kB = 2;
+            for (uint32_t kB : {1u, 5u}) {
+            constexpr uint32_t kN = 64;
             const uint32_t nb32 = kK / 32u;
             const size_t row_bytes = static_cast<size_t>(nb32) * 18u;
             auto b_w = rt.alloc_buffer(static_cast<size_t>(kN) * row_bytes);
@@ -400,7 +401,7 @@ int main() {
             std::memset(yp, 0, b_y.size);
 
             GemvF32Params pc{kK, kN, kB, 0u};
-            const uint32_t n_wg = (kN + 3u) / 4u;
+            const uint32_t n_wg = (kN + 15u) / 16u;
             void* cb = rt.begin_step_command_buffer();
             void* enc = rt.begin_compute_encoder(cb);
             rt.encoder_set_pipeline(enc, p_q40);
@@ -408,7 +409,7 @@ int main() {
             rt.encoder_set_buffer(enc, &b_w, 0, 1);
             rt.encoder_set_buffer(enc, &b_x, 0, 2);
             rt.encoder_set_buffer(enc, &b_y, 0, 3);
-            rt.encoder_dispatch_threadgroups(enc, n_wg, 1, 1, 128, 1, 1);
+            rt.encoder_dispatch_threadgroups(enc, n_wg, 1, kB, 128, 1, 1);
             rt.end_encoder(enc);
             const double ms = rt.commit_and_wait(cb);
 
@@ -434,15 +435,137 @@ int main() {
                 }
             }
             const double cos = cosine_sim(yp, ref.data(), kB * kN);
-            std::printf("[PARITY] gemv_q4_0(K=%u): %.3f ms | finite=%d | maxAbsErr=%.3e | cosSim=%.6f\n",
-                        kK, ms, all_finite(yp, kB * kN) ? 1 : 0, max_abs, cos);
+            std::printf("[PARITY] gemv_q4_0(K=%u,B=%u): %.3f ms | finite=%d | maxAbsErr=%.3e | cosSim=%.6f\n",
+                        kK, kB, ms, all_finite(yp, kB * kN) ? 1 : 0, max_abs, cos);
             EXPECT_TRUE(all_finite(yp, kB * kN) && max_abs <= 1e-3f && cos >= 0.9999, "gemv_q4_0 parity");
 
             rt.free_buffer(b_w);
             rt.free_buffer(b_x);
             rt.free_buffer(b_y);
+            }
         }
         rt.destroy_pipeline(p_q40);
+
+        // 5b. Live GPU parity: gemv_f16 (native FP16 2-row/simdgroup GEMV for gemma4-assistant)
+        auto p_f16 = rt.create_pipeline("gemv_f16", "gemv_f16", {}, &err);
+        EXPECT_TRUE(p_f16.valid(), "create gemv_f16 pipeline");
+        for (uint32_t kB : {1u, 3u}) {
+            constexpr uint32_t kK = 1024, kN = 131; // odd N tests has1 boundary
+            auto b_w = rt.alloc_buffer(static_cast<size_t>(kN) * kK * sizeof(uint16_t));
+            auto b_x = rt.alloc_buffer(static_cast<size_t>(kB) * kK * sizeof(float));
+            auto b_y = rt.alloc_buffer(static_cast<size_t>(kB) * kN * sizeof(float));
+            uint16_t* wp = static_cast<uint16_t*>(b_w.host_ptr);
+            float*    xp = static_cast<float*>(b_x.host_ptr);
+            float*    yp = static_cast<float*>(b_y.host_ptr);
+            for (uint32_t i = 0; i < kN * kK; ++i) wp[i] = f32_to_fp16(std::sin(static_cast<float>(i) * 0.017f) * 0.5f);
+            for (uint32_t i = 0; i < kB * kK; ++i) xp[i] = std::cos(static_cast<float>(i) * 0.029f) * 0.75f;
+            std::memset(yp, 0, b_y.size);
+
+            GemvF32Params pc{kK, kN, kB, 0u};
+            const uint32_t n_wg = (kN + 15u) / 16u;
+            void* cb = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_f16);
+            rt.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_w, 0, 1);
+            rt.encoder_set_buffer(enc, &b_x, 0, 2);
+            rt.encoder_set_buffer(enc, &b_y, 0, 3);
+            rt.encoder_dispatch_threadgroups(enc, n_wg, 1, 1, 128, 1, 1);
+            rt.end_encoder(enc);
+            const double ms = rt.commit_and_wait(cb);
+
+            std::vector<float> ref(kB * kN, 0.0f);
+            float max_abs = 0.0f;
+            for (uint32_t bi = 0; bi < kB; ++bi) {
+                for (uint32_t n = 0; n < kN; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < kK; ++k) {
+                        acc += static_cast<double>(fp16_to_f32(wp[n * kK + k])) * xp[bi * kK + k];
+                    }
+                    ref[bi * kN + n] = static_cast<float>(acc);
+                    max_abs = std::max(max_abs, std::fabs(yp[bi * kN + n] - ref[bi * kN + n]));
+                }
+            }
+            const double cos = cosine_sim(yp, ref.data(), kB * kN);
+            std::printf("[PARITY] gemv_f16(K=%u,N=%u,B=%u): %.3f ms | finite=%d | maxAbsErr=%.3e | cosSim=%.6f\n",
+                        kK, kN, kB, ms, all_finite(yp, kB * kN) ? 1 : 0, max_abs, cos);
+            EXPECT_TRUE(all_finite(yp, kB * kN) && max_abs <= 1e-3f && cos >= 0.9999, "gemv_f16 parity");
+            rt.free_buffer(b_w);
+            rt.free_buffer(b_x);
+            rt.free_buffer(b_y);
+        }
+        rt.destroy_pipeline(p_f16);
+
+        // 5c. Live GPU parity: gemm_q4_0 (tiled 32x32x32 simdgroup_matrix prefill GEMM)
+        auto p_mm = rt.create_pipeline("gemm_q4_0", "gemm_q4_0", {}, &err);
+        EXPECT_TRUE(p_mm.valid(), "create gemm_q4_0 pipeline");
+        {
+            constexpr uint32_t kM = 40, kN = 80, kK = 256; // non-32-aligned M, N tests tile boundary guards
+            const uint32_t nb32 = kK / 32u;
+            const size_t row_bytes = static_cast<size_t>(nb32) * 18u;
+            auto b_w = rt.alloc_buffer(static_cast<size_t>(kN) * row_bytes);
+            auto b_x = rt.alloc_buffer(static_cast<size_t>(kM) * kK * sizeof(float));
+            auto b_y = rt.alloc_buffer(static_cast<size_t>(kM) * kN * sizeof(float));
+            uint8_t* wp = static_cast<uint8_t*>(b_w.host_ptr);
+            float*   xp = static_cast<float*>(b_x.host_ptr);
+            float*   yp = static_cast<float*>(b_y.host_ptr);
+            for (uint32_t n = 0; n < kN; ++n) {
+                for (uint32_t b = 0; b < nb32; ++b) {
+                    uint8_t* blk = wp + static_cast<size_t>(n) * row_bytes + static_cast<size_t>(b) * 18u;
+                    const uint16_t dh = f32_to_fp16(0.04f + 0.01f * static_cast<float>((n + b) % 5));
+                    std::memcpy(blk, &dh, 2);
+                    for (uint32_t l = 0; l < 16; ++l) {
+                        const uint8_t lo = static_cast<uint8_t>((n * 3 + b * 7 + l) & 0x0Fu);
+                        const uint8_t hi = static_cast<uint8_t>((n * 5 + b * 11 + l + 2) & 0x0Fu);
+                        blk[2 + l] = static_cast<uint8_t>(lo | (hi << 4));
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < kM * kK; ++i) xp[i] = std::sin(static_cast<float>(i) * 0.031f) * 0.6f;
+            std::memset(yp, 0, b_y.size);
+
+            GemvF32Params pc{kK, kN, kM, 0u};
+            void* cb = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_mm);
+            rt.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_w, 0, 1);
+            rt.encoder_set_buffer(enc, &b_x, 0, 2);
+            rt.encoder_set_buffer(enc, &b_y, 0, 3);
+            rt.encoder_dispatch_threadgroups(enc, (kN + 31u) / 32u, (kM + 31u) / 32u, 1, 128, 1, 1);
+            rt.end_encoder(enc);
+            const double ms = rt.commit_and_wait(cb);
+
+            std::vector<float> ref(kM * kN, 0.0f);
+            float max_abs = 0.0f;
+            for (uint32_t m = 0; m < kM; ++m) {
+                for (uint32_t n = 0; n < kN; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t b = 0; b < nb32; ++b) {
+                        const uint8_t* blk = wp + static_cast<size_t>(n) * row_bytes + static_cast<size_t>(b) * 18u;
+                        uint16_t dh = 0;
+                        std::memcpy(&dh, blk, 2);
+                        const double d = static_cast<double>(fp16_to_f32(dh));
+                        for (uint32_t l = 0; l < 16; ++l) {
+                            const int q0 = static_cast<int>(blk[2 + l] & 0x0Fu) - 8;
+                            const int q1 = static_cast<int>(blk[2 + l] >> 4u)   - 8;
+                            acc += (q0 * d) * xp[m * kK + b * 32u + l];
+                            acc += (q1 * d) * xp[m * kK + b * 32u + l + 16u];
+                        }
+                    }
+                    ref[m * kN + n] = static_cast<float>(acc);
+                    max_abs = std::max(max_abs, std::fabs(yp[m * kN + n] - ref[m * kN + n]));
+                }
+            }
+            const double cos = cosine_sim(yp, ref.data(), kM * kN);
+            std::printf("[PARITY] gemm_q4_0(M=%u,N=%u,K=%u): %.3f ms | finite=%d | maxAbsErr=%.3e | cosSim=%.6f\n",
+                        kM, kN, kK, ms, all_finite(yp, kM * kN) ? 1 : 0, max_abs, cos);
+            EXPECT_TRUE(all_finite(yp, kM * kN) && max_abs <= 5e-2f && cos >= 0.9995, "gemm_q4_0 parity");
+            rt.free_buffer(b_w);
+            rt.free_buffer(b_x);
+            rt.free_buffer(b_y);
+        }
+        rt.destroy_pipeline(p_mm);
     }
 
     // 6. Live GPU parity: gemma4_moe_gemv_q4_0 + gemma4_moe combine
@@ -501,7 +624,7 @@ int main() {
         rt.encoder_set_buffer(enc, &b_x, 0, 2);
         rt.encoder_set_buffer(enc, &b_ids, 0, 3);
         rt.encoder_set_buffer(enc, &b_eo, 0, 4);
-        rt.encoder_dispatch_threadgroups(enc, (kN + 3u) / 4u, kB * kTopK, 1, 128, 1, 1);
+        rt.encoder_dispatch_threadgroups(enc, (kN + 15u) / 16u, kB * kTopK, 1, 128, 1, 1);
         rt.encoder_memory_barrier(enc);
         rt.encoder_set_pipeline(enc, p_moe_cmb);
         rt.encoder_set_bytes(enc, &pcc, sizeof(pcc), 0, cb);
