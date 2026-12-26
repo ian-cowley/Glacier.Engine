@@ -627,7 +627,7 @@ private:
     bool init_vulkan_resources(const Gemma4LoadOptions& opts);
     void destroy_vulkan_resources();
     // Optional Vulkan compute pipelines & staging (when STRIX_HAS_VULKAN == 1)
-    static constexpr int32_t kVkMaxBatch  = 16;
+    static constexpr int32_t kVkMaxBatch  = 512;
     // Apple Silicon Metal batched prefill limit (uses Metal 4 Neural Accelerators / simdgroup_matrix GEMM + FlashAttention-2)
     static constexpr int32_t kMtlMaxBatch = 512;
 
@@ -771,9 +771,24 @@ private:
     VkComputePipeline p_gemma4_attn_f32_{};
     VkComputePipeline p_gemma4_attn_lean_{};
     VkComputePipeline p_gemma4_attn_reduce_{};
+    VkComputePipeline p_gemma4_attn_flash_256_{};
+    VkComputePipeline p_gemma4_attn_flash_512_{};
+    VkComputePipeline p_gemma4_attn_flash_wmma_256_{};
+    VkComputePipeline p_gemma4_attn_flash_wmma_512_{};
     VkComputePipeline p_gemma4_tq3_pack_{};
     VkComputePipeline p_gemma4_ops_{};
     VkComputePipeline p_gemma4_moe_q4_0_{};
+    VkComputePipeline p_gemma4_moe_q4_0_grp_{};
+    VkComputePipeline p_gemma4_moe_q4_0_wmma_{};
+    VkComputePipeline p_gemm_wmma_f32_{};
+    VkComputePipeline p_gemm_wmma_f16_{};
+    VkComputePipeline p_gemm_wmma_bf16_{};
+    VkComputePipeline p_gemm_wmma_q3_k_{};
+    VkComputePipeline p_gemm_wmma_q4_0_{};
+    VkComputePipeline p_gemm_wmma_q4_k_{};
+    VkComputePipeline p_gemm_wmma_q5_k_{};
+    VkComputePipeline p_gemm_wmma_q6_k_{};
+    VkComputePipeline p_gemm_wmma_q8_0_{};
     VkComputePipeline p_gemv_f32_{};
     VkComputePipeline p_gemv_f16_{};
     VkComputePipeline p_gemv_bf16_{};
@@ -796,6 +811,8 @@ private:
     VkComputePipeline p_gemv_q6_k_b8_{};
     VkComputePipeline p_gemv_q8_0_b8_{};
     VkBufferRef       vk_ple_staging_{};
+    VkBufferRef       vk_ple_tok_staging_host_{};
+    VkBufferRef       vk_ple_tok_staging_{};
     VkBufferRef       vk_x_host_{};
     VkBufferRef       vk_logits_host_{};
     VkBufferRef       vk_node_pos_host_{};
@@ -823,6 +840,8 @@ private:
     VkBufferRef       vk_router_in_{};
     VkBufferRef       vk_router_logits_{};
     VkBufferRef       vk_router_probs_{};
+    VkBufferRef       vk_moe_exp_counts_{};
+    VkBufferRef       vk_moe_exp_slots_{};
     VkBufferRef       vk_moe_sg_{};
     VkBufferRef       vk_moe_su_{};
     VkBufferRef       vk_moe_act_{};
@@ -838,11 +857,14 @@ private:
     VkBufferRef       vk_lean_ml_{};
     uint64_t          vk_output_norm_bda_ = 0;
     uint64_t          vk_rope_freqs_bda_  = 0;
+    uint64_t          vk_ple_model_proj_bda_ = 0;
+    uint64_t          vk_ple_proj_norm_bda_  = 0;
     std::vector<LayerGpuBdAs> vk_layer_bdas_;
     bool              vk_active_         = false;
     bool              vk_all_moe_direct_ = false;
     bool              vk_shaders_ready_  = false;
     bool              vk_lean_attn_active_ = false;
+    bool              vk_ple_gpu_proj_   = false;
 
     void dispatch_gemma4_attn_vk(uint64_t q_bda,
                                  uint64_t k_cache_bda,

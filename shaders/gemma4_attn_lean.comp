@@ -41,7 +41,7 @@ layout(push_constant) uniform PC {
     uint     base_pos;
     uint     batch;
     uint     sliding_window;   // 0 = global, >0 = SWA window & ring capacity
-    uint     flags;            // bit 0: is_tree_verify, bit 1: single_verify_node, bit 4 (16u): onlyCommitted
+    uint     flags;            // bit 0: is_tree_verify, bit 1: single_verify_node, bit 3 (8u): causal_stage_swa, bit 4 (16u): onlyCommitted
     uint     n_splits;         // Stream-K split count (>= 1)
     float    attn_scale;       // 1.0f for Gemma 4
     float    softcap;          // >0 = logit softcap (e.g. 50.0f), 0 = disabled
@@ -147,11 +147,12 @@ void main() {
     uint hd            = pc.head_dim;
     bool isTree        = (pc.flags & 1u) != 0u;
     bool isSingleNode  = (pc.flags & 2u) != 0u;
+    bool isCausalStage = (pc.flags & 8u) != 0u;
     bool onlyCommitted = (pc.flags & 16u) != 0u;
     uint maskIdx       = isSingleNode ? pc.verify_node_idx : tok;
 
     uint qPos = onlyCommitted ? pc.base_pos : (pc.base_pos + maskIdx);
-    if (isTree && pc.node_pos_addr != 0ul) {
+    if (isTree && !isCausalStage && pc.node_pos_addr != 0ul) {
         qPos = U32ROBuf(pc.node_pos_addr).d[maskIdx];
     }
 
@@ -159,7 +160,7 @@ void main() {
     if (pc.sliding_window > 0u && (qPos + 1u) > pc.sliding_window) {
         winStart = (qPos + 1u) - pc.sliding_window;
     }
-    uint committedEnd = (isTree || onlyCommitted) ? pc.base_pos : (qPos + 1u);
+    uint committedEnd = (isTree || isCausalStage || onlyCommitted) ? pc.base_pos : (qPos + 1u);
     uint totalComm    = (committedEnd > winStart) ? (committedEnd - winStart) : 0u;
 
     // Partition committed KV range [winStart .. committedEnd) evenly across nSplits
@@ -291,15 +292,17 @@ void main() {
         }
     }
 
-    // 2. Split 0 also attends over active DraftTree verify nodes [0 .. nNodes - 1] (unrotated F32)
-    if (sp == 0u && isTree && pc.k_verify_addr != 0ul && pc.v_verify_addr != 0ul) {
-        uint mask = (pc.tree_mask_addr != 0ul && maskIdx < 16u) ? U32ROBuf(pc.tree_mask_addr).d[maskIdx] : 0xFFFFu;
+    // 2. Split 0 also attends over active DraftTree verify nodes OR causal staged SWA nodes (unrotated F32)
+    if (sp == 0u && (isTree || isCausalStage) && pc.k_verify_addr != 0ul && pc.v_verify_addr != 0ul) {
+        uint mask = (!isCausalStage && pc.tree_mask_addr != 0ul && maskIdx < 16u)
+            ? U32ROBuf(pc.tree_mask_addr).d[maskIdx] : 0xFFFFu;
         F32ROBuf KV = F32ROBuf(pc.k_verify_addr);
         F32ROBuf VV = F32ROBuf(pc.v_verify_addr);
-        uint nNodes = min(isSingleNode ? (maskIdx + 1u) : pc.batch, 16u);
+        uint nNodes = isCausalStage ? (tok + 1u) : min(isSingleNode ? (maskIdx + 1u) : pc.batch, 16u);
         for (uint rel = 0u; rel < nNodes; ++rel) {
-            if (((mask >> rel) & 1u) == 0u) continue;
-            uint rPos = (pc.node_pos_addr != 0ul) ? U32ROBuf(pc.node_pos_addr).d[rel] : (pc.base_pos + rel);
+            if (!isCausalStage && ((mask >> rel) & 1u) == 0u) continue;
+            uint rPos = (!isCausalStage && pc.node_pos_addr != 0ul)
+                ? U32ROBuf(pc.node_pos_addr).d[rel] : (pc.base_pos + rel);
             if (rPos < winStart) continue;
 
             uint kvOff = (rel * pc.n_kv_heads + kvh) * hd;
