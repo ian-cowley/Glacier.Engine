@@ -1,0 +1,156 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Turbo Wave32 BDA Q4_0 GEMV (18 bytes / 32 weights: fp16 d + 16B packed nibbles [lo 0..15 | hi 16..31]).
+//   - 2x software-pipelined block loads for MAX_B == 1 to saturate LPDDR5X/HBM bandwidth (~95+ GB/s on RDNA 3.5).
+//   - Unpacks nibbles ONCE outside the bi loop for MAX_B > 1 (8x less ALU during MTP B=4 / prefill B=8!).
+//   - 2D grid dispatch (gx, gy) for 262,144-row Gemma 4 lm_head.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t xds_addr; // unused (keeps uniform 48B PcGemvXds layout)
+    uint64_t y_addr;
+    uint K;            // multiple of 32
+    uint N;
+    uint B;            // 1..MAX_B
+    uint flags;        // bit 0: accumulate (+=)
+} pc;
+
+void unpackQ4Half(u16vec4 v, out vec4 lo0, out vec4 lo1, out vec4 hi0, out vec4 hi1) {
+    uint p0 = uint(v.x) | (uint(v.y) << 16);
+    uint p1 = uint(v.z) | (uint(v.w) << 16);
+    lo0 = vec4(float(p0 & 0xFu), float((p0 >> 8) & 0xFu), float((p0 >> 16) & 0xFu), float((p0 >> 24) & 0xFu)) - 8.0;
+    hi0 = vec4(float((p0 >> 4) & 0xFu), float((p0 >> 12) & 0xFu), float((p0 >> 20) & 0xFu), float((p0 >> 28) & 0xFu)) - 8.0;
+    lo1 = vec4(float(p1 & 0xFu), float((p1 >> 8) & 0xFu), float((p1 >> 16) & 0xFu), float((p1 >> 24) & 0xFu)) - 8.0;
+    hi1 = vec4(float((p1 >> 4) & 0xFu), float((p1 >> 12) & 0xFu), float((p1 >> 20) & 0xFu), float((p1 >> 28) & 0xFu)) - 8.0;
+}
+
+float dotQ4Half(u16vec4 v, vec4 xlo0, vec4 xlo1, vec4 xhi0, vec4 xhi1) {
+    vec4 lo0, lo1, hi0, hi1;
+    unpackQ4Half(v, lo0, lo1, hi0, hi1);
+    return dot(lo0, xlo0) + dot(lo1, xlo1) + dot(hi0, xhi0) + dot(hi1, xhi1);
+}
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint wgId = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint row  = wgId * 4u + warp;
+    if (row >= pc.N || pc.B == 0u) return;
+
+    uint nb32 = pc.K >> 5;
+    uint k4   = pc.K >> 2;
+    uint64_t rowAddr = pc.w_addr + uint64_t(row) * uint64_t(nb32) * 18ul;
+    U16Buf W = U16Buf(rowAddr);
+    Vec4Buf X4 = Vec4Buf(pc.x_addr);
+
+    float acc[MAX_B];
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) acc[bi] = 0.0;
+
+    if (MAX_B == 1u && nb32 >= 32u) {
+        // 2x software-pipelined unroll hides memory latency on RDNA 3.5 LPDDR5X
+        float sum0 = 0.0, sum1 = 0.0;
+        uint blk = lane;
+        for (; blk + 32u < nb32; blk += 64u) {
+            uint bo0 = blk * 9u;
+            uint bo1 = (blk + 32u) * 9u;
+            float wd0 = unpackHalf2x16(uint(W.d[bo0])).x;
+            float wd1 = unpackHalf2x16(uint(W.d[bo1])).x;
+            u16vec4 a0 = U16x4Buf(rowAddr + uint64_t(bo0 + 1u) * 2ul).d[0];
+            u16vec4 a1 = U16x4Buf(rowAddr + uint64_t(bo0 + 5u) * 2ul).d[0];
+            u16vec4 b0 = U16x4Buf(rowAddr + uint64_t(bo1 + 1u) * 2ul).d[0];
+            u16vec4 b1 = U16x4Buf(rowAddr + uint64_t(bo1 + 5u) * 2ul).d[0];
+            uint xb0 = blk * 8u;
+            uint xb1 = (blk + 32u) * 8u;
+            float s0 = dotQ4Half(a0, X4.d[xb0 + 0u], X4.d[xb0 + 1u], X4.d[xb0 + 4u], X4.d[xb0 + 5u])
+                     + dotQ4Half(a1, X4.d[xb0 + 2u], X4.d[xb0 + 3u], X4.d[xb0 + 6u], X4.d[xb0 + 7u]);
+            float s1 = dotQ4Half(b0, X4.d[xb1 + 0u], X4.d[xb1 + 1u], X4.d[xb1 + 4u], X4.d[xb1 + 5u])
+                     + dotQ4Half(b1, X4.d[xb1 + 2u], X4.d[xb1 + 3u], X4.d[xb1 + 6u], X4.d[xb1 + 7u]);
+            sum0 = fma(wd0, s0, sum0);
+            sum1 = fma(wd1, s1, sum1);
+        }
+        if (blk < nb32) {
+            uint bo = blk * 9u;
+            float wd = unpackHalf2x16(uint(W.d[bo])).x;
+            u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 1u) * 2ul).d[0];
+            u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 5u) * 2ul).d[0];
+            uint xb = blk * 8u;
+            float s = dotQ4Half(v0, X4.d[xb + 0u], X4.d[xb + 1u], X4.d[xb + 4u], X4.d[xb + 5u])
+                    + dotQ4Half(v1, X4.d[xb + 2u], X4.d[xb + 3u], X4.d[xb + 6u], X4.d[xb + 7u]);
+            sum0 = fma(wd, s, sum0);
+        }
+        acc[0] = sum0 + sum1;
+    } else if (nb32 >= 32u) {
+        // Multi-batch (B=2..MAX_B): unpack each Q4_0 half ONCE outside the bi loop!
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uint bo = blk * 9u;
+            float wd = unpackHalf2x16(uint(W.d[bo])).x;
+            u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 1u) * 2ul).d[0];
+            u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 5u) * 2ul).d[0];
+            uint xoff = blk * 8u;
+
+            vec4 lo0, lo1, hi0, hi1;
+            unpackQ4Half(v0, lo0, lo1, hi0, hi1);
+            vec4 lo2, lo3, hi2, hi3;
+            unpackQ4Half(v1, lo2, lo3, hi2, hi3);
+
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                if (bi < pc.B) {
+                    uint xb = bi * k4 + xoff;
+                    float s = dot(lo0, X4.d[xb + 0u]) + dot(lo1, X4.d[xb + 1u])
+                            + dot(lo2, X4.d[xb + 2u]) + dot(lo3, X4.d[xb + 3u])
+                            + dot(hi0, X4.d[xb + 4u]) + dot(hi1, X4.d[xb + 5u])
+                            + dot(hi2, X4.d[xb + 6u]) + dot(hi3, X4.d[xb + 7u]);
+                    acc[bi] = fma(wd, s, acc[bi]);
+                }
+            }
+        }
+    } else {
+        // 2 lanes per block (16 blocks/wave): full lane utilization for K=512..992 (e.g. Gemma 4 26B moe_ffn=704)
+        uint blk0  = lane >> 1;
+        uint halfB = lane & 1u;
+        uint wOff  = 1u + halfB * 4u;
+        uint xqOff = halfB * 2u;
+        for (uint blk = blk0; blk < nb32; blk += 16u) {
+            uint bo = blk * 9u;
+            float wd = unpackHalf2x16(uint(W.d[bo])).x;
+            u16vec4 v = U16x4Buf(rowAddr + uint64_t(bo + wOff) * 2ul).d[0];
+            vec4 lo0, lo1, hi0, hi1;
+            unpackQ4Half(v, lo0, lo1, hi0, hi1);
+            uint xoff = blk * 8u + xqOff;
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                if (bi < pc.B) {
+                    uint xb = bi * k4 + xoff;
+                    float s = dot(lo0, X4.d[xb + 0u]) + dot(lo1, X4.d[xb + 1u])
+                            + dot(hi0, X4.d[xb + 4u]) + dot(hi1, X4.d[xb + 5u]);
+                    acc[bi] = fma(wd, s, acc[bi]);
+                }
+            }
+        }
+    }
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+        if (bi < pc.B) {
+            float s = subgroupAdd(acc[bi]);
+            if (lane == 0u) {
+                uint yidx = bi * pc.N + row;
+                if ((pc.flags & 1u) != 0u) Y.d[yidx] += s;
+                else Y.d[yidx] = s;
+            }
+        }
+    }
+}

@@ -4334,6 +4334,25 @@ void dispatch_http_request(ServerContext&           ctx,
             }
         }
 #endif
+        if (ctx.is_gemma4 && ctx.gemma4) {
+            const auto kvs = ctx.gemma4->kv_memory_stats();
+            char gbuf[384];
+            std::snprintf(gbuf, sizeof(gbuf),
+                          ",\"backend\":\"%s\",\"direct_moe\":%s,\"mtp\":%s,\"mtp_gpu\":%s,"
+                          "\"kv_cache\":{\"fp16\":%s,\"actual_mb\":%.2f,\"naive_f32_mb\":%.2f,"
+                          "\"savings_pct\":%.2f,\"swa_layers\":%d,\"global_layers\":%d,\"shared_layers\":%d,\"host_freed\":%s}",
+                          ctx.gemma4->execution_backend(),
+                          ctx.gemma4->has_vulkan_direct_moe() ? "true" : "false",
+                          ctx.gemma4->has_mtp() ? "true" : "false",
+                          ctx.gemma4->has_mtp_gpu() ? "true" : "false",
+                          kvs.kv_fp16 ? "true" : "false",
+                          static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
+                          static_cast<double>(kvs.naive_full_ctx_fp32_bytes) / (1024.0 * 1024.0),
+                          kvs.savings_pct(),
+                          kvs.swa_layers, kvs.global_layers, kvs.shared_kv_layers,
+                          kvs.host_kv_released ? "true" : "false");
+            body += gbuf;
+        }
         body += "}";
         sink.send_json(200, body);
         return;
@@ -4620,6 +4639,7 @@ int main(int argc, char** argv) {
     int32_t     lookup_max = 6;
     int32_t     dory2_num_loops = 0;     // <= 0 -> GGUF dory2.num_loops
     int32_t     dory2_kv_mode   = -1;    // < 0 -> GGUF default; 0 = per_loop; 1 = last_loop
+    bool        kv_force_f32    = false;
     bool        force_cpu       = false;
 
     strix::RuntimeOptions opts{};
@@ -4737,9 +4757,10 @@ int main(int argc, char** argv) {
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
         else if (a == "--kv") {
             std::string kv = next_val();
-            if (kv == "int8" || kv == "q8" || kv == "q8_0") opts.use_int8_kv = true;
-            else if (kv == "fp16" || kv == "f16") opts.use_int8_kv = false;
-            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8)\n", kv.c_str()); return 2; }
+            if (kv == "int8" || kv == "q8" || kv == "q8_0") { opts.use_int8_kv = true; kv_force_f32 = false; }
+            else if (kv == "fp16" || kv == "f16") { opts.use_int8_kv = false; kv_force_f32 = false; }
+            else if (kv == "fp32" || kv == "f32") { opts.use_int8_kv = false; kv_force_f32 = true; }
+            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32)\n", kv.c_str()); return 2; }
         }
         else if (a == "--no-prefix-cache")        prefix_cache = false;
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
@@ -4847,12 +4868,29 @@ int main(int argc, char** argv) {
         gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
         gopts.moe_cpu_layers        = opts.moe_cpu_layers;
         gopts.gmoe_profile_path     = opts.gmoe_profile_path;
+        gopts.use_fp16_kv           = !kv_force_f32;
         gopts.force_cpu             = force_cpu;
 
         std::string err;
         if (!srv_ctx.gemma4->init(gopts, model_path, &err)) {
             std::fprintf(stderr, "[strix-serve] Gemma4 INIT FAILED: %s\n", err.c_str());
             return 1;
+        }
+        {
+            const auto kvs = srv_ctx.gemma4->kv_memory_stats();
+            std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s mtp=%s(gpu=%s,depth=%d) "
+                        "KV=%s %.1f MiB (vs %.1f MiB naive F32, -%.1f%%; swa=%d win=%d global=%d shared=%d host_freed=%s)\n",
+                        srv_ctx.gemma4->execution_backend(),
+                        srv_ctx.gemma4->has_vulkan_direct_moe() ? "on" : "off",
+                        srv_ctx.gemma4->has_mtp() ? "on" : "off",
+                        srv_ctx.gemma4->has_mtp_gpu() ? "on" : "off",
+                        srv_ctx.gemma4->mtp_depth(),
+                        kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA",
+                        static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(kvs.naive_full_ctx_fp32_bytes) / (1024.0 * 1024.0),
+                        kvs.savings_pct(),
+                        kvs.swa_layers, kvs.sliding_window, kvs.global_layers, kvs.shared_kv_layers,
+                        kvs.host_kv_released ? "yes" : "no");
         }
         if (!mmproj_path.empty()) {
             strix::GgufArchive mm_ar;

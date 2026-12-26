@@ -22,13 +22,14 @@
 //     f0 = eps, f1 = freq_base.
 //
 //   mode 2: kv_scatter / kv_commit
-//     sub_op == 0 (scatter): Dispatch gx = (batch * kv_dim + 255) / 256, local_size_x = 256
-//       a_addr = k_src [batch, kv_dim], b_addr = v_src [batch, kv_dim],
-//       c_addr = k_dst [cap, kv_dim],   d_addr = v_dst [cap, kv_dim],
+//     (sub_op & 2u) != 0: write FP16 (uint16_t) into c_addr / d_addr; otherwise F32.
+//     (sub_op & 1u) == 0 (scatter): Dispatch gx = (batch * kv_dim + 255) / 256, local_size_x = 256
+//       a_addr = k_src [batch, kv_dim] F32, b_addr = v_src [batch, kv_dim] F32,
+//       c_addr = k_dst [cap, kv_dim],       d_addr = v_dst [cap, kv_dim],
 //       e_addr = node_pos [batch] uint32 (0 = use p3 + tok),
 //       p0 = kv_dim, p1 = batch, p2 = swa_cap (0 = linear), p3 = base_pos (0xFFFFFFFFu = slot=tok).
-//     sub_op == 1 (commit): Dispatch gx = (n_accept * kv_dim + 255) / 256, local_size_x = 256
-//       a_addr = k_verify, b_addr = v_verify, c_addr = k_cache, d_addr = v_cache,
+//     (sub_op & 1u) == 1 (commit): Dispatch gx = (n_accept * kv_dim + 255) / 256, local_size_x = 256
+//       a_addr = k_verify F32, b_addr = v_verify F32, c_addr = k_cache, d_addr = v_cache,
 //       e_addr = accept_nodes [n_accept] uint32,
 //       p0 = kv_dim, p1 = n_accept, p2 = swa_cap (0 = linear), p3 = start_pos.
 //
@@ -53,6 +54,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { flo
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t a_addr;
@@ -193,24 +195,40 @@ void main() {
 
         F32ROBuf KS = F32ROBuf(pc.a_addr);
         F32ROBuf VS = F32ROBuf(pc.b_addr);
-        F32Buf   KD = F32Buf(pc.c_addr);
-        F32Buf   VD = F32Buf(pc.d_addr);
+        bool dstFp16       = (pc.sub_op & 2u) != 0u;
+        bool roundFp16To32 = (pc.sub_op & 4u) != 0u;
+        uint opKind        = (pc.sub_op & 1u);
 
-        if (pc.sub_op == 0u) {
+        uint srcIdx = gid;
+        uint dstIdx = 0u;
+        if (opKind == 0u) {
             uint dstSlot = tok;
             if (pc.p3 != 0xFFFFFFFFu) {
                 uint pos = (pc.e_addr != 0ul) ? U32ROBuf(pc.e_addr).d[tok] : (pc.p3 + tok);
                 dstSlot = (pc.p2 > 0u) ? (pos % pc.p2) : pos;
             }
-            uint dstIdx = dstSlot * kvDim + d;
-            KD.d[dstIdx] = KS.d[gid];
-            VD.d[dstIdx] = VS.d[gid];
+            dstIdx = dstSlot * kvDim + d;
         } else {
             uint srcNode = U32ROBuf(pc.e_addr).d[tok];
             uint dstPos  = pc.p3 + tok;
             uint dstSlot = (pc.p2 > 0u) ? (dstPos % pc.p2) : dstPos;
-            uint srcIdx  = srcNode * kvDim + d;
-            uint dstIdx  = dstSlot * kvDim + d;
+            srcIdx = srcNode * kvDim + d;
+            dstIdx = dstSlot * kvDim + d;
+        }
+
+        if (dstFp16) {
+            U16Buf KD16 = U16Buf(pc.c_addr);
+            U16Buf VD16 = U16Buf(pc.d_addr);
+            KD16.d[dstIdx] = uint16_t(packHalf2x16(vec2(KS.d[srcIdx], 0.0)) & 0xFFFFu);
+            VD16.d[dstIdx] = uint16_t(packHalf2x16(vec2(VS.d[srcIdx], 0.0)) & 0xFFFFu);
+        } else if (roundFp16To32) {
+            F32Buf KD = F32Buf(pc.c_addr);
+            F32Buf VD = F32Buf(pc.d_addr);
+            KD.d[dstIdx] = unpackHalf2x16(packHalf2x16(vec2(KS.d[srcIdx], 0.0))).x;
+            VD.d[dstIdx] = unpackHalf2x16(packHalf2x16(vec2(VS.d[srcIdx], 0.0))).x;
+        } else {
+            F32Buf KD = F32Buf(pc.c_addr);
+            F32Buf VD = F32Buf(pc.d_addr);
             KD.d[dstIdx] = KS.d[srcIdx];
             VD.d[dstIdx] = VS.d[srcIdx];
         }
@@ -311,5 +329,32 @@ void main() {
                 W.d[kOff + k] *= invW;
             }
         }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode 5: MoE Top-K Combine (sum [batch, top_k, d_model] -> [batch, d_model])
+    //   Dispatch: gx = (batch * d_model + 255) / 256, local_size_x = 256
+    //   a_addr = per_slot_out [batch * top_k, d_model], c_addr = moe_out [batch, d_model]
+    //   p0 = d_model, p1 = batch, p2 = top_k
+    // ------------------------------------------------------------------------
+    if (pc.mode == 5u) {
+        uint gid = gl_GlobalInvocationID.x;
+        uint dModel = pc.p0;
+        uint total  = pc.p1 * dModel;
+        if (gid >= total) return;
+
+        uint tok = gid / dModel;
+        uint d   = gid - tok * dModel;
+        uint topK = pc.p2;
+        F32ROBuf A = F32ROBuf(pc.a_addr);
+        F32Buf   C = F32Buf(pc.c_addr);
+
+        float sum = 0.0;
+        uint baseSlot = tok * topK;
+        for (uint k = 0u; k < topK; ++k) {
+            sum += A.d[(baseSlot + k) * dModel + d];
+        }
+        C.d[gid] = sum;
     }
 }

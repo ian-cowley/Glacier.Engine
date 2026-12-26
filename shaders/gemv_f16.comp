@@ -1,0 +1,103 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Turbo Wave32 BDA F16 GEMV with 128-bit uvec4 vectorized loads (8 F16 weights/load) + 2x unroll
+// and 2D grid support for 262,144-row Gemma 4 Assistant F16 tied LM head.
+// Dispatch: n_wg = (N + 3) / 4; gx = min(n_wg, 32768), gy = (n_wg + 32767) / 32768; local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint K;            // multiple of 4
+    uint N;
+    uint B;            // 1..MAX_B
+    uint flags;        // bit 0: accumulate (+=)
+} pc;
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint wgId = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint row  = wgId * 4u + warp;
+    if (row >= pc.N || pc.B == 0u) return;
+
+    uint k4 = pc.K >> 2;
+    uint64_t rowAddr = pc.w_addr + uint64_t(row) * uint64_t(pc.K) * 2ul;
+    Vec4Buf X = Vec4Buf(pc.x_addr);
+
+    float acc[MAX_B];
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) acc[bi] = 0.0;
+
+    if ((pc.K & 7u) == 0u) {
+        // 128-bit coalesced loads (8 F16 weights per lane per step -> 512 bytes/wave per step!)
+        uint k8 = pc.K >> 3;
+        Uvec4Buf W4 = Uvec4Buf(rowAddr);
+        if (MAX_B == 1u) {
+            float sum0 = 0.0, sum1 = 0.0;
+            uint i = lane;
+            for (; i + 32u < k8; i += 64u) {
+                uvec4 a = W4.d[i];
+                uvec4 b = W4.d[i + 32u];
+                uint x0 = i * 2u;
+                uint x1 = (i + 32u) * 2u;
+                sum0 += dot(vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y)), X.d[x0])
+                      + dot(vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w)), X.d[x0 + 1u]);
+                sum1 += dot(vec4(unpackHalf2x16(b.x), unpackHalf2x16(b.y)), X.d[x1])
+                      + dot(vec4(unpackHalf2x16(b.z), unpackHalf2x16(b.w)), X.d[x1 + 1u]);
+            }
+            if (i < k8) {
+                uvec4 a = W4.d[i];
+                uint x0 = i * 2u;
+                sum0 += dot(vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y)), X.d[x0])
+                      + dot(vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w)), X.d[x0 + 1u]);
+            }
+            acc[0] = sum0 + sum1;
+        } else {
+            for (uint i = lane; i < k8; i += 32u) {
+                uvec4 a = W4.d[i];
+                vec4 w0 = vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y));
+                vec4 w1 = vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w));
+                uint x0 = i * 2u;
+                [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                    if (bi < pc.B) {
+                        uint xb = bi * k4 + x0;
+                        acc[bi] += dot(w0, X.d[xb]) + dot(w1, X.d[xb + 1u]);
+                    }
+                }
+            }
+        }
+    } else {
+        Uvec2Buf W = Uvec2Buf(rowAddr);
+        for (uint i = lane; i < k4; i += 32u) {
+            uvec2 p = W.d[i];
+            vec4 wv = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                if (bi < pc.B) acc[bi] += dot(wv, X.d[bi * k4 + i]);
+            }
+        }
+    }
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+        if (bi < pc.B) {
+            float s = subgroupAdd(acc[bi]);
+            if (lane == 0u) {
+                uint yidx = bi * pc.N + row;
+                if ((pc.flags & 1u) != 0u) Y.d[yidx] += s;
+                else Y.d[yidx] = s;
+            }
+        }
+    }
+}

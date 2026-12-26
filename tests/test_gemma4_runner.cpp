@@ -1011,6 +1011,55 @@ void test_vulkan_vs_cpu_parity() {
 
     check_case("Dense+PLE+SWA/Global+K=V+shared_kv", build_dense_ple_gemma4_gguf(vf), true);
     check_case("MoE-26B-A4B-DualFFN", build_moe_26b_style_gemma4_gguf(vf), true);
+
+    // 3b. Direct-GPU Q4_0 MoE parity (gemv_q4_0.comp + gemma4_moe_q4_0.comp, zero CPU-GPU syncs)
+    {
+        const auto q40_bytes = build_q4_0_moe_gemma4_gguf(vf);
+        strix::Gemma4LoadOptions opts_cpu{};
+        opts_cpu.force_cpu   = true;
+        opts_cpu.max_seq_len = 64;
+        opts_cpu.max_batch   = 16;
+
+        strix::Gemma4LoadOptions opts_vk = opts_cpu;
+        opts_vk.force_cpu             = false;
+        opts_vk.shader_dir            = STRIX_DEFAULT_SHADER_DIR;
+        opts_vk.vram_expert_budget_mb = 0u;
+        opts_vk.use_fp16_kv           = true;
+
+        strix::Gemma4Runner cpu, vk;
+        std::string err;
+        EXPECT_TRUE(cpu.init_from_buffer(opts_cpu, q40_bytes.data(), q40_bytes.size(), &err), "Q4_0 MoE CPU init");
+        EXPECT_TRUE(vk.init_from_buffer(opts_vk, q40_bytes.data(), q40_bytes.size(), &err), "Q4_0 MoE Vulkan init");
+        EXPECT_TRUE(vk.has_vulkan(), "Q4_0 MoE vk.has_vulkan() == true");
+        EXPECT_TRUE(vk.has_vulkan_direct_moe(), "Q4_0 MoE vk.has_vulkan_direct_moe() == true");
+        const auto kvs = vk.kv_memory_stats();
+        EXPECT_TRUE(kvs.kv_fp16 && kvs.host_kv_released && kvs.savings_pct() >= 50.0,
+                    "Q4_0 MoE Vulkan FP16 SWA KV active, host KV freed, >=50% savings");
+        if (vk.has_vulkan()) {
+            const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+            const int32_t vocab = cpu.config().vocab_size;
+            std::vector<float> lc(vocab), lv(vocab);
+            EXPECT_TRUE(cpu.prefill(prompt, 6, 0, lc.data(), true), "Q4_0 MoE CPU prefill");
+            EXPECT_TRUE(vk.prefill(prompt, 6, 0, lv.data(), true), "Q4_0 MoE VK prefill");
+            const double cos = cosine_sim(lc.data(), lv.data(), static_cast<size_t>(vocab));
+            std::printf("  [Q4_0-MoE-DirectGPU+FP16KV] prefill cos=%.6f kv_savings=%.1f%%\n", cos, kvs.savings_pct());
+            EXPECT_TRUE(cos >= 0.9995, "Q4_0 MoE Direct-GPU + FP16 KV prefill cos >= 0.9995");
+
+            strix_gen_params_t gp{};
+            gp.max_tokens  = 10;
+            gp.temperature = 0.0f;
+            gp.top_k       = 1;
+            std::vector<int32_t> tc, tv;
+            auto cb = [](int32_t tok, const char*, void* ud) -> int {
+                static_cast<std::vector<int32_t>*>(ud)->push_back(tok);
+                return 0;
+            };
+            cpu.generate(prompt, 6, gp, cb, &tc, nullptr);
+            vk.generate(prompt, 6, gp, cb, &tv, nullptr);
+            EXPECT_TRUE(tc == tv && tc.size() == 10u,
+                        "Q4_0 MoE Direct-GPU + FP16 SWA KV 10-token greedy parity past SWA wraparound");
+        }
+    }
 }
 #endif
 
@@ -1397,6 +1446,105 @@ void test_gemma4_assistant_mtp_parity() {
     EXPECT_TRUE(assist_cpu.mtp_draft_chain(vf.tok_model, 6, 5, &cpu_tree) && cpu_tree.num_nodes == 5,
                 "assist CPU drafts 4 tokens (5 nodes)");
 
+    // Build an F16-quantized gemma4-assistant GGUF to verify Vulkan gemv_f16.comp + shared-KV F16 assistant path
+    auto f32_to_f16_bytes = [](const std::vector<float>& src) -> std::vector<uint8_t> {
+        std::vector<uint8_t> out(src.size() * 2u);
+        for (size_t i = 0; i < src.size(); ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &src[i], 4);
+            const uint32_t sign = (bits >> 16) & 0x8000u;
+            const int32_t  exp  = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = bits & 0x007FFFFFu;
+            uint16_t h = 0;
+            if (exp <= 0) {
+                h = static_cast<uint16_t>(sign);
+            } else if (exp >= 31) {
+                h = static_cast<uint16_t>(sign | 0x7C00u);
+            } else {
+                h = static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x0FFFu) >> 13));
+            }
+            out[2 * i + 0] = static_cast<uint8_t>(h & 0xFFu);
+            out[2 * i + 1] = static_cast<uint8_t>(h >> 8);
+        }
+        return out;
+    };
+    std::vector<GgufTensorDef> ts_f16;
+    ts_f16.reserve(ts.size());
+    for (const auto& td : ts) {
+        const bool is_mat = (td.ne.size() == 2);
+        if (is_mat) {
+            ts_f16.emplace_back(td.name, td.ne, std::vector<float>{}, 1u /* GGML_TYPE_F16 */, f32_to_f16_bytes(td.f32));
+        } else {
+            ts_f16.push_back(td);
+        }
+    }
+    const std::vector<uint8_t> assist_f16_bytes = serialize_gguf_v3(kvs, ts_f16);
+
+    // CPU F16 assistant reference
+    strix::Gemma4Runner assist_f16_cpu;
+    EXPECT_TRUE(assist_f16_cpu.init_from_buffer(opts, base_bytes.data(), base_bytes.size(), &err), "assist F16 CPU init");
+    EXPECT_TRUE(assist_f16_cpu.load_mtp_sidecar_buffer(assist_f16_bytes.data(), assist_f16_bytes.size(), &err),
+                "load F16 gemma4-assistant sidecar (CPU)");
+    assist_f16_cpu.set_mtp_depth(4);
+    EXPECT_TRUE(assist_f16_cpu.prefill(prompt, 6, 0, nullptr, true), "assist F16 CPU prefill");
+    strix::DraftTree cpu_f16_tree{};
+    EXPECT_TRUE(assist_f16_cpu.mtp_draft_chain(vf.tok_model, 6, 5, &cpu_f16_tree) && cpu_f16_tree.num_nodes == 5,
+                "assist F16 CPU drafts 4 tokens");
+
+#if STRIX_HAS_VULKAN
+    {
+        strix::VkRuntime probe;
+        std::string vk_err;
+        if (probe.init(0, &vk_err)) {
+            strix::Gemma4LoadOptions opts_vk = opts;
+            opts_vk.force_cpu         = false;
+            opts_vk.shader_dir        = STRIX_DEFAULT_SHADER_DIR;
+            opts_vk.use_mtp_shortlist = false;
+            opts_vk.use_fp16_kv       = true;
+
+            strix::Gemma4Runner assist_vk;
+            if (assist_vk.init_from_buffer(opts_vk, base_bytes.data(), base_bytes.size(), &err) && assist_vk.has_vulkan()) {
+                EXPECT_TRUE(assist_vk.load_mtp_sidecar_buffer(assist_f16_bytes.data(), assist_f16_bytes.size(), &err),
+                            "load F16 gemma4-assistant sidecar (Vulkan)");
+                EXPECT_TRUE(assist_vk.has_mtp_gpu(), "Vulkan F16 gemma4-assistant has_mtp_gpu() == true");
+                assist_vk.set_mtp_depth(4);
+                EXPECT_TRUE(assist_vk.prefill(prompt, 6, 0, nullptr, true), "assist Vulkan prefill for draft check");
+                strix::DraftTree vk_tree{};
+                EXPECT_TRUE(assist_vk.mtp_draft_chain(vf.tok_model, 6, 5, &vk_tree) && vk_tree.num_nodes == cpu_f16_tree.num_nodes,
+                            "assist Vulkan F16 drafts matching node count");
+                bool draft_eq = (vk_tree.num_nodes == cpu_f16_tree.num_nodes);
+                for (int32_t i = 0; i < cpu_f16_tree.num_nodes && draft_eq; ++i) {
+                    if (vk_tree.token_ids[i] != cpu_f16_tree.token_ids[i]) draft_eq = false;
+                }
+                EXPECT_TRUE(draft_eq, "gemma4-assistant Vulkan F16 draft tokens == CPU F16 draft tokens");
+
+                std::vector<int32_t> toks_vk;
+                strix_metrics_t met_vk{};
+                assist_vk.generate(prompt, 6, gp, cb, &toks_vk, &met_vk);
+                EXPECT_TRUE(toks_vk == toks_base, "Vulkan greedy decode F16 gemma4-assistant + FP16 SWA KV == CPU base");
+                EXPECT_TRUE(met_vk.mtp_rounds > 0, "Vulkan F16 gemma4-assistant executed >= 1 draft round");
+            }
+
+            strix::Gemma4LoadOptions opts_vk_sl = opts_vk;
+            opts_vk_sl.use_mtp_shortlist  = true;
+            opts_vk_sl.mtp_shortlist_rows = 32;
+            strix::Gemma4Runner assist_vk_sl;
+            if (assist_vk_sl.init_from_buffer(opts_vk_sl, base_bytes.data(), base_bytes.size(), &err) && assist_vk_sl.has_vulkan()) {
+                EXPECT_TRUE(assist_vk_sl.load_mtp_sidecar_buffer(assist_f16_bytes.data(), assist_f16_bytes.size(), &err),
+                            "load F16 gemma4-assistant sidecar (Vulkan shortlist=32)");
+                EXPECT_TRUE(assist_vk_sl.has_mtp_gpu() && assist_vk_sl.mtp_shortlist_size() == 32,
+                            "Vulkan F16 gemma4-assistant shortlist_size == 32");
+                assist_vk_sl.set_mtp_depth(4);
+                std::vector<int32_t> toks_vk_sl;
+                strix_metrics_t met_vk_sl{};
+                assist_vk_sl.generate(prompt, 6, gp, cb, &toks_vk_sl, &met_vk_sl);
+                EXPECT_TRUE(toks_vk_sl == toks_base, "Vulkan greedy decode F16 gemma4-assistant (shortlist=32) == CPU base");
+                EXPECT_TRUE(met_vk_sl.mtp_rounds > 0, "Vulkan F16 gemma4-assistant shortlist executed >= 1 draft round");
+            }
+        }
+    }
+#endif
+
 #if STRIX_HAS_METAL && defined(__APPLE__)
     {
         strix::Gemma4LoadOptions opts_mtl = opts;
@@ -1465,6 +1613,24 @@ int main() {
         bool all_fin = true;
         for (float v : logits) { if (!std::isfinite(v)) { all_fin = false; break; } }
         EXPECT_TRUE(all_fin, "Q4_0 MoE CPU logits finite");
+    }
+    // Verify compact SWA ring-buffer KV memory telemetry (CPU & GPU)
+    {
+        const Gemma4VocabFixture vf = make_gemma4_vocab();
+        const auto dense_bytes = build_dense_ple_gemma4_gguf(vf);
+        strix::Gemma4LoadOptions opts{};
+        opts.force_cpu   = true;
+        opts.max_seq_len = 1024;
+        opts.max_batch   = 16;
+        strix::Gemma4Runner r;
+        std::string err;
+        EXPECT_TRUE(r.init_from_buffer(opts, dense_bytes.data(), dense_bytes.size(), &err),
+                    "compact SWA KV telemetry CPU init");
+        const auto kvs = r.kv_memory_stats();
+        EXPECT_TRUE(kvs.swa_layers == 2 && kvs.global_layers == 1 && kvs.shared_kv_layers == 1,
+                    "compact SWA KV counts (2 SWA, 1 global, 1 shared)");
+        EXPECT_TRUE(kvs.savings_pct() >= 60.0,
+                    "compact SWA ring-buffer saves >= 60% KV bytes vs naive full-ctx F32");
     }
 #if STRIX_HAS_VULKAN
     test_vulkan_vs_cpu_parity();

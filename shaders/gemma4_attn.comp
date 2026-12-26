@@ -34,7 +34,7 @@ layout(push_constant) uniform PC {
     uint     base_pos;
     uint     batch;
     uint     sliding_window;   // 0 = global attention, >0 = SWA window & ring capacity
-    uint     flags;            // bit 0: is_tree_verify, bit 1: single_verify_node (_pad = node_idx)
+    uint     flags;            // bit 0: is_tree_verify, bit 1: single_verify_node (_pad = node_idx), bit 4 (16u): onlyCommitted (gemma4-assistant shared KV)
     float    attn_scale;       // 1.0f for Gemma 4
     float    softcap;          // >0 = logit softcap (e.g. 50.0f), 0 = disabled
     uint     _pad;             // when (flags & 2u) != 0: verify_node_idx (0..15)
@@ -77,11 +77,12 @@ void main() {
     uint groupSize = max(1u, pc.n_heads / pc.n_kv_heads);
     uint kvh       = qh / groupSize;
     uint hd        = pc.head_dim;
-    bool isTree       = (pc.flags & 1u) != 0u;
-    bool isSingleNode = (pc.flags & 2u) != 0u;
-    uint maskIdx      = isSingleNode ? pc._pad : tok;
+    bool isTree        = (pc.flags & 1u) != 0u;
+    bool isSingleNode  = (pc.flags & 2u) != 0u;
+    bool onlyCommitted = (pc.flags & 16u) != 0u;
+    uint maskIdx       = isSingleNode ? pc._pad : tok;
 
-    uint qPos = pc.base_pos + maskIdx;
+    uint qPos = onlyCommitted ? pc.base_pos : (pc.base_pos + maskIdx);
     if (isTree && pc.node_pos_addr != 0ul) {
         qPos = U32ROBuf(pc.node_pos_addr).d[maskIdx];
     }
@@ -107,7 +108,7 @@ void main() {
     float lVal = 0.0;
 
     // 1. Attend over committed KV cache positions [winStart .. committedEnd - 1]
-    uint committedEnd = isTree ? pc.base_pos : (qPos + 1u);
+    uint committedEnd = (isTree || onlyCommitted) ? pc.base_pos : (qPos + 1u);
     for (uint p = winStart; p < committedEnd; ++p) {
         uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
         uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
