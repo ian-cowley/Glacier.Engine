@@ -4311,12 +4311,14 @@ void dispatch_http_request(ServerContext&           ctx,
             const auto& emgr = ctx.engine.runner.expert_memory_manager();
             if (emgr.is_initialized()) {
                 const auto et = emgr.telemetry();
-                char ebuf[384];
+                char ebuf[512];
                 std::snprintf(ebuf, sizeof(ebuf),
                               ",\"expert_cache_hit_rate\":%.6f,"
                               "\"expert_cache\":{\"enabled\":true,\"budget_mb\":%u,\"hit_rate\":%.6f,"
                               "\"hits\":%llu,\"misses\":%llu,\"evictions\":%llu,\"dma_promotions\":%llu,"
-                              "\"cpu_splits\":%llu,\"slabs_used\":%u,\"slabs_total\":%u,\"host_released_mb\":%.2f}",
+                              "\"cpu_splits\":%llu,\"slabs_used\":%u,\"slabs_total\":%u,\"host_released_mb\":%.2f,"
+                              "\"shallow_retention_bias\":%.2f,\"fate_recall\":%.6f,"
+                              "\"fate_prefetches_issued\":%llu,\"fate_prefetch_hits\":%llu}",
                               et.hit_rate(),
                               emgr.config().vram_expert_budget_mb,
                               et.hit_rate(),
@@ -4327,7 +4329,11 @@ void dispatch_http_request(ServerContext&           ctx,
                               static_cast<unsigned long long>(et.cpu_split_events),
                               emgr.tier0_resident_count(),
                               emgr.tier0_capacity(),
-                              static_cast<double>(et.host_bytes_released) / (1024.0 * 1024.0));
+                              static_cast<double>(et.host_bytes_released) / (1024.0 * 1024.0),
+                              emgr.config().shallow_retention_bias,
+                              et.fate_recall(),
+                              static_cast<unsigned long long>(et.fate_prefetches_issued),
+                              static_cast<unsigned long long>(et.fate_prefetch_hits));
                 body += ebuf;
             } else {
                 body += ",\"expert_cache\":{\"enabled\":false}";
@@ -4352,6 +4358,24 @@ void dispatch_http_request(ServerContext&           ctx,
                           kvs.swa_layers, kvs.global_layers, kvs.shared_kv_layers,
                           kvs.host_kv_released ? "true" : "false");
             body += gbuf;
+        }
+        if (ctx.is_dory2 && ctx.dory2) {
+            const auto& ds = ctx.dory2->adaptive_stats();
+            const auto& dc = ctx.dory2->config();
+            char dbuf[384];
+            std::snprintf(dbuf, sizeof(dbuf),
+                          ",\"dory2\":{\"num_loops\":%d,\"kv_cache_mode\":\"%s\","
+                          "\"early_exit_tau\":%.4f,\"early_exit_min_loops\":%d,"
+                          "\"tokens_processed\":%llu,\"avg_loops\":%.3f,\"early_exits\":%llu,\"early_exit_rate\":%.4f}",
+                          dc.num_loops,
+                          strix::dory2_kv_cache_mode_name(dc.kv_cache_mode),
+                          dc.early_exit_tau,
+                          dc.early_exit_min_loops,
+                          static_cast<unsigned long long>(ds.tokens_processed),
+                          ds.avg_loops(),
+                          static_cast<unsigned long long>(ds.early_exits),
+                          ds.early_exit_rate());
+            body += dbuf;
         }
         body += "}";
         sink.send_json(200, body);
@@ -4637,9 +4661,11 @@ int main(int argc, char** argv) {
     int         prompt_lookup_flag = -1; // -1 = auto (ON by default when use_mtp=true), 0 = OFF, 1 = ON
     int         hybrid_router_flag = -1; // -1 = auto (ON when both DFlash2 and MTP loaded), 0 = OFF, 1 = ON
     int32_t     lookup_max = 6;
-    int32_t     dory2_num_loops = 0;     // <= 0 -> GGUF dory2.num_loops
-    int32_t     dory2_kv_mode   = -1;    // < 0 -> GGUF default; 0 = per_loop; 1 = last_loop
-    bool        kv_force_f32    = false;
+    int32_t     dory2_num_loops      = 0;     // <= 0 -> GGUF dory2.num_loops
+    int32_t     dory2_kv_mode        = -1;    // < 0 -> GGUF default; 0 = per_loop; 1 = last_loop
+    float       dory2_early_exit_tau = 0.0f;  // <= 0 -> disabled; > 0 -> Ouro adaptive early-exit tau
+    int32_t     dory2_min_loops      = 2;     // minimum loops before Ouro early-exit check
+    bool        kv_force_f32         = false;
     bool        force_cpu       = false;
 
     strix::RuntimeOptions opts{};
@@ -4767,6 +4793,8 @@ int main(int argc, char** argv) {
         else if (a == "--cache-disk")             try_set_opt_cache_disk_dir(opts, next_val());
         else if (a == "--cache-disk-gb")          try_set_opt_cache_disk_gb(opts, std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--num-loops")              dory2_num_loops = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--dory2-early-exit-tau")   dory2_early_exit_tau = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
+        else if (a == "--dory2-min-loops")        dory2_min_loops = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--dory2-kv-mode") {
             std::string dm = next_val();
             if (dm == "per_loop")       dory2_kv_mode = 0;
@@ -4944,9 +4972,11 @@ int main(int argc, char** argv) {
         dopts.device_ordinal = opts.device_ordinal;
         dopts.max_seq_len    = opts.max_seq_len;
         dopts.max_batch      = opts.max_batch;
-        dopts.num_loops      = dory2_num_loops;
-        dopts.kv_cache_mode  = dory2_kv_mode;
-        dopts.shader_dir     = opts.shader_dir;
+        dopts.num_loops            = dory2_num_loops;
+        dopts.kv_cache_mode        = dory2_kv_mode;
+        dopts.early_exit_tau       = dory2_early_exit_tau;
+        dopts.early_exit_min_loops = dory2_min_loops;
+        dopts.shader_dir           = opts.shader_dir;
         dopts.force_cpu      = force_cpu;
         std::string err;
         if (!srv_ctx.dory2->init(dopts, model_path, &err)) {

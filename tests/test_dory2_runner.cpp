@@ -525,6 +525,58 @@ int run_unit_tests() {
         std::printf("[PASS] generate() sanity test (generated=%d)\n", gen);
     }
 
+    // 6. Ouro adaptive early-exit depth (||h_k - h_{k-1}|| / ||h_k|| < tau) + KV/GDP state propagation
+    {
+        for (int kv_mode = 0; kv_mode <= 1; ++kv_mode) {
+            CHECK(cpu_runner.set_num_loops(4, kv_mode, &err), "set_num_loops(4) for Ouro test");
+
+            // (a) tau == 0 (disabled): exact reference baseline
+            cpu_runner.set_early_exit(0.0f, 2);
+            cpu_runner.reset();
+            std::vector<float> ref_logits(static_cast<size_t>(spec.vocab_size));
+            CHECK(cpu_runner.prefill(prompt.data(), static_cast<int32_t>(prompt.size()), 0, ref_logits.data(), true), "Ouro ref prefill");
+            const int32_t ref_tok = cpu_runner.forward_single(5, static_cast<int32_t>(prompt.size()), ref_logits.data(), true);
+            CHECK(cpu_runner.adaptive_stats().early_exits == 0u &&
+                  std::fabs(cpu_runner.adaptive_stats().avg_loops() - 4.0) < 1e-6,
+                  "tau=0 runs full K=4 with 0 early exits");
+
+            // (b) ultra-tight tau=1e-9: never exits early -> bit-exact match with tau=0!
+            cpu_runner.set_early_exit(1e-9f, 2);
+            cpu_runner.reset();
+            std::vector<float> tight_logits(static_cast<size_t>(spec.vocab_size));
+            CHECK(cpu_runner.prefill(prompt.data(), static_cast<int32_t>(prompt.size()), 0, tight_logits.data(), true), "Ouro tight prefill");
+            const int32_t tight_tok = cpu_runner.forward_single(5, static_cast<int32_t>(prompt.size()), tight_logits.data(), true);
+            CHECK(tight_tok == ref_tok && max_abs_diff(ref_logits, tight_logits) == 0.0f,
+                  "ultra-tight tau matches tau=0 bit-for-bit");
+            CHECK(cpu_runner.adaptive_stats().early_exits == 0u, "ultra-tight tau triggers 0 early exits");
+
+            // (c) permissive tau=10.0 with min_loops=2: exits at depth 2, propagates KV & GDP states,
+            //     and subsequent deeper-depth step (tau=0) remains finite and valid!
+            cpu_runner.set_early_exit(10.0f, 2);
+            cpu_runner.reset();
+            std::vector<float> early_logits(static_cast<size_t>(spec.vocab_size));
+            CHECK(cpu_runner.prefill(prompt.data(), static_cast<int32_t>(prompt.size()), 0, early_logits.data(), true), "Ouro early prefill");
+            const int32_t early_tok = cpu_runner.forward_single(5, static_cast<int32_t>(prompt.size()), early_logits.data(), true);
+            CHECK(early_tok >= 0 && early_tok < spec.vocab_size && all_finite(early_logits),
+                  "Ouro early-exit produces valid finite logits");
+            const auto st_early = cpu_runner.adaptive_stats();
+            CHECK(st_early.early_exits == st_early.tokens_processed &&
+                  std::fabs(st_early.avg_loops() - 2.0) < 1e-6 &&
+                  st_early.last_token_loops == 2,
+                  "Ouro permissive tau exits cleanly at min_loops=2");
+
+            // Now switch back to full K=4 (tau=0) on the NEXT token to verify propagated KV & GDP states
+            // in skipped loops [2, 3] produce completely finite, valid outputs!
+            cpu_runner.set_early_exit(0.0f, 2);
+            std::vector<float> next_logits(static_cast<size_t>(spec.vocab_size));
+            const int32_t next_tok = cpu_runner.forward_single(early_tok, static_cast<int32_t>(prompt.size()) + 1, next_logits.data(), true);
+            CHECK(next_tok >= 0 && next_tok < spec.vocab_size && all_finite(next_logits),
+                  "full-depth token following Ouro early-exit reads valid propagated KV/GDP states");
+            CHECK(cpu_runner.adaptive_stats().last_token_loops == 4, "follow-up token ran full K=4");
+        }
+        std::printf("[PASS] Ouro adaptive early-exit depth & KV/GDP state propagation (per_loop & last_loop)\n");
+    }
+
     return 0;
 }
 

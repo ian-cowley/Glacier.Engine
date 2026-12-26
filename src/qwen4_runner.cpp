@@ -33,6 +33,7 @@
 #include <tuple>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
 #define STRIX_MOE_CPU_NS strix::avx512
 #else
 #include "../backends/apple/arm64_neon_kernels.h"
@@ -151,6 +152,147 @@ inline void run_qwen4_cpu_moe_routed_only(const Qwen4LayerWeights& lw,
         nullptr,
         cpu_miss_out,
         static_cast<int32_t>(batch));
+}
+
+inline float fate_fp16_to_f32(uint16_t h) noexcept {
+#if defined(__F16C__)
+    return _cvtsh_ss(h);
+#else
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127u - 14u;
+            while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+#endif
+}
+
+inline float fate_bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+inline float fate_router_dot_row(GgmlType type,
+                                 const uint8_t* base,
+                                 uint32_t row,
+                                 int32_t dim,
+                                 const float* x) noexcept {
+    if (!base || !x || dim <= 0) return 0.0f;
+    if (type == GgmlType::F32) {
+        const auto* wr = reinterpret_cast<const float*>(base) + static_cast<size_t>(row) * static_cast<size_t>(dim);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int32_t i = 0;
+        for (; i + 3 < dim; i += 4) {
+            s0 += wr[i + 0] * x[i + 0];
+            s1 += wr[i + 1] * x[i + 1];
+            s2 += wr[i + 2] * x[i + 2];
+            s3 += wr[i + 3] * x[i + 3];
+        }
+        float s = (s0 + s1) + (s2 + s3);
+        for (; i < dim; ++i) s += wr[i] * x[i];
+        return s;
+    }
+    if (type == GgmlType::BF16) {
+        const auto* wr = reinterpret_cast<const uint16_t*>(base) + static_cast<size_t>(row) * static_cast<size_t>(dim);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int32_t i = 0;
+        for (; i + 3 < dim; i += 4) {
+            s0 += fate_bf16_to_f32(wr[i + 0]) * x[i + 0];
+            s1 += fate_bf16_to_f32(wr[i + 1]) * x[i + 1];
+            s2 += fate_bf16_to_f32(wr[i + 2]) * x[i + 2];
+            s3 += fate_bf16_to_f32(wr[i + 3]) * x[i + 3];
+        }
+        float s = (s0 + s1) + (s2 + s3);
+        for (; i < dim; ++i) s += fate_bf16_to_f32(wr[i]) * x[i];
+        return s;
+    }
+    if (type == GgmlType::F16) {
+        const auto* wr = reinterpret_cast<const uint16_t*>(base) + static_cast<size_t>(row) * static_cast<size_t>(dim);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int32_t i = 0;
+        for (; i + 3 < dim; i += 4) {
+            s0 += fate_fp16_to_f32(wr[i + 0]) * x[i + 0];
+            s1 += fate_fp16_to_f32(wr[i + 1]) * x[i + 1];
+            s2 += fate_fp16_to_f32(wr[i + 2]) * x[i + 2];
+            s3 += fate_fp16_to_f32(wr[i + 3]) * x[i + 3];
+        }
+        float s = (s0 + s1) + (s2 + s3);
+        for (; i < dim; ++i) s += fate_fp16_to_f32(wr[i]) * x[i];
+        return s;
+    }
+    if (type == GgmlType::Q8_0 && (dim % 32) == 0) {
+        const int32_t n_blks = dim / 32;
+        const size_t row_bytes = static_cast<size_t>(n_blks) * 34ULL;
+        const uint8_t* rp = base + static_cast<size_t>(row) * row_bytes;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        __m256 vtotal = _mm256_setzero_ps();
+        for (int32_t b = 0; b < n_blks; ++b) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 34ULL;
+            uint16_t dh = 0u;
+            std::memcpy(&dh, bp, sizeof(uint16_t));
+            const __m256 vd = _mm256_set1_ps(fate_fp16_to_f32(dh));
+            const auto* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            const float* xb = x + b * 32;
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 0))));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8))));
+            const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 16))));
+            const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24))));
+            __m256 bacc = _mm256_mul_ps(q0, _mm256_loadu_ps(xb + 0));
+            bacc = _mm256_fmadd_ps(q1, _mm256_loadu_ps(xb + 8), bacc);
+            bacc = _mm256_fmadd_ps(q2, _mm256_loadu_ps(xb + 16), bacc);
+            bacc = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xb + 24), bacc);
+            vtotal = _mm256_fmadd_ps(vd, bacc, vtotal);
+        }
+        const __m128 lo = _mm256_castps256_ps128(vtotal);
+        const __m128 hi = _mm256_extractf128_ps(vtotal, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+#else
+        float total = 0.0f;
+        for (int32_t b = 0; b < n_blks; ++b) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 34ULL;
+            uint16_t dh = 0u;
+            std::memcpy(&dh, bp, sizeof(uint16_t));
+            const float d = fate_fp16_to_f32(dh);
+            const auto* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            const float* xb = x + b * 32;
+            float acc = 0.0f;
+            for (int32_t j = 0; j < 32; ++j) {
+                acc += static_cast<float>(qs[j]) * xb[j];
+            }
+            total += d * acc;
+        }
+        return total;
+#endif
+    }
+    if (dim <= 8192) {
+        float tmp[8192];
+        STRIX_MOE_CPU_NS::extract_embedding_row(type, base, static_cast<int32_t>(row), dim, tmp);
+        float s = 0.0f;
+        for (int32_t i = 0; i < dim; ++i) s += tmp[i] * x[i];
+        return s;
+    }
+    return 0.0f;
 }
 
 inline void fill_step_ctrl(StepControlBlock* ctrl, uint32_t pos, uint32_t mtp_pos, uint32_t batch_size, uint32_t flags = 0u) {
@@ -1410,6 +1552,12 @@ void Qwen4Runner::destroy() {
         disk_budget_bytes_ = 0;
         cache_disk_dir_.clear();
     }
+    if (slab_fence_ != VK_NULL_HANDLE)     { rt_.destroy_fence(slab_fence_);           slab_fence_ = VK_NULL_HANDLE; }
+    fate_pred_layer_    = UINT32_MAX;
+    fate_pred_exps_.clear();
+    fate_pending_layer_ = UINT32_MAX;
+    fate_pending_toks_  = 0u;
+    fate_pending_h_.clear();
     if (work_cb_ != VK_NULL_HANDLE)        { rt_.free_command_buffer(work_cb_);        work_cb_ = VK_NULL_HANDLE; }
     if (single_cb_ != VK_NULL_HANDLE)      { rt_.free_command_buffer(single_cb_);      single_cb_ = VK_NULL_HANDLE; }
     if (single_nolm_cb_ != VK_NULL_HANDLE) { rt_.free_command_buffer(single_nolm_cb_); single_nolm_cb_ = VK_NULL_HANDLE; }
@@ -1462,6 +1610,10 @@ void Qwen4Runner::reset() {
     high_water_pos_      = 0;
     active_kv_steer_tag_ = prefix_steer_tag_;
     active_kv_tokens_.clear();
+    fate_pred_layer_    = UINT32_MAX;
+    fate_pred_exps_.clear();
+    fate_pending_layer_ = UINT32_MAX;
+    fate_pending_toks_  = 0u;
 }
 
 void Qwen4Runner::clear_prefix_cache() {
@@ -3238,7 +3390,62 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
 
         rt_.cmd_barrier_host_read(cb);
         rt_.end_cmd(cb);
-        rt_.submit_and_wait(cb);
+
+        const uint32_t u_layer = static_cast<uint32_t>(lw.layer_idx);
+        const uint32_t u_n_exp = static_cast<uint32_t>(cfg.n_experts);
+        const uint32_t u_topk  = static_cast<uint32_t>(cfg.top_k);
+        const auto& view       = cpu_moe_views_[static_cast<size_t>(lw.layer_idx)];
+
+        // True CPU-GPU overlapped Fate prefetch (arXiv:2502.12224):
+        // Submit cb (Layer L-1 MoE + Layer L Attn + Layer L Router) asynchronously, then while the GPU
+        // executes (~0.9 ms), project saved h_{L-1} through Layer L's router gate on CPU (~25 us) and
+        // prefetch predicted Layer L experts into unpinned Tier 0 slots before waiting on slab_fence_!
+        if (opts_.enable_async_prefetch && slab_fence_ != VK_NULL_HANDLE &&
+            fate_pending_layer_ == u_layer && fate_pending_toks_ > 0u &&
+            view.router_gate_host != nullptr && u_n_exp > 0u && u_n_exp <= 256u &&
+            cfg.d_model > 0 && cfg.d_model <= 8192) {
+            rt_.submit_async(cb, slab_fence_);
+            const int32_t D = cfg.d_model;
+            uint32_t pred_ids[256];
+            uint8_t  pred_seen[256]{};
+            uint32_t n_pred = 0u;
+            float logits_e[256];
+            for (uint32_t ti = 0; ti < fate_pending_toks_; ++ti) {
+                const float* hb = fate_pending_h_.data() + static_cast<size_t>(ti) * static_cast<size_t>(D);
+                for (uint32_t e = 0; e < u_n_exp; ++e) {
+                    logits_e[e] = fate_router_dot_row(
+                        view.router_gate_type, view.router_gate_host, e, D, hb);
+                }
+                const uint32_t pk = std::min<uint32_t>(u_topk, u_n_exp);
+                for (uint32_t k = 0; k < pk; ++k) {
+                    float best_v = -1e30f;
+                    uint32_t best_e = 0u;
+                    for (uint32_t e = 0; e < u_n_exp; ++e) {
+                        if (logits_e[e] > best_v) {
+                            best_v = logits_e[e];
+                            best_e = e;
+                        }
+                    }
+                    logits_e[best_e] = -1e30f;
+                    if (!pred_seen[best_e]) {
+                        pred_seen[best_e] = 1u;
+                        pred_ids[n_pred++] = best_e;
+                    }
+                }
+            }
+            fate_pending_layer_ = UINT32_MAX;
+            fate_pending_toks_  = 0u;
+            if (n_pred > 0u) {
+                fate_pred_layer_ = u_layer;
+                fate_pred_exps_.assign(pred_ids, pred_ids + n_pred);
+                (void)expert_mgr_.prefetch_experts_speculative(u_layer, pred_ids, n_pred, /*respect_admission=*/true);
+            }
+            rt_.wait_fence(slab_fence_);
+        } else {
+            fate_pending_layer_ = UINT32_MAX;
+            fate_pending_toks_  = 0u;
+            rt_.submit_and_wait(cb);
+        }
         // Safe to release previous layer's GPU slab pins now that the GPU finished reading them!
         release_pending_slab_pins();
 
@@ -3247,10 +3454,6 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         const auto* topk_wts_ptr = reinterpret_cast<const float*>(xbase + lay.topk_weights_off);
         const auto* topk_ak_ptr  = reinterpret_cast<const uint32_t*>(xbase + lay.topk_act_k_off);
         const auto* mixed_ptr    = reinterpret_cast<const float*>(xbase + lay.mixed_off);
-        const auto& view         = cpu_moe_views_[static_cast<size_t>(lw.layer_idx)];
-        const uint32_t u_layer   = static_cast<uint32_t>(lw.layer_idx);
-        const uint32_t u_n_exp   = static_cast<uint32_t>(cfg.n_experts);
-        const uint32_t u_topk    = static_cast<uint32_t>(cfg.top_k);
 
         // Deduplicate active expert IDs and track per-chunk frequency (prevents prefill thrashing)
         uint32_t unique_exps[256];
@@ -3284,6 +3487,26 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         if (uk > 0u) {
             expert_mgr_.wait_and_resolve(u_layer, unique_exps, uk,
                                          resolved_slots, miss_indices, &miss_count, slot_bdas);
+            // Measure zero-weight Fate cross-layer prediction Recall@K against Layer L's true routed experts
+            if (fate_pred_layer_ == u_layer && !fate_pred_exps_.empty()) {
+                uint32_t matched = 0u;
+                uint32_t pref_hits = 0u;
+                for (uint32_t i = 0; i < uk; ++i) {
+                    const uint32_t eid = unique_exps[i];
+                    if (std::find(fate_pred_exps_.begin(), fate_pred_exps_.end(), eid) != fate_pred_exps_.end()) {
+                        ++matched;
+                        if (resolved_slots[i] != UINT32_MAX && slot_bdas[i] != 0ul) {
+                            ++pref_hits;
+                        }
+                    }
+                }
+                expert_mgr_.record_fate_prediction_accuracy(matched, uk);
+                if (pref_hits > 0u) {
+                    expert_mgr_.record_fate_prefetch_hit(pref_hits);
+                }
+                fate_pred_layer_ = UINT32_MAX;
+                fate_pred_exps_.clear();
+            }
         }
 
         pending_slab_layer_ = u_layer;
@@ -3357,6 +3580,31 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
             auto* cpu_out = static_cast<float*>(sc.moe_slab_cpu_out.host_ptr);
             run_qwen4_cpu_moe_routed_only(lw, &view, cfg, mixed_ptr, topk_ids_ptr,
                                           slab_miss_wts_.data(), topk_ak_ptr, cpu_out, ffn_batch);
+        }
+
+        // Stage Layer L's hidden state h_L (8-16 KiB, ~0.2 us) so Layer L+1 executes Fate prediction
+        // + prefetch overlapped with GPU execution of Layer L MoE + Layer L+1 Attn + Layer L+1 Router!
+        if (opts_.enable_async_prefetch && ffn_batch <= 8u &&
+            (lw.layer_idx + 1) < cfg.n_layers &&
+            static_cast<size_t>(lw.layer_idx + 1) < cpu_moe_views_.size() &&
+            cpu_moe_views_[static_cast<size_t>(lw.layer_idx + 1)].router_gate_host != nullptr &&
+            cfg.d_model > 0 && cfg.d_model <= 8192) {
+            const size_t D = static_cast<size_t>(cfg.d_model);
+            const uint32_t tok_slots[2] = {0u, ffn_batch - 1u};
+            const uint32_t n_tok_eval = (ffn_batch <= 1u) ? 1u : 2u;
+            if (fate_pending_h_.size() < 2ULL * D) {
+                fate_pending_h_.resize(2ULL * D);
+            }
+            for (uint32_t ti = 0; ti < n_tok_eval; ++ti) {
+                std::memcpy(fate_pending_h_.data() + static_cast<size_t>(ti) * D,
+                            mixed_ptr + static_cast<size_t>(tok_slots[ti]) * D,
+                            D * sizeof(float));
+            }
+            fate_pending_layer_ = u_layer + 1u;
+            fate_pending_toks_  = n_tok_eval;
+        } else {
+            fate_pending_layer_ = UINT32_MAX;
+            fate_pending_toks_  = 0u;
         }
 
         vk_.invalidate_q8();
@@ -5337,6 +5585,14 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         resolve_shexp(lw.ffn_gate_shexp, "ffn_gate_shexp.weight", view.sh_gate_type, view.gate_shexp);
         resolve_shexp(lw.ffn_up_shexp,   "ffn_up_shexp.weight",   view.sh_up_type,   view.up_shexp);
         resolve_shexp(lw.ffn_down_shexp, "ffn_down_shexp.weight", view.sh_down_type, view.down_shexp);
+        // Prefer cached host mmap pointer for Fate CPU router dot product (avoids uncached WC VRAM reads on UMA).
+        if (const GgufTensorInfo* rti = weights_.archive.find_tensor(pfx + "ffn_gate_inp.weight")) {
+            view.router_gate_type = rti->type;
+            view.router_gate_host = rti->host_ptr;
+        }
+        if (!view.router_gate_host) {
+            resolve_shexp(lw.ffn_gate_inp, "ffn_gate_inp.weight", view.router_gate_type, view.router_gate_host);
+        }
 
         if (dynamic_slab_mode_) {
             view.slab_gate_off    = 0;
@@ -5390,12 +5646,15 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             if (err) *err = "Failed to allocate dynamic expert slab dispatch buffers";
             return false;
         }
+        if (slab_fence_ == VK_NULL_HANDLE) {
+            slab_fence_ = rt_.create_fence(false);
+        }
     }
 
     ExpertMemoryConfig emc{};
     emc.arena_budget_mb              = opts_.arena_budget_mb;
     emc.vram_expert_budget_mb        = opts_.vram_expert_budget_mb;
-    emc.enable_async_prefetch        = dynamic_slab_mode_ ? 0u : (opts_.enable_async_prefetch ? 1u : 0u);
+    emc.enable_async_prefetch        = opts_.enable_async_prefetch ? 1u : 0u;
     emc.gmoe_profile_path            = opts_.gmoe_profile_path;
     emc.moe_cpu_layers               = weights_.cfg.moe_cpu_layers;
     emc.total_layers                 = n_layers;
@@ -5407,6 +5666,7 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
     emc.release_host_pages_on_upload = true;
     emc.admission_min_hits           = dynamic_slab_mode_ ? 2u : 1u;
     emc.lfu_decay_tau                = dynamic_slab_mode_ ? (256.0 * static_cast<double>(std::max(1, n_layers))) : 64.0;
+    emc.shallow_retention_bias       = dynamic_slab_mode_ ? 0.35 : 0.0;
     emc.cpu_fallback = [](const MoeCpuFallbackRequest& req) {
         const auto* ctx = static_cast<const Qwen4CpuFallbackCtx*>(req.user_ctx);
         if (ctx) {
@@ -5467,16 +5727,21 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
     if (dynamic_slab_mode_) {
         const uint64_t total_exps = static_cast<uint64_t>(std::max(1, n_layers)) * static_cast<uint64_t>(std::max(1, n_exp));
         const double pct = 100.0 * static_cast<double>(expert_mgr_.tier0_capacity()) / static_cast<double>(total_exps);
+        const char* rtype_name = (!cpu_moe_views_.empty() && cpu_moe_views_[0].router_gate_host != nullptr)
+            ? ggml_type_name(cpu_moe_views_[0].router_gate_type) : "NONE";
         std::fprintf(stderr,
                      "[strix-slab] Dynamic VRAM expert slab cache active: budget=%u MiB, slot=%.2f MiB, "
-                     "capacity=%u/%llu experts (%.1f%%), admission=%u-hit, tau=%.0f, MADV_DONTNEED=ON\n",
+                     "capacity=%u/%llu experts (%.1f%%), admission=%u-hit, tau=%.0f, shallow_bias=%.2f, fate_prefetch=%s(router=%s), MADV_DONTNEED=ON\n",
                      opts_.vram_expert_budget_mb,
                      static_cast<double>(expert_mgr_.slot_size_bytes()) / (1024.0 * 1024.0),
                      expert_mgr_.tier0_capacity(),
                      static_cast<unsigned long long>(total_exps),
                      pct,
                      emc.admission_min_hits,
-                     emc.lfu_decay_tau);
+                     emc.lfu_decay_tau,
+                     emc.shallow_retention_bias,
+                     emc.enable_async_prefetch ? "ON" : "OFF",
+                     rtype_name);
     }
     return true;
 }

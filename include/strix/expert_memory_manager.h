@@ -167,6 +167,7 @@ struct ExpertMemoryConfig {
     uint32_t         max_experts_per_staging      = 16;    // Staging slot capacity in expert slots
     uint32_t         bounce_cache_slots           = 16;    // Bounded LRU of 4 KiB-aligned Tier 2 bounce buffers
     double           lfu_decay_tau                = 64.0;  // Half-life tau (in steps) for LFU+LRU eviction score
+    double           shallow_retention_bias       = 0.0;   // Fate shallow-layer retention bonus (0.0 = uniform, e.g. 0.35 favors shallow layers)
     bool             allow_host_tier0_fallback    = true;  // Allow host-backed Tier 0 pool when vk == nullptr (tests/CPU)
     bool             release_host_pages_on_upload = true;  // Release strictly-interior file-mmap host pages (Linux MADV_DONTNEED)
     uint32_t         admission_min_hits           = 1;     // 1 = promote on first miss; 2+ = Strata N-hit filter once pool is full
@@ -187,19 +188,29 @@ struct ExpertMemoryBudgets {
 };
 
 struct ExpertMemoryTelemetry {
-    uint64_t tier0_hits          = 0;
-    uint64_t tier0_misses        = 0;
-    uint64_t tier1_hits          = 0;
-    uint64_t tier2_reads         = 0;
-    uint64_t cpu_split_events    = 0;
-    uint64_t evictions           = 0;
-    uint64_t dma_promotions      = 0;
-    uint64_t profile_seeded      = 0;
-    uint64_t host_bytes_released = 0;
+    uint64_t tier0_hits             = 0;
+    uint64_t tier0_misses           = 0;
+    uint64_t tier1_hits             = 0;
+    uint64_t tier2_reads            = 0;
+    uint64_t cpu_split_events       = 0;
+    uint64_t evictions              = 0;
+    uint64_t dma_promotions         = 0;
+    uint64_t profile_seeded         = 0;
+    uint64_t host_bytes_released    = 0;
+    uint64_t fate_prefetches_issued = 0;
+    uint64_t fate_prefetch_hits     = 0;
+    uint64_t fate_router_evals      = 0;
+    uint64_t fate_router_hits       = 0;
 
     double hit_rate() const noexcept {
         const uint64_t total = tier0_hits + tier0_misses;
         return (total > 0ULL) ? (static_cast<double>(tier0_hits) / static_cast<double>(total)) : 0.0;
+    }
+
+    double fate_recall() const noexcept {
+        return (fate_router_evals > 0ULL)
+            ? (static_cast<double>(fate_router_hits) / static_cast<double>(fate_router_evals))
+            : 0.0;
     }
 };
 
@@ -261,6 +272,19 @@ public:
     // Issue asynchronous Tier 1/2 -> Tier 0 DMA prefetch for a layer's predicted expert IDs.
     // Non-blocking with respect to GPU compute; safe to call concurrently from router/prefetch stage.
     void prefetch_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t k);
+
+    // Thrash-proof Fate cross-layer speculative prefetch:
+    // - Fills free Tier 0 slabs immediately via async DMA (or direct upload).
+    // - Once Tier 0 is full, respects admission_min_hits and W-TinyLFU + shallow-favoring victim scores
+    //   so mispredicted cross-layer guesses never evict hotter resident slabs.
+    // - Returns number of newly scheduled speculative prefetches.
+    uint32_t prefetch_experts_speculative(uint32_t layer,
+                                          const uint32_t* expert_ids,
+                                          uint32_t k,
+                                          bool respect_admission = true);
+
+    void record_fate_prediction_accuracy(uint32_t matched_count, uint32_t actual_count) noexcept;
+    void record_fate_prefetch_hit(uint32_t count = 1u) noexcept;
 
     // Wait only for InFlightDma experts belonging to `layer`, pin all Tier 0 hits (`pin_count++`),
     // and report hit slot indices (`out_resolved_slots[i]`, or UINT32_MAX on miss) plus `out_miss_indices`.
@@ -461,6 +485,10 @@ private:
         std::atomic<uint64_t> dma_promotions{0};
         std::atomic<uint64_t> profile_seeded{0};
         std::atomic<uint64_t> host_bytes_released{0};
+        std::atomic<uint64_t> fate_prefetches_issued{0};
+        std::atomic<uint64_t> fate_prefetch_hits{0};
+        std::atomic<uint64_t> fate_router_evals{0};
+        std::atomic<uint64_t> fate_router_hits{0};
     } telemetry_{};
 };
 

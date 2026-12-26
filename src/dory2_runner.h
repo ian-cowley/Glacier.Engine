@@ -8,6 +8,7 @@
 #include "metal_runtime.h"
 #endif
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -101,8 +102,13 @@ struct Dory2Config {
     std::vector<int32_t> gdp_state_slot;          // [n_virtual] -> GDP slot index [0..n_gdp_slots-1], or -1
 
     // Runtime sizing
-    int32_t          max_seq_len       = 8192;
-    int32_t          max_batch         = 512;
+    int32_t          max_seq_len          = 8192;
+    int32_t          max_batch            = 512;
+    // Ouro adaptive early-exit (arXiv:2510.25741): stop recurrent loop early when
+    // ||h_k - h_{k-1}||_2 / (||h_k||_2 + 1e-8) < early_exit_tau after >= early_exit_min_loops.
+    // Disabled when early_exit_tau <= 0.0f (100% bit-identical to fixed num_loops).
+    float            early_exit_tau       = 0.0f;
+    int32_t          early_exit_min_loops = 2;
 
     int32_t gdp_sv() const noexcept { return ssm_dt_rank > 0 ? (ssm_d_inner / ssm_dt_rank) : 0; }
     int32_t gdp_kd() const noexcept { return ssm_n_group * ssm_d_state; }
@@ -223,14 +229,36 @@ struct Dory2Weights {
 };
 
 struct Dory2LoadOptions {
-    int32_t     device_ordinal    = 0;
-    int32_t     max_seq_len       = 8192;
-    int32_t     max_batch         = 512;
-    int32_t     num_loops         = 0;    // <= 0 -> use GGUF dory2.num_loops
-    int32_t     kv_cache_mode     = -1;   // < 0 -> GGUF default; 0 = per_loop; 1 = last_loop
-    int32_t     num_threads       = 0;    // <= 0 -> auto hardware concurrency
-    std::string shader_dir;               // optional Metal shader dir override
-    bool        force_cpu         = false;
+    int32_t     device_ordinal       = 0;
+    int32_t     max_seq_len          = 8192;
+    int32_t     max_batch            = 512;
+    int32_t     num_loops            = 0;    // <= 0 -> use GGUF dory2.num_loops
+    int32_t     kv_cache_mode        = -1;   // < 0 -> GGUF default; 0 = per_loop; 1 = last_loop
+    int32_t     num_threads          = 0;    // <= 0 -> auto hardware concurrency
+    float       early_exit_tau       = 0.0f; // <= 0 -> disabled; > 0 -> Ouro adaptive early-exit threshold
+    int32_t     early_exit_min_loops = 2;    // minimum recurrent loops before early-exit check (>= 1)
+    std::string shader_dir;                  // optional Metal shader dir override
+    bool        force_cpu            = false;
+};
+
+struct Dory2AdaptiveStats {
+    uint64_t tokens_processed     = 0;
+    uint64_t total_loops_executed = 0;
+    uint64_t early_exits          = 0;
+    int32_t  last_token_loops     = 0;
+    float    last_rel_delta       = 0.0f;
+    uint64_t depth_histogram[16]{}; // depth_histogram[k] = tokens that ran exactly (k+1) loops (clamped to 15)
+
+    double avg_loops() const noexcept {
+        return tokens_processed > 0ULL
+            ? (static_cast<double>(total_loops_executed) / static_cast<double>(tokens_processed))
+            : 0.0;
+    }
+    double early_exit_rate() const noexcept {
+        return tokens_processed > 0ULL
+            ? (static_cast<double>(early_exits) / static_cast<double>(tokens_processed))
+            : 0.0;
+    }
 };
 
 // ============================================================================
@@ -264,6 +292,14 @@ public:
     // Dynamically reconfigure active loop count K (>= 1) and/or KV cache mode without reloading weights.
     // Implicitly resets KV and recurrent states.
     bool set_num_loops(int32_t num_loops, int32_t kv_cache_mode = -1, std::string* err = nullptr);
+
+    // Configure Ouro adaptive early-exit threshold tau (<= 0 disables) and minimum loop depth (>= 1).
+    void set_early_exit(float tau, int32_t min_loops = 2) noexcept {
+        weights_.cfg.early_exit_tau       = (tau > 0.0f && std::isfinite(tau)) ? tau : 0.0f;
+        weights_.cfg.early_exit_min_loops = (min_loops >= 1) ? min_loops : 1;
+    }
+    const Dory2AdaptiveStats& adaptive_stats() const noexcept { return adaptive_stats_; }
+    void reset_adaptive_stats() noexcept { adaptive_stats_ = {}; }
 
     // Prefill `n_tokens` starting at `start_pos`. Writes last token's logits if `out_logits != nullptr`.
     bool prefill(const int32_t* tokens,
@@ -364,6 +400,7 @@ private:
     std::vector<float>        cur_;
     std::vector<float>        input_h_;
     std::vector<float>        state_;
+    std::vector<float>        prev_state_;
     std::vector<float>        loop_input_;
     std::vector<float>        residual_;
     std::vector<float>        normed_;
@@ -385,6 +422,7 @@ private:
     std::vector<float>        state_upd_buf_;
     std::vector<float>        logits_;
 
+    Dory2AdaptiveStats        adaptive_stats_{};
     int32_t                   num_threads_ = 1;
     int32_t                   cur_pos_     = 0;
     bool                      initialized_ = false;
