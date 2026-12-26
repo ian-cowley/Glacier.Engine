@@ -142,7 +142,7 @@ kernel void gemma4_ops(
         return;
     }
 
-    // Mode 2: KV scatter & DraftTree KV commit
+    // Mode 2: KV scatter & DraftTree KV commit (flags bit 4 = kv_fp16 storage in cache/verify buffers)
     if (pc.mode == 2u) {
         uint gid   = tid_grid.x;
         uint kvDim = pc.p0;
@@ -153,6 +153,8 @@ kernel void gemma4_ops(
         uint tok = gid / kvDim;
         uint d   = gid - tok * kvDim;
         const device uint* idx_buf = (const device uint*)buf_e;
+        bool kvFp16  = (pc.flags & 16u) != 0u;
+        bool srcFp16 = (pc.flags & 32u) != 0u;
 
         if (pc.sub_op == 0u) {
             uint dstSlot = tok;
@@ -160,17 +162,32 @@ kernel void gemma4_ops(
                 uint pos = hasE ? idx_buf[tok] : (pc.p3 + tok);
                 dstSlot = (pc.p2 > 0u) ? (pos % pc.p2) : pos;
             }
-            uint dstIdx = dstSlot * kvDim + d;
-            buf_c[dstIdx] = buf_a[gid];
-            buf_d[dstIdx] = buf_b[gid];
+            ulong dstIdx = ulong(dstSlot) * ulong(kvDim) + ulong(d);
+            if (kvFp16) {
+                if (srcFp16) {
+                    ((device half*)buf_c)[dstIdx] = ((const device half*)buf_a)[gid];
+                    ((device half*)buf_d)[dstIdx] = ((const device half*)buf_b)[gid];
+                } else {
+                    ((device half*)buf_c)[dstIdx] = half(buf_a[gid]);
+                    ((device half*)buf_d)[dstIdx] = half(buf_b[gid]);
+                }
+            } else {
+                buf_c[dstIdx] = buf_a[gid];
+                buf_d[dstIdx] = buf_b[gid];
+            }
         } else {
             uint srcNode = idx_buf[tok];
             uint dstPos  = pc.p3 + tok;
             uint dstSlot = (pc.p2 > 0u) ? (dstPos % pc.p2) : dstPos;
-            uint srcIdx  = srcNode * kvDim + d;
-            uint dstIdx  = dstSlot * kvDim + d;
-            buf_c[dstIdx] = buf_a[srcIdx];
-            buf_d[dstIdx] = buf_b[srcIdx];
+            ulong srcIdx = ulong(srcNode) * ulong(kvDim) + ulong(d);
+            ulong dstIdx = ulong(dstSlot) * ulong(kvDim) + ulong(d);
+            if (kvFp16) {
+                ((device half*)buf_c)[dstIdx] = ((const device half*)buf_a)[srcIdx];
+                ((device half*)buf_d)[dstIdx] = ((const device half*)buf_b)[srcIdx];
+            } else {
+                buf_c[dstIdx] = buf_a[srcIdx];
+                buf_d[dstIdx] = buf_b[srcIdx];
+            }
         }
         return;
     }

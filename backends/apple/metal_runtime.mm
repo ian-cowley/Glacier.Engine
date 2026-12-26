@@ -143,6 +143,45 @@ bool MetalRuntime::init(int device_ordinal, std::string* err) {
         caps_.supports_apple7  = ([chosen supportsFamily:kFamilyApple7] != NO);
         caps_.supports_metal4  = ([chosen supportsFamily:kFamilyMetal4] != NO);
         caps_.supports_metal3  = ([chosen supportsFamily:kFamilyMetal3] != NO);
+        caps_.supports_tensor_ops = false;
+        if (caps_.supports_metal4 && caps_.supports_apple10) {
+            // Runtime-verify MSL 4.0 + MetalPerformancePrimitives tensor_ops availability
+            static NSString* const kTensorProbeSrc =
+                @"#include <metal_stdlib>\n"
+                 "#include <metal_tensor>\n"
+                 "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                 "using namespace metal;\n"
+                 "using namespace mpp::tensor_ops;\n"
+                 "kernel void strix_tensor_probe(\n"
+                 "    device float* X [[buffer(0)]],\n"
+                 "    device float* Y [[buffer(1)]]) {\n"
+                 "    threadgroup half sW[16 * 16];\n"
+                 "    auto tW = tensor(sW, dextents<int32_t, 2>(16, 16));\n"
+                 "    auto tX = tensor(X, dextents<int32_t, 2>(16, 16), array<int, 2>({1, 16}));\n"
+                 "    matmul2d<matmul2d_descriptor(16, 16, static_cast<int>(dynamic_extent), false, true, true,\n"
+                 "             matmul2d_descriptor::mode::multiply_accumulate),\n"
+                 "             execution_simdgroups<4>> mm;\n"
+                 "    auto cT = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();\n"
+                 "    mm.run(tX, tW, cT);\n"
+                 "    auto tY = tensor(Y, dextents<int32_t, 2>(16, 16), array<int, 2>({1, 16}));\n"
+                 "    cT.store(tY);\n"
+                 "}\n";
+            MTLCompileOptions* probe_opts = [[MTLCompileOptions alloc] init];
+            probe_opts.languageVersion = static_cast<MTLLanguageVersion>(4u << 16);
+            NSError* probe_err = nil;
+            id<MTLLibrary> probe_lib = [chosen newLibraryWithSource:kTensorProbeSrc options:probe_opts error:&probe_err];
+            if (probe_lib) {
+                id<MTLFunction> probe_fn = [probe_lib newFunctionWithName:@"strix_tensor_probe"];
+                if (probe_fn) {
+                    NSError* pso_err = nil;
+                    id<MTLComputePipelineState> probe_pso = [chosen newComputePipelineStateWithFunction:probe_fn error:&pso_err];
+                    caps_.supports_tensor_ops = (probe_pso != nil);
+                }
+            } else if (probe_err) {
+                std::fprintf(stderr, "[strix-metal] Metal 4 tensor_ops probe skipped: %s\n",
+                             nsstring_to_std([probe_err localizedDescription]).c_str());
+            }
+        }
         caps_.thread_execution_width = kMetalSimdWidth;
         caps_.max_threads_per_threadgroup = static_cast<uint32_t>([chosen maxThreadsPerThreadgroup].width);
         caps_.max_threadgroup_memory_length = static_cast<uint32_t>([chosen maxThreadgroupMemoryLength]);
@@ -305,6 +344,10 @@ bool MetalRuntime::load_library_from_source(const std::string& msl_source,
         }
 
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (caps_.supports_tensor_ops) {
+            opts.languageVersion = static_cast<MTLLanguageVersion>(4u << 16);
+            opts.preprocessorMacros = @{ @"STRIX_METAL_HAS_TENSOR": @"1" };
+        }
         if ([opts respondsToSelector:@selector(setMathMode:)]) {
             // Preserve strict IEEE where needed or default fast math on Metal 3/4
         } else if ([opts respondsToSelector:@selector(setFastMathEnabled:)]) {
