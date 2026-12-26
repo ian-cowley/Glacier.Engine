@@ -1,0 +1,81 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// LeanAttention Stream-K Partial-Softmax Reduction (arXiv:2405.10480):
+//   - Combines n_splits partial attention outputs (partial_o[headIdx, sp, hd]) and
+//     running log-sum-exp stats (partial_ml[headIdx, sp, {m, l}]) into exact final output!
+//   - Dispatch: gx = batch * n_heads, local_size_x = 128
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t partial_o_addr;   // [batch * n_heads * n_splits, head_dim] F32
+    uint64_t partial_ml_addr;  // [batch * n_heads * n_splits, 2] F32 (m, l)
+    uint64_t out_addr;         // [batch * n_heads, head_dim] F32
+    uint     total_heads;      // batch * n_heads
+    uint     head_dim;
+    uint     n_splits;
+    uint     _pad;
+} pc;
+
+shared float sWeight[64];
+shared float sInvL;
+
+void main() {
+    uint headIdx = gl_WorkGroupID.x;
+    uint t       = gl_LocalInvocationID.x;
+    if (headIdx >= pc.total_heads) return;
+
+    uint nSplits = min(pc.n_splits, 64u);
+    uint hd      = pc.head_dim;
+
+    F32ROBuf PO = F32ROBuf(pc.partial_o_addr);
+    F32ROBuf ML = F32ROBuf(pc.partial_ml_addr);
+    F32Buf   YO = F32Buf(pc.out_addr);
+
+    if (t == 0u) {
+        float mMax = -1e30;
+        for (uint sp = 0u; sp < nSplits; ++sp) {
+            uint idx = headIdx * nSplits + sp;
+            float lSp = ML.d[idx * 2u + 1u];
+            if (lSp > 0.0) {
+                mMax = max(mMax, ML.d[idx * 2u + 0u]);
+            }
+        }
+        float lTot = 0.0;
+        for (uint sp = 0u; sp < nSplits; ++sp) {
+            uint idx = headIdx * nSplits + sp;
+            float lSp = ML.d[idx * 2u + 1u];
+            if (lSp > 0.0) {
+                float w = exp(ML.d[idx * 2u + 0u] - mMax);
+                sWeight[sp] = w;
+                lTot += lSp * w;
+            } else {
+                sWeight[sp] = 0.0;
+            }
+        }
+        sInvL = (lTot > 0.0) ? (1.0 / lTot) : 0.0;
+    }
+    barrier();
+
+    float invL = sInvL;
+    uint outOff = headIdx * hd;
+    for (uint s = 0u; s < 4u; ++s) {
+        uint d = t + s * 128u;
+        if (d < hd) {
+            float acc = 0.0;
+            for (uint sp = 0u; sp < nSplits; ++sp) {
+                float w = sWeight[sp];
+                if (w > 0.0) {
+                    uint poOff = (headIdx * nSplits + sp) * hd + d;
+                    acc += w * PO.d[poOff];
+                }
+            }
+            YO.d[outOff + d] = acc * invL;
+        }
+    }
+}

@@ -120,10 +120,60 @@ struct PcGemma4MoeQ4_0 {
     uint32_t mode;
     uint32_t _pad;
 };
+struct PcGemma4Tq3Pack {
+    uint64_t k_src_addr;
+    uint64_t v_src_addr;
+    uint64_t k_dst_addr;
+    uint64_t v_dst_addr;
+    uint64_t aux_idx_addr;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t count;
+    uint32_t swa_cap;
+    uint32_t base_pos;
+    uint32_t sub_op;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+struct PcGemma4AttnLean {
+    uint64_t q_addr;
+    uint64_t k_cache_addr;
+    uint64_t v_cache_addr;
+    uint64_t k_verify_addr;
+    uint64_t v_verify_addr;
+    uint64_t out_addr;
+    uint64_t partial_ml_addr;
+    uint64_t tree_mask_addr;
+    uint64_t node_pos_addr;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t base_pos;
+    uint32_t batch;
+    uint32_t sliding_window;
+    uint32_t flags;
+    uint32_t n_splits;
+    float    attn_scale;
+    float    softcap;
+    uint32_t verify_node_idx;
+    uint32_t _pad;
+};
+struct PcGemma4AttnReduce {
+    uint64_t partial_o_addr;
+    uint64_t partial_ml_addr;
+    uint64_t out_addr;
+    uint32_t total_heads;
+    uint32_t head_dim;
+    uint32_t n_splits;
+    uint32_t _pad;
+};
 #pragma pack(pop)
 
-static_assert(sizeof(PcGemma4Ops)     == 72,  "PcGemma4Ops must match gemma4_ops.comp");
-static_assert(sizeof(PcGemma4Attn)    == 104, "PcGemma4Attn must match gemma4_attn.comp");
+static_assert(sizeof(PcGemma4Ops)        == 72,  "PcGemma4Ops must match gemma4_ops.comp");
+static_assert(sizeof(PcGemma4Attn)       == 104, "PcGemma4Attn must match gemma4_attn.comp");
+static_assert(sizeof(PcGemma4Tq3Pack)    == 72,  "PcGemma4Tq3Pack must match gemma4_tq3_pack.comp");
+static_assert(sizeof(PcGemma4AttnLean)   == 120, "PcGemma4AttnLean must match gemma4_attn_lean.comp");
+static_assert(sizeof(PcGemma4AttnReduce) == 40,  "PcGemma4AttnReduce must match gemma4_attn_reduce.comp");
 static_assert(sizeof(PcGeglu)         == 40,  "PcGeglu must match geglu.comp");
 static_assert(sizeof(PcPleDirect)     == 64,  "PcPleDirect must match ple_direct_inject.comp");
 static_assert(sizeof(PcGemvNoXds)     == 40,  "PcGemvNoXds must match gemv_f32/f16/bf16.comp");
@@ -878,6 +928,10 @@ void Gemma4Runner::destroy_vulkan_resources() {
         rt_.destroy_pipeline(p_geglu_);
         rt_.destroy_pipeline(p_ple_direct_);
         rt_.destroy_pipeline(p_gemma4_attn_);
+        rt_.destroy_pipeline(p_gemma4_attn_f32_);
+        rt_.destroy_pipeline(p_gemma4_attn_lean_);
+        rt_.destroy_pipeline(p_gemma4_attn_reduce_);
+        rt_.destroy_pipeline(p_gemma4_tq3_pack_);
         rt_.destroy_pipeline(p_gemma4_ops_);
         rt_.destroy_pipeline(p_gemma4_moe_q4_0_);
         rt_.destroy_pipeline(p_gemv_f32_);
@@ -930,16 +984,18 @@ void Gemma4Runner::destroy_vulkan_resources() {
     vk_ffn_in_ = vk_ffn_gate_ = vk_ffn_up_ = vk_ffn_act_ = vk_ffn_out_ = {};
     vk_moe_in_ = vk_router_in_ = vk_router_logits_ = vk_router_probs_ = {};
     vk_moe_sg_ = vk_moe_su_ = vk_moe_act_ = vk_moe_exp_out_ = vk_moe_out_ = vk_moe_batch_in_ = vk_ffn_combined_ = {};
-    vk_ple_gate_ = vk_ple_proj_ = vk_out_norm_ = vk_logits_ = {};
-    vk_active_         = false;
-    vk_all_moe_direct_ = false;
-    vk_shaders_ready_  = false;
+    vk_ple_gate_ = vk_ple_proj_ = vk_out_norm_ = vk_logits_ = vk_lean_o_ = vk_lean_ml_ = {};
+    vk_active_           = false;
+    vk_all_moe_direct_   = false;
+    vk_shaders_ready_    = false;
+    vk_lean_attn_active_ = false;
 }
 
 bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
-    vk_active_         = false;
-    vk_all_moe_direct_ = false;
-    vk_shaders_ready_  = false;
+    vk_active_           = false;
+    vk_all_moe_direct_   = false;
+    vk_shaders_ready_    = false;
+    vk_lean_attn_active_ = false;
 #if STRIX_HAS_VULKAN
     if (opts.force_cpu) return false;
     if (const char* env = std::getenv("STRIX_GEMMA4_FORCE_CPU")) {
@@ -956,14 +1012,40 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         return false;
     }
 
-    const Gemma4Config& cfg = weights_.cfg;
+    Gemma4Config& cfg = weights_.cfg;
+    // Validate power-of-two head_dim <= 512 for 3-bit TurboQuant KV
+    bool tq3_head_dims_ok = opts.use_turboquant_kv;
+    if (tq3_head_dims_ok) {
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            const int32_t hd = kv_states_[static_cast<size_t>(l)].head_dim;
+            if (hd < 32 || hd > 512 || (hd & (hd - 1)) != 0) {
+                tq3_head_dims_ok = false;
+                break;
+            }
+        }
+    }
     const std::string sdir = opts.shader_dir.empty() ? std::string(STRIX_DEFAULT_SHADER_DIR) : opts.shader_dir;
     std::string perr;
     if (!sdir.empty()) {
-        p_geglu_           = rt_.create_pipeline_from_file(sdir + "/geglu.spv", sizeof(PcGeglu), 0, {}, &perr);
-        p_ple_direct_      = rt_.create_pipeline_from_file(sdir + "/ple_direct_inject.spv", sizeof(PcPleDirect), 0, {}, &perr);
-        p_gemma4_attn_     = rt_.create_pipeline_from_file(sdir + "/gemma4_attn.spv", sizeof(PcGemma4Attn), 0, {{0, cfg.kv_fp16 ? 1u : 0u}}, &perr);
-        p_gemma4_ops_      = rt_.create_pipeline_from_file(sdir + "/gemma4_ops.spv", sizeof(PcGemma4Ops), 0, {}, &perr);
+        p_geglu_              = rt_.create_pipeline_from_file(sdir + "/geglu.spv", sizeof(PcGeglu), 0, {}, &perr);
+        p_ple_direct_         = rt_.create_pipeline_from_file(sdir + "/ple_direct_inject.spv", sizeof(PcPleDirect), 0, {}, &perr);
+        p_gemma4_tq3_pack_    = rt_.create_pipeline_from_file(sdir + "/gemma4_tq3_pack.spv", sizeof(PcGemma4Tq3Pack), 0, {}, &perr);
+        p_gemma4_attn_reduce_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_reduce.spv", sizeof(PcGemma4AttnReduce), 0, {}, &perr);
+        const bool use_tq3_vk = tq3_head_dims_ok && p_gemma4_tq3_pack_.valid();
+        uint32_t kv_mode = use_tq3_vk ? 2u : (cfg.kv_fp16 ? 1u : 0u);
+        p_gemma4_attn_lean_   = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcGemma4AttnLean), 0, {{0, kv_mode}}, &perr);
+        if (use_tq3_vk && !p_gemma4_attn_lean_.valid()) {
+            // Graceful fallback to FP16 if lean TQ3 shader unavailable
+            kv_mode = cfg.kv_fp16 ? 1u : 0u;
+            p_gemma4_attn_lean_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcGemma4AttnLean), 0, {{0, kv_mode}}, &perr);
+        }
+        cfg.kv_turboquant     = (kv_mode == 2u) && p_gemma4_attn_lean_.valid();
+        if (cfg.kv_turboquant) {
+            cfg.kv_fp16 = false;
+        }
+        p_gemma4_attn_        = rt_.create_pipeline_from_file(sdir + "/gemma4_attn.spv", sizeof(PcGemma4Attn), 0, {{0, cfg.kv_fp16 ? 1u : 0u}}, &perr);
+        p_gemma4_attn_f32_    = rt_.create_pipeline_from_file(sdir + "/gemma4_attn.spv", sizeof(PcGemma4Attn), 0, {{0, 0u}}, &perr);
+        p_gemma4_ops_         = rt_.create_pipeline_from_file(sdir + "/gemma4_ops.spv", sizeof(PcGemma4Ops), 0, {}, &perr);
         p_gemma4_moe_q4_0_ = rt_.create_pipeline_from_file(sdir + "/gemma4_moe_q4_0.spv", sizeof(PcGemma4MoeQ4_0), 32, {}, &perr);
         p_gemv_f32_        = rt_.create_pipeline_from_file(sdir + "/gemv_f32.spv", sizeof(PcGemvNoXds), 32, {{0, 1u}}, &perr);
         p_gemv_f16_        = rt_.create_pipeline_from_file(sdir + "/gemv_f16.spv", sizeof(PcGemvNoXds), 32, {{0, 1u}}, &perr);
@@ -1111,9 +1193,11 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         }
         const Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
         if (kv.owns_cache) {
+            const uint64_t slot_b = cfg.kv_turboquant
+                ? static_cast<uint64_t>(Gemma4Config::tq3_slot_bytes(kv.head_dim))
+                : (static_cast<uint64_t>(kv.head_dim) * kv_elem_bytes);
             est_kv_bytes += 2ULL * static_cast<uint64_t>(kv.kv_capacity) *
-                            static_cast<uint64_t>(kv.n_kv_heads) *
-                            static_cast<uint64_t>(kv.head_dim) * kv_elem_bytes;
+                            static_cast<uint64_t>(kv.n_kv_heads) * slot_b;
         }
     }
     const uint64_t dev_vram = rt_.caps().device_local_bytes;
@@ -1221,16 +1305,15 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
             }
         }
 
-        // Device KV buffers for owning layers (compact SWA ring-buffer capacity + optional FP16)
+        // Device KV buffers for owning layers (compact SWA ring-buffer capacity + FP16 or 3-bit TurboQuant)
         Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
         if (kv.owns_cache && upload_ok) {
-            const size_t cache_elems = static_cast<size_t>(kv.kv_capacity) *
-                                       static_cast<size_t>(kv.n_kv_heads) *
-                                       static_cast<size_t>(kv.head_dim);
+            const size_t cache_bytes = cfg.kv_turboquant
+                ? (static_cast<size_t>(kv.kv_capacity) * static_cast<size_t>(kv.n_kv_heads) * Gemma4Config::tq3_slot_bytes(kv.head_dim))
+                : (static_cast<size_t>(kv.kv_capacity) * static_cast<size_t>(kv.n_kv_heads) * static_cast<size_t>(kv.head_dim) * kv_elem_bytes);
             const size_t ver_elems   = static_cast<size_t>(DraftTree::kMaxNodes) *
                                        static_cast<size_t>(kv.n_kv_heads) *
                                        static_cast<size_t>(kv.head_dim);
-            const size_t cache_bytes = cache_elems * kv_elem_bytes;
             const size_t ver_bytes   = ver_elems * sizeof(float);
             kv.vk_k_cache  = vk_scratch_arena_.alloc_zeroed(cache_bytes, 256);
             kv.vk_v_cache  = vk_scratch_arena_.alloc_zeroed(cache_bytes, 256);
@@ -1299,6 +1382,13 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         vk_ple_proj_      = vk_scratch_arena_.alloc_zeroed(d_bytes, 256);
         vk_out_norm_      = vk_scratch_arena_.alloc_zeroed(d_bytes, 256);
         vk_logits_        = vk_scratch_arena_.alloc_zeroed(logit_bytes, 256);
+        // LeanAttention Stream-K partial-softmax scratch (bounded to 1024 split-heads -> <= 2 MiB!)
+        if (p_gemma4_attn_lean_.valid() && p_gemma4_attn_reduce_.valid()) {
+            constexpr size_t kMaxLeanTasks = 1024ULL;
+            vk_lean_o_  = vk_scratch_arena_.alloc_zeroed(kMaxLeanTasks * static_cast<size_t>(max_head_dim) * sizeof(float), 256);
+            vk_lean_ml_ = vk_scratch_arena_.alloc_zeroed(kMaxLeanTasks * 2ULL * sizeof(float), 256);
+            vk_lean_attn_active_ = vk_lean_o_.valid() && vk_lean_ml_.valid();
+        }
 
         vk_cb_ = rt_.alloc_command_buffer();
         upload_ok = vk_x_host_.valid() && vk_logits_host_.valid() && vk_x_.valid() &&
@@ -3366,7 +3456,8 @@ bool Gemma4Runner::init_loaded_archive(const Gemma4LoadOptions& opts, std::strin
         }
     }
 
-    weights_.cfg.kv_fp16 = opts.use_fp16_kv;
+    weights_.cfg.kv_fp16       = opts.use_fp16_kv;
+    weights_.cfg.kv_turboquant = false;
 
     // Initialize optional Vulkan runtime & shaders (or Apple Metal 4 when Vulkan unavailable)
     (void)init_vulkan_resources(opts);
@@ -3375,8 +3466,10 @@ bool Gemma4Runner::init_loaded_archive(const Gemma4LoadOptions& opts, std::strin
     }
     if (mtl_active_) {
         weights_.cfg.kv_fp16 = mtl_kv_fp16_;
+        weights_.cfg.kv_turboquant = mtl_kv_tq3_;
     } else if (!vk_active_) {
         weights_.cfg.kv_fp16 = false;
+        weights_.cfg.kv_turboquant = false;
         // Allocate host KV buffers only when CPU fallback will use them (avoids duplicate GBs on Vulkan/Metal!)
         for (int32_t l = 0; l < cfg.n_layers; ++l) {
             Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
@@ -3932,10 +4025,11 @@ void Gemma4Runner::run_moe_cpu(int32_t layer_idx) {
 Gemma4KvMemoryStats Gemma4Runner::kv_memory_stats() const noexcept {
     Gemma4KvMemoryStats st{};
     const Gemma4Config& cfg = weights_.cfg;
-    st.sliding_window = cfg.sliding_window;
-    st.max_seq_len    = cfg.max_seq_len;
-    st.kv_fp16        = cfg.kv_fp16;
-    st.kv_turboquant  = mtl_active_ && mtl_kv_tq3_;
+    st.sliding_window    = cfg.sliding_window;
+    st.max_seq_len       = cfg.max_seq_len;
+    st.kv_fp16           = cfg.kv_fp16;
+    st.kv_turboquant     = (mtl_active_ && mtl_kv_tq3_) || cfg.kv_turboquant;
+    st.lean_attn_streamk = vk_lean_attn_active_;
     const uint64_t elem_bytes = cfg.kv_fp16 ? sizeof(uint16_t) : sizeof(float);
     bool any_host = false;
     for (int32_t l = 0; l < cfg.n_layers && l < static_cast<int32_t>(kv_states_.size()); ++l) {
@@ -3951,8 +4045,11 @@ Gemma4KvMemoryStats Gemma4Runner::kv_memory_stats() const noexcept {
         }
         if (lw.is_swa) ++st.swa_layers;
         else ++st.global_layers;
-        if (st.kv_turboquant) {
+        if (mtl_active_ && mtl_kv_tq3_) {
             const uint64_t slot_bytes = (1ULL + 3ULL * (static_cast<uint64_t>(kv.head_dim) / 32ULL)) * sizeof(uint32_t);
+            st.actual_kv_bytes += 2ULL * static_cast<uint64_t>(kv.kv_capacity) * static_cast<uint64_t>(kv.n_kv_heads) * slot_bytes;
+        } else if (cfg.kv_turboquant) {
+            const uint64_t slot_bytes = static_cast<uint64_t>(Gemma4Config::tq3_slot_bytes(kv.head_dim));
             st.actual_kv_bytes += 2ULL * static_cast<uint64_t>(kv.kv_capacity) * static_cast<uint64_t>(kv.n_kv_heads) * slot_bytes;
         } else {
             const uint64_t cap_elems = static_cast<uint64_t>(kv.kv_capacity) *
@@ -3966,6 +4063,110 @@ Gemma4KvMemoryStats Gemma4Runner::kv_memory_stats() const noexcept {
     }
     st.host_kv_released = (vk_active_ || mtl_active_) && !any_host;
     return st;
+}
+
+void Gemma4Runner::dispatch_gemma4_attn_vk(uint64_t q_bda,
+                                           uint64_t k_cache_bda,
+                                           uint64_t v_cache_bda,
+                                           uint64_t k_verify_bda,
+                                           uint64_t v_verify_bda,
+                                           uint64_t out_bda,
+                                           uint64_t tree_mask_bda,
+                                           uint64_t node_pos_bda,
+                                           uint32_t n_heads,
+                                           uint32_t n_kv_heads,
+                                           uint32_t head_dim,
+                                           uint32_t base_pos,
+                                           uint32_t batch,
+                                           uint32_t sliding_window,
+                                           uint32_t flags,
+                                           float    attn_scale,
+                                           float    softcap,
+                                           uint32_t verify_node_idx) {
+#if STRIX_HAS_VULKAN
+    const uint32_t total_heads = batch * n_heads;
+    if (total_heads == 0u) return;
+
+    if (p_gemma4_attn_lean_.valid()) {
+        const bool is_tree = (flags & 1u) != 0u;
+        const bool only_comm = (flags & 16u) != 0u;
+        const uint32_t eff_end = (is_tree || only_comm) ? base_pos : (base_pos + batch);
+        const uint32_t eff_len = (sliding_window > 0u) ? std::min<uint32_t>(eff_end, sliding_window) : eff_end;
+
+        constexpr uint32_t kMaxLeanTasks = 1024u;
+        uint32_t n_splits = 1u;
+        if (vk_lean_attn_active_ && total_heads <= kMaxLeanTasks && eff_len >= 512u) {
+            const uint32_t max_sp = std::min<uint32_t>(32u, kMaxLeanTasks / total_heads);
+            const uint32_t desired = std::max<uint32_t>(1u, (eff_len + 511u) / 512u);
+            n_splits = std::min<uint32_t>(max_sp, desired);
+            if (n_splits < 2u) n_splits = 1u;
+        }
+
+        PcGemma4AttnLean pcl{};
+        pcl.q_addr          = q_bda;
+        pcl.k_cache_addr    = k_cache_bda;
+        pcl.v_cache_addr    = v_cache_bda;
+        pcl.k_verify_addr   = k_verify_bda;
+        pcl.v_verify_addr   = v_verify_bda;
+        pcl.out_addr        = (n_splits > 1u) ? vk_lean_o_.bda : out_bda;
+        pcl.partial_ml_addr = (n_splits > 1u) ? vk_lean_ml_.bda : 0ULL;
+        pcl.tree_mask_addr  = tree_mask_bda;
+        pcl.node_pos_addr   = node_pos_bda;
+        pcl.n_heads         = n_heads;
+        pcl.n_kv_heads      = n_kv_heads;
+        pcl.head_dim        = head_dim;
+        pcl.base_pos        = base_pos;
+        pcl.batch           = batch;
+        pcl.sliding_window  = sliding_window;
+        pcl.flags           = flags;
+        pcl.n_splits        = n_splits;
+        pcl.attn_scale      = attn_scale;
+        pcl.softcap         = softcap;
+        pcl.verify_node_idx = verify_node_idx;
+        pcl._pad            = 0u;
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_lean_, &pcl, sizeof(pcl), total_heads * n_splits, 1u, 1u);
+
+        if (n_splits > 1u) {
+            rt_.cmd_barrier_compute(vk_cb_);
+            PcGemma4AttnReduce pcr{};
+            pcr.partial_o_addr  = vk_lean_o_.bda;
+            pcr.partial_ml_addr = vk_lean_ml_.bda;
+            pcr.out_addr        = out_bda;
+            pcr.total_heads     = total_heads;
+            pcr.head_dim        = head_dim;
+            pcr.n_splits        = n_splits;
+            pcr._pad            = 0u;
+            rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_reduce_, &pcr, sizeof(pcr), total_heads, 1u, 1u);
+        }
+        return;
+    }
+
+    PcGemma4Attn pca{};
+    pca.q_addr         = q_bda;
+    pca.k_cache_addr   = k_cache_bda;
+    pca.v_cache_addr   = v_cache_bda;
+    pca.k_verify_addr  = k_verify_bda;
+    pca.v_verify_addr  = v_verify_bda;
+    pca.out_addr       = out_bda;
+    pca.tree_mask_addr = tree_mask_bda;
+    pca.node_pos_addr  = node_pos_bda;
+    pca.n_heads        = n_heads;
+    pca.n_kv_heads     = n_kv_heads;
+    pca.head_dim       = head_dim;
+    pca.base_pos       = base_pos;
+    pca.batch          = batch;
+    pca.sliding_window = sliding_window;
+    pca.flags          = flags;
+    pca.attn_scale     = attn_scale;
+    pca.softcap        = softcap;
+    pca._pad           = verify_node_idx;
+    rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_, &pca, sizeof(pca), total_heads, 1u, 1u);
+#else
+    (void)q_bda; (void)k_cache_bda; (void)v_cache_bda; (void)k_verify_bda; (void)v_verify_bda;
+    (void)out_bda; (void)tree_mask_bda; (void)node_pos_bda; (void)n_heads; (void)n_kv_heads;
+    (void)head_dim; (void)base_pos; (void)batch; (void)sliding_window; (void)flags;
+    (void)attn_scale; (void)softcap; (void)verify_node_idx;
+#endif
 }
 
 bool Gemma4Runner::dispatch_gemv_vk(VkCommandBuffer cb,
@@ -4104,16 +4305,32 @@ bool Gemma4Runner::commit_verify_path_vulkan(const int32_t* accept_nodes,
         const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(l)];
         const uint32_t kv_dim  = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
         const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
-        const uint32_t total   = static_cast<uint32_t>(n_accept) * kv_dim;
-        const uint32_t commit_sub_op = weights_.cfg.kv_fp16 ? 3u : 1u;
-        PcGemma4Ops pc{
-            kv.vk_k_verify.bda, kv.vk_v_verify.bda,
-            kv.vk_k_cache.bda,  kv.vk_v_cache.bda,
-            vk_accept_nodes_host_.bda,
-            2u, commit_sub_op, kv_dim, static_cast<uint32_t>(n_accept), swa_cap, static_cast<uint32_t>(start_pos),
-            0.0f, 0.0f
-        };
-        rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u);
+        if (weights_.cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
+            PcGemma4Tq3Pack pcq{
+                kv.vk_k_verify.bda, kv.vk_v_verify.bda,
+                kv.vk_k_cache.bda,  kv.vk_v_cache.bda,
+                vk_accept_nodes_host_.bda,
+                static_cast<uint32_t>(kv.n_kv_heads),
+                static_cast<uint32_t>(kv.head_dim),
+                static_cast<uint32_t>(n_accept),
+                swa_cap,
+                static_cast<uint32_t>(start_pos),
+                1u, 0u, 0u
+            };
+            rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
+                             static_cast<uint32_t>(n_accept) * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
+        } else {
+            const uint32_t total   = static_cast<uint32_t>(n_accept) * kv_dim;
+            const uint32_t commit_sub_op = weights_.cfg.kv_fp16 ? 3u : 1u;
+            PcGemma4Ops pc{
+                kv.vk_k_verify.bda, kv.vk_v_verify.bda,
+                kv.vk_k_cache.bda,  kv.vk_v_cache.bda,
+                vk_accept_nodes_host_.bda,
+                2u, commit_sub_op, kv_dim, static_cast<uint32_t>(n_accept), swa_cap, static_cast<uint32_t>(start_pos),
+                0.0f, 0.0f
+            };
+            rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u);
+        }
     }
     rt_.cmd_barrier_compute(vk_cb_);
     rt_.end_cmd(vk_cb_);
@@ -4289,10 +4506,19 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (b_kv_dim + 255u) / 256u, 1u, 1u);
             } else {
                 const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
-                const uint32_t scat_sub = cfg.kv_fp16 ? 2u : 0u;
-                PcGemma4Ops pcs{vk_k_.bda, vk_v_.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0,
-                                2u, scat_sub, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0.0f, 0.0f};
-                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (b_kv_dim + 255u) / 256u, 1u, 1u);
+                if (cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
+                    PcGemma4Tq3Pack pcq{
+                        vk_k_.bda, vk_v_.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
+                        n_kv_heads, head_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos),
+                        0u, 0u, 0u
+                    };
+                    rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq), u_batch * n_kv_heads, 1u, 1u);
+                } else {
+                    const uint32_t scat_sub = cfg.kv_fp16 ? 2u : 0u;
+                    PcGemma4Ops pcs{vk_k_.bda, vk_v_.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0,
+                                    2u, scat_sub, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0.0f, 0.0f};
+                    rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (b_kv_dim + 255u) / 256u, 1u, 1u);
+                }
             }
             rt_.cmd_barrier_compute(vk_cb_);
         } else {
@@ -4300,31 +4526,28 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             rt_.cmd_barrier_compute(vk_cb_);
         }
 
-        // 3. Parallel Batched Attention (SWA / Global + DraftTree ancestor_mask or staged causal mask)
+        // 3. Parallel Batched Attention (SWA / Global + LeanAttention Stream-K + optional 3-bit TurboQuant)
         const Gemma4LayerKvState& kv_src = kv_states_[static_cast<size_t>(kv_src_layer)];
-        {
-            PcGemma4Attn pca{};
-            pca.q_addr         = vk_q_.bda;
-            pca.k_cache_addr   = kv_src.vk_k_cache.bda;
-            pca.v_cache_addr   = kv_src.vk_v_cache.bda;
-            pca.k_verify_addr  = attn_use_tree ? kv_src.vk_k_verify.bda : 0ULL;
-            pca.v_verify_addr  = attn_use_tree ? kv_src.vk_v_verify.bda : 0ULL;
-            pca.out_addr       = vk_attn_out_.bda;
-            pca.tree_mask_addr = is_tree_verify ? vk_tree_mask_host_.bda
-                                                : (use_swa_staging ? vk_causal_mask_host_.bda : 0ULL);
-            pca.node_pos_addr  = is_tree_verify ? vk_node_pos_host_.bda : 0ULL;
-            pca.n_heads        = n_heads;
-            pca.n_kv_heads     = static_cast<uint32_t>(kv_src.n_kv_heads);
-            pca.head_dim       = static_cast<uint32_t>(kv_src.head_dim);
-            pca.base_pos       = static_cast<uint32_t>(base_pos);
-            pca.batch          = u_batch;
-            pca.sliding_window = (lw.is_swa && cfg.sliding_window > 0) ? static_cast<uint32_t>(cfg.sliding_window) : 0u;
-            pca.flags          = attn_use_tree ? 1u : 0u; // bit0: tree/verify parallel batch
-            pca.attn_scale     = 1.0f;
-            pca.softcap        = cfg.attn_logit_softcapping;
-            pca._pad           = 0u;
-            rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_, &pca, sizeof(pca), u_batch * n_heads, 1u, 1u);
-        }
+        dispatch_gemma4_attn_vk(
+            vk_q_.bda,
+            kv_src.vk_k_cache.bda,
+            kv_src.vk_v_cache.bda,
+            attn_use_tree ? kv_src.vk_k_verify.bda : 0ULL,
+            attn_use_tree ? kv_src.vk_v_verify.bda : 0ULL,
+            vk_attn_out_.bda,
+            is_tree_verify ? vk_tree_mask_host_.bda
+                           : (use_swa_staging ? vk_causal_mask_host_.bda : 0ULL),
+            is_tree_verify ? vk_node_pos_host_.bda : 0ULL,
+            n_heads,
+            static_cast<uint32_t>(kv_src.n_kv_heads),
+            static_cast<uint32_t>(kv_src.head_dim),
+            static_cast<uint32_t>(base_pos),
+            u_batch,
+            (lw.is_swa && cfg.sliding_window > 0) ? static_cast<uint32_t>(cfg.sliding_window) : 0u,
+            attn_use_tree ? 1u : 0u,
+            1.0f,
+            cfg.attn_logit_softcapping,
+            0u);
         rt_.cmd_barrier_compute(vk_cb_);
 
         // 4. Batched output proj + optional post_attention_norm + residual add
@@ -4654,10 +4877,20 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             if (!kv.owns_cache || !lw.is_swa || cfg.sliding_window <= 0) continue;
             const uint32_t total_kv_dim = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
             const uint32_t swa_cap = static_cast<uint32_t>(kv.kv_capacity);
-            const uint32_t total   = u_batch * total_kv_dim;
-            PcGemma4Ops pcs{kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0,
-                            2u, scat_sub, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0.0f, 0.0f};
-            rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (total + 255u) / 256u, 1u, 1u);
+            if (cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
+                PcGemma4Tq3Pack pcq{
+                    kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
+                    static_cast<uint32_t>(kv.n_kv_heads), static_cast<uint32_t>(kv.head_dim),
+                    u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0u, 0u, 0u
+                };
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
+                                 u_batch * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
+            } else {
+                const uint32_t total = u_batch * total_kv_dim;
+                PcGemma4Ops pcs{kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0,
+                                2u, scat_sub, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0.0f, 0.0f};
+                rt_.cmd_dispatch(vk_cb_, p_gemma4_ops_, &pcs, sizeof(pcs), (total + 255u) / 256u, 1u, 1u);
+            }
         }
         rt_.cmd_barrier_compute(vk_cb_);
     }
@@ -6602,7 +6835,7 @@ bool Gemma4Runner::mtp_step_vulkan(int32_t pos, int32_t tok_id, const float* pre
         pca.flags = 0u;
         pca.attn_scale = mtp_.attn_scale;
         pca.softcap = 0.0f;
-        rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_, &pca, sizeof(pca), uH, 1u, 1u);
+        rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_f32_.valid() ? p_gemma4_attn_f32_ : p_gemma4_attn_, &pca, sizeof(pca), uH, 1u, 1u);
         rt_.cmd_barrier_compute(vk_cb_);
 
         dispatch_gemv_vk(vk_cb_, mtp_.attn_output.type, mtp_.attn_output.bda, vk_attn_out_.bda, vk_attn_proj_.bda, static_cast<int32_t>(uQ), E, 0u, 1);
@@ -7059,29 +7292,25 @@ bool Gemma4Runner::mtp_assistant_step_vulkan(int32_t q_pos, int32_t tok_id, cons
         rt_.cmd_barrier_compute(vk_cb_);
 
         const Gemma4LayerKvState& src_kv = kv_states_[static_cast<size_t>(al.src_kv_layer)];
-        {
-            PcGemma4Attn pca{};
-            pca.q_addr         = mtp_.vk_assist_q.bda;
-            pca.k_cache_addr   = src_kv.vk_k_cache.bda;
-            pca.v_cache_addr   = src_kv.vk_v_cache.bda;
-            pca.k_verify_addr  = 0ULL;
-            pca.v_verify_addr  = 0ULL;
-            pca.out_addr       = mtp_.vk_assist_attn_out.bda;
-            pca.tree_mask_addr = 0ULL;
-            pca.node_pos_addr  = 0ULL;
-            pca.n_heads        = uH;
-            pca.n_kv_heads     = uKvH;
-            pca.head_dim       = uHd;
-            pca.base_pos       = static_cast<uint32_t>(q_pos);
-            pca.batch          = 1u;
-            pca.sliding_window = (al.is_swa && mtp_.assist_sliding_window > 0)
-                ? static_cast<uint32_t>(mtp_.assist_sliding_window) : 0u;
-            pca.flags          = 16u; // onlyCommitted: [winStart .. q_pos - 1]
-            pca.attn_scale     = mtp_.attn_scale;
-            pca.softcap        = 0.0f;
-            pca._pad           = 0u;
-            rt_.cmd_dispatch(vk_cb_, p_gemma4_attn_, &pca, sizeof(pca), uH, 1u, 1u);
-        }
+        dispatch_gemma4_attn_vk(
+            mtp_.vk_assist_q.bda,
+            src_kv.vk_k_cache.bda,
+            src_kv.vk_v_cache.bda,
+            0ULL,
+            0ULL,
+            mtp_.vk_assist_attn_out.bda,
+            0ULL,
+            0ULL,
+            uH,
+            uKvH,
+            uHd,
+            static_cast<uint32_t>(q_pos),
+            1u,
+            (al.is_swa && mtp_.assist_sliding_window > 0) ? static_cast<uint32_t>(mtp_.assist_sliding_window) : 0u,
+            16u, // onlyCommitted: [winStart .. q_pos - 1]
+            mtp_.attn_scale,
+            0.0f,
+            0u);
         rt_.cmd_barrier_compute(vk_cb_);
 
         dispatch_gemv_vk(vk_cb_, al.attn_output.type, al.attn_output.bda,

@@ -1590,6 +1590,312 @@ void test_gemma4_assistant_mtp_parity() {
 #endif
 }
 
+#if STRIX_HAS_VULKAN
+void test_vulkan_lean_attn_and_turboquant_parity() {
+    std::printf("[test] D3. Vulkan LeanAttention Stream-K & 3-bit TurboQuant KV Parity...\n");
+
+    strix::VkRuntime rt;
+    std::string vk_err;
+    if (!rt.init(0, &vk_err)) {
+        std::printf("[skip] D3. Vulkan device unavailable (%s).\n", vk_err.c_str());
+        return;
+    }
+
+    const std::string sdir = STRIX_DEFAULT_SHADER_DIR;
+    struct PcAttnRef {
+        uint64_t q_addr, k_cache_addr, v_cache_addr, k_verify_addr, v_verify_addr, out_addr, tree_mask_addr, node_pos_addr;
+        uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags;
+        float attn_scale, softcap;
+        uint32_t _pad;
+    };
+    struct PcTq3Pack {
+        uint64_t k_src_addr, v_src_addr, k_dst_addr, v_dst_addr, aux_idx_addr;
+        uint32_t n_kv_heads, head_dim, count, swa_cap, base_pos, sub_op, _pad0, _pad1;
+    };
+    struct PcAttnLean {
+        uint64_t q_addr, k_cache_addr, v_cache_addr, k_verify_addr, v_verify_addr, out_addr, partial_ml_addr, tree_mask_addr, node_pos_addr;
+        uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, n_splits;
+        float attn_scale, softcap;
+        uint32_t verify_node_idx, _pad;
+    };
+    struct PcAttnReduce {
+        uint64_t partial_o_addr, partial_ml_addr, out_addr;
+        uint32_t total_heads, head_dim, n_splits, _pad;
+    };
+
+    std::string perr;
+    auto p_ref_f32  = rt.create_pipeline_from_file(sdir + "/gemma4_attn.spv",        sizeof(PcAttnRef),    0, {{0, 0u}}, &perr);
+    auto p_ref_f16  = rt.create_pipeline_from_file(sdir + "/gemma4_attn.spv",        sizeof(PcAttnRef),    0, {{0, 1u}}, &perr);
+    auto p_lean_f16 = rt.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv",   sizeof(PcAttnLean),   0, {{0, 1u}}, &perr);
+    auto p_lean_tq3 = rt.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv",   sizeof(PcAttnLean),   0, {{0, 2u}}, &perr);
+    auto p_reduce   = rt.create_pipeline_from_file(sdir + "/gemma4_attn_reduce.spv", sizeof(PcAttnReduce), 0, {},        &perr);
+    auto p_tq3_pack = rt.create_pipeline_from_file(sdir + "/gemma4_tq3_pack.spv",    sizeof(PcTq3Pack),    0, {},        &perr);
+
+    EXPECT_TRUE(p_ref_f32.valid() && p_ref_f16.valid() && p_lean_f16.valid() &&
+                p_lean_tq3.valid() && p_reduce.valid() && p_tq3_pack.valid(),
+                "all D3 Vulkan shaders (gemma4_attn_lean, gemma4_attn_reduce, gemma4_tq3_pack) loaded");
+    if (p_ref_f32.valid() && p_ref_f16.valid() && p_lean_f16.valid() &&
+        p_lean_tq3.valid() && p_reduce.valid() && p_tq3_pack.valid()) {
+        constexpr uint32_t kSeq     = 2048u;
+        constexpr uint32_t kH       = 8u;
+        constexpr uint32_t kKvH     = 2u;
+        constexpr uint32_t kHd      = 512u;
+        constexpr uint32_t kSplits  = 8u;
+        constexpr float    kSoftcap = 50.0f;
+
+        auto f32_to_f16 = [](float f) -> uint16_t {
+            uint32_t x = 0;
+            std::memcpy(&x, &f, 4);
+            const uint32_t s = (x >> 16) & 0x8000u;
+            int32_t e = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+            uint32_t m = x & 0x007FFFFFu;
+            if (e <= 0) return static_cast<uint16_t>(s);
+            if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+            return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | (m >> 13));
+        };
+
+        std::vector<float> q_host(kH * kHd);
+        std::vector<float> k_f32_host(kSeq * kKvH * kHd);
+        std::vector<float> v_f32_host(kSeq * kKvH * kHd);
+        std::vector<uint16_t> k_f16_host(kSeq * kKvH * kHd);
+        std::vector<uint16_t> v_f16_host(kSeq * kKvH * kHd);
+
+        uint64_t rng = 0x20261226A5A55A5AULL;
+        auto next_f = [&]() -> float {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            const uint64_t r = rng * 2685821657736338717ULL;
+            return (static_cast<float>(r & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+        };
+        for (float& x : q_host) x = next_f();
+        for (size_t i = 0; i < k_f32_host.size(); ++i) {
+            const float kv = next_f();
+            const float vv = next_f();
+            k_f32_host[i] = kv;
+            v_f32_host[i] = vv;
+            k_f16_host[i] = f32_to_f16(kv);
+            v_f16_host[i] = f32_to_f16(vv);
+        }
+        // Inject a sharp needle key at position 1337 to test non-uniform softmax attention under TQ3!
+        for (uint32_t kvh = 0; kvh < kKvH; ++kvh) {
+            for (uint32_t d = 0; d < kHd; ++d) {
+                const float nkv = q_host[(kvh * (kH / kKvH)) * kHd + d] * 2.5f;
+                const size_t off = (1337ULL * kKvH + kvh) * kHd + d;
+                k_f32_host[off] = nkv;
+                k_f16_host[off] = f32_to_f16(nkv);
+            }
+        }
+
+        const size_t q_bytes   = q_host.size() * sizeof(float);
+        const size_t f32_bytes = k_f32_host.size() * sizeof(float);
+        const size_t f16_bytes = k_f16_host.size() * sizeof(uint16_t);
+        const size_t tq3_bytes = static_cast<size_t>(kSeq) * kKvH * strix::Gemma4Config::tq3_slot_bytes(kHd);
+        EXPECT_TRUE(tq3_bytes * 5ULL < f16_bytes, "TQ3 KV is >5.0x smaller than FP16 KV at head_dim=512");
+
+        auto b_q     = rt.alloc_buffer(q_bytes,   true, false);
+        auto b_kf32  = rt.alloc_buffer(f32_bytes, true, false);
+        auto b_vf32  = rt.alloc_buffer(f32_bytes, true, false);
+        auto b_kf16  = rt.alloc_buffer(f16_bytes, true, false);
+        auto b_vf16  = rt.alloc_buffer(f16_bytes, true, false);
+        auto b_ktq3  = rt.alloc_buffer(tq3_bytes, true, false);
+        auto b_vtq3  = rt.alloc_buffer(tq3_bytes, true, false);
+        auto b_oref32= rt.alloc_buffer(q_bytes,   true, false);
+        auto b_oref16= rt.alloc_buffer(q_bytes,   true, false);
+        auto b_ol16  = rt.alloc_buffer(q_bytes,   true, false);
+        auto b_oltq3 = rt.alloc_buffer(q_bytes,   true, false);
+        auto b_po    = rt.alloc_buffer(kH * kSplits * kHd * sizeof(float), true, false);
+        auto b_pml   = rt.alloc_buffer(kH * kSplits * 2u * sizeof(float),  true, false);
+
+        rt.upload_to_buffer(b_q,    q_host.data(),     q_bytes);
+        rt.upload_to_buffer(b_kf32, k_f32_host.data(), f32_bytes);
+        rt.upload_to_buffer(b_vf32, v_f32_host.data(), f32_bytes);
+        rt.upload_to_buffer(b_kf16, k_f16_host.data(), f16_bytes);
+        rt.upload_to_buffer(b_vf16, v_f16_host.data(), f16_bytes);
+
+        VkCommandBuffer cb = rt.alloc_command_buffer();
+        rt.begin_cmd(cb, true);
+
+        // 1. Pack TQ3 KV from F32
+        PcTq3Pack pcp{b_kf32.bda, b_vf32.bda, b_ktq3.bda, b_vtq3.bda, 0ULL, kKvH, kHd, kSeq, 0u, 0u, 0u, 0u, 0u};
+        rt.cmd_dispatch(cb, p_tq3_pack, &pcp, sizeof(pcp), kSeq * kKvH, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+
+        // 2. Reference F32 & FP16 attention
+        PcAttnRef pcr32{b_q.bda, b_kf32.bda, b_vf32.bda, 0ULL, 0ULL, b_oref32.bda, 0ULL, 0ULL,
+                        kH, kKvH, kHd, kSeq - 1u, 1u, 0u, 0u, 1.0f, kSoftcap, 0u};
+        rt.cmd_dispatch(cb, p_ref_f32, &pcr32, sizeof(pcr32), kH, 1u, 1u);
+
+        PcAttnRef pcr16 = pcr32;
+        pcr16.k_cache_addr = b_kf16.bda;
+        pcr16.v_cache_addr = b_vf16.bda;
+        pcr16.out_addr     = b_oref16.bda;
+        rt.cmd_dispatch(cb, p_ref_f16, &pcr16, sizeof(pcr16), kH, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+
+        // 3. LeanAttention Stream-K FP16 (n_splits = 8) + Reduce
+        PcAttnLean pcl16{b_q.bda, b_kf16.bda, b_vf16.bda, 0ULL, 0ULL, b_po.bda, b_pml.bda, 0ULL, 0ULL,
+                         kH, kKvH, kHd, kSeq - 1u, 1u, 0u, 0u, kSplits, 1.0f, kSoftcap, 0u, 0u};
+        rt.cmd_dispatch(cb, p_lean_f16, &pcl16, sizeof(pcl16), kH * kSplits, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        PcAttnReduce pcred16{b_po.bda, b_pml.bda, b_ol16.bda, kH, kHd, kSplits, 0u};
+        rt.cmd_dispatch(cb, p_reduce, &pcred16, sizeof(pcred16), kH, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+
+        // 4. TurboQuant 3-bit + LeanAttention Stream-K (n_splits = 8) + Reduce
+        PcAttnLean pcltq = pcl16;
+        pcltq.k_cache_addr = b_ktq3.bda;
+        pcltq.v_cache_addr = b_vtq3.bda;
+        rt.cmd_dispatch(cb, p_lean_tq3, &pcltq, sizeof(pcltq), kH * kSplits, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        PcAttnReduce pcredtq{b_po.bda, b_pml.bda, b_oltq3.bda, kH, kHd, kSplits, 0u};
+        rt.cmd_dispatch(cb, p_reduce, &pcredtq, sizeof(pcredtq), kH, 1u, 1u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        const auto* o_ref32 = static_cast<const float*>(b_oref32.host_ptr);
+        const auto* o_ref16 = static_cast<const float*>(b_oref16.host_ptr);
+        const auto* o_l16   = static_cast<const float*>(b_ol16.host_ptr);
+        const auto* o_ltq3  = static_cast<const float*>(b_oltq3.host_ptr);
+
+        float max_lean_diff = 0.0f;
+        for (size_t i = 0; i < q_host.size(); ++i) {
+            max_lean_diff = std::max(max_lean_diff, std::fabs(o_ref16[i] - o_l16[i]));
+        }
+        const double cos_lean = cosine_sim(o_ref16, o_l16, q_host.size());
+        const double cos_tq3  = cosine_sim(o_ref32, o_ltq3, q_host.size());
+        const double ratio    = static_cast<double>(f16_bytes) / static_cast<double>(tq3_bytes);
+        std::printf("  [LeanStreamK_FP16 seq=%u splits=%u] max_abs=%.3e cos=%.8f\n",
+                    kSeq, kSplits, max_lean_diff, cos_lean);
+        std::printf("  [TurboQuant3_StreamK seq=%u splits=%u] ratio=%.2fx vs FP16 cos=%.6f\n",
+                    kSeq, kSplits, ratio, cos_tq3);
+        EXPECT_TRUE(max_lean_diff <= 1e-4f && cos_lean >= 0.999999,
+                    "LeanAttention Stream-K FP16 exact parity vs serial gemma4_attn (<=1e-4, cos>=0.999999)");
+        EXPECT_TRUE(cos_tq3 >= 0.97,
+                    "TurboQuant 3-bit KV + Stream-K cosine similarity vs FP32 >= 0.97");
+
+        rt.free_command_buffer(cb);
+        rt.free_buffer(b_q); rt.free_buffer(b_kf32); rt.free_buffer(b_vf32);
+        rt.free_buffer(b_kf16); rt.free_buffer(b_vf16); rt.free_buffer(b_ktq3); rt.free_buffer(b_vtq3);
+        rt.free_buffer(b_oref32); rt.free_buffer(b_oref16); rt.free_buffer(b_ol16); rt.free_buffer(b_oltq3);
+        rt.free_buffer(b_po); rt.free_buffer(b_pml);
+    }
+
+    rt.destroy_pipeline(p_ref_f32);
+    rt.destroy_pipeline(p_ref_f16);
+    rt.destroy_pipeline(p_lean_f16);
+    rt.destroy_pipeline(p_lean_tq3);
+    rt.destroy_pipeline(p_reduce);
+    rt.destroy_pipeline(p_tq3_pack);
+    rt.destroy();
+
+    // End-to-end Gemma4Runner Vulkan TQ3 KV test on a Gemma-4-scale head_dim=256 synthetic Dense model
+    const Gemma4VocabFixture vf = make_gemma4_vocab();
+    std::vector<uint8_t> tq3_gguf_bytes;
+    {
+        constexpr int32_t kL = 2, kD = 64, kF = 128, kH = 2, kKv = 1, kHd = 256, kV = 64;
+        uint32_t r = 0xCAFEBABEu;
+        auto rv = [&](size_t n, float sc) {
+            std::vector<float> v(n);
+            for (size_t i = 0; i < n; ++i) {
+                r = r * 1664525u + 1013904223u;
+                v[i] = (static_cast<float>(r >> 8) * (1.0f / 16777216.0f) - 0.5f) * sc;
+            }
+            return v;
+        };
+        std::vector<GgufKvDef> kvs;
+        kvs.push_back({"general.architecture", GgufKvDef::Str, "gemma4"});
+        kvs.push_back({"gemma4.block_count", GgufKvDef::U32, "", static_cast<uint32_t>(kL)});
+        kvs.push_back({"gemma4.embedding_length", GgufKvDef::U32, "", static_cast<uint32_t>(kD)});
+        kvs.push_back({"gemma4.feed_forward_length", GgufKvDef::I32Arr, "", 0u, 0.0f, {}, {}, {kF, kF}});
+        kvs.push_back({"gemma4.attention.head_count", GgufKvDef::U32, "", static_cast<uint32_t>(kH)});
+        kvs.push_back({"gemma4.attention.head_count_kv", GgufKvDef::U32, "", static_cast<uint32_t>(kKv)});
+        kvs.push_back({"gemma4.attention.key_length", GgufKvDef::U32, "", static_cast<uint32_t>(kHd)});
+        kvs.push_back({"gemma4.attention.key_length_swa", GgufKvDef::U32, "", static_cast<uint32_t>(kHd)});
+        kvs.push_back({"gemma4.attention.sliding_window", GgufKvDef::U32, "", 16u});
+        kvs.push_back({"gemma4.attention.sliding_window_pattern", GgufKvDef::BoolArr, "", 0u, 0.0f, {true, false}});
+        kvs.push_back({"gemma4.attention.layer_norm_rms_epsilon", GgufKvDef::F32, "", 0u, 1e-6f});
+        kvs.push_back({"gemma4.attention.logit_softcapping", GgufKvDef::F32, "", 0u, 50.0f});
+        kvs.push_back({"gemma4.final_logit_softcapping", GgufKvDef::F32, "", 0u, 30.0f});
+        kvs.push_back({"gemma4.rope.freq_base", GgufKvDef::F32, "", 0u, 1000000.0f});
+        kvs.push_back({"gemma4.rope.freq_base_swa", GgufKvDef::F32, "", 0u, 10000.0f});
+        kvs.push_back({"gemma4.rope.dimension_count", GgufKvDef::U32, "", static_cast<uint32_t>(kHd)});
+        kvs.push_back({"tokenizer.ggml.model", GgufKvDef::Str, "llama"});
+        kvs.push_back({"tokenizer.ggml.bos_token_id", GgufKvDef::U32, "", static_cast<uint32_t>(vf.bos_id)});
+        kvs.push_back({"tokenizer.ggml.eos_token_id", GgufKvDef::U32, "", static_cast<uint32_t>(vf.eos_id)});
+        kvs.push_back({"tokenizer.ggml.padding_token_id", GgufKvDef::U32, "", static_cast<uint32_t>(vf.pad_id)});
+        kvs.push_back({"tokenizer.ggml.unknown_token_id", GgufKvDef::U32, "", static_cast<uint32_t>(vf.unk_id)});
+        kvs.push_back({"tokenizer.ggml.tokens", GgufKvDef::StrArr, "", 0u, 0.0f, {}, vf.tokens});
+        kvs.push_back({"tokenizer.ggml.token_type", GgufKvDef::I32Arr, "", 0u, 0.0f, {}, {}, vf.types});
+
+        std::vector<GgufTensorDef> ts;
+        ts.push_back({"token_embd.weight", {kD, kV}, rv(kV * kD, 0.35f)});
+        ts.push_back({"output_norm.weight", {kD}, std::vector<float>(kD, 1.0f)});
+        ts.push_back({"output.weight", {kD, kV}, rv(kV * kD, 0.25f)});
+        for (int32_t l = 0; l < kL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            ts.push_back({p + "attn_norm.weight",      {kD},         std::vector<float>(kD, 1.0f)});
+            ts.push_back({p + "attn_q.weight",         {kD, kH * kHd},  rv(kD * kH * kHd, 0.25f)});
+            ts.push_back({p + "attn_k.weight",         {kD, kKv * kHd}, rv(kD * kKv * kHd, 0.25f)});
+            ts.push_back({p + "attn_v.weight",         {kD, kKv * kHd}, rv(kD * kKv * kHd, 0.25f)});
+            ts.push_back({p + "attn_output.weight",    {kH * kHd, kD},  rv(kH * kHd * kD, 0.25f)});
+            ts.push_back({p + "attn_q_norm.weight",    {kHd},        std::vector<float>(kHd, 0.25f)});
+            ts.push_back({p + "attn_k_norm.weight",    {kHd},        std::vector<float>(kHd, 0.25f)});
+            ts.push_back({p + "ffn_norm.weight",       {kD},         std::vector<float>(kD, 1.0f)});
+            ts.push_back({p + "ffn_gate.weight",       {kD, kF},     rv(kD * kF, 0.25f)});
+            ts.push_back({p + "ffn_up.weight",         {kD, kF},     rv(kD * kF, 0.25f)});
+            ts.push_back({p + "ffn_down.weight",       {kF, kD},     rv(kF * kD, 0.25f)});
+        }
+        tq3_gguf_bytes = serialize_gguf_v3(kvs, ts);
+    }
+    strix::Gemma4LoadOptions opts_cpu{};
+    opts_cpu.force_cpu   = true;
+    opts_cpu.max_seq_len = 64;
+    opts_cpu.max_batch   = 16;
+
+    strix::Gemma4LoadOptions opts_tq3 = opts_cpu;
+    opts_tq3.force_cpu         = false;
+    opts_tq3.use_fp16_kv       = true;
+    opts_tq3.use_turboquant_kv = true;
+    opts_tq3.shader_dir        = STRIX_DEFAULT_SHADER_DIR;
+
+    strix::Gemma4Runner cpu, vk_tq3;
+    std::string err;
+    EXPECT_TRUE(cpu.init_from_buffer(opts_cpu, tq3_gguf_bytes.data(), tq3_gguf_bytes.size(), &err), "D3 E2E CPU init");
+    EXPECT_TRUE(vk_tq3.init_from_buffer(opts_tq3, tq3_gguf_bytes.data(), tq3_gguf_bytes.size(), &err), "D3 E2E VK TQ3 init");
+    if (vk_tq3.has_vulkan()) {
+        const auto kvs = vk_tq3.kv_memory_stats();
+        EXPECT_TRUE(kvs.kv_turboquant && kvs.lean_attn_streamk && kvs.host_kv_released,
+                    "D3 E2E kv_memory_stats reports kv_turboquant=true, lean_attn_streamk=true, host_freed=true");
+        const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+        const int32_t vocab = cpu.config().vocab_size;
+        std::vector<float> lc(vocab), lt(vocab);
+        EXPECT_TRUE(cpu.prefill(prompt, 6, 0, lc.data(), true), "D3 E2E CPU prefill");
+        EXPECT_TRUE(vk_tq3.prefill(prompt, 6, 0, lt.data(), true), "D3 E2E VK TQ3 prefill");
+        const double cos_p = cosine_sim(lc.data(), lt.data(), static_cast<size_t>(vocab));
+        std::printf("  [D3 E2E Gemma4Runner TQ3] prefill cos=%.6f kv_savings=%.2f%%\n", cos_p, kvs.savings_pct());
+        EXPECT_TRUE(cos_p >= 0.97, "D3 E2E Gemma4Runner TQ3 prefill cos >= 0.97 vs CPU F32");
+
+        // Verify DraftTree verify + commit under TQ3
+        strix::DraftTree tree{};
+        tree.num_nodes = 3;
+        tree.token_ids[0] = vf.tok_model; tree.parent_idx[0] = -1; tree.depth[0] = 0;
+        tree.token_ids[1] = 20;           tree.parent_idx[1] = 0;  tree.depth[1] = 1;
+        tree.token_ids[2] = 21;           tree.parent_idx[2] = 1;  tree.depth[2] = 2;
+        tree.rebuild_masks();
+        EXPECT_TRUE(cpu.forward_verify_tree(tree, 6, true), "D3 E2E CPU verify_tree");
+        EXPECT_TRUE(vk_tq3.forward_verify_tree(tree, 6, true), "D3 E2E VK TQ3 verify_tree");
+        const int32_t acc[2] = {0, 1};
+        EXPECT_TRUE(cpu.commit_verify_path(acc, 2, 6), "D3 E2E CPU commit_verify_path");
+        EXPECT_TRUE(vk_tq3.commit_verify_path(acc, 2, 6), "D3 E2E VK TQ3 commit_verify_path");
+        cpu.forward_single(22, 8, lc.data(), true);
+        vk_tq3.forward_single(22, 8, lt.data(), true);
+        const double cos_d = cosine_sim(lc.data(), lt.data(), static_cast<size_t>(vocab));
+        std::printf("  [D3 E2E Gemma4Runner TQ3] post-commit decode cos=%.6f\n", cos_d);
+        EXPECT_TRUE(cos_d >= 0.97, "D3 E2E Gemma4Runner TQ3 post-commit decode cos >= 0.97 vs CPU F32");
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -1631,9 +1937,15 @@ int main() {
                     "compact SWA KV counts (2 SWA, 1 global, 1 shared)");
         EXPECT_TRUE(kvs.savings_pct() >= 60.0,
                     "compact SWA ring-buffer saves >= 60% KV bytes vs naive full-ctx F32");
+        EXPECT_TRUE(strix::Gemma4Config::tq3_slot_bytes(64) == 32ULL &&
+                    strix::Gemma4Config::tq3_slot_bytes(128) == 56ULL &&
+                    strix::Gemma4Config::tq3_slot_bytes(256) == 104ULL &&
+                    strix::Gemma4Config::tq3_slot_bytes(512) == 200ULL,
+                    "TQ3 slot byte sizes match 3*D/8 + 8 (5.12x smaller than FP16 at D=512)");
     }
 #if STRIX_HAS_VULKAN
     test_vulkan_vs_cpu_parity();
+    test_vulkan_lean_attn_and_turboquant_parity();
 #endif
 #if STRIX_HAS_METAL && defined(__APPLE__)
     test_metal_vs_cpu_parity();

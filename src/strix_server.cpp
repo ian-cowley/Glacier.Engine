@@ -4342,10 +4342,10 @@ void dispatch_http_request(ServerContext&           ctx,
 #endif
         if (ctx.is_gemma4 && ctx.gemma4) {
             const auto kvs = ctx.gemma4->kv_memory_stats();
-            char gbuf[384];
+            char gbuf[448];
             std::snprintf(gbuf, sizeof(gbuf),
                           ",\"backend\":\"%s\",\"direct_moe\":%s,\"mtp\":%s,\"mtp_gpu\":%s,"
-                          "\"kv_cache\":{\"fp16\":%s,\"turboquant_3bit\":%s,\"actual_mb\":%.2f,\"naive_f32_mb\":%.2f,"
+                          "\"kv_cache\":{\"fp16\":%s,\"turboquant_3bit\":%s,\"lean_attn_streamk\":%s,\"actual_mb\":%.2f,\"naive_f32_mb\":%.2f,"
                           "\"savings_pct\":%.2f,\"swa_layers\":%d,\"global_layers\":%d,\"shared_layers\":%d,\"host_freed\":%s}",
                           ctx.gemma4->execution_backend(),
                           ctx.gemma4->has_vulkan_direct_moe() ? "true" : "false",
@@ -4353,6 +4353,7 @@ void dispatch_http_request(ServerContext&           ctx,
                           ctx.gemma4->has_mtp_gpu() ? "true" : "false",
                           kvs.kv_fp16 ? "true" : "false",
                           kvs.kv_turboquant ? "true" : "false",
+                          kvs.lean_attn_streamk ? "true" : "false",
                           static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
                           static_cast<double>(kvs.naive_full_ctx_fp32_bytes) / (1024.0 * 1024.0),
                           kvs.savings_pct(),
@@ -4788,8 +4789,8 @@ int main(int argc, char** argv) {
             if (kv == "int8" || kv == "q8" || kv == "q8_0") { opts.use_int8_kv = true; kv_force_f32 = false; kv_turboquant = false; }
             else if (kv == "fp16" || kv == "f16") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = false; }
             else if (kv == "fp32" || kv == "f32") { opts.use_int8_kv = false; kv_force_f32 = true; kv_turboquant = false; }
-            else if (kv == "tq3" || kv == "turboquant") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = true; }
-            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32|tq3)\n", kv.c_str()); return 2; }
+            else if (kv == "tq3" || kv == "turboquant" || kv == "turboquant3") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = true; }
+            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32|tq3|turboquant)\n", kv.c_str()); return 2; }
         }
         else if (a == "--no-prefix-cache")        prefix_cache = false;
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
@@ -4910,14 +4911,16 @@ int main(int argc, char** argv) {
         }
         {
             const auto kvs = srv_ctx.gemma4->kv_memory_stats();
+            const char* kv_label = kvs.kv_turboquant ? "TQ3-SWA" : (kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA");
             std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s mtp=%s(gpu=%s,depth=%d) "
-                        "KV=%s %.1f MiB (vs %.1f MiB naive F32, -%.1f%%; swa=%d win=%d global=%d shared=%d host_freed=%s)\n",
+                        "KV=%s(lean=%s) %.1f MiB (vs %.1f MiB naive F32, -%.1f%%; swa=%d win=%d global=%d shared=%d host_freed=%s)\n",
                         srv_ctx.gemma4->execution_backend(),
                         srv_ctx.gemma4->has_vulkan_direct_moe() ? "on" : "off",
                         srv_ctx.gemma4->has_mtp() ? "on" : "off",
                         srv_ctx.gemma4->has_mtp_gpu() ? "on" : "off",
                         srv_ctx.gemma4->mtp_depth(),
-                        kvs.kv_turboquant ? "TQ3-SWA" : (kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA"),
+                        kv_label,
+                        kvs.lean_attn_streamk ? "on" : "off",
                         static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(kvs.naive_full_ctx_fp32_bytes) / (1024.0 * 1024.0),
                         kvs.savings_pct(),
