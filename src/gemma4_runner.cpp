@@ -1344,6 +1344,11 @@ void Gemma4Runner::destroy_metal_resources() {
         mtl_.destroy_pipeline(mp_gemma4_flash_attn_d128_);
         mtl_.destroy_pipeline(mp_gemma4_flash_attn_d256_);
         mtl_.destroy_pipeline(mp_gemma4_flash_attn_d512_);
+        mtl_.destroy_pipeline(mp_lean_attn_streamk_);
+        mtl_.destroy_pipeline(mp_lean_attn_merge_);
+        mtl_.destroy_pipeline(mp_tq_kv_encode_);
+        mtl_.destroy_pipeline(mp_tq_kv_commit_);
+        mtl_.destroy_pipeline(mp_tq_attn_streamk_);
         mtl_.destroy_pipeline(mp_gemma4_ops_);
         mtl_.destroy_pipeline(mp_gemv_f32_);
         mtl_.destroy_pipeline(mp_gemv_f16_);
@@ -1383,6 +1388,7 @@ void Gemma4Runner::destroy_metal_resources() {
     mtl_layer_bufs_.clear();
     mtl_all_moe_direct_ = false;
     mtl_kv_fp16_ = false;
+    mtl_kv_tq3_ = false;
     mtl_output_norm_ = mtl_rope_freqs_ = mtl_output_weight_ = mtl_ple_staging_ = {};
     mtl_x_ = mtl_attn_in_ = mtl_q_ = mtl_k_ = mtl_v_ = mtl_attn_out_ = mtl_attn_proj_ = mtl_attn_res_ = {};
     mtl_ffn_in_ = mtl_ffn_gate_ = mtl_ffn_up_ = mtl_ffn_act_ = mtl_ffn_out_ = {};
@@ -1390,6 +1396,7 @@ void Gemma4Runner::destroy_metal_resources() {
     mtl_topk_ids_ = mtl_topk_wts_ = mtl_moe_exp_counts_ = mtl_moe_exp_slots_ = mtl_moe_sg_ = mtl_moe_su_ = mtl_moe_gu_ = mtl_moe_act_ = mtl_moe_exp_out_ = mtl_moe_out_ = mtl_moe_batch_in_ = {};
     mtl_ffn_combined_ = mtl_ple_gate_ = mtl_ple_proj_ = mtl_out_norm_ = mtl_logits_ = {};
     mtl_node_pos_ = mtl_tree_mask_ = mtl_causal_mask_ = mtl_accept_nodes_ = {};
+    mtl_lean_partial_m_ = mtl_lean_partial_l_ = mtl_lean_partial_o_ = mtl_lean_task_counts_ = {};
 #endif
     mtl_active_ = false;
 }
@@ -1431,6 +1438,11 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
         mp_gemma4_flash_attn_d256_ = mtl_.create_pipeline("gemma4_flash_attn_tensor_d256", "gemma4_attn", {}, &merr);
         mp_gemma4_flash_attn_d512_ = mtl_.create_pipeline("gemma4_flash_attn_tensor_d512", "gemma4_attn", {}, &merr);
     }
+    mp_lean_attn_streamk_ = mtl_.create_pipeline("gemma4_lean_attn_streamk", "turboquant_lean_attn", {}, &merr);
+    mp_lean_attn_merge_   = mtl_.create_pipeline("gemma4_lean_attn_merge",   "turboquant_lean_attn", {}, &merr);
+    mp_tq_kv_encode_      = mtl_.create_pipeline("turboquant_kv_encode",     "turboquant_lean_attn", {}, &merr);
+    mp_tq_kv_commit_      = mtl_.create_pipeline("turboquant_kv_commit",     "turboquant_lean_attn", {}, &merr);
+    mp_tq_attn_streamk_   = mtl_.create_pipeline("turboquant_attn_streamk",  "turboquant_lean_attn", {}, &merr);
     mp_gemma4_ops_        = mtl_.create_pipeline("gemma4_ops", "gemma4_ops", {}, &merr);
     mp_gemv_f32_          = mtl_.create_pipeline("gemv_f32", "gemv_f32", {}, &merr);
     mp_gemv_f16_          = mtl_.create_pipeline("gemv_f16", "gemv_f16", {}, &merr);
@@ -1616,7 +1628,18 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
     int32_t max_head_dim = 1, max_kv_heads = 1;
     bool any_moe_layer = false;
     bool all_moe_direct = true;
-    mtl_kv_fp16_ = opts.use_fp16_kv;
+    bool all_hd_tq_ok = true;
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        const int32_t hd = weights_.layers[static_cast<size_t>(l)].head_dim;
+        if (!(hd == 64 || hd == 128 || hd == 256 || hd == 512)) {
+            all_hd_tq_ok = false;
+            break;
+        }
+    }
+    mtl_kv_tq3_ = opts.use_turboquant_kv && all_hd_tq_ok &&
+                  mp_tq_kv_encode_.valid() && mp_tq_kv_commit_.valid() &&
+                  mp_tq_attn_streamk_.valid() && mp_lean_attn_merge_.valid();
+    mtl_kv_fp16_ = !mtl_kv_tq3_ && opts.use_fp16_kv;
     mtl_layer_bufs_.assign(static_cast<size_t>(cfg.n_layers), LayerMtlBufs{});
     for (int32_t l = 0; l < cfg.n_layers && ok; ++l) {
         const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(l)];
@@ -1688,14 +1711,23 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
         }
         Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
         if (kv.owns_cache && ok) {
-            const size_t kv_elem_bytes = mtl_kv_fp16_ ? sizeof(uint16_t) : sizeof(float);
-            const size_t cache_elems = static_cast<size_t>(kv.kv_capacity) *
-                                       static_cast<size_t>(kv.n_kv_heads) *
-                                       static_cast<size_t>(kv.head_dim);
-            const size_t mtl_ver_bytes = static_cast<size_t>(std::max<int32_t>(DraftTree::kMaxNodes, kMtlMaxBatch)) *
-                                         static_cast<size_t>(kv.n_kv_heads) * static_cast<size_t>(kv.head_dim) * kv_elem_bytes;
-            kv.mtl_k_cache  = mtl_scratch_arena_.alloc_zeroed(cache_elems * kv_elem_bytes, 256);
-            kv.mtl_v_cache  = mtl_scratch_arena_.alloc_zeroed(cache_elems * kv_elem_bytes, 256);
+            const size_t ver_cap = static_cast<size_t>(std::max<int32_t>(DraftTree::kMaxNodes, kMtlMaxBatch));
+            size_t cache_bytes = 0, mtl_ver_bytes = 0;
+            if (mtl_kv_tq3_) {
+                const size_t slot_bytes = (1u + 3u * (static_cast<size_t>(kv.head_dim) / 32u)) * sizeof(uint32_t);
+                const size_t row_bytes  = static_cast<size_t>(kv.n_kv_heads) * slot_bytes;
+                cache_bytes   = static_cast<size_t>(kv.kv_capacity) * row_bytes;
+                mtl_ver_bytes = ver_cap * row_bytes;
+            } else {
+                const size_t kv_elem_bytes = mtl_kv_fp16_ ? sizeof(uint16_t) : sizeof(float);
+                const size_t cache_elems = static_cast<size_t>(kv.kv_capacity) *
+                                           static_cast<size_t>(kv.n_kv_heads) *
+                                           static_cast<size_t>(kv.head_dim);
+                cache_bytes   = cache_elems * kv_elem_bytes;
+                mtl_ver_bytes = ver_cap * static_cast<size_t>(kv.n_kv_heads) * static_cast<size_t>(kv.head_dim) * kv_elem_bytes;
+            }
+            kv.mtl_k_cache  = mtl_scratch_arena_.alloc_zeroed(cache_bytes, 256);
+            kv.mtl_v_cache  = mtl_scratch_arena_.alloc_zeroed(cache_bytes, 256);
             kv.mtl_k_verify = mtl_scratch_arena_.alloc_zeroed(mtl_ver_bytes, 256);
             kv.mtl_v_verify = mtl_scratch_arena_.alloc_zeroed(mtl_ver_bytes, 256);
             ok = ok && kv.mtl_k_cache.valid() && kv.mtl_v_cache.valid() &&
@@ -1753,6 +1785,12 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
         mtl_tree_mask_     = mtl_scratch_arena_.alloc_zeroed(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t), 256);
         mtl_causal_mask_   = mtl_scratch_arena_.alloc_zeroed(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t), 256);
         mtl_accept_nodes_  = mtl_scratch_arena_.alloc_zeroed(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t), 256);
+        const size_t lean_tasks  = static_cast<size_t>(DraftTree::kMaxNodes) * static_cast<size_t>(std::max(1, cfg.n_heads));
+        const size_t lean_splits = 16u;
+        mtl_lean_partial_m_   = mtl_scratch_arena_.alloc_zeroed(lean_tasks * lean_splits * sizeof(float), 256);
+        mtl_lean_partial_l_   = mtl_scratch_arena_.alloc_zeroed(lean_tasks * lean_splits * sizeof(float), 256);
+        mtl_lean_partial_o_   = mtl_scratch_arena_.alloc_zeroed(lean_tasks * lean_splits * static_cast<size_t>(max_head_dim) * sizeof(float), 256);
+        mtl_lean_task_counts_ = mtl_scratch_arena_.alloc_zeroed(lean_tasks * sizeof(uint32_t), 256);
         if (mtl_causal_mask_.valid()) {
             uint32_t* cm = static_cast<uint32_t*>(mtl_causal_mask_.host_ptr);
             for (uint32_t i = 0; i < static_cast<uint32_t>(DraftTree::kMaxNodes); ++i) {
@@ -2153,6 +2191,9 @@ void Gemma4Runner::reset_metal_kv() {
         if (kv.mtl_k_verify.valid()) std::memset(kv.mtl_k_verify.host_ptr, 0, kv.mtl_k_verify.size);
         if (kv.mtl_v_verify.valid()) std::memset(kv.mtl_v_verify.host_ptr, 0, kv.mtl_v_verify.size);
     }
+    if (mtl_lean_task_counts_.valid()) {
+        std::memset(mtl_lean_task_counts_.host_ptr, 0, mtl_lean_task_counts_.size);
+    }
 #endif
 }
 
@@ -2166,9 +2207,9 @@ bool Gemma4Runner::commit_verify_path_metal(const int32_t* accept_nodes,
         Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
         if (!kv.owns_cache) continue;
         const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(l)];
-        const size_t stride = static_cast<size_t>(kv.n_kv_heads) * static_cast<size_t>(kv.head_dim);
-        const size_t kv_elem_bytes = mtl_kv_fp16_ ? sizeof(uint16_t) : sizeof(float);
-        const size_t row_bytes = stride * kv_elem_bytes;
+        const size_t row_bytes = mtl_kv_tq3_
+            ? (static_cast<size_t>(kv.n_kv_heads) * (1u + 3u * (static_cast<size_t>(kv.head_dim) / 32u)) * sizeof(uint32_t))
+            : (static_cast<size_t>(kv.n_kv_heads) * static_cast<size_t>(kv.head_dim) * (mtl_kv_fp16_ ? sizeof(uint16_t) : sizeof(float)));
         for (int32_t d = 0; d < n_accept; ++d) {
             const int32_t node = accept_nodes[d];
             const int32_t dst_pos  = start_pos + d;
@@ -2210,6 +2251,9 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
 
     struct MtlOpsPc { uint32_t mode, sub_op, p0, p1, p2, p3, flags, _pad; float f0, f1; };
     struct MtlAttnPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags; float attn_scale, softcap; uint32_t _pad; };
+    struct MtlLeanAttnPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, num_ctas, kv_tile, max_splits; float attn_scale, softcap; uint32_t _pad, _pad1; };
+    struct MtlTqEncodePc { uint32_t n_kv_heads, head_dim, batch, base_pos, sliding_window, flags, _pad0, _pad1; };
+    struct MtlTqCommitPc { uint32_t n_kv_heads, head_dim, count, base_pos, sliding_window, flags, _pad0, _pad1; };
     struct MtlGegluPc { uint32_t dim, batch, mode, _pad; };
     struct MtlPlePc { uint32_t mode, dim, batch, flags; float eps, inv_sqrt_dmodel, layer_output_scale; uint32_t _pad; };
 
@@ -2342,15 +2386,39 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
             }
             mtl_.encoder_memory_barrier(enc);
             const Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
-            const uint32_t kv_ops_fl = mtl_kv_fp16_ ? 16u : 0u;
-            if (attn_use_tree) {
-                if (use_swa_staging) deferred_swa_commit = true;
-                MtlOpsPc pcs{2u, 0u, total_kv_dim, u_batch, 0u, 0xFFFFFFFFu, kv_ops_fl, 0u, 0.0f, 0.0f};
-                ops_dispatch(pcs, &mtl_k_, 0, &mtl_v_, 0, &kv.mtl_k_verify, 0, &kv.mtl_v_verify, 0, nullptr, 0, (b_kv_dim + 255u) / 256u, 256u);
+            if (mtl_kv_tq3_) {
+                if (attn_use_tree) {
+                    if (use_swa_staging) deferred_swa_commit = true;
+                    MtlTqEncodePc pct{n_kv_heads, head_dim, u_batch, static_cast<uint32_t>(base_pos), 0u, 1u, 0u, 0u};
+                    mtl_.encoder_set_pipeline(enc, mp_tq_kv_encode_);
+                    mtl_.encoder_set_bytes(enc, &pct, sizeof(pct), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mtl_k_, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &mtl_v_, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &kv.mtl_k_verify, 0, 3);
+                    mtl_.encoder_set_buffer(enc, &kv.mtl_v_verify, 0, 4);
+                    mtl_.encoder_dispatch_threadgroups(enc, u_batch, n_kv_heads, 1u, 128u, 1u, 1u);
+                } else {
+                    const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
+                    MtlTqEncodePc pct{n_kv_heads, head_dim, u_batch, static_cast<uint32_t>(base_pos), swa_cap, 0u, 0u, 0u};
+                    mtl_.encoder_set_pipeline(enc, mp_tq_kv_encode_);
+                    mtl_.encoder_set_bytes(enc, &pct, sizeof(pct), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mtl_k_, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &mtl_v_, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &kv.mtl_k_cache, 0, 3);
+                    mtl_.encoder_set_buffer(enc, &kv.mtl_v_cache, 0, 4);
+                    mtl_.encoder_dispatch_threadgroups(enc, u_batch, n_kv_heads, 1u, 128u, 1u, 1u);
+                }
             } else {
-                const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
-                MtlOpsPc pcs{2u, 0u, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), kv_ops_fl, 0u, 0.0f, 0.0f};
-                ops_dispatch(pcs, &mtl_k_, 0, &mtl_v_, 0, &kv.mtl_k_cache, 0, &kv.mtl_v_cache, 0, nullptr, 0, (b_kv_dim + 255u) / 256u, 256u);
+                const uint32_t kv_ops_fl = mtl_kv_fp16_ ? 16u : 0u;
+                if (attn_use_tree) {
+                    if (use_swa_staging) deferred_swa_commit = true;
+                    MtlOpsPc pcs{2u, 0u, total_kv_dim, u_batch, 0u, 0xFFFFFFFFu, kv_ops_fl, 0u, 0.0f, 0.0f};
+                    ops_dispatch(pcs, &mtl_k_, 0, &mtl_v_, 0, &kv.mtl_k_verify, 0, &kv.mtl_v_verify, 0, nullptr, 0, (b_kv_dim + 255u) / 256u, 256u);
+                } else {
+                    const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
+                    MtlOpsPc pcs{2u, 0u, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), kv_ops_fl, 0u, 0.0f, 0.0f};
+                    ops_dispatch(pcs, &mtl_k_, 0, &mtl_v_, 0, &kv.mtl_k_cache, 0, &kv.mtl_v_cache, 0, nullptr, 0, (b_kv_dim + 255u) / 256u, 256u);
+                }
             }
             mtl_.encoder_memory_barrier(enc);
         } else {
@@ -2361,54 +2429,139 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
         const Gemma4LayerKvState& kv_src = kv_states_[static_cast<size_t>(kv_src_layer)];
         {
             const uint32_t kv_hd = static_cast<uint32_t>(kv_src.head_dim);
+            const uint32_t swa_w = (lw.is_swa && cfg.sliding_window > 0) ? static_cast<uint32_t>(cfg.sliding_window) : 0u;
             const uint32_t afl = (attn_use_tree ? 1u : 0u) |
                                  (is_tree_verify ? 4u : 0u) |
                                  (is_tree_verify ? 8u : 0u) |
-                                 (mtl_kv_fp16_ ? 32u : 0u);
-            MtlAttnPc pca{
-                n_heads, static_cast<uint32_t>(kv_src.n_kv_heads), kv_hd,
-                static_cast<uint32_t>(base_pos), u_batch,
-                (lw.is_swa && cfg.sliding_window > 0) ? static_cast<uint32_t>(cfg.sliding_window) : 0u,
-                afl, 1.0f, cfg.attn_logit_softcapping, 0u
-            };
-            const MetalComputePipeline* flash_tensor_pipe = nullptr;
-            uint32_t flash_q_tile = 16u;
-            if (!is_tree_verify && batch >= 8 && mtl_kv_fp16_) {
-                if (kv_hd == 64u && mp_gemma4_flash_attn_d64_.valid()) {
-                    flash_tensor_pipe = &mp_gemma4_flash_attn_d64_;
-                    flash_q_tile = 32u;
-                } else if (kv_hd == 128u && mp_gemma4_flash_attn_d128_.valid()) {
-                    flash_tensor_pipe = &mp_gemma4_flash_attn_d128_;
-                    flash_q_tile = 32u;
-                } else if (kv_hd == 256u && mp_gemma4_flash_attn_d256_.valid()) {
-                    flash_tensor_pipe = &mp_gemma4_flash_attn_d256_;
-                    flash_q_tile = 32u;
-                } else if (kv_hd == 512u && mp_gemma4_flash_attn_d512_.valid()) {
-                    flash_tensor_pipe = &mp_gemma4_flash_attn_d512_;
-                    flash_q_tile = 16u;
+                                 (mtl_kv_fp16_ ? 32u : 0u) |
+                                 (mtl_kv_tq3_ ? 64u : 0u);
+            const uint32_t n_tasks       = u_batch * n_heads;
+            const uint32_t max_committed = attn_use_tree ? static_cast<uint32_t>(base_pos) : (static_cast<uint32_t>(base_pos) + u_batch);
+            const uint32_t max_span      = (swa_w > 0u) ? std::min<uint32_t>(max_committed, swa_w) : max_committed;
+            constexpr uint32_t kKvTile   = 256u;
+            const uint32_t tiles_per_t   = std::max<uint32_t>(1u, (max_span + kKvTile - 1u) / kKvTile);
+            const bool can_streamk_split = (batch <= DraftTree::kMaxNodes) && (max_span >= 512u) && (tiles_per_t >= 2u) &&
+                                           mp_lean_attn_merge_.valid() && mtl_lean_partial_o_.valid();
+
+            if (mtl_kv_tq3_) {
+                const uint32_t num_ctas = can_streamk_split
+                    ? std::min<uint32_t>(n_tasks * tiles_per_t, std::min<uint32_t>(96u, n_tasks * 14u))
+                    : n_tasks;
+                const bool need_merge = can_streamk_split && (num_ctas > n_tasks);
+                MtlLeanAttnPc pcl{
+                    n_heads, static_cast<uint32_t>(kv_src.n_kv_heads), kv_hd,
+                    static_cast<uint32_t>(base_pos), u_batch, swa_w, afl,
+                    num_ctas, kKvTile, 16u, 1.0f, cfg.attn_logit_softcapping, 0u, 0u
+                };
+                mtl_.encoder_set_pipeline(enc, mp_tq_attn_streamk_);
+                mtl_.encoder_set_bytes(enc, &pcl, sizeof(pcl), 0, cb);
+                mtl_.encoder_set_buffer(enc, &mtl_q_, 0, 1);
+                mtl_.encoder_set_buffer(enc, &kv_src.mtl_k_cache, 0, 2);
+                mtl_.encoder_set_buffer(enc, &kv_src.mtl_v_cache, 0, 3);
+                mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_k_verify : nullptr, 0, 4);
+                mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_v_verify : nullptr, 0, 5);
+                mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_tree_mask_ : nullptr, 0, 6);
+                mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_node_pos_ : nullptr, 0, 7);
+                mtl_.encoder_set_buffer(enc, &mtl_attn_out_, 0, 8);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_partial_m_, 0, 9);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_partial_l_, 0, 10);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_partial_o_, 0, 11);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_task_counts_, 0, 12);
+                mtl_.encoder_dispatch_threadgroups(enc, num_ctas, 1u, 1u, 128u, 1u, 1u);
+                if (need_merge) {
+                    mtl_.encoder_memory_barrier(enc);
+                    mtl_.encoder_set_pipeline(enc, mp_lean_attn_merge_);
+                    mtl_.encoder_set_bytes(enc, &pcl, sizeof(pcl), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mtl_attn_out_, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_m_, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_l_, 0, 3);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_o_, 0, 4);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_task_counts_, 0, 5);
+                    mtl_.encoder_dispatch_threadgroups(enc, n_tasks, 1u, 1u, 128u, 1u, 1u);
                 }
-            }
-            const bool use_flash_prefill =
-                (flash_tensor_pipe != nullptr) ||
-                (!is_tree_verify && batch >= 8 && mp_gemma4_flash_attn_.valid() &&
-                 (kv_hd == 64u || kv_hd == 128u || kv_hd == 256u || kv_hd == 512u));
-            const MetalComputePipeline& attn_pipe =
-                flash_tensor_pipe ? *flash_tensor_pipe
-                                  : (use_flash_prefill ? mp_gemma4_flash_attn_ : mp_gemma4_attn_);
-            mtl_.encoder_set_pipeline(enc, attn_pipe);
-            mtl_.encoder_set_bytes(enc, &pca, sizeof(pca), 0, cb);
-            mtl_.encoder_set_buffer(enc, &mtl_q_, 0, 1);
-            mtl_.encoder_set_buffer(enc, &kv_src.mtl_k_cache, 0, 2);
-            mtl_.encoder_set_buffer(enc, &kv_src.mtl_v_cache, 0, 3);
-            mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_k_verify : nullptr, 0, 4);
-            mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_v_verify : nullptr, 0, 5);
-            mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_tree_mask_ : nullptr, 0, 6);
-            mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_node_pos_ : nullptr, 0, 7);
-            mtl_.encoder_set_buffer(enc, &mtl_attn_out_, 0, 8);
-            if (use_flash_prefill) {
-                mtl_.encoder_dispatch_threadgroups(enc, (u_batch + flash_q_tile - 1u) / flash_q_tile, n_heads, 1u, 256u, 1u, 1u);
             } else {
-                mtl_.encoder_dispatch_threadgroups(enc, u_batch * n_heads, 1u, 1u, 128u, 1u, 1u);
+                MtlAttnPc pca{
+                    n_heads, static_cast<uint32_t>(kv_src.n_kv_heads), kv_hd,
+                    static_cast<uint32_t>(base_pos), u_batch, swa_w,
+                    afl, 1.0f, cfg.attn_logit_softcapping, 0u
+                };
+                const MetalComputePipeline* flash_tensor_pipe = nullptr;
+                uint32_t flash_q_tile = 16u;
+                if (!is_tree_verify && batch >= 8 && mtl_kv_fp16_) {
+                    if (kv_hd == 64u && mp_gemma4_flash_attn_d64_.valid()) {
+                        flash_tensor_pipe = &mp_gemma4_flash_attn_d64_;
+                        flash_q_tile = 32u;
+                    } else if (kv_hd == 128u && mp_gemma4_flash_attn_d128_.valid()) {
+                        flash_tensor_pipe = &mp_gemma4_flash_attn_d128_;
+                        flash_q_tile = 32u;
+                    } else if (kv_hd == 256u && mp_gemma4_flash_attn_d256_.valid()) {
+                        flash_tensor_pipe = &mp_gemma4_flash_attn_d256_;
+                        flash_q_tile = 32u;
+                    } else if (kv_hd == 512u && mp_gemma4_flash_attn_d512_.valid()) {
+                        flash_tensor_pipe = &mp_gemma4_flash_attn_d512_;
+                        flash_q_tile = 16u;
+                    }
+                }
+                const bool use_flash_prefill =
+                    (flash_tensor_pipe != nullptr) ||
+                    (!is_tree_verify && batch >= 8 && mp_gemma4_flash_attn_.valid() &&
+                     (kv_hd == 64u || kv_hd == 128u || kv_hd == 256u || kv_hd == 512u));
+                const bool use_lean_streamk =
+                    !use_flash_prefill && can_streamk_split && mp_lean_attn_streamk_.valid() &&
+                    (n_tasks * tiles_per_t > n_tasks);
+                if (use_lean_streamk) {
+                    const uint32_t num_ctas = std::min<uint32_t>(n_tasks * tiles_per_t, std::min<uint32_t>(96u, n_tasks * 14u));
+                    MtlLeanAttnPc pcl{
+                        n_heads, static_cast<uint32_t>(kv_src.n_kv_heads), kv_hd,
+                        static_cast<uint32_t>(base_pos), u_batch, swa_w, afl,
+                        num_ctas, kKvTile, 16u, 1.0f, cfg.attn_logit_softcapping, 0u, 0u
+                    };
+                    mtl_.encoder_set_pipeline(enc, mp_lean_attn_streamk_);
+                    mtl_.encoder_set_bytes(enc, &pcl, sizeof(pcl), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mtl_q_, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &kv_src.mtl_k_cache, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &kv_src.mtl_v_cache, 0, 3);
+                    mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_k_verify : nullptr, 0, 4);
+                    mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_v_verify : nullptr, 0, 5);
+                    mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_tree_mask_ : nullptr, 0, 6);
+                    mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_node_pos_ : nullptr, 0, 7);
+                    mtl_.encoder_set_buffer(enc, &mtl_attn_out_, 0, 8);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_m_, 0, 9);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_l_, 0, 10);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_o_, 0, 11);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_task_counts_, 0, 12);
+                    mtl_.encoder_dispatch_threadgroups(enc, num_ctas, 1u, 1u, 128u, 1u, 1u);
+                    if (num_ctas > n_tasks) {
+                        mtl_.encoder_memory_barrier(enc);
+                        mtl_.encoder_set_pipeline(enc, mp_lean_attn_merge_);
+                        mtl_.encoder_set_bytes(enc, &pcl, sizeof(pcl), 0, cb);
+                        mtl_.encoder_set_buffer(enc, &mtl_attn_out_, 0, 1);
+                        mtl_.encoder_set_buffer(enc, &mtl_lean_partial_m_, 0, 2);
+                        mtl_.encoder_set_buffer(enc, &mtl_lean_partial_l_, 0, 3);
+                        mtl_.encoder_set_buffer(enc, &mtl_lean_partial_o_, 0, 4);
+                        mtl_.encoder_set_buffer(enc, &mtl_lean_task_counts_, 0, 5);
+                        mtl_.encoder_dispatch_threadgroups(enc, n_tasks, 1u, 1u, 128u, 1u, 1u);
+                    }
+                } else {
+                    const MetalComputePipeline& attn_pipe =
+                        flash_tensor_pipe ? *flash_tensor_pipe
+                                          : (use_flash_prefill ? mp_gemma4_flash_attn_ : mp_gemma4_attn_);
+                    mtl_.encoder_set_pipeline(enc, attn_pipe);
+                    mtl_.encoder_set_bytes(enc, &pca, sizeof(pca), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mtl_q_, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &kv_src.mtl_k_cache, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &kv_src.mtl_v_cache, 0, 3);
+                    mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_k_verify : nullptr, 0, 4);
+                    mtl_.encoder_set_buffer(enc, attn_use_tree ? &kv_src.mtl_v_verify : nullptr, 0, 5);
+                    mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_tree_mask_ : nullptr, 0, 6);
+                    mtl_.encoder_set_buffer(enc, is_tree_verify ? &mtl_node_pos_ : nullptr, 0, 7);
+                    mtl_.encoder_set_buffer(enc, &mtl_attn_out_, 0, 8);
+                    if (use_flash_prefill) {
+                        mtl_.encoder_dispatch_threadgroups(enc, (u_batch + flash_q_tile - 1u) / flash_q_tile, n_heads, 1u, 256u, 1u, 1u);
+                    } else {
+                        mtl_.encoder_dispatch_threadgroups(enc, u_batch * n_heads, 1u, 1u, 128u, 1u, 1u);
+                    }
+                }
             }
         }
         mtl_.encoder_memory_barrier(enc);
@@ -2781,12 +2934,27 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
             const Gemma4LayerKvState& kv = kv_states_[static_cast<size_t>(l)];
             const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(l)];
             if (!kv.owns_cache || !lw.is_swa || cfg.sliding_window <= 0) continue;
-            const uint32_t total_kv_dim = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
             const uint32_t swa_cap = static_cast<uint32_t>(kv.kv_capacity);
-            const uint32_t total = u_batch * total_kv_dim;
-            MtlOpsPc pcs{2u, 0u, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), commit_fl, 0u, 0.0f, 0.0f};
-            ops_dispatch(pcs, &kv.mtl_k_verify, 0, &kv.mtl_v_verify, 0, &kv.mtl_k_cache, 0, &kv.mtl_v_cache, 0,
-                         nullptr, 0, (total + 255u) / 256u, 256u);
+            if (mtl_kv_tq3_) {
+                const uint32_t slot_words = 1u + 3u * (static_cast<uint32_t>(kv.head_dim) >> 5u);
+                const uint32_t total_w = u_batch * static_cast<uint32_t>(kv.n_kv_heads) * slot_words;
+                MtlTqCommitPc pcc{static_cast<uint32_t>(kv.n_kv_heads), static_cast<uint32_t>(kv.head_dim),
+                                  u_batch, static_cast<uint32_t>(base_pos), swa_cap, 0u, 0u, 0u};
+                mtl_.encoder_set_pipeline(enc, mp_tq_kv_commit_);
+                mtl_.encoder_set_bytes(enc, &pcc, sizeof(pcc), 0, cb);
+                mtl_.encoder_set_buffer(enc, &kv.mtl_k_verify, 0, 1);
+                mtl_.encoder_set_buffer(enc, &kv.mtl_v_verify, 0, 2);
+                mtl_.encoder_set_buffer(enc, &kv.mtl_k_cache, 0, 3);
+                mtl_.encoder_set_buffer(enc, &kv.mtl_v_cache, 0, 4);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
+                mtl_.encoder_dispatch_threads(enc, total_w, 1u, 1u, 256u, 1u, 1u);
+            } else {
+                const uint32_t total_kv_dim = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
+                const uint32_t total = u_batch * total_kv_dim;
+                MtlOpsPc pcs{2u, 0u, total_kv_dim, u_batch, swa_cap, static_cast<uint32_t>(base_pos), commit_fl, 0u, 0.0f, 0.0f};
+                ops_dispatch(pcs, &kv.mtl_k_verify, 0, &kv.mtl_v_verify, 0, &kv.mtl_k_cache, 0, &kv.mtl_v_cache, 0,
+                             nullptr, 0, (total + 255u) / 256u, 256u);
+            }
         }
         mtl_.encoder_memory_barrier(enc);
     }
@@ -3767,6 +3935,7 @@ Gemma4KvMemoryStats Gemma4Runner::kv_memory_stats() const noexcept {
     st.sliding_window = cfg.sliding_window;
     st.max_seq_len    = cfg.max_seq_len;
     st.kv_fp16        = cfg.kv_fp16;
+    st.kv_turboquant  = mtl_active_ && mtl_kv_tq3_;
     const uint64_t elem_bytes = cfg.kv_fp16 ? sizeof(uint16_t) : sizeof(float);
     bool any_host = false;
     for (int32_t l = 0; l < cfg.n_layers && l < static_cast<int32_t>(kv_states_.size()); ++l) {
@@ -3782,10 +3951,15 @@ Gemma4KvMemoryStats Gemma4Runner::kv_memory_stats() const noexcept {
         }
         if (lw.is_swa) ++st.swa_layers;
         else ++st.global_layers;
-        const uint64_t cap_elems = static_cast<uint64_t>(kv.kv_capacity) *
-                                   static_cast<uint64_t>(kv.n_kv_heads) *
-                                   static_cast<uint64_t>(kv.head_dim);
-        st.actual_kv_bytes += 2ULL * cap_elems * elem_bytes;
+        if (st.kv_turboquant) {
+            const uint64_t slot_bytes = (1ULL + 3ULL * (static_cast<uint64_t>(kv.head_dim) / 32ULL)) * sizeof(uint32_t);
+            st.actual_kv_bytes += 2ULL * static_cast<uint64_t>(kv.kv_capacity) * static_cast<uint64_t>(kv.n_kv_heads) * slot_bytes;
+        } else {
+            const uint64_t cap_elems = static_cast<uint64_t>(kv.kv_capacity) *
+                                       static_cast<uint64_t>(kv.n_kv_heads) *
+                                       static_cast<uint64_t>(kv.head_dim);
+            st.actual_kv_bytes += 2ULL * cap_elems * elem_bytes;
+        }
         const uint64_t h_bytes = (kv.k_cache.size() + kv.v_cache.size() + kv.k_verify.size() + kv.v_verify.size()) * sizeof(float);
         st.host_kv_bytes += h_bytes;
         if (h_bytes > 0) any_host = true;
@@ -6496,6 +6670,9 @@ bool Gemma4Runner::mtp_step_metal(int32_t pos, int32_t tok_id, const float* prev
 
     struct MtlOpsPc { uint32_t mode, sub_op, p0, p1, p2, p3, flags, _pad; float f0, f1; };
     struct MtlAttnPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags; float attn_scale, softcap; uint32_t _pad; };
+    struct MtlLeanAttnPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, num_ctas, kv_tile, max_splits; float attn_scale, softcap; uint32_t _pad, _pad1; };
+    struct MtlTqEncodePc { uint32_t n_kv_heads, head_dim, batch, base_pos, sliding_window, flags, _pad0, _pad1; };
+    struct MtlTqCommitPc { uint32_t n_kv_heads, head_dim, count, base_pos, sliding_window, flags, _pad0, _pad1; };
     struct MtlGegluPc { uint32_t dim, batch, mode, _pad; };
 
     float* emb_dst = static_cast<float*>(mtp_.mtl_emb_in.host_ptr);
@@ -6675,6 +6852,9 @@ bool Gemma4Runner::mtp_assistant_step_cpu(int32_t q_pos, int32_t tok_id, const f
         const uint16_t* v_base_f16 = nullptr;
 #if STRIX_HAS_METAL && defined(__APPLE__)
         if (mtl_active_ && src_kv.mtl_k_cache.valid() && src_kv.mtl_v_cache.valid()) {
+            if (mtl_kv_tq3_) {
+                return false; // 3-bit TurboQuant KV runs strictly on Metal GPU via mtp_assistant_step_metal
+            }
             if (mtl_kv_fp16_) {
                 k_base_f16 = static_cast<const uint16_t*>(src_kv.mtl_k_cache.host_ptr);
                 v_base_f16 = static_cast<const uint16_t*>(src_kv.mtl_v_cache.host_ptr);
@@ -6993,6 +7173,9 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
 
     struct MtlOpsPc { uint32_t mode, sub_op, p0, p1, p2, p3, flags, _pad; float f0, f1; };
     struct MtlAttnPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags; float attn_scale, softcap; uint32_t _pad; };
+    struct MtlLeanAttnPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, num_ctas, kv_tile, max_splits; float attn_scale, softcap; uint32_t _pad, _pad1; };
+    struct MtlTqEncodePc { uint32_t n_kv_heads, head_dim, batch, base_pos, sliding_window, flags, _pad0, _pad1; };
+    struct MtlTqCommitPc { uint32_t n_kv_heads, head_dim, count, base_pos, sliding_window, flags, _pad0, _pad1; };
     struct MtlGegluPc { uint32_t dim, batch, mode, _pad; };
 
     // Populate UMA mtl_assist_xh = [tok_embd_target[tok_id] * sqrt(E), prev_h]
@@ -7062,26 +7245,73 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
         }
         mtl_.encoder_memory_barrier(enc);
 
-        // Shared-KV attention strictly over committed target KV [winStart .. q_pos - 1] (flags = 16u: onlyCommitted, 32u: kvFp16)
+        // Shared-KV attention strictly over committed target KV [winStart .. q_pos - 1]
+        // Supports FP32, FP16 (with LeanAttention Stream-K), and 3-bit TurboQuant KV!
         const Gemma4LayerKvState& src_kv = kv_states_[static_cast<size_t>(al.src_kv_layer)];
         {
-            const uint32_t assist_afl = 16u | (mtl_kv_fp16_ ? 32u : 0u);
-            MtlAttnPc pca{
-                uH, uKvH, uHd, static_cast<uint32_t>(q_pos), 1u,
-                (al.is_swa && mtp_.assist_sliding_window > 0) ? static_cast<uint32_t>(mtp_.assist_sliding_window) : 0u,
-                assist_afl, mtp_.attn_scale, 0.0f, 0u
-            };
-            mtl_.encoder_set_pipeline(enc, mp_gemma4_attn_);
-            mtl_.encoder_set_bytes(enc, &pca, sizeof(pca), 0, cb);
-            mtl_.encoder_set_buffer(enc, &mtp_.mtl_assist_q, 0, 1);
-            mtl_.encoder_set_buffer(enc, &src_kv.mtl_k_cache, 0, 2);
-            mtl_.encoder_set_buffer(enc, &src_kv.mtl_v_cache, 0, 3);
-            mtl_.encoder_set_buffer(enc, nullptr, 0, 4);
-            mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
-            mtl_.encoder_set_buffer(enc, nullptr, 0, 6);
-            mtl_.encoder_set_buffer(enc, nullptr, 0, 7);
-            mtl_.encoder_set_buffer(enc, &mtp_.mtl_assist_attn_out, 0, 8);
-            mtl_.encoder_dispatch_threadgroups(enc, uH, 1u, 1u, 128u, 1u, 1u);
+            const uint32_t swa_w = (al.is_swa && mtp_.assist_sliding_window > 0)
+                ? static_cast<uint32_t>(mtp_.assist_sliding_window) : 0u;
+            const uint32_t assist_afl = 16u | (mtl_kv_fp16_ ? 32u : 0u) | (mtl_kv_tq3_ ? 64u : 0u);
+            const uint32_t max_span = (swa_w > 0u) ? std::min<uint32_t>(static_cast<uint32_t>(q_pos), swa_w) : static_cast<uint32_t>(q_pos);
+            constexpr uint32_t kKvTile = 256u;
+            const uint32_t tiles_per_t = std::max<uint32_t>(1u, (max_span + kKvTile - 1u) / kKvTile);
+            const bool can_split = (uH <= static_cast<uint32_t>(DraftTree::kMaxNodes * cfg.n_heads)) &&
+                                   (max_span >= 512u) && (tiles_per_t >= 2u) &&
+                                   mp_lean_attn_merge_.valid() && mtl_lean_partial_o_.valid();
+            struct MtlAssistLeanPc { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, num_ctas, kv_tile, max_splits; float attn_scale, softcap; uint32_t _pad, _pad1; };
+
+            if (mtl_kv_tq3_ || (can_split && mp_lean_attn_streamk_.valid())) {
+                const uint32_t num_ctas = can_split
+                    ? std::min<uint32_t>(uH * tiles_per_t, std::min<uint32_t>(96u, uH * 14u))
+                    : uH;
+                const bool need_merge = can_split && (num_ctas > uH);
+                MtlAssistLeanPc pcl{
+                    uH, uKvH, uHd, static_cast<uint32_t>(q_pos), 1u, swa_w, assist_afl,
+                    num_ctas, kKvTile, 16u, mtp_.attn_scale, 0.0f, 0u, 0u
+                };
+                mtl_.encoder_set_pipeline(enc, mtl_kv_tq3_ ? mp_tq_attn_streamk_ : mp_lean_attn_streamk_);
+                mtl_.encoder_set_bytes(enc, &pcl, sizeof(pcl), 0, cb);
+                mtl_.encoder_set_buffer(enc, &mtp_.mtl_assist_q, 0, 1);
+                mtl_.encoder_set_buffer(enc, &src_kv.mtl_k_cache, 0, 2);
+                mtl_.encoder_set_buffer(enc, &src_kv.mtl_v_cache, 0, 3);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 4);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 6);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 7);
+                mtl_.encoder_set_buffer(enc, &mtp_.mtl_assist_attn_out, 0, 8);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_partial_m_, 0, 9);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_partial_l_, 0, 10);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_partial_o_, 0, 11);
+                mtl_.encoder_set_buffer(enc, &mtl_lean_task_counts_, 0, 12);
+                mtl_.encoder_dispatch_threadgroups(enc, num_ctas, 1u, 1u, 128u, 1u, 1u);
+                if (need_merge) {
+                    mtl_.encoder_memory_barrier(enc);
+                    mtl_.encoder_set_pipeline(enc, mp_lean_attn_merge_);
+                    mtl_.encoder_set_bytes(enc, &pcl, sizeof(pcl), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mtp_.mtl_assist_attn_out, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_m_, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_l_, 0, 3);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_partial_o_, 0, 4);
+                    mtl_.encoder_set_buffer(enc, &mtl_lean_task_counts_, 0, 5);
+                    mtl_.encoder_dispatch_threadgroups(enc, uH, 1u, 1u, 128u, 1u, 1u);
+                }
+            } else {
+                MtlAttnPc pca{
+                    uH, uKvH, uHd, static_cast<uint32_t>(q_pos), 1u, swa_w,
+                    assist_afl, mtp_.attn_scale, 0.0f, 0u
+                };
+                mtl_.encoder_set_pipeline(enc, mp_gemma4_attn_);
+                mtl_.encoder_set_bytes(enc, &pca, sizeof(pca), 0, cb);
+                mtl_.encoder_set_buffer(enc, &mtp_.mtl_assist_q, 0, 1);
+                mtl_.encoder_set_buffer(enc, &src_kv.mtl_k_cache, 0, 2);
+                mtl_.encoder_set_buffer(enc, &src_kv.mtl_v_cache, 0, 3);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 4);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 6);
+                mtl_.encoder_set_buffer(enc, nullptr, 0, 7);
+                mtl_.encoder_set_buffer(enc, &mtp_.mtl_assist_attn_out, 0, 8);
+                mtl_.encoder_dispatch_threadgroups(enc, uH, 1u, 1u, 128u, 1u, 1u);
+            }
         }
         mtl_.encoder_memory_barrier(enc);
 

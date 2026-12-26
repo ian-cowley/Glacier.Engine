@@ -1,0 +1,1051 @@
+// Apple Silicon Metal 4 Kernels:
+//   1. LeanAttention Stream-K Split-Sequence Decode (arXiv:2405.10480):
+//      - gemma4_lean_attn_streamk (FP16 / FP32 KV, 8,224 B TG mem)
+//      - gemma4_lean_attn_merge   (associative online-softmax merge + optional TurboQuant inverse Pi^T, 2,080 B TG mem)
+//   2. True 3-Bit TurboQuant KV Cache (arXiv:2504.19874 + QJL arXiv:2406.03482):
+//      - Exact Beta-distribution Lloyd-Max codebooks for head_dim in {64, 128, 256, 512}
+//      - K: 2-bit Beta Lloyd-Max MSE + 1-bit QJL unbiased residual inner-product correction
+//      - V: 3-bit Beta Lloyd-Max bit-plane packed in rotated domain (inverse-rotated once after merge!)
+//      - Packed stride per (pos, kvh): (1 + 3 * (head_dim / 32)) uint32_t words = 52 B (d=128), 100 B (d=256), 196 B (d=512)
+//        -> 4.92x - 5.22x compression vs FP16 KV!
+//      - turboquant_kv_encode     (2,048 B TG mem)
+//      - turboquant_kv_commit     (0 B TG mem)
+//      - turboquant_attn_streamk  (12,320 B TG mem <= 16 KiB 2x-occupancy target!)
+//
+// All kernels strictly enforce <= 32,768 B Apple Silicon threadgroup memory cap via static_assert.
+
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_atomic>
+using namespace metal;
+
+struct LeanAttnParams {
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;       // 64, 128, 256, or 512
+    uint  base_pos;
+    uint  batch;
+    uint  sliding_window; // 0 = global linear KV, >0 = SWA ring capacity
+    uint  flags;          // bit0: is_tree_verify/staged_swa, bit1: single_verify_node (_pad=node_idx),
+                          // bit2: has_tree_mask, bit3: has_node_pos, bit4: only_committed_kv,
+                          // bit5: kv_fp16, bit6: turboquant_3bit (inverse Pi^T on merge)
+    uint  num_ctas;       // persistent Stream-K threadgroup count (<= 128)
+    uint  kv_tile;        // Stream-K tile size (default 256)
+    uint  max_splits;     // max partial slots per (tok, qh) task (e.g. 16)
+    float attn_scale;     // 1.0f for Gemma 4
+    float softcap;        // >0 = logit softcap, 0 = disabled
+    uint  _pad;           // single_verify_node index when bit1 set
+    uint  _pad1;
+};
+
+struct TurboQuantEncodeParams {
+    uint  n_kv_heads;
+    uint  head_dim;       // 64, 128, 256, or 512
+    uint  batch;
+    uint  base_pos;
+    uint  sliding_window; // 0 = linear, >0 = SWA ring capacity
+    uint  flags;          // bit0: write to verify buffer [0..batch-1] instead of ring/linear cache
+    uint  _pad0;
+    uint  _pad1;
+};
+
+struct TurboQuantCommitParams {
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  count;          // number of tokens (batch or n_accept)
+    uint  base_pos;
+    uint  sliding_window; // 0 = linear, >0 = SWA ring capacity
+    uint  flags;          // bit0: use accept_nodes indirection buffer
+    uint  _pad0;
+    uint  _pad1;
+};
+
+constant uint kLeanStreamKTgBytes  = 4u * sizeof(float) + 4u * sizeof(float) + 4u * 512u * sizeof(float) + sizeof(uint);
+constant uint kLeanMergeTgBytes    = 512u * sizeof(float) + sizeof(uint);
+constant uint kTqEncodeTgBytes     = 512u * sizeof(float) + 4u * sizeof(float);
+constant uint kTqStreamKTgBytes    = 512u * sizeof(float) + 512u * sizeof(float) + 4u * 512u * sizeof(float) + 32u + sizeof(uint);
+
+static_assert(kLeanStreamKTgBytes == 8228u  && kLeanStreamKTgBytes <= 32768u, "gemma4_lean_attn_streamk TG cap");
+static_assert(kLeanMergeTgBytes   == 2052u  && kLeanMergeTgBytes   <= 32768u, "gemma4_lean_attn_merge TG cap");
+static_assert(kTqEncodeTgBytes    == 2064u  && kTqEncodeTgBytes    <= 32768u, "turboquant_kv_encode TG cap");
+static_assert(kTqStreamKTgBytes   == 12324u && kTqStreamKTgBytes   <= 16384u, "turboquant_attn_streamk 16 KiB TG target");
+
+// Exact Beta-distribution Lloyd-Max centroids (scaled by sqrt(d)) computed numerically for f(y) ~ (1-y^2)^((d-3)/2)
+constant float kBeta2_64[4]  = { -1.500566f, -0.452414f,  0.452414f,  1.500566f };
+constant float kBeta2_128[4] = { -1.505941f, -0.452821f,  0.452821f,  1.505941f };
+constant float kBeta2_256[4] = { -1.508273f, -0.452846f,  0.452846f,  1.508273f };
+constant float kBeta2_512[4] = { -1.510008f, -0.453135f,  0.453135f,  1.510008f };
+
+constant float kBeta3_64[8]  = { -2.113078f, -1.331041f, -0.751995f, -0.244316f,  0.244316f,  0.751995f,  1.331041f,  2.113078f };
+constant float kBeta3_128[8] = { -2.134700f, -1.340248f, -0.756223f, -0.245515f,  0.245515f,  0.756223f,  1.340248f,  2.134700f };
+constant float kBeta3_256[8] = { -2.145686f, -1.344144f, -0.757731f, -0.246021f,  0.246021f,  0.757731f,  1.344144f,  2.145686f };
+constant float kBeta3_512[8] = { -2.152806f, -1.347982f, -0.760219f, -0.247019f,  0.247019f,  0.760219f,  1.347982f,  2.152806f };
+
+// Deterministic Rademacher sign masks for orthogonal Pi = H_d * D_sigma1 / sqrt(d) and S = H_d * D_sigma2 / sqrt(d)
+inline float tq_rademacher(uint idx, uint seed) {
+    uint x = (idx + 1u) * 0x9E3779B9u ^ seed;
+    x ^= x >> 16u;
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13u;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16u;
+    return (x & 1u) ? -1.0f : 1.0f;
+}
+
+constant uint kSeedPi  = 0x51A7F3C1u;
+constant uint kSeedQjl = 0xD4B9E287u;
+
+inline float tq_beta2_centroid(uint hd, uint idx, float invSqrtD) {
+    float c = (hd <= 64u) ? kBeta2_64[idx]
+            : (hd <= 128u) ? kBeta2_128[idx]
+            : (hd <= 256u) ? kBeta2_256[idx]
+                           : kBeta2_512[idx];
+    return c * invSqrtD;
+}
+
+inline float tq_beta3_centroid(uint hd, uint idx, float invSqrtD) {
+    float c = (hd <= 64u) ? kBeta3_64[idx]
+            : (hd <= 128u) ? kBeta3_128[idx]
+            : (hd <= 256u) ? kBeta3_256[idx]
+                           : kBeta3_512[idx];
+    return c * invSqrtD;
+}
+
+inline uint tq_quant2(float yScaled, uint hd) {
+    // Thresholds are midpoints of symmetric Beta Lloyd-Max centroids
+    float t_pos = (hd <= 64u)  ? 0.976490f
+                : (hd <= 128u) ? 0.979381f
+                : (hd <= 256u) ? 0.980560f
+                               : 0.981572f;
+    if (yScaled < 0.0f) return (yScaled < -t_pos) ? 0u : 1u;
+    return (yScaled >= t_pos) ? 3u : 2u;
+}
+
+inline uint tq_quant3(float yScaled, uint hd) {
+    float b0 = (hd <= 64u) ? 1.722060f : (hd <= 128u) ? 1.737474f : (hd <= 256u) ? 1.744915f : 1.750394f;
+    float b1 = (hd <= 64u) ? 1.041518f : (hd <= 128u) ? 1.048236f : (hd <= 256u) ? 1.050938f : 1.054101f;
+    float b2 = (hd <= 64u) ? 0.498156f : (hd <= 128u) ? 0.500869f : (hd <= 256u) ? 0.501876f : 0.503619f;
+    float a  = fabs(yScaled);
+    uint mag = (a < b2) ? 0u : ((a < b1) ? 1u : ((a < b0) ? 2u : 3u));
+    return (yScaled < 0.0f) ? (3u - mag) : (4u + mag);
+}
+
+// Fast normalized Walsh-Hadamard Transform in threadgroup buffer sBuf[0..hd-1] (128 threads, hd in {64,128,256,512})
+inline void tg_fwht_normalized(threadgroup float* sBuf, uint hd, uint t) {
+    float invSqrtD = rsqrt(float(hd));
+    for (uint step = 1u; step < hd; step <<= 1u) {
+        uint halfCount = hd >> 1u;
+        for (uint pair = t; pair < halfCount; pair += 128u) {
+            uint block = pair / step;
+            uint off   = pair - block * step;
+            uint i0    = block * (step << 1u) + off;
+            uint i1    = i0 + step;
+            float a = sBuf[i0];
+            float b = sBuf[i1];
+            sBuf[i0] = a + b;
+            sBuf[i1] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = t; i < hd; i += 128u) {
+        sBuf[i] *= invSqrtD;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline float lean_apply_softcap(float s, float softcap) {
+    if (softcap <= 0.0f) return s;
+    float r = s / softcap;
+    if (r > 15.0f) return softcap;
+    if (r < -15.0f) return -softcap;
+    return softcap * tanh(r);
+}
+
+inline float4 lean_load_kv4(const device float* buf, ulong idx4, bool kv_fp16) {
+    if (kv_fp16) {
+        return float4(((const device half4*)buf)[idx4]);
+    }
+    return ((const device float4*)buf)[idx4];
+}
+
+// ============================================================================
+// 1. LeanAttention Stream-K Split-Sequence Decode (FP16 / FP32 KV)
+//    Dispatch: threadgroups = (num_ctas, 1, 1), threadsPerThreadgroup = (128, 1, 1).
+// ============================================================================
+kernel void gemma4_lean_attn_streamk(
+    constant LeanAttnParams& pc     [[buffer(0)]],
+    const device float* Q           [[buffer(1)]],
+    const device float* K_cache     [[buffer(2)]],
+    const device float* V_cache     [[buffer(3)]],
+    const device float* K_verify    [[buffer(4)]],
+    const device float* V_verify    [[buffer(5)]],
+    const device uint*  tree_mask   [[buffer(6)]],
+    const device uint*  node_pos    [[buffer(7)]],
+    device float*       Out         [[buffer(8)]],
+    device float*       PartialM    [[buffer(9)]],
+    device float*       PartialL    [[buffer(10)]],
+    device float*       PartialO    [[buffer(11)]],
+    device atomic_uint* TaskCounts  [[buffer(12)]],
+    uint3 tgid                      [[threadgroup_position_in_grid]],
+    uint  t                         [[thread_index_in_threadgroup]],
+    uint  sg                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    threadgroup float  sM[4];
+    threadgroup float  sL[4];
+    threadgroup float4 sAcc[4 * 128]; // 8,192 B
+    threadgroup uint   sSlot;
+
+    const uint cid     = tgid.x;
+    const uint numCtas = max(1u, pc.num_ctas);
+    if (cid >= numCtas) return;
+
+    const uint nTasks   = pc.batch * pc.n_heads;
+    const uint hd       = pc.head_dim;
+    const uint hd4      = hd >> 2u;
+    const uint nSteps   = (hd4 + 31u) >> 5u;
+    const uint swa      = pc.sliding_window;
+    const uint tileSz   = max(64u, pc.kv_tile);
+    const bool isTree        = (pc.flags & 1u) != 0u;
+    const bool isSingleNode  = (pc.flags & 2u) != 0u;
+    const bool hasMask       = (pc.flags & 4u) != 0u;
+    const bool hasPos        = (pc.flags & 8u) != 0u;
+    const bool onlyCommitted = (pc.flags & 16u) != 0u;
+    const bool kvFp16        = (pc.flags & 32u) != 0u;
+
+    // Uniform KV tile count per task (uses maximum context span across batch for O(1) Stream-K mapping)
+    const uint maxCommitted = (isTree || onlyCommitted) ? pc.base_pos : (pc.base_pos + pc.batch);
+    const uint maxSpan      = (swa > 0u) ? min(maxCommitted, swa) : maxCommitted;
+    const uint tilesPerTask = max(1u, (maxSpan + tileSz - 1u) / tileSz);
+    const ulong totalTiles  = ulong(nTasks) * ulong(tilesPerTask);
+
+    const uint tStart = uint((ulong(cid) * totalTiles) / ulong(numCtas));
+    const uint tEnd   = uint((ulong(cid + 1u) * totalTiles) / ulong(numCtas));
+    if (tStart >= tEnd) return;
+
+    const device float4* Q4   = (const device float4*)Q;
+    const device float4* Kc4  = (const device float4*)K_cache;
+    const device float4* Vc4  = (const device float4*)V_cache;
+    const device half4*  Kc4h = (const device half4*)K_cache;
+    const device half4*  Vc4h = (const device half4*)V_cache;
+    device float4*       O4   = (device float4*)Out;
+    device float4*       PO4  = (device float4*)PartialO;
+
+    const uint groupSize = max(1u, pc.n_heads / pc.n_kv_heads);
+    const uint kvStride4 = pc.n_kv_heads * hd4;
+
+    uint curTile = tStart;
+    while (curTile < tEnd) {
+        const uint taskId   = curTile / tilesPerTask;
+        const uint localLo  = curTile - taskId * tilesPerTask;
+        const uint taskEnd  = (taskId + 1u) * tilesPerTask;
+        const uint runEnd   = min(tEnd, taskEnd);
+        const uint localHi  = runEnd - taskId * tilesPerTask;
+        const bool fullTask = (localLo == 0u && localHi == tilesPerTask);
+
+        const uint tok     = taskId / pc.n_heads;
+        const uint qh      = taskId - tok * pc.n_heads;
+        const uint kvh     = qh / groupSize;
+        const uint kvhOff4 = kvh * hd4;
+        const uint maskIdx = isSingleNode ? pc._pad : tok;
+
+        uint qPos = pc.base_pos + maskIdx;
+        if (isTree && hasPos) qPos = node_pos[maskIdx];
+        const uint winStart     = (swa > 0u && (qPos + 1u) > swa) ? ((qPos + 1u) - swa) : 0u;
+        const uint committedEnd = (isTree || onlyCommitted) ? pc.base_pos : (qPos + 1u);
+
+        const uint pLo = min(winStart + localLo * tileSz, committedEnd);
+        const uint pHi = (localHi == tilesPerTask) ? committedEnd : min(winStart + localHi * tileSz, committedEnd);
+
+        const ulong qOff4 = ulong(tok * pc.n_heads + qh) * ulong(hd4);
+        float4 qv[4];
+        float4 acc[4];
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d4 = lane + s * 32u;
+            qv[s]   = (d4 < hd4) ? (Q4[qOff4 + d4] * pc.attn_scale) : float4(0.0f);
+            acc[s]  = float4(0.0f);
+        }
+
+        float mVal = -1e30f;
+        float lVal = 0.0f;
+
+        if (kvFp16 && nSteps == 2u) {
+            uint d0 = lane, d1 = lane + 32u;
+            float4 q0 = qv[0], q1 = qv[1];
+            float4 a0 = float4(0.0f), a1 = float4(0.0f);
+            for (uint p = pLo + sg; p < pHi; p += 4u) {
+                uint slot = (swa > 0u) ? (p % swa) : p;
+                ulong kvOff4 = ulong(slot) * ulong(kvStride4) + ulong(kvhOff4);
+                float dp = dot(q0, float4(Kc4h[kvOff4 + d0])) + dot(q1, float4(Kc4h[kvOff4 + d1]));
+                float score = lean_apply_softcap(simd_sum(dp), pc.softcap);
+                float mNew  = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w     = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                a0 = fma(float4(Vc4h[kvOff4 + d0]), float4(w), a0 * alpha);
+                a1 = fma(float4(Vc4h[kvOff4 + d1]), float4(w), a1 * alpha);
+                mVal = mNew;
+            }
+            acc[0] = a0; acc[1] = a1;
+        } else if (kvFp16 && nSteps == 4u) {
+            uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
+            float4 q0 = qv[0], q1 = qv[1], q2 = qv[2], q3 = qv[3];
+            float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+            for (uint p = pLo + sg; p < pHi; p += 4u) {
+                uint slot = (swa > 0u) ? (p % swa) : p;
+                ulong kvOff4 = ulong(slot) * ulong(kvStride4) + ulong(kvhOff4);
+                float dp = dot(q0, float4(Kc4h[kvOff4 + d0])) + dot(q1, float4(Kc4h[kvOff4 + d1]))
+                         + dot(q2, float4(Kc4h[kvOff4 + d2])) + dot(q3, float4(Kc4h[kvOff4 + d3]));
+                float score = lean_apply_softcap(simd_sum(dp), pc.softcap);
+                float mNew  = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w     = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                a0 = fma(float4(Vc4h[kvOff4 + d0]), float4(w), a0 * alpha);
+                a1 = fma(float4(Vc4h[kvOff4 + d1]), float4(w), a1 * alpha);
+                a2 = fma(float4(Vc4h[kvOff4 + d2]), float4(w), a2 * alpha);
+                a3 = fma(float4(Vc4h[kvOff4 + d3]), float4(w), a3 * alpha);
+                mVal = mNew;
+            }
+            acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+        } else {
+            for (uint p = pLo + sg; p < pHi; p += 4u) {
+                uint slot = (swa > 0u) ? (p % swa) : p;
+                ulong kvOff4 = ulong(slot) * ulong(kvStride4) + ulong(kvhOff4);
+                float dp = 0.0f;
+                for (uint s = 0u; s < nSteps; ++s) {
+                    uint d4 = lane + s * 32u;
+                    if (d4 < hd4) dp += dot(qv[s], lean_load_kv4(K_cache, kvOff4 + d4, kvFp16));
+                }
+                float score = lean_apply_softcap(simd_sum(dp), pc.softcap);
+                float mNew  = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w     = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                for (uint s = 0u; s < nSteps; ++s) {
+                    uint d4 = lane + s * 32u;
+                    if (d4 < hd4) acc[s] = fma(lean_load_kv4(V_cache, kvOff4 + d4, kvFp16), float4(w), acc[s] * alpha);
+                }
+                mVal = mNew;
+            }
+        }
+
+        // Only the final tile run of a task handles active DraftTree / verify nodes
+        if (localHi == tilesPerTask && isTree && !onlyCommitted) {
+            if (hasMask) {
+                uint mask   = (maskIdx < 16u) ? tree_mask[maskIdx] : 0xFFFFu;
+                uint nNodes = min(isSingleNode ? (maskIdx + 1u) : pc.batch, 16u);
+                for (uint rel = sg; rel < nNodes; rel += 4u) {
+                    if (((mask >> rel) & 1u) == 0u) continue;
+                    uint rPos = hasPos ? node_pos[rel] : (pc.base_pos + rel);
+                    if (rPos < winStart) continue;
+                    ulong kvOff4 = ulong(rel) * ulong(kvStride4) + ulong(kvhOff4);
+                    float dp = 0.0f;
+                    for (uint s = 0u; s < nSteps; ++s) {
+                        uint d4 = lane + s * 32u;
+                        if (d4 < hd4) dp += dot(qv[s], lean_load_kv4(K_verify, kvOff4 + d4, kvFp16));
+                    }
+                    float score = lean_apply_softcap(simd_sum(dp), pc.softcap);
+                    float mNew  = max(mVal, score);
+                    float alpha = exp(mVal - mNew);
+                    float w     = exp(score - mNew);
+                    lVal = lVal * alpha + w;
+                    for (uint s = 0u; s < nSteps; ++s) {
+                        uint d4 = lane + s * 32u;
+                        if (d4 < hd4) acc[s] = fma(lean_load_kv4(V_verify, kvOff4 + d4, kvFp16), float4(w), acc[s] * alpha);
+                    }
+                    mVal = mNew;
+                }
+            } else {
+                uint nNodes = tok + 1u;
+                for (uint rel = sg; rel < nNodes; rel += 4u) {
+                    uint rPos = pc.base_pos + rel;
+                    if (rPos < winStart) continue;
+                    ulong kvOff4 = ulong(rel) * ulong(kvStride4) + ulong(kvhOff4);
+                    float dp = 0.0f;
+                    for (uint s = 0u; s < nSteps; ++s) {
+                        uint d4 = lane + s * 32u;
+                        if (d4 < hd4) dp += dot(qv[s], lean_load_kv4(K_verify, kvOff4 + d4, kvFp16));
+                    }
+                    float score = lean_apply_softcap(simd_sum(dp), pc.softcap);
+                    float mNew  = max(mVal, score);
+                    float alpha = exp(mVal - mNew);
+                    float w     = exp(score - mNew);
+                    lVal = lVal * alpha + w;
+                    for (uint s = 0u; s < nSteps; ++s) {
+                        uint d4 = lane + s * 32u;
+                        if (d4 < hd4) acc[s] = fma(lean_load_kv4(V_verify, kvOff4 + d4, kvFp16), float4(w), acc[s] * alpha);
+                    }
+                    mVal = mNew;
+                }
+            }
+        }
+
+        // Cross-simdgroup online-softmax merge inside this CTA
+        if (lane == 0u) {
+            sM[sg] = mVal;
+            sL[sg] = lVal;
+        }
+        for (uint s = 0u; s < nSteps; ++s) {
+            uint d4 = lane + s * 32u;
+            if (d4 < hd4) sAcc[sg * 128u + d4] = acc[s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gMax = -1e30f;
+        for (uint k = 0u; k < 4u; ++k) {
+            if (sL[k] > 0.0f) gMax = max(gMax, sM[k]);
+        }
+        float w0 = (sL[0] > 0.0f) ? exp(sM[0] - gMax) : 0.0f;
+        float w1 = (sL[1] > 0.0f) ? exp(sM[1] - gMax) : 0.0f;
+        float w2 = (sL[2] > 0.0f) ? exp(sM[2] - gMax) : 0.0f;
+        float w3 = (sL[3] > 0.0f) ? exp(sM[3] - gMax) : 0.0f;
+        float gL = sL[0] * w0 + sL[1] * w1 + sL[2] * w2 + sL[3] * w3;
+
+        if (fullTask) {
+            float invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
+            if (t < hd4) {
+                float4 merged = sAcc[0u * 128u + t] * w0 + sAcc[1u * 128u + t] * w1
+                              + sAcc[2u * 128u + t] * w2 + sAcc[3u * 128u + t] * w3;
+                O4[qOff4 + t] = merged * invL;
+            }
+        } else {
+            if (t == 0u) {
+                sSlot = atomic_fetch_add_explicit(&TaskCounts[taskId], 1u, memory_order_relaxed);
+                if (sSlot < pc.max_splits) {
+                    uint pIdx = taskId * pc.max_splits + sSlot;
+                    PartialM[pIdx] = gMax;
+                    PartialL[pIdx] = gL;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sSlot < pc.max_splits && t < hd4) {
+                ulong pOff4 = ulong(taskId * pc.max_splits + sSlot) * ulong(hd4);
+                float4 merged = sAcc[0u * 128u + t] * w0 + sAcc[1u * 128u + t] * w1
+                              + sAcc[2u * 128u + t] * w2 + sAcc[3u * 128u + t] * w3;
+                PO4[pOff4 + t] = merged;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        curTile = runEnd;
+    }
+}
+
+// ============================================================================
+// 2. LeanAttention Associative Stream-K Merge (+ Optional TurboQuant Inverse Pi^T)
+//    Self-cleans TaskCounts[taskId] = 0 so zero extra memset dispatches are needed.
+//    Dispatch: threadgroups = (batch * n_heads, 1, 1), threadsPerThreadgroup = (128, 1, 1).
+// ============================================================================
+kernel void gemma4_lean_attn_merge(
+    constant LeanAttnParams& pc     [[buffer(0)]],
+    device float*       Out         [[buffer(1)]],
+    const device float* PartialM    [[buffer(2)]],
+    const device float* PartialL    [[buffer(3)]],
+    const device float* PartialO    [[buffer(4)]],
+    device atomic_uint* TaskCounts  [[buffer(5)]],
+    uint3 tgid                      [[threadgroup_position_in_grid]],
+    uint  t                         [[thread_index_in_threadgroup]])
+{
+    threadgroup float sRot[512];
+    threadgroup uint  sCnt;
+
+    const uint taskId = tgid.x;
+    const uint nTasks = pc.batch * pc.n_heads;
+    if (taskId >= nTasks) return;
+
+    if (t == 0u) {
+        sCnt = atomic_exchange_explicit(&TaskCounts[taskId], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint cnt = min(sCnt, pc.max_splits);
+    if (cnt == 0u) return;
+
+    const uint hd  = pc.head_dim;
+    const uint hd4 = hd >> 2u;
+    const uint baseIdx = taskId * pc.max_splits;
+    const bool doInvRot = (pc.flags & 64u) != 0u;
+
+    float gMax = -1e30f;
+    for (uint s = 0u; s < cnt; ++s) {
+        if (PartialL[baseIdx + s] > 0.0f) {
+            gMax = max(gMax, PartialM[baseIdx + s]);
+        }
+    }
+    float gL = 0.0f;
+    float sw[16];
+    for (uint s = 0u; s < cnt; ++s) {
+        float lv = PartialL[baseIdx + s];
+        float w  = (lv > 0.0f) ? exp(PartialM[baseIdx + s] - gMax) : 0.0f;
+        sw[s] = w;
+        gL += lv * w;
+    }
+    const float invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
+
+    const device float4* PO4 = (const device float4*)PartialO;
+    device float4*       O4  = (device float4*)Out;
+    const ulong outOff4 = ulong(taskId) * ulong(hd4);
+
+    if (!doInvRot) {
+        if (t < hd4) {
+            float4 acc = float4(0.0f);
+            for (uint s = 0u; s < cnt; ++s) {
+                if (sw[s] > 0.0f) {
+                    acc = fma(PO4[ulong(baseIdx + s) * ulong(hd4) + t], float4(sw[s]), acc);
+                }
+            }
+            O4[outOff4 + t] = acc * invL;
+        }
+        return;
+    }
+
+    // TurboQuant: merge rotated partial vectors into sRot, apply inverse Pi^T = D_sigma1 * (1/sqrt(d)) * H_d ONCE!
+    if (t < hd4) {
+        float4 acc = float4(0.0f);
+        for (uint s = 0u; s < cnt; ++s) {
+            if (sw[s] > 0.0f) {
+                acc = fma(PO4[ulong(baseIdx + s) * ulong(hd4) + t], float4(sw[s]), acc);
+            }
+        }
+        float4 v = acc * invL;
+        uint d = t * 4u;
+        sRot[d + 0u] = v.x;
+        sRot[d + 1u] = v.y;
+        sRot[d + 2u] = v.z;
+        sRot[d + 3u] = v.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    tg_fwht_normalized(sRot, hd, t);
+
+    device float* OutF = Out + ulong(taskId) * ulong(hd);
+    for (uint d = t; d < hd; d += 128u) {
+        OutF[d] = sRot[d] * tq_rademacher(d, kSeedPi);
+    }
+}
+
+// ============================================================================
+// 3. True 3-Bit TurboQuant KV Encoder (2-bit Beta Lloyd-Max + 1-bit QJL for K; 3-bit Beta Lloyd-Max for V)
+//    Packed layout per head vector (slotWords = 1 + 3*(hd/32) uint32_t words):
+//      K: word 0 = pack(half(k_norm), half(r_norm))
+//         words [1 .. hd/16]                = 2-bit Beta Lloyd-Max codes (16 codes/word)
+//         words [1+hd/16 .. 1+3*hd/32 - 1]  = 1-bit QJL sign bits (32 signs/word)
+//      V: word 0 = pack(half(v_norm), 0.0h)
+//         words [1 .. 3*hd/32]              = 3-bit Beta Lloyd-Max bit-planes (3 words per 32 dims: b0, b1, b2)
+//    Dispatch: threadgroups = (batch, n_kv_heads, 1), threadsPerThreadgroup = (128, 1, 1).
+// ============================================================================
+kernel void turboquant_kv_encode(
+    constant TurboQuantEncodeParams& pc [[buffer(0)]],
+    const device float* K_in            [[buffer(1)]],
+    const device float* V_in            [[buffer(2)]],
+    device uint*        K_dst           [[buffer(3)]],
+    device uint*        V_dst           [[buffer(4)]],
+    uint3 tgid                          [[threadgroup_position_in_grid]],
+    uint  t                             [[thread_index_in_threadgroup]],
+    uint  sg                            [[simdgroup_index_in_threadgroup]],
+    uint  lane                          [[thread_index_in_simdgroup]])
+{
+    threadgroup float sBuf[512]; // 2,048 B
+    threadgroup float sRed[4];   //    16 B
+
+    const uint tok = tgid.x;
+    const uint kvh = tgid.y;
+    if (tok >= pc.batch || kvh >= pc.n_kv_heads) return;
+
+    const uint hd        = pc.head_dim;
+    const uint blocks32  = hd >> 5u;
+    const uint slotWords = 1u + 3u * blocks32;
+    const bool toVerify  = (pc.flags & 1u) != 0u;
+    const uint pos       = pc.base_pos + tok;
+    const uint dstSlot   = toVerify ? tok : ((pc.sliding_window > 0u) ? (pos % pc.sliding_window) : pos);
+    const ulong inOff    = ulong(tok * pc.n_kv_heads + kvh) * ulong(hd);
+    const ulong dstOff   = ulong(dstSlot * pc.n_kv_heads + kvh) * ulong(slotWords);
+
+    const float sqrtD    = sqrt(float(hd));
+    const float invSqrtD = 1.0f / sqrtD;
+
+    // --- A. Encode K (2-bit Beta Lloyd-Max + 1-bit QJL residual) ---
+    {
+        // 1. Load K and compute ||k||_2
+        float sumSq = 0.0f;
+        for (uint d = t; d < hd; d += 128u) {
+            float v = K_in[inOff + d];
+            sBuf[d] = v;
+            sumSq += v * v;
+        }
+        sumSq = simd_sum(sumSq);
+        if (lane == 0u) sRed[sg] = sumSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float kNorm = sqrt(sRed[0] + sRed[1] + sRed[2] + sRed[3]);
+        float invKNorm = (kNorm > 1e-12f) ? (1.0f / kNorm) : 0.0f;
+
+        // 2. Apply Pi = (1/sqrt(d)) * H_d * D_sigma1 to normalized k_hat
+        for (uint d = t; d < hd; d += 128u) {
+            sBuf[d] = (sBuf[d] * invKNorm) * tq_rademacher(d, kSeedPi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sBuf, hd, t);
+
+        // 3. Quantize to 2-bit Beta Lloyd-Max, pack 16 codes per uint32, and compute residual r in sBuf
+        uint nMseWords = hd >> 4u;
+        float resSq = 0.0f;
+        for (uint w = t; w < nMseWords; w += 128u) {
+            uint packed = 0u;
+            uint base = w * 16u;
+            #pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                float y = sBuf[base + i];
+                uint q  = tq_quant2(y * sqrtD, hd);
+                packed |= (q << (i * 2u));
+                float r = y - tq_beta2_centroid(hd, q, invSqrtD);
+                sBuf[base + i] = r;
+                resSq += r * r;
+            }
+            K_dst[dstOff + 1u + w] = packed;
+        }
+        resSq = simd_sum(resSq);
+        if (lane == 0u) sRed[sg] = resSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rNorm = sqrt(sRed[0] + sRed[1] + sRed[2] + sRed[3]);
+
+        // 4. Write header word: half2(kNorm, rNorm)
+        if (t == 0u) {
+            K_dst[dstOff] = as_type<uint>(half2(half(kNorm), half(rNorm)));
+        }
+
+        // 5. Apply QJL transform S = (1/sqrt(d)) * H_d * D_sigma2 to residual r and pack 1-bit signs
+        for (uint d = t; d < hd; d += 128u) {
+            sBuf[d] *= tq_rademacher(d, kSeedQjl);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sBuf, hd, t);
+
+        for (uint b = t; b < blocks32; b += 128u) {
+            uint bits = 0u;
+            uint base = b * 32u;
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                if (sBuf[base + i] >= 0.0f) bits |= (1u << i);
+            }
+            K_dst[dstOff + 1u + nMseWords + b] = bits;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // --- B. Encode V (3-bit Beta Lloyd-Max MSE-only in rotated domain, bit-plane packed) ---
+    {
+        float sumSq = 0.0f;
+        for (uint d = t; d < hd; d += 128u) {
+            float v = V_in[inOff + d];
+            sBuf[d] = v;
+            sumSq += v * v;
+        }
+        sumSq = simd_sum(sumSq);
+        if (lane == 0u) sRed[sg] = sumSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float vNorm = sqrt(sRed[0] + sRed[1] + sRed[2] + sRed[3]);
+        float invVNorm = (vNorm > 1e-12f) ? (1.0f / vNorm) : 0.0f;
+
+        if (t == 0u) {
+            V_dst[dstOff] = as_type<uint>(half2(half(vNorm), half(0.0h)));
+        }
+
+        for (uint d = t; d < hd; d += 128u) {
+            sBuf[d] = (sBuf[d] * invVNorm) * tq_rademacher(d, kSeedPi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sBuf, hd, t);
+
+        // Bit-plane pack 32 x 3-bit codes into 3 uint32 words (b0, b1, b2) per 32 dims
+        for (uint b = t; b < blocks32; b += 128u) {
+            uint b0 = 0u, b1 = 0u, b2 = 0u;
+            uint base = b * 32u;
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                uint q = tq_quant3(sBuf[base + i] * sqrtD, hd);
+                b0 |= ((q & 1u) << i);
+                b1 |= (((q >> 1u) & 1u) << i);
+                b2 |= (((q >> 2u) & 1u) << i);
+            }
+            V_dst[dstOff + 1u + b * 3u + 0u] = b0;
+            V_dst[dstOff + 1u + b * 3u + 1u] = b1;
+            V_dst[dstOff + 1u + b * 3u + 2u] = b2;
+        }
+    }
+}
+
+// ============================================================================
+// 4. TurboQuant Packed KV Commit (Verify -> Cache, supports linear, SWA ring, and DraftTree accept_nodes)
+//    Dispatch: threads = (count * n_kv_heads * slotWords, 1, 1), threadsPerThreadgroup = (256, 1, 1).
+// ============================================================================
+kernel void turboquant_kv_commit(
+    constant TurboQuantCommitParams& pc [[buffer(0)]],
+    const device uint* K_src            [[buffer(1)]],
+    const device uint* V_src            [[buffer(2)]],
+    device uint*       K_dst            [[buffer(3)]],
+    device uint*       V_dst            [[buffer(4)]],
+    const device uint* accept_nodes     [[buffer(5)]],
+    uint gid                            [[thread_position_in_grid]])
+{
+    const uint slotWords = 1u + 3u * (pc.head_dim >> 5u);
+    const uint rowWords  = pc.n_kv_heads * slotWords;
+    const uint total     = pc.count * rowWords;
+    if (gid >= total) return;
+
+    const uint tok    = gid / rowWords;
+    const uint wOff   = gid - tok * rowWords;
+    const uint srcTok = ((pc.flags & 1u) != 0u) ? accept_nodes[tok] : tok;
+    const uint dstPos = pc.base_pos + tok;
+    const uint dstRow = (pc.sliding_window > 0u) ? (dstPos % pc.sliding_window) : dstPos;
+
+    const ulong srcIdx = ulong(srcTok) * ulong(rowWords) + ulong(wOff);
+    const ulong dstIdx = ulong(dstRow) * ulong(rowWords) + ulong(wOff);
+    K_dst[dstIdx] = K_src[srcIdx];
+    V_dst[dstIdx] = V_src[srcIdx];
+}
+
+// Branchless, zero-stack-spill 2-bit & 3-bit symmetric Beta Lloyd-Max decoders
+inline float tq_decode2_branchless(uint q2, float c2_lo, float c2_hi) {
+    float mag = select(c2_hi, c2_lo, (q2 == 1u) || (q2 == 2u));
+    return select(-mag, mag, q2 >= 2u);
+}
+
+inline float tq_decode3_branchless(uint b0, uint b1, uint b2, uint lane,
+                                   float v0, float v1, float v2, float v3) {
+    uint pos = (b2 >> lane) & 1u;
+    uint q01 = ((b0 >> lane) & 1u) | (((b1 >> lane) & 1u) << 1u);
+    uint mag = pos ? q01 : (3u - q01);
+    float m01 = select(v0, v1, (mag & 1u) != 0u);
+    float m23 = select(v2, v3, (mag & 1u) != 0u);
+    float val = select(m01, m23, (mag & 2u) != 0u);
+    return pos ? val : -val;
+}
+
+template<uint BLOCKS32>
+inline void tq_scan_range(
+    const device uint* K_buf,
+    const device uint* V_buf,
+    const threadgroup float* sQrot,
+    const threadgroup float* sQqjl,
+    uint pLo,
+    uint pHi,
+    uint swa,
+    uint rowWords,
+    uint kvhOff,
+    uint sg,
+    uint lane,
+    float c2_lo,
+    float c2_hi,
+    float v0, float v1, float v2, float v3,
+    float qjlScale,
+    float softcap,
+    thread float& mVal,
+    thread float& lVal,
+    thread float (&acc)[BLOCKS32])
+{
+    constexpr uint kMseWords = BLOCKS32 * 2u;
+    const uint laneMseWord   = lane >> 4u;
+    const uint laneMseShift  = (lane & 15u) << 1u;
+
+    for (uint p = pLo + sg; p < pHi; p += 4u) {
+        const uint  slot = (swa > 0u) ? (p % swa) : p;
+        const ulong kOff = ulong(slot) * ulong(rowWords) + ulong(kvhOff);
+        const device uint* kp = K_buf + kOff;
+        const device uint* vp = V_buf + kOff;
+
+        const half2 kn    = as_type<half2>(kp[0]);
+        const float kNorm = float(kn.x);
+        const float rNorm = float(kn.y);
+
+        float dpMse = 0.0f;
+        float dpQjl = 0.0f;
+        #pragma unroll
+        for (uint b = 0u; b < BLOCKS32; ++b) {
+            uint d    = (b << 5u) + lane;
+            uint wMse = kp[1u + (b << 1u) + laneMseWord];
+            uint q2   = (wMse >> laneMseShift) & 3u;
+            dpMse = fma(sQrot[d], tq_decode2_branchless(q2, c2_lo, c2_hi), dpMse);
+
+            uint wQjl = kp[1u + kMseWords + b];
+            float sgn = ((wQjl >> lane) & 1u) ? 1.0f : -1.0f;
+            dpQjl = fma(sQqjl[d], sgn, dpQjl);
+        }
+        const float totMse = simd_sum(dpMse);
+        const float totQjl = simd_sum(dpQjl);
+        const float score  = lean_apply_softcap(kNorm * (totMse + qjlScale * rNorm * totQjl), softcap);
+
+        const float mNew  = max(mVal, score);
+        const float alpha = exp(mVal - mNew);
+        const float w     = exp(score - mNew);
+        lVal = lVal * alpha + w;
+        mVal = mNew;
+
+        const float vNorm = float(as_type<half2>(vp[0]).x);
+        const float wv    = w * vNorm;
+        #pragma unroll
+        for (uint b = 0u; b < BLOCKS32; ++b) {
+            uint b0 = vp[1u + b * 3u + 0u];
+            uint b1 = vp[1u + b * 3u + 1u];
+            uint b2 = vp[1u + b * 3u + 2u];
+            float vVal = tq_decode3_branchless(b0, b1, b2, lane, v0, v1, v2, v3);
+            acc[b] = fma(vVal, wv, acc[b] * alpha);
+        }
+    }
+}
+
+// ============================================================================
+// 5. True 3-Bit TurboQuant + LeanAttention Stream-K Decode & Prefill Attention
+//    - Pre-rotates Q ONCE per (tok, qh): q_rot = Pi(q * attn_scale), q_qjl = S(q_rot)
+//    - Zero-stack-spill compile-time unrolled inner loop (branchless Beta Lloyd-Max decode!)
+//    - Scans packed 3-bit K/V across Stream-K CTAs (4.92x - 5.22x less DRAM than FP16!)
+//    - Exact unbiased QJL inner product: ||k||_2 * (<q_rot, c2(k_mse)> + sqrt(pi/(2*d)) * ||r||_2 * <q_qjl, sgn(S r)>)
+//    - Accumulates rotated V, inverse-rotates Pi^T ONCE (directly on fullTask or in gemma4_lean_attn_merge!)
+//    Threadgroup memory: sQrot[512](2,048B) + sQqjl[512](2,048B) + sAcc[4*512](8,192B) + sM[4]+sL[4]+sSlot(36B) = 12,324 B <= 16 KiB!
+//    Dispatch: threadgroups = (num_ctas, 1, 1), threadsPerThreadgroup = (128, 1, 1).
+// ============================================================================
+kernel void turboquant_attn_streamk(
+    constant LeanAttnParams& pc     [[buffer(0)]],
+    const device float* Q           [[buffer(1)]],
+    const device uint*  K_cache     [[buffer(2)]],
+    const device uint*  V_cache     [[buffer(3)]],
+    const device uint*  K_verify    [[buffer(4)]],
+    const device uint*  V_verify    [[buffer(5)]],
+    const device uint*  tree_mask   [[buffer(6)]],
+    const device uint*  node_pos    [[buffer(7)]],
+    device float*       Out         [[buffer(8)]],
+    device float*       PartialM    [[buffer(9)]],
+    device float*       PartialL    [[buffer(10)]],
+    device float*       PartialO    [[buffer(11)]],
+    device atomic_uint* TaskCounts  [[buffer(12)]],
+    uint3 tgid                      [[threadgroup_position_in_grid]],
+    uint  t                         [[thread_index_in_threadgroup]],
+    uint  sg                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    threadgroup float sQrot[512];     // 2,048 B
+    threadgroup float sQqjl[512];     // 2,048 B
+    threadgroup float sAcc[4 * 512];  // 8,192 B
+    threadgroup float sM[4];          //    16 B
+    threadgroup float sL[4];          //    16 B
+    threadgroup uint  sSlot;          //     4 B
+
+    const uint cid     = tgid.x;
+    const uint numCtas = max(1u, pc.num_ctas);
+    if (cid >= numCtas) return;
+
+    const uint nTasks    = pc.batch * pc.n_heads;
+    const uint hd        = pc.head_dim;
+    const uint blocks32  = hd >> 5u; // 2 (d=64), 4 (d=128), 8 (d=256), 16 (d=512)
+    const uint nMseWords = hd >> 4u;
+    const uint slotWords = 1u + 3u * blocks32;
+    const uint rowWords  = pc.n_kv_heads * slotWords;
+    const uint swa       = pc.sliding_window;
+    const uint tileSz    = max(64u, pc.kv_tile);
+
+    const bool isTree        = (pc.flags & 1u) != 0u;
+    const bool isSingleNode  = (pc.flags & 2u) != 0u;
+    const bool hasMask       = (pc.flags & 4u) != 0u;
+    const bool hasPos        = (pc.flags & 8u) != 0u;
+    const bool onlyCommitted = (pc.flags & 16u) != 0u;
+
+    const uint maxCommitted = (isTree || onlyCommitted) ? pc.base_pos : (pc.base_pos + pc.batch);
+    const uint maxSpan      = (swa > 0u) ? min(maxCommitted, swa) : maxCommitted;
+    const uint tilesPerTask = max(1u, (maxSpan + tileSz - 1u) / tileSz);
+    const ulong totalTiles  = ulong(nTasks) * ulong(tilesPerTask);
+
+    const uint tStart = uint((ulong(cid) * totalTiles) / ulong(numCtas));
+    const uint tEnd   = uint((ulong(cid + 1u) * totalTiles) / ulong(numCtas));
+    if (tStart >= tEnd) return;
+
+    const uint  groupSize = max(1u, pc.n_heads / pc.n_kv_heads);
+    const float invSqrtD  = rsqrt(float(hd));
+    const float qjlScale  = sqrt(1.5707963268f / float(hd));
+
+    // Scalar register constants for zero-spill symmetric Beta Lloyd-Max lookup
+    const float c2_lo = tq_beta2_centroid(hd, 2u, invSqrtD);
+    const float c2_hi = tq_beta2_centroid(hd, 3u, invSqrtD);
+    const float v0    = tq_beta3_centroid(hd, 4u, invSqrtD);
+    const float v1    = tq_beta3_centroid(hd, 5u, invSqrtD);
+    const float v2    = tq_beta3_centroid(hd, 6u, invSqrtD);
+    const float v3    = tq_beta3_centroid(hd, 7u, invSqrtD);
+
+    uint curTile = tStart;
+    while (curTile < tEnd) {
+        const uint taskId   = curTile / tilesPerTask;
+        const uint localLo  = curTile - taskId * tilesPerTask;
+        const uint taskEnd  = (taskId + 1u) * tilesPerTask;
+        const uint runEnd   = min(tEnd, taskEnd);
+        const uint localHi  = runEnd - taskId * tilesPerTask;
+        const bool fullTask = (localLo == 0u && localHi == tilesPerTask);
+
+        const uint tok     = taskId / pc.n_heads;
+        const uint qh      = taskId - tok * pc.n_heads;
+        const uint kvh     = qh / groupSize;
+        const uint kvhOff  = kvh * slotWords;
+        const uint maskIdx = isSingleNode ? pc._pad : tok;
+
+        uint qPos = pc.base_pos + maskIdx;
+        if (isTree && hasPos) qPos = node_pos[maskIdx];
+        const uint winStart     = (swa > 0u && (qPos + 1u) > swa) ? ((qPos + 1u) - swa) : 0u;
+        const uint committedEnd = (isTree || onlyCommitted) ? pc.base_pos : (qPos + 1u);
+
+        const uint pLo = min(winStart + localLo * tileSz, committedEnd);
+        const uint pHi = (localHi == tilesPerTask) ? committedEnd : min(winStart + localHi * tileSz, committedEnd);
+
+        // 0. Pre-rotate Q ONCE into sQrot = Pi(q * attn_scale) and sQqjl = S(q_rot)
+        const ulong qBase = ulong(tok * pc.n_heads + qh) * ulong(hd);
+        for (uint d = t; d < hd; d += 128u) {
+            sQrot[d] = (Q[qBase + d] * pc.attn_scale) * tq_rademacher(d, kSeedPi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sQrot, hd, t);
+
+        for (uint d = t; d < hd; d += 128u) {
+            sQqjl[d] = sQrot[d] * tq_rademacher(d, kSeedQjl);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sQqjl, hd, t);
+
+        float mVal = -1e30f;
+        float lVal = 0.0f;
+
+        // 1. Committed TurboQuant 3-bit KV scan (compile-time unrolled per head_dim -> ZERO stack spill!)
+        if (blocks32 == 16u) {
+            float acc16[16];
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) acc16[b] = 0.0f;
+            tq_scan_range<16u>(K_cache, V_cache, sQrot, sQqjl, pLo, pHi, swa, rowWords, kvhOff, sg, lane,
+                               c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, pc.softcap, mVal, lVal, acc16);
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc16[b];
+        } else if (blocks32 == 8u) {
+            float acc8[8];
+            #pragma unroll
+            for (uint b = 0u; b < 8u; ++b) acc8[b] = 0.0f;
+            tq_scan_range<8u>(K_cache, V_cache, sQrot, sQqjl, pLo, pHi, swa, rowWords, kvhOff, sg, lane,
+                              c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, pc.softcap, mVal, lVal, acc8);
+            #pragma unroll
+            for (uint b = 0u; b < 8u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc8[b];
+        } else if (blocks32 == 4u) {
+            float acc4[4];
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) acc4[b] = 0.0f;
+            tq_scan_range<4u>(K_cache, V_cache, sQrot, sQqjl, pLo, pHi, swa, rowWords, kvhOff, sg, lane,
+                              c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, pc.softcap, mVal, lVal, acc4);
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc4[b];
+        } else {
+            float acc2[2];
+            acc2[0] = 0.0f; acc2[1] = 0.0f;
+            tq_scan_range<2u>(K_cache, V_cache, sQrot, sQqjl, pLo, pHi, swa, rowWords, kvhOff, sg, lane,
+                              c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, pc.softcap, mVal, lVal, acc2);
+            sAcc[sg * 512u + lane]       = acc2[0];
+            sAcc[sg * 512u + 32u + lane] = acc2[1];
+        }
+
+        // 2. Active DraftTree / staged SWA verify nodes (on final tile run only; tiny <= 16 or batch)
+        if (localHi == tilesPerTask && isTree && !onlyCommitted) {
+            const uint mask   = (hasMask && maskIdx < 16u) ? tree_mask[maskIdx] : 0xFFFFu;
+            const uint nNodes = hasMask ? min(isSingleNode ? (maskIdx + 1u) : pc.batch, 16u) : (tok + 1u);
+            for (uint rel = sg; rel < nNodes; rel += 4u) {
+                if (hasMask && ((mask >> rel) & 1u) == 0u) continue;
+                uint rPos = hasPos ? node_pos[rel] : (pc.base_pos + rel);
+                if (rPos < winStart) continue;
+
+                const ulong kOff = ulong(rel) * ulong(rowWords) + ulong(kvhOff);
+                const device uint* kp = K_verify + kOff;
+                const device uint* vp = V_verify + kOff;
+
+                const half2 kn = as_type<half2>(kp[0]);
+                const float kNorm = float(kn.x);
+                const float rNorm = float(kn.y);
+
+                float dpMse = 0.0f;
+                float dpQjl = 0.0f;
+                for (uint b = 0u; b < blocks32; ++b) {
+                    uint d    = (b << 5u) + lane;
+                    uint wMse = kp[1u + (b << 1u) + (lane >> 4u)];
+                    uint q2   = (wMse >> ((lane & 15u) << 1u)) & 3u;
+                    dpMse = fma(sQrot[d], tq_decode2_branchless(q2, c2_lo, c2_hi), dpMse);
+
+                    uint wQjl = kp[1u + nMseWords + b];
+                    float sgn = ((wQjl >> lane) & 1u) ? 1.0f : -1.0f;
+                    dpQjl = fma(sQqjl[d], sgn, dpQjl);
+                }
+                const float totMse = simd_sum(dpMse);
+                const float totQjl = simd_sum(dpQjl);
+                const float score  = lean_apply_softcap(kNorm * (totMse + qjlScale * rNorm * totQjl), pc.softcap);
+
+                const float mNew  = max(mVal, score);
+                const float alpha = exp(mVal - mNew);
+                const float w     = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                mVal = mNew;
+
+                const float vNorm = float(as_type<half2>(vp[0]).x);
+                const float wv    = w * vNorm;
+                for (uint b = 0u; b < blocks32; ++b) {
+                    uint b0 = vp[1u + b * 3u + 0u];
+                    uint b1 = vp[1u + b * 3u + 1u];
+                    uint b2 = vp[1u + b * 3u + 2u];
+                    float vVal = tq_decode3_branchless(b0, b1, b2, lane, v0, v1, v2, v3);
+                    uint sIdx = sg * 512u + (b << 5u) + lane;
+                    sAcc[sIdx] = fma(vVal, wv, sAcc[sIdx] * alpha);
+                }
+            }
+        }
+
+        // 3. Cross-simdgroup online-softmax merge inside this CTA
+        if (lane == 0u) {
+            sM[sg] = mVal;
+            sL[sg] = lVal;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gMax = -1e30f;
+        for (uint k = 0u; k < 4u; ++k) {
+            if (sL[k] > 0.0f) gMax = max(gMax, sM[k]);
+        }
+        float w0 = (sL[0] > 0.0f) ? exp(sM[0] - gMax) : 0.0f;
+        float w1 = (sL[1] > 0.0f) ? exp(sM[1] - gMax) : 0.0f;
+        float w2 = (sL[2] > 0.0f) ? exp(sM[2] - gMax) : 0.0f;
+        float w3 = (sL[3] > 0.0f) ? exp(sM[3] - gMax) : 0.0f;
+        float gL = sL[0] * w0 + sL[1] * w1 + sL[2] * w2 + sL[3] * w3;
+
+        if (fullTask) {
+            // Normalize in rotated domain -> sQrot, apply inverse Pi^T ONCE, store directly to Out!
+            const float invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
+            for (uint d = t; d < hd; d += 128u) {
+                float merged = sAcc[0u * 512u + d] * w0 + sAcc[1u * 512u + d] * w1
+                             + sAcc[2u * 512u + d] * w2 + sAcc[3u * 512u + d] * w3;
+                sQrot[d] = merged * invL;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tg_fwht_normalized(sQrot, hd, t);
+            device float* OutF = Out + qBase;
+            for (uint d = t; d < hd; d += 128u) {
+                OutF[d] = sQrot[d] * tq_rademacher(d, kSeedPi);
+            }
+        } else {
+            if (t == 0u) {
+                sSlot = atomic_fetch_add_explicit(&TaskCounts[taskId], 1u, memory_order_relaxed);
+                if (sSlot < pc.max_splits) {
+                    uint pIdx = taskId * pc.max_splits + sSlot;
+                    PartialM[pIdx] = gMax;
+                    PartialL[pIdx] = gL;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sSlot < pc.max_splits) {
+                device float* dstP = PartialO + ulong(taskId * pc.max_splits + sSlot) * ulong(hd);
+                for (uint d = t; d < hd; d += 128u) {
+                    dstP[d] = sAcc[0u * 512u + d] * w0 + sAcc[1u * 512u + d] * w1
+                            + sAcc[2u * 512u + d] * w2 + sAcc[3u * 512u + d] * w3;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        curTile = runEnd;
+    }
+}

@@ -189,7 +189,8 @@ struct Gemma4LoadOptions {
     uint32_t    enable_async_prefetch = 1;
     int32_t     moe_cpu_layers        = 0;
     std::string gmoe_profile_path;
-    bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan (2x smaller than F32 on top of SWA ring)
+    bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan/Metal (2x smaller than F32 on top of SWA ring)
+    bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Metal 4 (~5.2x smaller than FP16)
     bool        force_cpu             = false;
 };
 
@@ -204,6 +205,7 @@ struct Gemma4KvMemoryStats {
     int32_t  sliding_window            = 0;
     int32_t  max_seq_len               = 0;
     bool     kv_fp16                   = false;
+    bool     kv_turboquant             = false;
     bool     host_kv_released          = false;
 
     double savings_pct() const noexcept {
@@ -939,6 +941,11 @@ private:
     MetalComputePipeline mp_gemma4_flash_attn_d128_{};
     MetalComputePipeline mp_gemma4_flash_attn_d256_{};
     MetalComputePipeline mp_gemma4_flash_attn_d512_{};
+    MetalComputePipeline mp_lean_attn_streamk_{};
+    MetalComputePipeline mp_lean_attn_merge_{};
+    MetalComputePipeline mp_tq_kv_encode_{};
+    MetalComputePipeline mp_tq_kv_commit_{};
+    MetalComputePipeline mp_tq_attn_streamk_{};
     MetalComputePipeline mp_gemma4_ops_{};
     MetalComputePipeline mp_gemv_f32_{};
     MetalComputePipeline mp_gemv_f16_{};
@@ -1003,11 +1010,16 @@ private:
     MetalBufferRef       mtl_tree_mask_{};
     MetalBufferRef       mtl_causal_mask_{};
     MetalBufferRef       mtl_accept_nodes_{};
+    MetalBufferRef       mtl_lean_partial_m_{};
+    MetalBufferRef       mtl_lean_partial_l_{};
+    MetalBufferRef       mtl_lean_partial_o_{};
+    MetalBufferRef       mtl_lean_task_counts_{};
     std::vector<LayerMtlBufs> mtl_layer_bufs_;
 #endif
     bool              mtl_active_         = false;
     bool              mtl_all_moe_direct_ = false;
     bool              mtl_kv_fp16_        = false;
+    bool              mtl_kv_tq3_         = false;
 
     int32_t  cur_pos_     = 0;
     uint64_t rng_state_   = 0x9E3779B97F4A7C15ULL;

@@ -4345,13 +4345,14 @@ void dispatch_http_request(ServerContext&           ctx,
             char gbuf[384];
             std::snprintf(gbuf, sizeof(gbuf),
                           ",\"backend\":\"%s\",\"direct_moe\":%s,\"mtp\":%s,\"mtp_gpu\":%s,"
-                          "\"kv_cache\":{\"fp16\":%s,\"actual_mb\":%.2f,\"naive_f32_mb\":%.2f,"
+                          "\"kv_cache\":{\"fp16\":%s,\"turboquant_3bit\":%s,\"actual_mb\":%.2f,\"naive_f32_mb\":%.2f,"
                           "\"savings_pct\":%.2f,\"swa_layers\":%d,\"global_layers\":%d,\"shared_layers\":%d,\"host_freed\":%s}",
                           ctx.gemma4->execution_backend(),
                           ctx.gemma4->has_vulkan_direct_moe() ? "true" : "false",
                           ctx.gemma4->has_mtp() ? "true" : "false",
                           ctx.gemma4->has_mtp_gpu() ? "true" : "false",
                           kvs.kv_fp16 ? "true" : "false",
+                          kvs.kv_turboquant ? "true" : "false",
                           static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
                           static_cast<double>(kvs.naive_full_ctx_fp32_bytes) / (1024.0 * 1024.0),
                           kvs.savings_pct(),
@@ -4666,6 +4667,7 @@ int main(int argc, char** argv) {
     float       dory2_early_exit_tau = 0.0f;  // <= 0 -> disabled; > 0 -> Ouro adaptive early-exit tau
     int32_t     dory2_min_loops      = 2;     // minimum loops before Ouro early-exit check
     bool        kv_force_f32         = false;
+    bool        kv_turboquant        = false;
     bool        force_cpu       = false;
 
     strix::RuntimeOptions opts{};
@@ -4783,10 +4785,11 @@ int main(int argc, char** argv) {
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
         else if (a == "--kv") {
             std::string kv = next_val();
-            if (kv == "int8" || kv == "q8" || kv == "q8_0") { opts.use_int8_kv = true; kv_force_f32 = false; }
-            else if (kv == "fp16" || kv == "f16") { opts.use_int8_kv = false; kv_force_f32 = false; }
-            else if (kv == "fp32" || kv == "f32") { opts.use_int8_kv = false; kv_force_f32 = true; }
-            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32)\n", kv.c_str()); return 2; }
+            if (kv == "int8" || kv == "q8" || kv == "q8_0") { opts.use_int8_kv = true; kv_force_f32 = false; kv_turboquant = false; }
+            else if (kv == "fp16" || kv == "f16") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = false; }
+            else if (kv == "fp32" || kv == "f32") { opts.use_int8_kv = false; kv_force_f32 = true; kv_turboquant = false; }
+            else if (kv == "tq3" || kv == "turboquant") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = true; }
+            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32|tq3)\n", kv.c_str()); return 2; }
         }
         else if (a == "--no-prefix-cache")        prefix_cache = false;
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
@@ -4897,6 +4900,7 @@ int main(int argc, char** argv) {
         gopts.moe_cpu_layers        = opts.moe_cpu_layers;
         gopts.gmoe_profile_path     = opts.gmoe_profile_path;
         gopts.use_fp16_kv           = !kv_force_f32;
+        gopts.use_turboquant_kv     = kv_turboquant;
         gopts.force_cpu             = force_cpu;
 
         std::string err;
@@ -4913,7 +4917,7 @@ int main(int argc, char** argv) {
                         srv_ctx.gemma4->has_mtp() ? "on" : "off",
                         srv_ctx.gemma4->has_mtp_gpu() ? "on" : "off",
                         srv_ctx.gemma4->mtp_depth(),
-                        kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA",
+                        kvs.kv_turboquant ? "TQ3-SWA" : (kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA"),
                         static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
                         static_cast<double>(kvs.naive_full_ctx_fp32_bytes) / (1024.0 * 1024.0),
                         kvs.savings_pct(),
