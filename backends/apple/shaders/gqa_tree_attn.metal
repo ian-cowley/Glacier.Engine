@@ -111,6 +111,7 @@ kernel void gqa_tree_attn(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float score = s_red[0] * pc.attn_scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Prevent WAR race on s_red[0] at t + 1
         if (pc.softcap > 0.0f) {
             score = pc.softcap * tanh(clamp(score / pc.softcap, -20.0f, 20.0f));
         }

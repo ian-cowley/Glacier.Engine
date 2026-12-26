@@ -1569,6 +1569,11 @@ void Gemma4Runner::destroy_metal_resources() {
         mtl_.destroy_pipeline(mp_moe_q5_k_);
         mtl_.destroy_pipeline(mp_moe_q6_k_);
         mtl_.destroy_pipeline(mp_moe_q8_0_);
+        mtl_.destroy_pipeline(mp_flatquant_kronecker_);
+        mtl_.destroy_pipeline(mp_wht64_);
+        mtl_.destroy_pipeline(mp_strixe2_htq2_gemv_);
+        mtl_.destroy_pipeline(mp_strixe2_htq2_moe_swiglu_);
+        mtl_.destroy_pipeline(mp_strixe2_htq2_moe_down_);
         destroy_metal_expert_pool();
         for (auto& mf : mtl_mmap_files_) {
             mtl_.free_buffer(mf);
@@ -1671,6 +1676,11 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
     mp_moe_q5_k_    = mtl_.create_pipeline("gemma4_moe_gemv_q5_k", "gemma4_moe", {}, &merr);
     mp_moe_q6_k_    = mtl_.create_pipeline("gemma4_moe_gemv_q6_k", "gemma4_moe", {}, &merr);
     mp_moe_q8_0_    = mtl_.create_pipeline("gemma4_moe_gemv_q8_0", "gemma4_moe", {}, &merr);
+    mp_flatquant_kronecker_    = mtl_.create_pipeline("flatquant_kronecker",     "flatquant_kronecker", {}, &merr);
+    mp_wht64_                  = mtl_.create_pipeline("wht64_transform_f32",     "strixe2_htq2_gemv",   {}, &merr);
+    mp_strixe2_htq2_gemv_      = mtl_.create_pipeline("strixe2_htq2_gemv",       "strixe2_htq2_gemv",   {}, &merr);
+    mp_strixe2_htq2_moe_swiglu_= mtl_.create_pipeline("strixe2_htq2_moe_swiglu", "strixe2_htq2_gemv",   {}, &merr);
+    mp_strixe2_htq2_moe_down_  = mtl_.create_pipeline("strixe2_htq2_moe_down",   "strixe2_htq2_gemv",   {}, &merr);
 
     auto check_pipe = [&](GgmlType t) -> bool {
         switch (t) {
@@ -1889,7 +1899,8 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
                                   gpu_gemv_supported(u_type, cfg.d_model) && check_moe_pipe(u_type) &&
                                   gpu_gemv_supported(lw.ffn_down_exps.type, cfg.moe_ffn) &&
                                   check_moe_pipe(lw.ffn_down_exps.type);
-            if (pipes_ok) {
+            const bool layer_forced_slab = (opts.moe_cpu_layers > 0 && l >= cfg.n_layers - opts.moe_cpu_layers);
+            if (pipes_ok && !layer_forced_slab) {
                 if (fused_gu) {
                     mb.ffn_gate_up_exps = up_moe_tv(lw.ffn_gate_up_exps);
                 } else {
@@ -2243,6 +2254,8 @@ void Gemma4Runner::destroy_metal_expert_pool() {
     mtl_exp_slots_.clear();
     mtl_exp_free_.clear();
     mtl_exp_slot_map_.clear();
+    mtl_exp_miss_tracker_.clear();
+    mtl_exp_telemetry_  = {};
     mtl_exp_slot_bytes_ = 0;
     mtl_exp_clock_      = 0;
 }
@@ -2403,11 +2416,24 @@ bool Gemma4Runner::init_metal_expert_pool(const Gemma4LoadOptions& opts) {
 #endif
 }
 
+double Gemma4Runner::compute_mtl_slot_eviction_score(const MtlExpertSlot& slot, uint64_t now) const noexcept {
+    const double dt = (now > slot.last_used) ? static_cast<double>(now - slot.last_used) : 0.0;
+    const double tau = std::max(1.0, mtl_exp_lfu_tau_);
+    const double decayed = slot.freq * std::exp(-dt / tau);
+    const int32_t max_l = std::max(1, weights_.cfg.n_layers - 1);
+    const double depth_frac = std::clamp(static_cast<double>(slot.layer_idx) / static_cast<double>(max_l), 0.0, 1.0);
+    // Fate shallow-layer retention bonus: earlier layers carry higher eviction cost.
+    const double shallow_mult = 1.0 + mtl_exp_shallow_bias_ * (1.0 - depth_frac);
+    return decayed * shallow_mult;
+}
+
 const MetalBufferRef* Gemma4Runner::acquire_metal_expert_slot(uint32_t layer_idx,
                                                               uint32_t slice_id,
                                                               const uint8_t* src_ptr,
                                                               size_t byte_size,
-                                                              size_t* out_offset) {
+                                                              size_t* out_offset,
+                                                              uint32_t* out_slot_idx,
+                                                              uint64_t quant_tag) {
 #if defined(__APPLE__)
     if (mtl_exp_slots_.empty() || !src_ptr || byte_size == 0 || byte_size > mtl_exp_slot_bytes_) {
         return nullptr;
@@ -2417,36 +2443,159 @@ const MetalBufferRef* Gemma4Runner::acquire_metal_expert_slot(uint32_t layer_idx
     auto it = mtl_exp_slot_map_.find(key);
     if (it != mtl_exp_slot_map_.end()) {
         MtlExpertSlot& slot = mtl_exp_slots_[it->second];
+        const double dt = (now > slot.last_used) ? static_cast<double>(now - slot.last_used) : 0.0;
+        slot.freq = slot.freq * std::exp(-dt / std::max(1.0, mtl_exp_lfu_tau_)) + 1.0;
         slot.last_used = now;
+        ++slot.pin_count;
+        ++mtl_exp_telemetry_.hits;
+        if (slot.fate_prefetched) {
+            slot.fate_prefetched = false;
+            ++mtl_exp_telemetry_.fate_hits;
+        }
         if (out_offset) *out_offset = slot.buf.offset;
+        if (out_slot_idx) *out_slot_idx = it->second;
         return &slot.buf;
     }
-    uint32_t idx = 0;
+
+    ++mtl_exp_telemetry_.misses;
+    uint32_t idx = UINT32_MAX;
     if (!mtl_exp_free_.empty()) {
         idx = mtl_exp_free_.back();
         mtl_exp_free_.pop_back();
     } else {
-        uint64_t best_ts = UINT64_MAX;
+        // Strata N-hit admission filter once Tier 0 pool is full (prevents one-off thrashing)
+        if (mtl_exp_admission_min_hits_ > 1u) {
+            auto& me = mtl_exp_miss_tracker_[key];
+            const double mdt = (now > me.last_step) ? static_cast<double>(now - me.last_step) : 0.0;
+            me.count = me.count * std::exp(-mdt / std::max(1.0, mtl_exp_lfu_tau_)) + 1.0;
+            me.last_step = now;
+            if (me.count < static_cast<double>(mtl_exp_admission_min_hits_)) {
+                return nullptr;
+            }
+            mtl_exp_miss_tracker_.erase(key);
+        }
+        // Strata W-TinyLFU + LRU + Fate shallow-layer retention victim selection (skip pinned slabs!)
+        double best_score = std::numeric_limits<double>::infinity();
+        uint64_t best_ts  = UINT64_MAX;
         for (uint32_t i = 0; i < static_cast<uint32_t>(mtl_exp_slots_.size()); ++i) {
-            if (mtl_exp_slots_[i].last_used < best_ts) {
-                best_ts = mtl_exp_slots_[i].last_used;
+            const MtlExpertSlot& s = mtl_exp_slots_[i];
+            if (s.pin_count > 0u) continue;
+            const double sc = compute_mtl_slot_eviction_score(s, now);
+            if (sc < best_score || (sc == best_score && s.last_used < best_ts)) {
+                best_score = sc;
+                best_ts = s.last_used;
                 idx = i;
             }
         }
-        if (mtl_exp_slots_[idx].key != UINT64_MAX) {
-            mtl_exp_slot_map_.erase(mtl_exp_slots_[idx].key);
+        if (idx == UINT32_MAX) {
+            // All slabs actively pinned in the current layer; caller falls back to CPU for this expert
+            return nullptr;
+        }
+        MtlExpertSlot& victim = mtl_exp_slots_[idx];
+        if (victim.key != UINT64_MAX) {
+            if (victim.quant_tag == static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2) &&
+                mtl_exp_telemetry_.htq2_slabs > 0ULL) {
+                --mtl_exp_telemetry_.htq2_slabs;
+            }
+            mtl_exp_slot_map_.erase(victim.key);
+            ++mtl_exp_telemetry_.evictions;
         }
     }
     MtlExpertSlot& target = mtl_exp_slots_[idx];
-    target.key = key;
-    target.last_used = now;
+    target.key             = key;
+    target.last_used       = now;
+    target.freq            = 1.0;
+    target.layer_idx       = layer_idx;
+    target.pin_count       = 1u;
+    target.quant_tag       = quant_tag;
+    target.fate_prefetched = false;
+    if (quant_tag == static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2)) {
+        ++mtl_exp_telemetry_.htq2_slabs;
+    }
     mtl_exp_slot_map_[key] = idx;
     std::memcpy(target.buf.host_ptr, src_ptr, byte_size);
     if (out_offset) *out_offset = target.buf.offset;
+    if (out_slot_idx) *out_slot_idx = idx;
     return &target.buf;
 #else
-    (void)layer_idx; (void)slice_id; (void)src_ptr; (void)byte_size; (void)out_offset;
+    (void)layer_idx; (void)slice_id; (void)src_ptr; (void)byte_size; (void)out_offset; (void)out_slot_idx; (void)quant_tag;
     return nullptr;
+#endif
+}
+
+bool Gemma4Runner::fate_prefetch_metal_expert_slot(uint32_t layer_idx,
+                                                   uint32_t slice_id,
+                                                   const uint8_t* src_ptr,
+                                                   size_t byte_size,
+                                                   uint64_t quant_tag) {
+#if defined(__APPLE__)
+    if (mtl_exp_slots_.empty() || !src_ptr || byte_size == 0 || byte_size > mtl_exp_slot_bytes_) {
+        return false;
+    }
+    const uint64_t key = (static_cast<uint64_t>(layer_idx) << 32) | slice_id;
+    if (mtl_exp_slot_map_.find(key) != mtl_exp_slot_map_.end()) {
+        return false; // Already hot in Metal Tier 0 slab
+    }
+    const uint64_t now = ++mtl_exp_clock_;
+    uint32_t idx = UINT32_MAX;
+    if (!mtl_exp_free_.empty()) {
+        idx = mtl_exp_free_.back();
+        mtl_exp_free_.pop_back();
+    } else {
+        // Thrash-proof Fate eviction: only replace an unpinned cold victim whose decayed score < 0.75
+        double best_score = 0.75;
+        uint64_t best_ts  = UINT64_MAX;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(mtl_exp_slots_.size()); ++i) {
+            const MtlExpertSlot& s = mtl_exp_slots_[i];
+            if (s.pin_count > 0u) continue;
+            const double sc = compute_mtl_slot_eviction_score(s, now);
+            if (sc < best_score || (sc == best_score && s.last_used < best_ts)) {
+                best_score = sc;
+                best_ts = s.last_used;
+                idx = i;
+            }
+        }
+        if (idx == UINT32_MAX) return false;
+        MtlExpertSlot& victim = mtl_exp_slots_[idx];
+        if (victim.key != UINT64_MAX) {
+            if (victim.quant_tag == static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2) &&
+                mtl_exp_telemetry_.htq2_slabs > 0ULL) {
+                --mtl_exp_telemetry_.htq2_slabs;
+            }
+            mtl_exp_slot_map_.erase(victim.key);
+            ++mtl_exp_telemetry_.evictions;
+        }
+    }
+    MtlExpertSlot& target = mtl_exp_slots_[idx];
+    target.key             = key;
+    target.last_used       = now;
+    target.freq            = 0.85;
+    target.layer_idx       = layer_idx;
+    target.pin_count       = 0u;
+    target.quant_tag       = quant_tag;
+    target.fate_prefetched = true;
+    if (quant_tag == static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2)) {
+        ++mtl_exp_telemetry_.htq2_slabs;
+    }
+    mtl_exp_slot_map_[key] = idx;
+    std::memcpy(target.buf.host_ptr, src_ptr, byte_size);
+    ++mtl_exp_telemetry_.fate_prefetches;
+    return true;
+#else
+    (void)layer_idx; (void)slice_id; (void)src_ptr; (void)byte_size; (void)quant_tag;
+    return false;
+#endif
+}
+
+void Gemma4Runner::release_metal_expert_pins(const std::vector<uint32_t>& slot_indices) noexcept {
+#if defined(__APPLE__)
+    for (uint32_t idx : slot_indices) {
+        if (idx < mtl_exp_slots_.size() && mtl_exp_slots_[idx].pin_count > 0u) {
+            --mtl_exp_slots_[idx].pin_count;
+        }
+    }
+#else
+    (void)slot_indices;
 #endif
 }
 #endif
@@ -3174,6 +3323,8 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
             };
             std::vector<MtlGpuExpPlan> gpu_plans;
             gpu_plans.reserve(unique_exps.size());
+            std::vector<uint32_t> pinned_mtl_slots;
+            pinned_mtl_slots.reserve(unique_exps.size() * 3u);
 
             for (size_t u = 0; u < unique_exps.size(); ++u) {
                 const uint32_t eid = unique_exps[u].eid;
@@ -3197,9 +3348,14 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
                 const size_t up_bytes = fused_gu ? 0u : static_cast<size_t>(lw.up_exp_stride);
                 const size_t dn_bytes = static_cast<size_t>(lw.down_exp_stride);
 
-                const MetalBufferRef* gb = mtl_types_ok ? acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * n_parts + 0u], gu_p, gu_bytes, nullptr) : nullptr;
-                const MetalBufferRef* ub = (!mtl_types_ok) ? nullptr : (fused_gu ? gb : acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * 3u + 1u], up_p, up_bytes, nullptr));
-                const MetalBufferRef* db = mtl_types_ok ? acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * n_parts + (fused_gu ? 1u : 2u)], dn_p, dn_bytes, nullptr) : nullptr;
+                uint32_t mg_idx = UINT32_MAX, mu_idx = UINT32_MAX, md_idx = UINT32_MAX;
+                const uint64_t g_tag = expert_mem_.get_expert_aux_tag(ExpertKey::make(u_layer, moe_slice_ids_[u * n_parts + 0u]));
+                const MetalBufferRef* gb = mtl_types_ok ? acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * n_parts + 0u], gu_p, gu_bytes, nullptr, &mg_idx, g_tag) : nullptr;
+                if (mg_idx != UINT32_MAX) pinned_mtl_slots.push_back(mg_idx);
+                const MetalBufferRef* ub = (!mtl_types_ok) ? nullptr : (fused_gu ? gb : acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * 3u + 1u], up_p, up_bytes, nullptr, &mu_idx, g_tag));
+                if (!fused_gu && mu_idx != UINT32_MAX) pinned_mtl_slots.push_back(mu_idx);
+                const MetalBufferRef* db = mtl_types_ok ? acquire_metal_expert_slot(u_layer, moe_slice_ids_[u * n_parts + (fused_gu ? 1u : 2u)], dn_p, dn_bytes, nullptr, &md_idx, g_tag) : nullptr;
+                if (md_idx != UINT32_MAX) pinned_mtl_slots.push_back(md_idx);
 
                 if (gb && ub && db) {
                     MtlGpuExpPlan pl{};
@@ -3223,6 +3379,39 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
             }
             if (total_slices > 0) {
                 expert_mem_.release_pins(u_layer, moe_slice_ids_.data(), total_slices);
+            }
+
+            // Fate cross-layer speculative prefetch for next MoE layer (l + 1) using current router expert IDs
+            if (mtl_types_ok && l + 1 < cfg.n_layers && weights_.layers[static_cast<size_t>(l + 1)].has_moe &&
+                !mtl_layer_bufs_[static_cast<size_t>(l + 1)].mtl_direct_moe) {
+                const uint32_t next_layer = static_cast<uint32_t>(l + 1);
+                const Gemma4LayerWeights& nlw = weights_.layers[static_cast<size_t>(next_layer)];
+                const bool nfused = nlw.ffn_gate_up_exps.valid();
+                const uint32_t max_pf = std::min<uint32_t>(static_cast<uint32_t>(unique_exps.size()), static_cast<uint32_t>(cfg.top_k));
+                for (uint32_t pi = 0; pi < max_pf; ++pi) {
+                    const uint32_t peid = unique_exps[pi].eid;
+                    if (peid >= static_cast<uint32_t>(cfg.n_experts)) continue;
+                    if (nfused) {
+                        if (nlw.ffn_gate_up_exps.host_ptr && nlw.ffn_down_exps.host_ptr) {
+                            const uint32_t sid_gu = peid;
+                            const uint32_t sid_dn = u_n_exp + peid;
+                            const uint8_t* p_gu = nlw.ffn_gate_up_exps.host_ptr + static_cast<size_t>(peid) * nlw.gate_up_exp_stride;
+                            const uint8_t* p_dn = nlw.ffn_down_exps.host_ptr + static_cast<size_t>(peid) * nlw.down_exp_stride;
+                            (void)fate_prefetch_metal_expert_slot(next_layer, sid_gu, p_gu, nlw.gate_up_exp_stride);
+                            (void)fate_prefetch_metal_expert_slot(next_layer, sid_dn, p_dn, nlw.down_exp_stride);
+                        }
+                    } else if (nlw.ffn_gate_exps.host_ptr && nlw.ffn_up_exps.host_ptr && nlw.ffn_down_exps.host_ptr) {
+                        const uint32_t sid_g = peid;
+                        const uint32_t sid_u = u_n_exp + peid;
+                        const uint32_t sid_d = 2u * u_n_exp + peid;
+                        const uint8_t* p_g = nlw.ffn_gate_exps.host_ptr + static_cast<size_t>(peid) * nlw.gate_exp_stride;
+                        const uint8_t* p_u = nlw.ffn_up_exps.host_ptr + static_cast<size_t>(peid) * nlw.up_exp_stride;
+                        const uint8_t* p_d = nlw.ffn_down_exps.host_ptr + static_cast<size_t>(peid) * nlw.down_exp_stride;
+                        (void)fate_prefetch_metal_expert_slot(next_layer, sid_g, p_g, nlw.gate_exp_stride);
+                        (void)fate_prefetch_metal_expert_slot(next_layer, sid_u, p_u, nlw.up_exp_stride);
+                        (void)fate_prefetch_metal_expert_slot(next_layer, sid_d, p_d, nlw.down_exp_stride);
+                    }
+                }
             }
 
             cb  = mtl_.begin_step_command_buffer();
@@ -3265,6 +3454,16 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
                                  nullptr, 0, nullptr, 0, (u_d + 255u) / 256u, 256u);
                 }
                 mtl_.encoder_memory_barrier(enc);
+            }
+            if (!pinned_mtl_slots.empty()) {
+                if (!gpu_plans.empty()) {
+                    // Ensure GPU finishes reading active slab buffers before releasing pins for subsequent layers
+                    mtl_.end_encoder(enc);
+                    mtl_.commit_and_wait(cb);
+                    cb  = mtl_.begin_step_command_buffer();
+                    enc = mtl_.begin_compute_encoder(cb);
+                }
+                release_metal_expert_pins(pinned_mtl_slots);
             }
             } // end if (mb.mtl_direct_moe) else
             if (mb.ffn_post_norm_2.valid()) {

@@ -597,6 +597,47 @@ public:
     // Access last computed logits [num_nodes, vocab_size]
     const std::vector<float>& logits_buffer() const noexcept { return logits_buf_; }
 
+    // Strata W-TinyLFU/LRU + Fate + STRIXE2 Metal 4 expert slab pool telemetry
+    struct MtlExpertPoolTelemetry {
+        uint64_t hits            = 0;
+        uint64_t misses          = 0;
+        uint64_t evictions       = 0;
+        uint64_t fate_prefetches = 0;
+        uint64_t fate_hits       = 0;
+        uint64_t htq2_slabs      = 0;
+        uint32_t capacity        = 0;
+        uint32_t resident        = 0;
+
+        double hit_rate() const noexcept {
+            const uint64_t tot = hits + misses;
+            return tot > 0ULL ? (static_cast<double>(hits) / static_cast<double>(tot)) : 0.0;
+        }
+        double fate_hit_rate() const noexcept {
+            return fate_prefetches > 0ULL
+                ? (static_cast<double>(fate_hits) / static_cast<double>(fate_prefetches))
+                : 0.0;
+        }
+    };
+    MtlExpertPoolTelemetry metal_expert_pool_telemetry() const noexcept {
+#if STRIX_HAS_METAL && defined(__APPLE__)
+        MtlExpertPoolTelemetry t = mtl_exp_telemetry_;
+        t.capacity = static_cast<uint32_t>(mtl_exp_slots_.size());
+        t.resident = static_cast<uint32_t>(mtl_exp_slot_map_.size());
+        return t;
+#else
+        return {};
+#endif
+    }
+    bool has_metal_flatquant_strixe2() const noexcept {
+#if STRIX_HAS_METAL && defined(__APPLE__)
+        return mtl_active_ && mp_flatquant_kronecker_.valid() && mp_wht64_.valid() &&
+               mp_strixe2_htq2_gemv_.valid() && mp_strixe2_htq2_moe_swiglu_.valid() &&
+               mp_strixe2_htq2_moe_down_.valid();
+#else
+        return false;
+#endif
+    }
+
 private:
     bool init_loaded_archive(const Gemma4LoadOptions& opts, std::string* err);
     int32_t generate_internal(const int32_t* prompt_tokens,
@@ -962,26 +1003,47 @@ private:
                                bool x_per_slot);
 
     struct MtlExpertSlot {
-        uint64_t       key        = UINT64_MAX;
-        uint64_t       last_used  = 0;
+        uint64_t       key             = UINT64_MAX;
+        uint64_t       last_used       = 0;
+        double         freq            = 0.0;
+        uint32_t       layer_idx       = 0;
+        uint32_t       pin_count       = 0;
+        uint64_t       quant_tag       = 0; // ExpertSlabQuantTag (NativeGguf=0, Strixe2Htq2=1)
+        bool           fate_prefetched = false;
         MetalBufferRef buf{};
     };
     struct MtlExpertSlab {
         MetalBufferRef buf{};
         size_t         used = 0;
     };
+    struct MtlMissEntry {
+        double   count     = 0.0;
+        uint64_t last_step = 0;
+    };
     bool init_metal_expert_pool(const Gemma4LoadOptions& opts);
     void destroy_metal_expert_pool();
+    double compute_mtl_slot_eviction_score(const MtlExpertSlot& slot, uint64_t now) const noexcept;
     const MetalBufferRef* acquire_metal_expert_slot(uint32_t layer_idx, uint32_t slice_id,
                                                     const uint8_t* src_ptr, size_t byte_size,
-                                                    size_t* out_offset);
+                                                    size_t* out_offset,
+                                                    uint32_t* out_slot_idx = nullptr,
+                                                    uint64_t quant_tag = 0);
+    bool fate_prefetch_metal_expert_slot(uint32_t layer_idx, uint32_t slice_id,
+                                         const uint8_t* src_ptr, size_t byte_size,
+                                         uint64_t quant_tag = 0);
+    void release_metal_expert_pins(const std::vector<uint32_t>& slot_indices) noexcept;
 
     std::vector<MtlExpertSlab> mtl_exp_slabs_;
     std::vector<MtlExpertSlot> mtl_exp_slots_;
     std::vector<uint32_t>      mtl_exp_free_;
-    std::unordered_map<uint64_t, uint32_t> mtl_exp_slot_map_;
-    size_t                     mtl_exp_slot_bytes_ = 0;
-    uint64_t                   mtl_exp_clock_      = 0;
+    std::unordered_map<uint64_t, uint32_t>     mtl_exp_slot_map_;
+    std::unordered_map<uint64_t, MtlMissEntry> mtl_exp_miss_tracker_;
+    MtlExpertPoolTelemetry     mtl_exp_telemetry_{};
+    size_t                     mtl_exp_slot_bytes_         = 0;
+    uint64_t                   mtl_exp_clock_              = 0;
+    double                     mtl_exp_lfu_tau_            = 64.0;
+    double                     mtl_exp_shallow_bias_       = 0.35;
+    uint32_t                   mtl_exp_admission_min_hits_ = 1;
     MetalBufferRef             mtl_moe_batch_in_{};
     std::vector<MetalBufferRef> mtl_mmap_files_;
 
@@ -1026,6 +1088,11 @@ private:
     MetalComputePipeline mp_moe_q5_k_{};
     MetalComputePipeline mp_moe_q6_k_{};
     MetalComputePipeline mp_moe_q8_0_{};
+    MetalComputePipeline mp_flatquant_kronecker_{};
+    MetalComputePipeline mp_wht64_{};
+    MetalComputePipeline mp_strixe2_htq2_gemv_{};
+    MetalComputePipeline mp_strixe2_htq2_moe_swiglu_{};
+    MetalComputePipeline mp_strixe2_htq2_moe_down_{};
     MetalBufferRef       mtl_output_norm_{};
     MetalBufferRef       mtl_rope_freqs_{};
     MetalBufferRef       mtl_output_weight_{};

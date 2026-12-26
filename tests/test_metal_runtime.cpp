@@ -1,5 +1,6 @@
 #include "metal_runtime.h"
 #include "strix/expert_memory_manager.h"
+#include "strix/htq2_format.h"
 #include "strix/speculative_drafter.h"
 
 #include <algorithm>
@@ -145,6 +146,11 @@ int main() {
                 lib_kernels.emplace_back(stem, "turboquant_kv_encode");
                 lib_kernels.emplace_back(stem, "turboquant_kv_commit");
                 lib_kernels.emplace_back(stem, "turboquant_attn_streamk");
+            } else if (stem == "strixe2_htq2_gemv") {
+                lib_kernels.emplace_back(stem, "wht64_transform_f32");
+                lib_kernels.emplace_back(stem, "strixe2_htq2_gemv");
+                lib_kernels.emplace_back(stem, "strixe2_htq2_moe_swiglu");
+                lib_kernels.emplace_back(stem, "strixe2_htq2_moe_down");
             } else {
                 lib_kernels.emplace_back(stem, stem);
                 if (stem == "gemma4_attn") {
@@ -1561,6 +1567,296 @@ int main() {
             EXPECT_TRUE(all_finite(pp, ref.size()) && max_abs <= 1e-5f && cos >= 0.999999, "ple_direct_inject Mode 3 parity");
             rt.free_buffer(b_proj); rt.free_buffer(b_tok); rt.free_buffer(b_norm);
             rt.destroy_pipeline(p_ple);
+        }
+    }
+
+    // 17. Live GPU parity: FlatQuant Kronecker Online Activation Rotation (forward + in-place inverse round-trip)
+    {
+        auto p_fq = rt.create_pipeline("flatquant_kronecker", "flatquant_kronecker", {}, &err);
+        EXPECT_TRUE(p_fq.valid(), "create flatquant_kronecker pipeline");
+        if (p_fq.valid()) {
+            constexpr uint32_t kB = 4u, kM = 32u, kN = 64u, kDim = kM * kN; // 2048 <= 8192
+            auto make_householder = [](uint32_t sz, uint32_t seed) {
+                std::vector<float> v(sz);
+                double n2 = 0.0;
+                for (uint32_t i = 0; i < sz; ++i) {
+                    v[i] = std::sin(static_cast<float>((i + 1u) * seed) * 0.37f);
+                    n2 += static_cast<double>(v[i]) * v[i];
+                }
+                std::vector<float> P(sz * sz, 0.0f);
+                for (uint32_t r = 0; r < sz; ++r) {
+                    for (uint32_t c = 0; c < sz; ++c) {
+                        P[r * sz + c] = static_cast<float>((r == c ? 1.0 : 0.0) - 2.0 * v[r] * v[c] / n2);
+                    }
+                }
+                return P;
+            };
+            const auto pl_h = make_householder(kM, 7u);
+            const auto pr_h = make_householder(kN, 13u);
+
+            auto b_x  = rt.alloc_buffer(size_t(kB) * kDim * sizeof(float));
+            auto b_pl = rt.alloc_buffer(pl_h.size() * sizeof(float));
+            auto b_pr = rt.alloc_buffer(pr_h.size() * sizeof(float));
+            auto b_y  = rt.alloc_buffer(size_t(kB) * kDim * sizeof(float));
+            std::memcpy(b_pl.host_ptr, pl_h.data(), pl_h.size() * sizeof(float));
+            std::memcpy(b_pr.host_ptr, pr_h.data(), pr_h.size() * sizeof(float));
+            float* xp = static_cast<float*>(b_x.host_ptr);
+            float* yp = static_cast<float*>(b_y.host_ptr);
+            std::vector<float> x_orig(size_t(kB) * kDim);
+            for (size_t i = 0; i < x_orig.size(); ++i) {
+                x_orig[i] = std::cos(static_cast<float>(i) * 0.021f) * 1.5f;
+                xp[i] = x_orig[i];
+            }
+
+            struct FqPc { uint32_t batch, kron_m, kron_n, mode; };
+            FqPc pc_fwd{kB, kM, kN, 0u};
+            FqPc pc_inv{kB, kM, kN, 1u};
+
+            // Forward: Y = P_L X P_R^T
+            void* cb = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_fq);
+            rt.encoder_set_bytes(enc, &pc_fwd, sizeof(pc_fwd), 0, cb);
+            rt.encoder_set_buffer(enc, &b_x, 0, 1);
+            rt.encoder_set_buffer(enc, &b_pl, 0, 2);
+            rt.encoder_set_buffer(enc, &b_pr, 0, 3);
+            rt.encoder_set_buffer(enc, &b_y, 0, 4);
+            rt.encoder_dispatch_threadgroups(enc, kB, 1u, 1u, 128u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms_fwd = rt.commit_and_wait(cb);
+
+            // CPU reference forward
+            std::vector<float> ref_fwd(size_t(kB) * kDim, 0.0f);
+            float max_fwd = 0.0f;
+            for (uint32_t b = 0; b < kB; ++b) {
+                std::vector<double> tmp(kDim, 0.0);
+                for (uint32_t i = 0; i < kM; ++i) {
+                    for (uint32_t k = 0; k < kN; ++k) {
+                        double a = 0.0;
+                        for (uint32_t j = 0; j < kN; ++j) a += double(x_orig[b * kDim + i * kN + j]) * double(pr_h[k * kN + j]);
+                        tmp[i * kN + k] = a;
+                    }
+                }
+                for (uint32_t r = 0; r < kM; ++r) {
+                    for (uint32_t k = 0; k < kN; ++k) {
+                        double a = 0.0;
+                        for (uint32_t i = 0; i < kM; ++i) a += double(pl_h[r * kM + i]) * tmp[i * kN + k];
+                        const size_t idx = size_t(b) * kDim + r * kN + k;
+                        ref_fwd[idx] = static_cast<float>(a);
+                        max_fwd = std::max(max_fwd, std::fabs(yp[idx] - ref_fwd[idx]));
+                    }
+                }
+            }
+            const double cos_fwd = cosine_sim(yp, ref_fwd.data(), ref_fwd.size());
+
+            // In-place inverse round-trip: Y = P_L^T Y P_R (must recover X!)
+            cb = rt.begin_step_command_buffer();
+            enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_fq);
+            rt.encoder_set_bytes(enc, &pc_inv, sizeof(pc_inv), 0, cb);
+            rt.encoder_set_buffer(enc, &b_y, 0, 1);
+            rt.encoder_set_buffer(enc, &b_pl, 0, 2);
+            rt.encoder_set_buffer(enc, &b_pr, 0, 3);
+            rt.encoder_set_buffer(enc, &b_y, 0, 4); // in-place!
+            rt.encoder_dispatch_threadgroups(enc, kB, 1u, 1u, 128u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms_inv = rt.commit_and_wait(cb);
+
+            float max_rt = 0.0f;
+            for (size_t i = 0; i < x_orig.size(); ++i) max_rt = std::max(max_rt, std::fabs(yp[i] - x_orig[i]));
+            const double cos_rt = cosine_sim(yp, x_orig.data(), x_orig.size());
+            std::printf("[PARITY] flatquant_kronecker(B=%u,%ux%u): fwd=%.3fms maxErr=%.3e cos=%.6f | inv_inplace=%.3fms rtErr=%.3e cos=%.6f\n",
+                        kB, kM, kN, ms_fwd, max_fwd, cos_fwd, ms_inv, max_rt, cos_rt);
+            EXPECT_TRUE(all_finite(yp, x_orig.size()) && max_fwd <= 1e-5f && cos_fwd >= 0.999999 &&
+                        max_rt <= 1e-5f && cos_rt >= 0.999999, "flatquant_kronecker forward & in-place inverse parity");
+            rt.free_buffer(b_x); rt.free_buffer(b_pl); rt.free_buffer(b_pr); rt.free_buffer(b_y);
+            rt.destroy_pipeline(p_fq);
+        }
+    }
+
+    // 16. Live GPU parity: WHT-64 + STRIXE2 SoA HTQ2 (2.25 bpw) GEMV + Fused MoE SwiGLU & Down
+    {
+        auto p_wht  = rt.create_pipeline("wht64_transform_f32",     "strixe2_htq2_gemv", {}, &err);
+        auto p_gemv = rt.create_pipeline("strixe2_htq2_gemv",       "strixe2_htq2_gemv", {}, &err);
+        auto p_swg  = rt.create_pipeline("strixe2_htq2_moe_swiglu", "strixe2_htq2_gemv", {}, &err);
+        auto p_dn   = rt.create_pipeline("strixe2_htq2_moe_down",   "strixe2_htq2_gemv", {}, &err);
+        EXPECT_TRUE(p_wht.valid() && p_gemv.valid() && p_swg.valid() && p_dn.valid(),
+                    "create STRIXE2 HTQ2 & WHT-64 pipelines");
+        if (p_wht.valid() && p_gemv.valid() && p_swg.valid() && p_dn.valid()) {
+            constexpr uint32_t kB = 3u, kK = 256u, kN = 128u, kExp = 4u, kTopK = 2u;
+            // (a) WHT-64 parity (in-place) + STRIXE2 HTQ2 GEMV parity
+            auto b_x    = rt.alloc_buffer(size_t(kB) * kK * sizeof(float));
+            auto b_xrot = rt.alloc_buffer(size_t(kB) * kK * sizeof(float));
+            auto b_q2   = rt.alloc_buffer(strix::htq2_soa_q2_bytes(kN, kK));
+            auto b_sc   = rt.alloc_buffer(strix::htq2_soa_scale_bytes(kN, kK));
+            auto b_y    = rt.alloc_buffer(size_t(kB) * kN * sizeof(float));
+
+            float* xp = static_cast<float*>(b_x.host_ptr);
+            std::vector<float> x_rot_ref(size_t(kB) * kK);
+            for (size_t i = 0; i < size_t(kB) * kK; ++i) xp[i] = std::sin(static_cast<float>(i) * 0.043f) * 1.1f;
+            for (uint32_t b = 0; b < kB; ++b) strix::wht64_vector(xp + b * kK, x_rot_ref.data() + b * kK, kK);
+
+            std::vector<float> w_row(kK);
+            uint8_t*  q2p = static_cast<uint8_t*>(b_q2.host_ptr);
+            uint16_t* scp = static_cast<uint16_t*>(b_sc.host_ptr);
+            for (uint32_t n = 0; n < kN; ++n) {
+                for (uint32_t k = 0; k < kK; ++k) w_row[k] = std::cos(static_cast<float>(n * 7u + k) * 0.031f) * 0.5f;
+                strix::encode_htq2_soa_row(w_row.data(), kK, q2p + n * (kK / 4u), scp + n * (kK / 64u));
+            }
+
+            struct WhtPc { uint32_t dim, batch, p0, p1; } wpc{kK, kB, 0u, 0u};
+            struct S2GemvPc { uint32_t K, N, B, flags; } gpc{kK, kN, kB, 0u};
+
+            void* cb = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_wht);
+            rt.encoder_set_bytes(enc, &wpc, sizeof(wpc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_x, 0, 1);
+            rt.encoder_set_buffer(enc, &b_xrot, 0, 2);
+            rt.encoder_dispatch_threadgroups(enc, kK / 64u, kB, 1u, 32u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_gemv);
+            rt.encoder_set_bytes(enc, &gpc, sizeof(gpc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_q2, 0, 1);
+            rt.encoder_set_buffer(enc, &b_sc, 0, 2);
+            rt.encoder_set_buffer(enc, &b_xrot, 0, 3);
+            rt.encoder_set_buffer(enc, &b_y, 0, 4);
+            rt.encoder_dispatch_threadgroups(enc, (kN + 3u) / 4u, 1u, kB, 128u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms_g = rt.commit_and_wait(cb);
+
+            const float* xrp = static_cast<const float*>(b_xrot.host_ptr);
+            const float* yp  = static_cast<const float*>(b_y.host_ptr);
+            float max_wht = 0.0f;
+            for (size_t i = 0; i < x_rot_ref.size(); ++i) max_wht = std::max(max_wht, std::fabs(xrp[i] - x_rot_ref[i]));
+
+            std::vector<float> y_ref(size_t(kB) * kN, 0.0f);
+            float max_gemv = 0.0f;
+            for (uint32_t b = 0; b < kB; ++b) {
+                for (uint32_t n = 0; n < kN; ++n) {
+                    std::vector<strix::BlockHtq2_64> blks(kK / 64u);
+                    for (uint32_t bi = 0; bi < kK / 64u; ++bi) {
+                        blks[bi].fp16_scale = scp[n * (kK / 64u) + bi];
+                        std::memcpy(blks[bi].q2, q2p + n * (kK / 4u) + bi * 16u, 16u);
+                    }
+                    y_ref[b * kN + n] = strix::decode_htq2_dot_f32(blks.data(), x_rot_ref.data() + b * kK, kK);
+                    max_gemv = std::max(max_gemv, std::fabs(yp[b * kN + n] - y_ref[b * kN + n]));
+                }
+            }
+            const double cos_gemv = cosine_sim(yp, y_ref.data(), y_ref.size());
+            std::printf("[PARITY] wht64+strixe2_htq2_gemv(B=%u,K=%u,N=%u): %.3fms | whtErr=%.3e | gemvErr=%.3e cos=%.6f\n",
+                        kB, kK, kN, ms_g, max_wht, max_gemv, cos_gemv);
+            EXPECT_TRUE(all_finite(xrp, x_rot_ref.size()) && max_wht <= 1e-5f, "wht64_transform_f32 parity");
+            EXPECT_TRUE(all_finite(yp, y_ref.size()) && max_gemv <= 1e-4f && cos_gemv >= 0.999999, "strixe2_htq2_gemv parity");
+
+            // (b) Fused MoE SwiGLU + WHT-64 + Weighted Down-Projection on STRIXE2 expert slabs
+            const size_t exp_stride = strix::htq2_soa_expert_stride_bytes(kK, kN);
+            const size_t gate_bytes = strix::htq2_soa_mat_bytes(kN, kK);
+            auto b_exps = rt.alloc_buffer(size_t(kExp) * exp_stride);
+            auto b_grps = rt.alloc_buffer(size_t(kExp) * sizeof(strix::StrixExpertGroup));
+            auto b_mid  = rt.alloc_buffer(size_t(kB) * kTopK * kN * sizeof(float));
+            auto b_mrot = rt.alloc_buffer(size_t(kB) * kTopK * kN * sizeof(float));
+            auto b_outp = rt.alloc_buffer(size_t(kB) * kTopK * kK * sizeof(float));
+
+            uint8_t* ep = static_cast<uint8_t*>(b_exps.host_ptr);
+            std::vector<float> tmp_dn(kN);
+            for (uint32_t e = 0; e < kExp; ++e) {
+                uint8_t* ebase = ep + size_t(e) * exp_stride;
+                uint8_t* g_q2 = ebase;
+                auto*    g_sc = reinterpret_cast<uint16_t*>(ebase + strix::htq2_soa_q2_bytes(kN, kK));
+                uint8_t* u_q2 = ebase + gate_bytes;
+                auto*    u_sc = reinterpret_cast<uint16_t*>(u_q2 + strix::htq2_soa_q2_bytes(kN, kK));
+                uint8_t* d_q2 = ebase + 2u * gate_bytes;
+                auto*    d_sc = reinterpret_cast<uint16_t*>(d_q2 + strix::htq2_soa_q2_bytes(kK, kN));
+                for (uint32_t n = 0; n < kN; ++n) {
+                    for (uint32_t k = 0; k < kK; ++k) w_row[k] = std::sin(float(e * 19u + n * 5u + k) * 0.023f) * 0.4f;
+                    strix::encode_htq2_soa_row(w_row.data(), kK, g_q2 + n * (kK / 4u), g_sc + n * (kK / 64u));
+                    for (uint32_t k = 0; k < kK; ++k) w_row[k] = std::cos(float(e * 13u + n * 3u + k) * 0.029f) * 0.4f;
+                    strix::encode_htq2_soa_row(w_row.data(), kK, u_q2 + n * (kK / 4u), u_sc + n * (kK / 64u));
+                }
+                for (uint32_t k = 0; k < kK; ++k) {
+                    for (uint32_t n = 0; n < kN; ++n) tmp_dn[n] = std::sin(float(e * 11u + k * 7u + n) * 0.019f) * 0.35f;
+                    strix::encode_htq2_soa_row(tmp_dn.data(), kN, d_q2 + k * (kN / 4u), d_sc + k * (kN / 64u));
+                }
+            }
+
+            const uint32_t exp_ids[kB * kTopK] = { 1u, 3u, 1u, 0u, 3u, 1u };
+            const float    exp_wts[kB * kTopK] = { 0.6f, 0.4f, 0.55f, 0.45f, 0.7f, 0.3f };
+            auto* grps = static_cast<strix::StrixExpertGroup*>(b_grps.host_ptr);
+            const uint32_t n_grps = strix::build_expert_groups(exp_ids, exp_wts, kB, kTopK, 1.0f, grps, 5u);
+
+            struct S2SwigluPc { uint64_t expert_stride; uint32_t K, N, num_groups; float swiglu_limit; };
+            struct S2DownPc   { uint64_t expert_stride; uint32_t K, N, num_groups, pad; };
+            S2SwigluPc spc{exp_stride, kK, kN, n_grps, 10.0f};
+            WhtPc      wpc2{kN, kB * kTopK, 0u, 0u};
+            S2DownPc   dpc{exp_stride, kK, kN, n_grps, 0u};
+
+            cb = rt.begin_step_command_buffer();
+            enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_swg);
+            rt.encoder_set_bytes(enc, &spc, sizeof(spc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_exps, 0, 1);
+            rt.encoder_set_buffer(enc, &b_xrot, 0, 2);
+            rt.encoder_set_buffer(enc, &b_grps, 0, 3);
+            rt.encoder_set_buffer(enc, &b_mid, 0, 4);
+            rt.encoder_dispatch_threadgroups(enc, (kN + 3u) / 4u, n_grps, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_wht);
+            rt.encoder_set_bytes(enc, &wpc2, sizeof(wpc2), 0, cb);
+            rt.encoder_set_buffer(enc, &b_mid, 0, 1);
+            rt.encoder_set_buffer(enc, &b_mrot, 0, 2);
+            rt.encoder_dispatch_threadgroups(enc, kN / 64u, kB * kTopK, 1u, 32u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_dn);
+            rt.encoder_set_bytes(enc, &dpc, sizeof(dpc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_exps, 0, 1);
+            rt.encoder_set_buffer(enc, &b_mrot, 0, 2);
+            rt.encoder_set_buffer(enc, &b_grps, 0, 3);
+            rt.encoder_set_buffer(enc, &b_outp, 0, 4);
+            rt.encoder_dispatch_threadgroups(enc, (kK + 3u) / 4u, n_grps, 1u, 128u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms_moe = rt.commit_and_wait(cb);
+
+            // CPU reference for fused MoE SwiGLU -> WHT-64 -> Down
+            std::vector<float> outp_ref(size_t(kB) * kTopK * kK, 0.0f);
+            float max_moe = 0.0f;
+            const float* op_gpu = static_cast<const float*>(b_outp.host_ptr);
+            auto dot_soa_ref = [&](const uint8_t* mat_base, uint32_t rows, uint32_t dim_k, uint32_t r, const float* xr) -> float {
+                const uint8_t* rq2 = mat_base + size_t(r) * (dim_k / 4u);
+                const auto*    rsc = reinterpret_cast<const uint16_t*>(mat_base + strix::htq2_soa_q2_bytes(rows, dim_k)) + size_t(r) * (dim_k / 64u);
+                std::vector<strix::BlockHtq2_64> blks(dim_k / 64u);
+                for (uint32_t bi = 0; bi < dim_k / 64u; ++bi) {
+                    blks[bi].fp16_scale = rsc[bi];
+                    std::memcpy(blks[bi].q2, rq2 + bi * 16u, 16u);
+                }
+                return strix::decode_htq2_dot_f32(blks.data(), xr, dim_k);
+            };
+            for (uint32_t p = 0; p < kB * kTopK; ++p) {
+                const uint32_t tok = p / kTopK;
+                const uint32_t eid = exp_ids[p];
+                const uint8_t* ebase = ep + size_t(eid) * exp_stride;
+                std::vector<float> mid(kN), mid_rot(kN);
+                for (uint32_t n = 0; n < kN; ++n) {
+                    const float g = std::min(dot_soa_ref(ebase, kN, kK, n, x_rot_ref.data() + tok * kK), 10.0f);
+                    const float u = std::clamp(dot_soa_ref(ebase + gate_bytes, kN, kK, n, x_rot_ref.data() + tok * kK), -10.0f, 10.0f);
+                    mid[n] = (g / (1.0f + std::exp(-g))) * u;
+                }
+                strix::wht64_vector(mid.data(), mid_rot.data(), kN);
+                for (uint32_t k = 0; k < kK; ++k) {
+                    const float d = dot_soa_ref(ebase + 2u * gate_bytes, kK, kN, k, mid_rot.data()) * exp_wts[p];
+                    outp_ref[p * kK + k] = d;
+                    max_moe = std::max(max_moe, std::fabs(op_gpu[p * kK + k] - d));
+                }
+            }
+            const double cos_moe = cosine_sim(op_gpu, outp_ref.data(), outp_ref.size());
+            std::printf("[PARITY] strixe2_htq2_moe(SwiGLU+Down,grps=%u): %.3fms | finite=%d | maxErr=%.3e cos=%.6f\n",
+                        n_grps, ms_moe, all_finite(op_gpu, outp_ref.size()) ? 1 : 0, max_moe, cos_moe);
+            EXPECT_TRUE(all_finite(op_gpu, outp_ref.size()) && max_moe <= 1e-4f && cos_moe >= 0.999999,
+                        "strixe2_htq2_moe SwiGLU+Down parity");
+
+            rt.free_buffer(b_x); rt.free_buffer(b_xrot); rt.free_buffer(b_q2); rt.free_buffer(b_sc); rt.free_buffer(b_y);
+            rt.free_buffer(b_exps); rt.free_buffer(b_grps); rt.free_buffer(b_mid); rt.free_buffer(b_mrot); rt.free_buffer(b_outp);
+            rt.destroy_pipeline(p_wht); rt.destroy_pipeline(p_gemv); rt.destroy_pipeline(p_swg); rt.destroy_pipeline(p_dn);
         }
     }
 

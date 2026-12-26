@@ -2213,6 +2213,7 @@ bool Dory2Runner::allocate_metal_runtime_state(std::string* err) {
     if (!alloc_z(mtl_cur_,         B * D) ||
         !alloc_z(mtl_input_h_,     B * D) ||
         !alloc_z(mtl_state_,       B * D) ||
+        !alloc_z(mtl_prev_state_,  B * D) ||
         !alloc_z(mtl_loop_input_,  B * D) ||
         !alloc_z(mtl_residual_,    B * D) ||
         !alloc_z(mtl_normed_,      B * D) ||
@@ -2618,30 +2619,20 @@ void Dory2Runner::metal_forward_chunk(const int32_t* tokens, int32_t batch, int3
         extract_embd_row_safe(weights_.tok_embd, tokens[bi], c.d_model, cur_host + static_cast<size_t>(bi) * static_cast<size_t>(D));
     }
 
-    // Encode ENTIRE forward pass into ONE MTLCommandBuffer + ONE MTLComputeCommandEncoder
-    void* cmd = mtl_rt_->begin_step_command_buffer();
-    void* enc = mtl_rt_->begin_compute_encoder(cmd);
-
-    int32_t il = 0;
-    for (int32_t i = 0; i < c.n_input; ++i) {
-        metal_encode_layer(enc, il++, B, static_cast<uint32_t>(start_pos));
-    }
-
-    // input_h = cur; state = cur
-    {
+    auto encode_copy = [&](void* enc, const MetalBufferRef& src, const MetalBufferRef& dst) {
         MtlVecParams vp{D, B, 0u, 0u};
         mtl_rt_->encoder_set_pipeline(enc, mtl_copy_vec_);
         mtl_rt_->encoder_set_bytes(enc, &vp, sizeof(vp), 0);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_cur_, 0, 1);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_input_h_, 0, 2);
+        mtl_rt_->encoder_set_buffer(enc, &src, 0, 1);
+        mtl_rt_->encoder_set_buffer(enc, &dst, 0, 2);
         mtl_rt_->encoder_dispatch_threadgroups(enc, (D * B + 127u) / 128u, 1u, 1u, 128u, 1u, 1u);
+    };
 
-        mtl_rt_->encoder_set_buffer(enc, &mtl_state_, 0, 2);
-        mtl_rt_->encoder_dispatch_threadgroups(enc, (D * B + 127u) / 128u, 1u, 1u, 128u, 1u, 1u);
-        mtl_rt_->encoder_memory_barrier(enc);
-    }
-
-    for (int32_t k = 0; k < c.num_loops; ++k) {
+    auto encode_loop_step = [&](void* enc, int32_t k, int32_t& il, bool save_prev) {
+        if (save_prev) {
+            encode_copy(enc, mtl_state_, mtl_prev_state_);
+            mtl_rt_->encoder_memory_barrier(enc);
+        }
         // loop_input = state + input_h; cur = entry_mix(...)
         {
             const uint32_t flags = (k == 0 ? 1u : 0u) | (c.input_mixing ? 2u : 0u);
@@ -2681,42 +2672,183 @@ void Dory2Runner::metal_forward_chunk(const int32_t* tokens, int32_t batch, int3
             mtl_rt_->encoder_dispatch_threadgroups(enc, (D * B + 127u) / 128u, 1u, 1u, 128u, 1u, 1u);
             mtl_rt_->encoder_memory_barrier(enc);
         }
-    }
+    };
 
-    // cur = state
-    {
-        MtlVecParams vp{D, B, 0u, 0u};
-        mtl_rt_->encoder_set_pipeline(enc, mtl_copy_vec_);
-        mtl_rt_->encoder_set_bytes(enc, &vp, sizeof(vp), 0);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_state_, 0, 1);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_cur_, 0, 2);
-        mtl_rt_->encoder_dispatch_threadgroups(enc, (D * B + 127u) / 128u, 1u, 1u, 128u, 1u, 1u);
-        mtl_rt_->encoder_memory_barrier(enc);
-    }
-
-    for (int32_t i = 0; i < c.n_output; ++i) {
-        metal_encode_layer(enc, il++, B, static_cast<uint32_t>(start_pos));
-    }
-
-    if (compute_logits) {
-        // Output RMSNorm on last token (bi = B - 1) + LM Head GEMV
-        const size_t last_off = static_cast<size_t>(B - 1u) * static_cast<size_t>(D) * sizeof(float);
-        MtlRmsNormParams np{D, 1u, c.rms_eps, 0u};
-        mtl_rt_->encoder_set_pipeline(enc, mtl_rmsnorm_affine_);
-        mtl_rt_->encoder_set_bytes(enc, &np, sizeof(np), 0);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_cur_, last_off, 1);
-        mtl_rt_->encoder_set_buffer(enc, &weights_.mtl_output_norm, 0, 2);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_rt_->dummy_buffer(), 0, 3);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_rt_->dummy_buffer(), 0, 4);
-        mtl_rt_->encoder_set_buffer(enc, &mtl_normed_, 0, 5);
-        mtl_rt_->encoder_dispatch_threadgroups(enc, 1u, 1u, 1u, 128u, 1u, 1u);
+    auto encode_output_tail = [&](void* enc, int32_t& il) {
+        // cur = state
+        encode_copy(enc, mtl_state_, mtl_cur_);
         mtl_rt_->encoder_memory_barrier(enc);
 
-        metal_encode_gemv(enc, weights_.output, mtl_normed_, 0, mtl_logits_, 0, 1u, false);
+        for (int32_t i = 0; i < c.n_output; ++i) {
+            metal_encode_layer(enc, il++, B, static_cast<uint32_t>(start_pos));
+        }
+
+        if (compute_logits) {
+            // Output RMSNorm on last token (bi = B - 1) + LM Head GEMV
+            const size_t last_off = static_cast<size_t>(B - 1u) * static_cast<size_t>(D) * sizeof(float);
+            MtlRmsNormParams np{D, 1u, c.rms_eps, 0u};
+            mtl_rt_->encoder_set_pipeline(enc, mtl_rmsnorm_affine_);
+            mtl_rt_->encoder_set_bytes(enc, &np, sizeof(np), 0);
+            mtl_rt_->encoder_set_buffer(enc, &mtl_cur_, last_off, 1);
+            mtl_rt_->encoder_set_buffer(enc, &weights_.mtl_output_norm, 0, 2);
+            mtl_rt_->encoder_set_buffer(enc, &mtl_rt_->dummy_buffer(), 0, 3);
+            mtl_rt_->encoder_set_buffer(enc, &mtl_rt_->dummy_buffer(), 0, 4);
+            mtl_rt_->encoder_set_buffer(enc, &mtl_normed_, 0, 5);
+            mtl_rt_->encoder_dispatch_threadgroups(enc, 1u, 1u, 1u, 128u, 1u, 1u);
+            mtl_rt_->encoder_memory_barrier(enc);
+
+            metal_encode_gemv(enc, weights_.output, mtl_normed_, 0, mtl_logits_, 0, 1u, false);
+        }
+    };
+
+    const int32_t min_loops = std::clamp(c.early_exit_min_loops, 1, std::max(1, c.num_loops));
+    const bool use_early_exit = (c.early_exit_tau > 0.0f && c.num_loops > 1 && min_loops < c.num_loops);
+
+    int32_t il = 0;
+    int32_t loops_ran = c.num_loops;
+    float   last_max_rel = 0.0f;
+    bool    exited_early = false;
+
+    if (!use_early_exit) {
+        // Fast path: encode ENTIRE forward pass into ONE MTLCommandBuffer + ONE MTLComputeCommandEncoder
+        void* cmd = mtl_rt_->begin_step_command_buffer();
+        void* enc = mtl_rt_->begin_compute_encoder(cmd);
+
+        for (int32_t i = 0; i < c.n_input; ++i) {
+            metal_encode_layer(enc, il++, B, static_cast<uint32_t>(start_pos));
+        }
+
+        // input_h = cur; state = cur
+        encode_copy(enc, mtl_cur_, mtl_input_h_);
+        encode_copy(enc, mtl_cur_, mtl_state_);
+        mtl_rt_->encoder_memory_barrier(enc);
+
+        for (int32_t k = 0; k < c.num_loops; ++k) {
+            encode_loop_step(enc, k, il, /*save_prev=*/false);
+        }
+
+        encode_output_tail(enc, il);
+
+        mtl_rt_->end_encoder(enc);
+        (void)mtl_rt_->commit_and_wait(cmd);
+    } else {
+        // Ouro adaptive early-exit path on Apple Silicon UMA:
+        // Batch input layers + loops [0 .. min_loops - 1] into one command buffer, check exact
+        // zero-copy UMA ||h_k - h_{k-1}||_2 / (||h_k||_2 + 1e-8) < tau, then either propagate
+        // converged KV/GDP states forward and skip remaining loops or step loop-by-loop.
+        auto compute_uma_max_rel = [&]() -> float {
+            const auto* h_cur_all  = static_cast<const float*>(mtl_state_.host_ptr);
+            const auto* h_prev_all = static_cast<const float*>(mtl_prev_state_.host_ptr);
+            float max_rel = 0.0f;
+            for (int32_t bi = 0; bi < batch; ++bi) {
+                const size_t off = static_cast<size_t>(bi) * static_cast<size_t>(D);
+                double diff_sq = 0.0;
+                double norm_sq = 0.0;
+                for (uint32_t i = 0; i < D; ++i) {
+                    const double h_cur  = static_cast<double>(h_cur_all[off + i]);
+                    const double h_prev = static_cast<double>(h_prev_all[off + i]);
+                    const double d      = h_cur - h_prev;
+                    diff_sq += d * d;
+                    norm_sq += h_cur * h_cur;
+                }
+                const float rel = static_cast<float>(std::sqrt(diff_sq) / (std::sqrt(norm_sq) + 1e-8));
+                if (rel > max_rel) max_rel = rel;
+            }
+            return max_rel;
+        };
+
+        {
+            void* cmd = mtl_rt_->begin_step_command_buffer();
+            void* enc = mtl_rt_->begin_compute_encoder(cmd);
+
+            for (int32_t i = 0; i < c.n_input; ++i) {
+                metal_encode_layer(enc, il++, B, static_cast<uint32_t>(start_pos));
+            }
+            encode_copy(enc, mtl_cur_, mtl_input_h_);
+            encode_copy(enc, mtl_cur_, mtl_state_);
+            mtl_rt_->encoder_memory_barrier(enc);
+
+            for (int32_t k = 0; k < min_loops; ++k) {
+                encode_loop_step(enc, k, il, /*save_prev=*/(k == min_loops - 1));
+            }
+            mtl_rt_->end_encoder(enc);
+            (void)mtl_rt_->commit_and_wait(cmd);
+        }
+
+        loops_ran    = min_loops;
+        last_max_rel = compute_uma_max_rel();
+
+        for (int32_t k = min_loops; k < c.num_loops; ++k) {
+            if (last_max_rel < c.early_exit_tau) {
+                // Propagate converged loop (k-1) KV (PerLoop mode) & GDP recurrent states forward
+                // into skipped loops [k .. num_loops-1] via zero-copy UMA shared memory (GPU idle).
+                const int32_t src_k = k - 1;
+                const size_t kv_dim = static_cast<size_t>(c.n_kv_heads) * static_cast<size_t>(c.head_dim);
+                const size_t kv_off = static_cast<size_t>(start_pos) * kv_dim;
+                const size_t kv_cpy = static_cast<size_t>(batch) * kv_dim * sizeof(float);
+                for (int32_t r = 0; r < c.n_recurrent; ++r) {
+                    const int32_t src_il = c.n_input + src_k * c.n_recurrent + r;
+                    const char kind = c.layer_pattern[static_cast<size_t>(c.physical_layer[static_cast<size_t>(src_il)])];
+                    if (kind == '*' && c.kv_cache_mode == Dory2KvCacheMode::PerLoop) {
+                        const int32_t src_slot = c.attn_cache_slot[static_cast<size_t>(src_il)];
+                        const auto* src_k_ptr = static_cast<const float*>(mtl_k_cache_[static_cast<size_t>(src_slot)].host_ptr) + kv_off;
+                        const auto* src_v_ptr = static_cast<const float*>(mtl_v_cache_[static_cast<size_t>(src_slot)].host_ptr) + kv_off;
+                        for (int32_t dk = k; dk < c.num_loops; ++dk) {
+                            const int32_t dst_il   = c.n_input + dk * c.n_recurrent + r;
+                            const int32_t dst_slot = c.attn_cache_slot[static_cast<size_t>(dst_il)];
+                            if (dst_slot == src_slot) continue;
+                            auto* dst_k_ptr = static_cast<float*>(mtl_k_cache_[static_cast<size_t>(dst_slot)].host_ptr) + kv_off;
+                            auto* dst_v_ptr = static_cast<float*>(mtl_v_cache_[static_cast<size_t>(dst_slot)].host_ptr) + kv_off;
+                            std::memcpy(dst_k_ptr, src_k_ptr, kv_cpy);
+                            std::memcpy(dst_v_ptr, src_v_ptr, kv_cpy);
+                        }
+                    } else if (kind == 'M') {
+                        const int32_t src_slot = c.gdp_state_slot[static_cast<size_t>(src_il)];
+                        const auto& src_conv = mtl_gdp_conv_state_[static_cast<size_t>(src_slot)];
+                        const auto& src_rec  = mtl_gdp_rec_state_[static_cast<size_t>(src_slot)];
+                        for (int32_t dk = k; dk < c.num_loops; ++dk) {
+                            const int32_t dst_il   = c.n_input + dk * c.n_recurrent + r;
+                            const int32_t dst_slot = c.gdp_state_slot[static_cast<size_t>(dst_il)];
+                            if (dst_slot == src_slot) continue;
+                            std::memcpy(mtl_gdp_conv_state_[static_cast<size_t>(dst_slot)].host_ptr, src_conv.host_ptr, src_conv.size);
+                            std::memcpy(mtl_gdp_rec_state_[static_cast<size_t>(dst_slot)].host_ptr,  src_rec.host_ptr,  src_rec.size);
+                        }
+                    }
+                }
+                il = c.n_input + c.num_loops * c.n_recurrent;
+                exited_early = true;
+                break;
+            }
+
+            void* cmd = mtl_rt_->begin_step_command_buffer();
+            void* enc = mtl_rt_->begin_compute_encoder(cmd);
+            encode_loop_step(enc, k, il, /*save_prev=*/true);
+            mtl_rt_->end_encoder(enc);
+            (void)mtl_rt_->commit_and_wait(cmd);
+
+            loops_ran    = k + 1;
+            last_max_rel = compute_uma_max_rel();
+        }
+
+        // Encode output tail + optional LM head in final command buffer
+        {
+            void* cmd = mtl_rt_->begin_step_command_buffer();
+            void* enc = mtl_rt_->begin_compute_encoder(cmd);
+            encode_output_tail(enc, il);
+            mtl_rt_->end_encoder(enc);
+            (void)mtl_rt_->commit_and_wait(cmd);
+        }
     }
 
-    mtl_rt_->end_encoder(enc);
-    (void)mtl_rt_->commit_and_wait(cmd);
+    adaptive_stats_.tokens_processed     += static_cast<uint64_t>(batch);
+    adaptive_stats_.total_loops_executed += static_cast<uint64_t>(batch) * static_cast<uint64_t>(loops_ran);
+    if (exited_early) {
+        adaptive_stats_.early_exits += static_cast<uint64_t>(batch);
+    }
+    adaptive_stats_.last_token_loops = loops_ran;
+    adaptive_stats_.last_rel_delta   = last_max_rel;
+    const size_t hbin = static_cast<size_t>(std::clamp(loops_ran - 1, 0, 15));
+    adaptive_stats_.depth_histogram[hbin] += static_cast<uint64_t>(batch);
 
     if (compute_logits) {
         std::memcpy(logits_.data(), mtl_logits_.host_ptr, static_cast<size_t>(c.vocab_size) * sizeof(float));
