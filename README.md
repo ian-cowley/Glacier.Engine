@@ -42,6 +42,20 @@ Launch `strix-serve` with `128K` context, `INT8` KV caching, adaptive MTP, and O
   --kv int8 --mtp 1 --mtp-adaptive --prompt-lookup --lookup-max 6
 ```
 
+### Optional `FlatQuant + STRIXE2` Cold-Expert Companion Pack (`2.25 bpw` HTQ2)
+
+For mixed-bit MoE Tier-0 slab caching on memory-constrained GPUs (keeping hot experts in native GGUF quantization and cold-tail experts in `2.25 bpw` `STRIXE2 v2` `HTQ2` with `FlatQuant` Kronecker `32×64` rotations), download the pre-packed **`Qwen3-Coder-30B-A3B` Cold-60% Companion Pack (`4.57 GiB`)** from Hugging Face:
+
+- **Hugging Face:** [spuriousbugfix/Qwen3-Coder-30B-A3B-Glacier-STRIXE2-Cold](https://huggingface.co/spuriousbugfix/Qwen3-Coder-30B-A3B-Glacier-STRIXE2-Cold) (`48/48` `layer_{00..47}_cold.strixe` + `flatquant_factors.safetensors`, verified `cosSim=1.00000000` on AMD Strix Point RADV Vulkan)
+
+```bash
+./build/strix-serve \
+  --model /path/to/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf \
+  --strixe2-dir /path/to/Qwen3-Coder-30B-A3B-Glacier-STRIXE2-Cold \
+  --flatquant-factors /path/to/Qwen3-Coder-30B-A3B-Glacier-STRIXE2-Cold/flatquant_factors.safetensors \
+  --vram-expert-mb 6144 --kv fp16 --ctx 32768
+```
+
 ## Highlights
 
 Measured on a 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (Ryzen AI 9 HX 370, Radeon 890M `gfx1150`, Fedora 45):
@@ -55,7 +69,7 @@ Measured on a 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (Ryzen A
 | **Hybrid Drafter & Shaders** | **`1.17x–1.28x`** 40L GPU speedup · **`39x–51x`** `StrixSpinPool` vs `libgomp` | `CN=16` GDN prefill, chunk-extrema LM head, `HybridDrafterRouter` (`DFlash2` + `blk.40` MTP) |
 | **Multi-Node Team Fleet** | **4/4** encrypted `strixs://` peers · **1.36x** SSE dispatch speedup | `X25519+ML-KEM-768+ChaCha20-Poly1305` links with `delta.reasoning_content` & `prefer_member` routing |
 | **`IQ4_NL` PLE Split Shards** | Native `GGML_TYPE_IQ4_NL` PLE Engram + auto shard 2/2 attach | Loads split-shard GGUF PLE Engram tables (e.g., `LuceQwen4-35B-Fast-UD-Q4_K_XL` with embedded `blk.40` MTP) with SIMD parity |
-| **Gemma 4 + Multimodal (`v0.2.0`)** | **E2B `47.57 tok/s`** (M6 Metal 4) · **26B-A4B `17.40 tok/s`** (EVO-X1 MTP) / **`29.73–32.94`** (Lookup) · **31B `2.91 tok/s`** | `PLE=DIRECT`, `shared_kv_layers`, `mmproj` Vision+Audio HTTP `/v1/chat/completions` (PPM/BMP/WAV/`f32_mel`/SSE), 16K MTP shortlist, `.gmoe.profile` warm-load (`+78%` M6) |
+| **Gemma 4 + `TQ3` + `FR-Spec` (`PR #81–#87`)** | **26B-A4B `52.2 tok/s`** lossless (`65/70` Gauntlet v2.0, `0.03 GiB` GTT, Strix Point) · **`95.2–96.6 tok/s`** lossless / **`105.2 tok/s`** `MoDES` (Apple M6 Metal 4) | `PLE=DIRECT`, `shared_kv_layers`, `mmproj` Vision+Audio, `3-bit TurboQuant` KV (`-98.86%`), Wave32 `Q4_0` DP4A, zero-spill indirect MoE, embedded `FR-Spec` 16K MTP, `--modes-top-p`, `--moe-spec-budget` |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for the hardware bus shootout, `2026-12-09` R&D suite, 5-request parity proof, and OpenCode progression.
 
