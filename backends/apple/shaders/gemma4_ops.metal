@@ -31,8 +31,8 @@ struct Gemma4OpsParams {
     float f1;
 };
 
-constant uint kGemma4OpsTgBytes = 8u * sizeof(float);
-static_assert(kGemma4OpsTgBytes == 32u && kGemma4OpsTgBytes <= 32768u,
+constant uint kGemma4OpsTgBytes = 8u * sizeof(float) + 8u * sizeof(uint);
+static_assert(kGemma4OpsTgBytes == 64u && kGemma4OpsTgBytes <= 32768u,
               "gemma4_ops exceeds 32 KiB threadgroup cap");
 
 inline float wg_sum_ops(float v, uint t, uint sg, uint lane, threadgroup float sRed[8]) {
@@ -60,6 +60,7 @@ kernel void gemma4_ops(
     uint  lane                   [[thread_index_in_simdgroup]])
 {
     threadgroup float sRed[8]; // 32 bytes
+    threadgroup uint  sIdx[8]; // 32 bytes (total 64 bytes <= 32 KiB)
     bool hasB = (pc.flags & 1u) != 0u;
     bool hasC = (pc.flags & 2u) != 0u;
     bool hasD = (pc.flags & 4u) != 0u;
@@ -221,55 +222,247 @@ kernel void gemma4_ops(
         return;
     }
 
-    // Mode 4: Router Softmax + Top-K with renormalization
+    // Mode 4: Router Softmax + Top-K with renormalization + optional MoDES Top-P skipping
+    //   flags bit 0 (1u): has router bias (buf_b)
+    //   flags bit 4 (16u): MoDES Top-P confidence-gated skipping (pc.f0 = top_p in (0, 1); drops tail experts once normalized top-K cumsum >= pc.f0)
+    //   Dispatch: threadgroups = (batch, 1, 1), threadsPerThreadgroup = (256, 1, 1)
     if (pc.mode == 4u) {
-        if (t != 0u) return;
         uint b = tgid.x;
         if (b >= pc.p2) return;
 
         uint nExp = pc.p0;
         uint topK = min(pc.p1, nExp);
+        if (nExp == 0u || topK == 0u) return;
         uint lOff = b * nExp;
         uint kOff = b * pc.p1;
         device uint* outIds = (device uint*)buf_c;
+        bool useModes = ((pc.flags & 16u) != 0u) && (pc.f0 > 0.0f) && (pc.f0 < 1.0f);
 
-        float mx = buf_a[lOff] + (hasB ? buf_b[0] : 0.0f);
-        for (uint e = 1u; e < nExp; ++e) {
-            float v = buf_a[lOff + e] + (hasB ? buf_b[e] : 0.0f);
-            if (v > mx) mx = v;
+        // Fast register-resident single-Wave32 path for nExp <= 256 (e.g. Gemma 4 26B-A4B: nExp=128)
+        // Zero DRAM scratch roundtrips and zero threadgroup barriers!
+        if (nExp <= 256u) {
+            if (sg != 0u) return;
+            float vals[8];
+            uint  eids[8];
+            float localMax = -INFINITY;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+                uint e = lane + s * 32u;
+                eids[s] = e;
+                if (e < nExp) {
+                    float v = buf_a[lOff + e] + (hasB ? buf_b[e] : 0.0f);
+                    vals[s] = v;
+                    localMax = max(localMax, v);
+                } else {
+                    vals[s] = -2.0f;
+                }
+            }
+            float mx = simd_max(localMax);
+
+            float localSum = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+                if (eids[s] < nExp) {
+                    float p = exp(vals[s] - mx);
+                    vals[s] = p;
+                    localSum += p;
+                }
+            }
+            float sum = simd_sum(localSum);
+            float invSum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+                if (eids[s] < nExp) vals[s] *= invSum;
+            }
+
+            float wSum = 0.0f;
+            for (uint k = 0u; k < topK; ++k) {
+                float bestP = -1.0f;
+                uint  bestE = 0xFFFFFFFFu;
+                #pragma unroll
+                for (uint s = 0u; s < 8u; ++s) {
+                    if (eids[s] < nExp && vals[s] > bestP) {
+                        bestP = vals[s];
+                        bestE = eids[s];
+                    }
+                }
+                float gMax = simd_max(bestP);
+                uint  winE = simd_min((bestP == gMax) ? bestE : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    float pw = (gMax > 0.0f) ? gMax : 0.0f;
+                    outIds[kOff + k] = (winE < nExp) ? winE : 0u;
+                    buf_d[kOff + k]  = pw;
+                    wSum += pw;
+                }
+                #pragma unroll
+                for (uint s = 0u; s < 8u; ++s) {
+                    if (eids[s] == winE) vals[s] = -2.0f;
+                }
+            }
+            if (lane == 0u && wSum > 0.0f) {
+                float invW = 1.0f / wSum;
+                for (uint k = 0u; k < topK; ++k) {
+                    buf_d[kOff + k] *= invW;
+                }
+                if (useModes) {
+                    float cum = 0.0f;
+                    float keptSum = 0.0f;
+                    for (uint k = 0u; k < topK; ++k) {
+                        float wk = buf_d[kOff + k];
+                        if (k > 0u && cum >= pc.f0) {
+                            outIds[kOff + k] = 0xFFFFFFFFu;
+                            buf_d[kOff + k]  = 0.0f;
+                        } else {
+                            cum     += wk;
+                            keptSum += wk;
+                        }
+                    }
+                    if (keptSum > 0.0f && keptSum < 1.0f) {
+                        float invK = 1.0f / keptSum;
+                        for (uint k = 0u; k < topK; ++k) {
+                            if (outIds[kOff + k] < nExp) buf_d[kOff + k] *= invK;
+                        }
+                    }
+                }
+            }
+            return;
         }
-        float sum = 0.0f;
-        for (uint e = 0u; e < nExp; ++e) {
+
+        // General workgroup-parallel path for nExp > 256
+        float localMax = -INFINITY;
+        for (uint e = t; e < nExp; e += 256u) {
+            float v = buf_a[lOff + e] + (hasB ? buf_b[e] : 0.0f);
+            localMax = max(localMax, v);
+        }
+        float sgMax = simd_max(localMax);
+        if (lane == 0u) sRed[sg] = sgMax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mx = (t < 8u) ? sRed[t] : -INFINITY;
+        mx = simd_max(mx);
+        if (t == 0u) sRed[0] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mx = sRed[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel exp + sum
+        float localSum = 0.0f;
+        for (uint e = t; e < nExp; e += 256u) {
             float v = buf_a[lOff + e] + (hasB ? buf_b[e] : 0.0f);
             float p = exp(v - mx);
             buf_e[lOff + e] = p;
-            sum += p;
+            localSum += p;
         }
+        float sum = wg_sum_ops(localSum, t, sg, lane, sRed);
         float invSum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-        for (uint e = 0u; e < nExp; ++e) {
+        for (uint e = t; e < nExp; e += 256u) {
             buf_e[lOff + e] *= invSum;
         }
+        threadgroup_barrier(mem_flags::mem_device);
 
-        float wSum = 0.0f;
-        for (uint k = 0u; k < topK; ++k) {
-            float bestP = -1.0f;
-            uint  bestE = 0u;
-            for (uint e = 0u; e < nExp; ++e) {
-                float p = buf_e[lOff + e];
-                if (p > bestP) {
-                    bestP = p;
-                    bestE = e;
+        // Parallel Top-K selection via single simdgroup (sg == 0) with exact lower-index tie-break parity
+        if (sg == 0u) {
+            float wSum = 0.0f;
+            for (uint k = 0u; k < topK; ++k) {
+                float bestP = -1.0f;
+                uint  bestE = 0xFFFFFFFFu;
+                for (uint e = lane; e < nExp; e += 32u) {
+                    float p = buf_e[lOff + e];
+                    if (p > bestP || (p == bestP && e < bestE)) {
+                        bestP = p;
+                        bestE = e;
+                    }
+                }
+                #pragma unroll
+                for (ushort delta = 16u; delta > 0u; delta >>= 1u) {
+                    float op = simd_shuffle_down(bestP, delta);
+                    uint  oe = simd_shuffle_down(bestE, delta);
+                    if (op > bestP || (op == bestP && oe < bestE)) {
+                        bestP = op;
+                        bestE = oe;
+                    }
+                }
+                if (lane == 0u) {
+                    float pw = (bestP > 0.0f) ? bestP : 0.0f;
+                    outIds[kOff + k] = (bestE < nExp) ? bestE : 0u;
+                    buf_d[kOff + k]  = pw;
+                    wSum += pw;
+                }
+                uint chosen = simd_broadcast_first(bestE);
+                if (chosen < nExp && (chosen & 31u) == lane) {
+                    buf_e[lOff + chosen] = -2.0f;
                 }
             }
-            outIds[kOff + k] = bestE;
-            buf_d[kOff + k]  = (bestP > 0.0f) ? bestP : 0.0f;
-            wSum += (bestP > 0.0f) ? bestP : 0.0f;
-            buf_e[lOff + bestE] = -2.0f;
+            if (lane == 0u && wSum > 0.0f) {
+                float invW = 1.0f / wSum;
+                for (uint k = 0u; k < topK; ++k) {
+                    buf_d[kOff + k] *= invW;
+                }
+                if (useModes) {
+                    float cum = 0.0f;
+                    float keptSum = 0.0f;
+                    for (uint k = 0u; k < topK; ++k) {
+                        float wk = buf_d[kOff + k];
+                        if (k > 0u && cum >= pc.f0) {
+                            outIds[kOff + k] = 0xFFFFFFFFu;
+                            buf_d[kOff + k]  = 0.0f;
+                        } else {
+                            cum     += wk;
+                            keptSum += wk;
+                        }
+                    }
+                    if (keptSum > 0.0f && keptSum < 1.0f) {
+                        float invK = 1.0f / keptSum;
+                        for (uint k = 0u; k < topK; ++k) {
+                            if (outIds[kOff + k] < nExp) buf_d[kOff + k] *= invK;
+                        }
+                    }
+                }
+            }
         }
-        if (wSum > 0.0f) {
-            float invW = 1.0f / wSum;
-            for (uint k = 0u; k < topK; ++k) {
-                buf_d[kOff + k] *= invW;
+        return;
+    }
+
+    // Mode 5: Fast single-TG Wave32 Argmax over [p0] floats -> out_idx[0] (uint32 in buf_c)
+    //   Dispatch: threadgroups = (1, 1, 1), threadsPerThreadgroup = (256, 1, 1)
+    if (pc.mode == 5u) {
+        uint n = pc.p0;
+        float bestV = -INFINITY;
+        uint  bestI = 0u;
+        for (uint i = t; i < n; i += 256u) {
+            float v = buf_a[i];
+            if (v > bestV || (v == bestV && i < bestI)) {
+                bestV = v;
+                bestI = i;
+            }
+        }
+        #pragma unroll
+        for (ushort delta = 16u; delta > 0u; delta >>= 1u) {
+            float ov = simd_shuffle_down(bestV, delta);
+            uint  oi = simd_shuffle_down(bestI, delta);
+            if (ov > bestV || (ov == bestV && oi < bestI)) {
+                bestV = ov;
+                bestI = oi;
+            }
+        }
+        if (lane == 0u) {
+            sRed[sg] = bestV;
+            sIdx[sg] = bestI;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? sRed[lane] : -INFINITY;
+            uint  idx = (lane < 8u) ? sIdx[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (ushort delta = 4u; delta > 0u; delta >>= 1u) {
+                float ov = simd_shuffle_down(v, delta);
+                uint  oi = simd_shuffle_down(idx, delta);
+                if (ov > v || (ov == v && oi < idx)) {
+                    v = ov;
+                    idx = oi;
+                }
+            }
+            if (lane == 0u) {
+                ((device uint*)buf_c)[0] = idx;
             }
         }
     }

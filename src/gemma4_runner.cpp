@@ -1953,6 +1953,7 @@ void Gemma4Runner::destroy_metal_resources() {
         mtl_.destroy_pipeline(mp_gemv_q8_0_);
         mtl_.destroy_pipeline(mp_moe_combine_);
         mtl_.destroy_pipeline(mp_moe_group_);
+        mtl_.destroy_pipeline(mp_moe_group_budgeted_);
         mtl_.destroy_pipeline(mp_moe_f32_);
         mtl_.destroy_pipeline(mp_moe_bf16_);
         mtl_.destroy_pipeline(mp_moe_q4_0_);
@@ -1967,7 +1968,14 @@ void Gemma4Runner::destroy_metal_resources() {
         mtl_.destroy_pipeline(mp_strixe2_htq2_gemv_);
         mtl_.destroy_pipeline(mp_strixe2_htq2_moe_swiglu_);
         mtl_.destroy_pipeline(mp_strixe2_htq2_moe_down_);
+        mtl_.destroy_pipeline(mp_strixe2_htq2_gemma4_geglu_);
+        mtl_.destroy_pipeline(mp_strixe2_htq2_gemma4_down_);
         destroy_metal_expert_pool();
+        for (auto& mb : mtl_layer_bufs_) {
+            if (mb.mtl_strixe2_experts.valid()) {
+                mtl_.free_buffer(mb.mtl_strixe2_experts);
+            }
+        }
         for (auto& mf : mtl_mmap_files_) {
             mtl_.free_buffer(mf);
         }
@@ -1981,6 +1989,7 @@ void Gemma4Runner::destroy_metal_resources() {
     }
     mtl_layer_bufs_.clear();
     mtl_all_moe_direct_ = false;
+    mtl_all_moe_htq2_ = false;
     mtl_kv_fp16_ = false;
     mtl_kv_tq3_ = false;
     mtl_output_norm_ = mtl_rope_freqs_ = mtl_output_weight_ = mtl_ple_model_proj_ = mtl_ple_proj_norm_ = mtl_ple_tok_staging_ = mtl_ple_staging_ = {};
@@ -1990,7 +1999,7 @@ void Gemma4Runner::destroy_metal_resources() {
     mtl_x_ = mtl_attn_in_ = mtl_q_ = mtl_k_ = mtl_v_ = mtl_attn_out_ = mtl_attn_proj_ = mtl_attn_res_ = {};
     mtl_ffn_in_ = mtl_ffn_gate_ = mtl_ffn_up_ = mtl_ffn_act_ = mtl_ffn_out_ = {};
     mtl_moe_in_ = mtl_router_in_ = mtl_router_logits_ = mtl_router_probs_ = {};
-    mtl_topk_ids_ = mtl_topk_wts_ = mtl_moe_exp_counts_ = mtl_moe_exp_slots_ = mtl_moe_sg_ = mtl_moe_su_ = mtl_moe_gu_ = mtl_moe_act_ = mtl_moe_exp_out_ = mtl_moe_out_ = mtl_moe_batch_in_ = {};
+    mtl_topk_ids_ = mtl_topk_wts_ = mtl_moe_exp_counts_ = mtl_moe_exp_slots_ = mtl_moe_htq2_x_ = mtl_moe_sg_ = mtl_moe_su_ = mtl_moe_gu_ = mtl_moe_act_ = mtl_moe_exp_out_ = mtl_moe_out_ = mtl_moe_batch_in_ = {};
     mtl_ffn_combined_ = mtl_ple_gate_ = mtl_ple_proj_ = mtl_out_norm_ = mtl_logits_ = {};
     mtl_node_pos_ = mtl_tree_mask_ = mtl_causal_mask_ = mtl_accept_nodes_ = {};
     mtl_lean_partial_m_ = mtl_lean_partial_l_ = mtl_lean_partial_o_ = mtl_lean_task_counts_ = {};
@@ -2060,6 +2069,7 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
     mp_gemv_q8_0_   = mtl_.create_pipeline("gemv_q8_0", "gemv_q8_0", {}, &merr);
     mp_moe_combine_ = mtl_.create_pipeline("gemma4_moe", "gemma4_moe", {}, &merr);
     mp_moe_group_   = mtl_.create_pipeline("gemma4_moe_group_experts", "gemma4_moe", {}, &merr);
+    mp_moe_group_budgeted_ = mtl_.create_pipeline("gemma4_moe_group_experts_budgeted", "gemma4_moe", {}, &merr);
     mp_moe_f32_     = mtl_.create_pipeline("gemma4_moe_gemv_f32", "gemma4_moe", {}, &merr);
     mp_moe_bf16_    = mtl_.create_pipeline("gemma4_moe_gemv_bf16", "gemma4_moe", {}, &merr);
     mp_moe_q4_0_    = mtl_.create_pipeline("gemma4_moe_gemv_q4_0", "gemma4_moe", {}, &merr);
@@ -2071,9 +2081,11 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
     mp_moe_q8_0_    = mtl_.create_pipeline("gemma4_moe_gemv_q8_0", "gemma4_moe", {}, &merr);
     mp_flatquant_kronecker_    = mtl_.create_pipeline("flatquant_kronecker",     "flatquant_kronecker", {}, &merr);
     mp_wht64_                  = mtl_.create_pipeline("wht64_transform_f32",     "strixe2_htq2_gemv",   {}, &merr);
-    mp_strixe2_htq2_gemv_      = mtl_.create_pipeline("strixe2_htq2_gemv",       "strixe2_htq2_gemv",   {}, &merr);
-    mp_strixe2_htq2_moe_swiglu_= mtl_.create_pipeline("strixe2_htq2_moe_swiglu", "strixe2_htq2_gemv",   {}, &merr);
-    mp_strixe2_htq2_moe_down_  = mtl_.create_pipeline("strixe2_htq2_moe_down",   "strixe2_htq2_gemv",   {}, &merr);
+    mp_strixe2_htq2_gemv_         = mtl_.create_pipeline("strixe2_htq2_gemv",                 "strixe2_htq2_gemv", {}, &merr);
+    mp_strixe2_htq2_moe_swiglu_   = mtl_.create_pipeline("strixe2_htq2_moe_swiglu",           "strixe2_htq2_gemv", {}, &merr);
+    mp_strixe2_htq2_moe_down_     = mtl_.create_pipeline("strixe2_htq2_moe_down",             "strixe2_htq2_gemv", {}, &merr);
+    mp_strixe2_htq2_gemma4_geglu_ = mtl_.create_pipeline("strixe2_htq2_gemma4_geglu_grouped", "strixe2_htq2_gemv", {}, &merr);
+    mp_strixe2_htq2_gemma4_down_  = mtl_.create_pipeline("strixe2_htq2_gemma4_down_grouped",  "strixe2_htq2_gemv", {}, &merr);
 
     auto check_pipe = [&](GgmlType t) -> bool {
         switch (t) {
@@ -2233,6 +2245,14 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
     int32_t max_head_dim = 1, max_kv_heads = 1;
     bool any_moe_layer = false;
     bool all_moe_direct = true;
+    bool all_moe_htq2 = true;
+    const bool want_mtl_htq2_moe = strixe2_all_layers_ready_ &&
+                                   mp_moe_combine_.valid() &&
+                                   mp_moe_group_.valid() &&
+                                   mp_wht64_.valid() &&
+                                   mp_strixe2_htq2_gemma4_geglu_.valid() &&
+                                   mp_strixe2_htq2_gemma4_down_.valid() &&
+                                   (cfg.d_model % 64) == 0 && (cfg.moe_ffn % 64) == 0;
     bool all_hd_tq_ok = true;
     for (int32_t l = 0; l < cfg.n_layers; ++l) {
         const int32_t hd = weights_.layers[static_cast<size_t>(l)].head_dim;
@@ -2293,19 +2313,82 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
                                   gpu_gemv_supported(lw.ffn_down_exps.type, cfg.moe_ffn) &&
                                   check_moe_pipe(lw.ffn_down_exps.type);
             const bool layer_forced_slab = (opts.moe_cpu_layers > 0 && l >= cfg.n_layers - opts.moe_cpu_layers);
-            if (pipes_ok && !layer_forced_slab) {
-                if (fused_gu) {
-                    mb.ffn_gate_up_exps = up_moe_tv(lw.ffn_gate_up_exps);
-                } else {
-                    mb.ffn_gate_exps = up_moe_tv(lw.ffn_gate_exps);
-                    mb.ffn_up_exps   = up_moe_tv(lw.ffn_up_exps);
+            if (want_mtl_htq2_moe && !layer_forced_slab &&
+                static_cast<size_t>(l) < strixe2_plans_.size() &&
+                strixe2_plans_[static_cast<size_t>(l)].valid) {
+                const Strixe2LayerPlan& plan = strixe2_plans_[static_cast<size_t>(l)];
+                const size_t total_layer_bytes = static_cast<size_t>(cfg.n_experts) * static_cast<size_t>(plan.expert_stride);
+                bool htq2_ok = (!plan.flatquant_absorbed || mp_flatquant_kronecker_.valid());
+                MetalBufferRef exp_buf = htq2_ok ? mtl_.alloc_buffer(total_layer_bytes) : MetalBufferRef{};
+                htq2_ok = htq2_ok && exp_buf.valid();
+                if (htq2_ok) {
+                    bool is_identity = true;
+                    for (uint32_t i = 0; i < static_cast<uint32_t>(cfg.n_experts); ++i) {
+                        if (plan.cold_expert_ids[i] != i) { is_identity = false; break; }
+                    }
+                    std::ifstream ifs(plan.file_path, std::ios::binary);
+                    ifs.seekg(static_cast<std::streamoff>(plan.payload_offset), std::ios::beg);
+                    if (is_identity) {
+                        ifs.read(static_cast<char*>(exp_buf.host_ptr), static_cast<std::streamsize>(total_layer_bytes));
+                        htq2_ok = static_cast<size_t>(ifs.gcount()) == total_layer_bytes;
+                    } else {
+                        std::vector<uint8_t> raw_buf(total_layer_bytes);
+                        ifs.read(reinterpret_cast<char*>(raw_buf.data()), static_cast<std::streamsize>(total_layer_bytes));
+                        htq2_ok = static_cast<size_t>(ifs.gcount()) == total_layer_bytes;
+                        if (htq2_ok) {
+                            uint8_t* dst = static_cast<uint8_t*>(exp_buf.host_ptr);
+                            for (uint32_t i = 0; i < static_cast<uint32_t>(cfg.n_experts); ++i) {
+                                const uint32_t eid = plan.cold_expert_ids[i];
+                                std::memcpy(dst + static_cast<size_t>(eid) * plan.expert_stride,
+                                            raw_buf.data() + static_cast<size_t>(i) * plan.expert_stride,
+                                            plan.expert_stride);
+                            }
+                        }
+                    }
+                    if (htq2_ok && plan.flatquant_absorbed) {
+                        const FlatQuantLayerFactors* lf = flatquant_factors_.for_layer(static_cast<uint32_t>(l));
+                        if (lf && lf->valid() &&
+                            static_cast<uint64_t>(lf->kron_m) * static_cast<uint64_t>(lf->kron_n) == static_cast<uint64_t>(cfg.d_model) &&
+                            cfg.d_model <= 8192) {
+                            mb.mtl_fq_pl        = up_vec(lf->p_l);
+                            mb.mtl_fq_pr        = up_vec(lf->p_r);
+                            mb.flatquant_kron_m = lf->kron_m;
+                            mb.flatquant_kron_n = lf->kron_n;
+                            htq2_ok = mb.mtl_fq_pl.valid() && mb.mtl_fq_pr.valid();
+                        } else {
+                            htq2_ok = false;
+                        }
+                    }
                 }
-                mb.ffn_down_exps = up_moe_tv(lw.ffn_down_exps);
-                mb.mtl_direct_moe = mb.ffn_down_exps.valid() &&
-                    (fused_gu ? mb.ffn_gate_up_exps.valid() : (mb.ffn_gate_exps.valid() && mb.ffn_up_exps.valid()));
+                if (htq2_ok) {
+                    mb.mtl_strixe2_experts        = exp_buf;
+                    mb.strixe2_exp_stride         = plan.expert_stride;
+                    mb.strixe2_flatquant_absorbed = plan.flatquant_absorbed;
+                    mb.mtl_htq2_moe               = true;
+                    mb.mtl_direct_moe             = true;
+                } else {
+                    if (exp_buf.valid()) mtl_.free_buffer(exp_buf);
+                    ok = false;
+                }
+            } else {
+                all_moe_htq2 = false;
+                if (pipes_ok && !layer_forced_slab) {
+                    if (fused_gu) {
+                        mb.ffn_gate_up_exps = up_moe_tv(lw.ffn_gate_up_exps);
+                    } else {
+                        mb.ffn_gate_exps = up_moe_tv(lw.ffn_gate_exps);
+                        mb.ffn_up_exps   = up_moe_tv(lw.ffn_up_exps);
+                    }
+                    mb.ffn_down_exps = up_moe_tv(lw.ffn_down_exps);
+                    mb.mtl_direct_moe = mb.ffn_down_exps.valid() &&
+                        (fused_gu ? mb.ffn_gate_up_exps.valid() : (mb.ffn_gate_exps.valid() && mb.ffn_up_exps.valid()));
+                }
             }
             if (!mb.mtl_direct_moe) {
                 all_moe_direct = false;
+            }
+            if (!mb.mtl_htq2_moe) {
+                all_moe_htq2 = false;
             }
         }
         if (ple_.is_direct_token_mode()) {
@@ -2341,6 +2424,7 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
         }
     }
     mtl_all_moe_direct_ = any_moe_layer && all_moe_direct;
+    mtl_all_moe_htq2_   = any_moe_layer && all_moe_htq2;
 
     if (ok) {
         const size_t d_bytes     = max_b * static_cast<size_t>(cfg.d_model) * sizeof(float);
@@ -2375,6 +2459,7 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
         mtl_topk_wts_      = mtl_scratch_arena_.alloc_zeroed(topk_bytes, 256);
         mtl_moe_exp_counts_ = mtl_scratch_arena_.alloc_zeroed(static_cast<size_t>(std::max(1, cfg.n_experts)) * sizeof(uint32_t), 256);
         mtl_moe_exp_slots_  = mtl_scratch_arena_.alloc_zeroed(static_cast<size_t>(std::max(1, cfg.n_experts)) * max_b * sizeof(uint32_t), 256);
+        mtl_moe_htq2_x_     = mtl_scratch_arena_.alloc_zeroed(d_bytes, 256);
         mtl_moe_sg_        = mtl_scratch_arena_.alloc_zeroed(moe_bytes, 256);
         mtl_moe_su_        = mtl_scratch_arena_.alloc_zeroed(moe_bytes, 256);
         mtl_moe_gu_        = mtl_scratch_arena_.alloc_zeroed(2 * moe_bytes, 256);
@@ -3552,9 +3637,11 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
                               d_model, cfg.n_experts, 0u, cur_batch);
             mtl_.encoder_memory_barrier(enc);
             {
-                const uint32_t flr = mb.ffn_gate_inp_bias.valid() ? 1u : 0u;
+                uint32_t flr = mb.ffn_gate_inp_bias.valid() ? 1u : 0u;
+                const bool use_modes = (opts_.modes_top_p > 0.0f && opts_.modes_top_p < 1.0f);
+                if (use_modes) flr |= 16u;
                 MtlOpsPc pcr{4u, 0u, static_cast<uint32_t>(cfg.n_experts), static_cast<uint32_t>(cfg.top_k),
-                             cur_u_batch, 0u, flr, 0u, 0.0f, 0.0f};
+                             cur_u_batch, 0u, flr, 0u, use_modes ? opts_.modes_top_p : 0.0f, 0.0f};
                 ops_dispatch(pcr, &mtl_router_logits_, 0, mb.ffn_gate_inp_bias.valid() ? &mb.ffn_gate_inp_bias : nullptr, 0,
                              &mtl_topk_ids_, 0, &mtl_topk_wts_, 0, &mtl_router_probs_, 0, cur_u_batch, 256u);
             }
@@ -3562,24 +3649,129 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
                 // Fully GPU-resident indirect parallel MoE dispatch (zero CPU-GPU syncs across all layers!)
                 mtl_.encoder_memory_barrier(enc);
                 const uint32_t u_k      = static_cast<uint32_t>(cfg.top_k);
+                const uint32_t u_n_exp  = static_cast<uint32_t>(cfg.n_experts);
                 const uint32_t u_slots  = cur_u_batch * u_k;
                 const uint32_t u_mffn   = static_cast<uint32_t>(cfg.moe_ffn);
+                // Strictly gate MoE-Spec (arXiv:2602.16052) to speculative tree verify passes (never prune prompt prefill!)
+                const uint32_t spec_bud = (is_tree_verify && cur_batch >= 2 && opts_.moe_spec_budget > 0)
+                    ? static_cast<uint32_t>(opts_.moe_spec_budget) : 0u;
+
+                struct MtlMoeGroupPc {
+                    uint32_t K, N, batch, top_k, exp_stride_elems, x_per_slot, n_experts, max_per_exp;
+                };
+                auto dispatch_group_mtl = [&]() {
+                    if (spec_bud > 0u && spec_bud < u_n_exp && mp_moe_group_budgeted_.valid()) {
+                        MtlMoeGroupPc pcgrp{
+                            0u, 0u, cur_u_batch, u_k, 0u, spec_bud, u_n_exp,
+                            static_cast<uint32_t>(kMtlMaxBatch)
+                        };
+                        mtl_.encoder_set_pipeline(enc, mp_moe_group_budgeted_);
+                        mtl_.encoder_set_bytes(enc, &pcgrp, sizeof(pcgrp), 0, cb);
+                        mtl_.encoder_set_buffer(enc, &mtl_topk_ids_, 0, 1);
+                        mtl_.encoder_set_buffer(enc, &mtl_topk_wts_, 0, 2);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_exp_counts_, 0, 3);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_exp_slots_, 0, 4);
+                        mtl_.encoder_dispatch_threadgroups(enc, 1u, 1u, 1u, 256u, 1u, 1u);
+                    } else {
+                        MtlMoeGroupPc pcgrp{
+                            0u, 0u, cur_u_batch, u_k, 0u, 0u, u_n_exp,
+                            static_cast<uint32_t>(kMtlMaxBatch)
+                        };
+                        mtl_.encoder_set_pipeline(enc, mp_moe_group_);
+                        mtl_.encoder_set_bytes(enc, &pcgrp, sizeof(pcgrp), 0, cb);
+                        mtl_.encoder_set_buffer(enc, &mtl_topk_ids_, 0, 1);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_exp_counts_, 0, 2);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_exp_slots_, 0, 3);
+                        mtl_.encoder_dispatch_threads(enc, u_n_exp, 1u, 1u, 128u, 1u, 1u);
+                    }
+                    mtl_.encoder_memory_barrier(enc);
+                };
+
+                if (mb.mtl_htq2_moe && mtl_moe_htq2_x_.valid() &&
+                    mtl_moe_exp_counts_.valid() && mtl_moe_exp_slots_.valid() &&
+                    mp_wht64_.valid() && mp_strixe2_htq2_gemma4_geglu_.valid() && mp_strixe2_htq2_gemma4_down_.valid()) {
+                    // Direct-GPU FlatQuant Kronecker + Orthonormal WHT-64 + STRIXE2 SoA HTQ2 (2.25 bpw) Grouped MoE
+                    // At B==1 use direct-slot dispatch (gy = top_k = 8 instead of 128, skipping group pass!).
+                    const bool htq2_direct_slot = (cur_batch == 1);
+                    if (!htq2_direct_slot) {
+                        dispatch_group_mtl();
+                    }
+                    struct MtlFlatQuantPc { uint32_t batch, kron_m, kron_n, mode; };
+                    struct MtlWht64Pc     { uint32_t dim, batch, _p0, _p1; };
+                    struct MtlHtq2G4Pc    {
+                        uint64_t expert_stride;
+                        uint32_t K, N, batch, top_k, n_experts, max_per_exp, flags, _pad;
+                    };
+                    if (mb.strixe2_flatquant_absorbed && mb.mtl_fq_pl.valid() && mb.mtl_fq_pr.valid()) {
+                        MtlFlatQuantPc pcfq{cur_u_batch, mb.flatquant_kron_m, mb.flatquant_kron_n, 0u};
+                        mtl_.encoder_set_pipeline(enc, mp_flatquant_kronecker_);
+                        mtl_.encoder_set_bytes(enc, &pcfq, sizeof(pcfq), 0, cb);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_in_, 0, 1);
+                        mtl_.encoder_set_buffer(enc, &mb.mtl_fq_pl, 0, 2);
+                        mtl_.encoder_set_buffer(enc, &mb.mtl_fq_pr, 0, 3);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_htq2_x_, 0, 4);
+                        mtl_.encoder_dispatch_threadgroups(enc, cur_u_batch, 1u, 1u, 128u, 1u, 1u);
+                        mtl_.encoder_memory_barrier(enc);
+
+                        MtlWht64Pc pcw1{u_d, cur_u_batch, 0u, 0u};
+                        mtl_.encoder_set_pipeline(enc, mp_wht64_);
+                        mtl_.encoder_set_bytes(enc, &pcw1, sizeof(pcw1), 0, cb);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_htq2_x_, 0, 1);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_htq2_x_, 0, 2);
+                        mtl_.encoder_dispatch_threadgroups(enc, u_d / 64u, cur_u_batch, 1u, 32u, 1u, 1u);
+                    } else {
+                        MtlWht64Pc pcw1{u_d, cur_u_batch, 0u, 0u};
+                        mtl_.encoder_set_pipeline(enc, mp_wht64_);
+                        mtl_.encoder_set_bytes(enc, &pcw1, sizeof(pcw1), 0, cb);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_in_, 0, 1);
+                        mtl_.encoder_set_buffer(enc, &mtl_moe_htq2_x_, 0, 2);
+                        mtl_.encoder_dispatch_threadgroups(enc, u_d / 64u, cur_u_batch, 1u, 32u, 1u, 1u);
+                    }
+                    mtl_.encoder_memory_barrier(enc);
+
+                    const uint32_t htq2_flags = htq2_direct_slot ? 2u : 0u;
+                    const uint32_t htq2_gy    = htq2_direct_slot ? u_slots : u_n_exp;
+                    const MetalBufferRef& htq2_b3 = htq2_direct_slot ? mtl_topk_ids_ : mtl_moe_exp_counts_;
+
+                    MtlHtq2G4Pc pcgu{
+                        mb.strixe2_exp_stride, u_d, u_mffn, cur_u_batch, u_k, u_n_exp,
+                        static_cast<uint32_t>(kMtlMaxBatch), htq2_flags, 0u
+                    };
+                    mtl_.encoder_set_pipeline(enc, mp_strixe2_htq2_gemma4_geglu_);
+                    mtl_.encoder_set_bytes(enc, &pcgu, sizeof(pcgu), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mb.mtl_strixe2_experts, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_htq2_x_, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &htq2_b3, 0, 3);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_exp_slots_, 0, 4);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_act_, 0, 5);
+                    mtl_.encoder_dispatch_threadgroups(enc, (u_mffn + 7u) / 8u, htq2_gy, 1u, 128u, 1u, 1u);
+                    mtl_.encoder_memory_barrier(enc);
+
+                    MtlWht64Pc pcw2{u_mffn, u_slots, 0u, 0u};
+                    mtl_.encoder_set_pipeline(enc, mp_wht64_);
+                    mtl_.encoder_set_bytes(enc, &pcw2, sizeof(pcw2), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_act_, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_act_, 0, 2);
+                    mtl_.encoder_dispatch_threadgroups(enc, u_mffn / 64u, u_slots, 1u, 32u, 1u, 1u);
+                    mtl_.encoder_memory_barrier(enc);
+
+                    MtlHtq2G4Pc pcdn{
+                        mb.strixe2_exp_stride, u_mffn, u_d, cur_u_batch, u_k, u_n_exp,
+                        static_cast<uint32_t>(kMtlMaxBatch), htq2_flags, 0u
+                    };
+                    mtl_.encoder_set_pipeline(enc, mp_strixe2_htq2_gemma4_down_);
+                    mtl_.encoder_set_bytes(enc, &pcdn, sizeof(pcdn), 0, cb);
+                    mtl_.encoder_set_buffer(enc, &mb.mtl_strixe2_experts, 0, 1);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_act_, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &htq2_b3, 0, 3);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_exp_slots_, 0, 4);
+                    mtl_.encoder_set_buffer(enc, &mtl_moe_exp_out_, 0, 5);
+                    mtl_.encoder_dispatch_threadgroups(enc, (u_d + 7u) / 8u, htq2_gy, 1u, 128u, 1u, 1u);
+                    mtl_.encoder_memory_barrier(enc);
+                } else {
                 const bool fused_gu     = lw.ffn_gate_up_exps.valid();
                 if (cur_batch >= 2 && mp_moe_group_.valid() && mtl_moe_exp_counts_.valid() && mtl_moe_exp_slots_.valid()) {
-                    struct MtlMoeGroupPc {
-                        uint32_t K, N, batch, top_k, exp_stride_elems, x_per_slot, n_experts, max_per_exp;
-                    };
-                    MtlMoeGroupPc pcgrp{
-                        0u, 0u, cur_u_batch, u_k, 0u, 0u, static_cast<uint32_t>(cfg.n_experts),
-                        static_cast<uint32_t>(kMtlMaxBatch)
-                    };
-                    mtl_.encoder_set_pipeline(enc, mp_moe_group_);
-                    mtl_.encoder_set_bytes(enc, &pcgrp, sizeof(pcgrp), 0, cb);
-                    mtl_.encoder_set_buffer(enc, &mtl_topk_ids_, 0, 1);
-                    mtl_.encoder_set_buffer(enc, &mtl_moe_exp_counts_, 0, 2);
-                    mtl_.encoder_set_buffer(enc, &mtl_moe_exp_slots_, 0, 3);
-                    mtl_.encoder_dispatch_threads(enc, static_cast<uint32_t>(cfg.n_experts), 1u, 1u, 128u, 1u, 1u);
-                    mtl_.encoder_memory_barrier(enc);
+                    dispatch_group_mtl();
                 }
                 if (fused_gu) {
                     dispatch_moe_gemv_mtl(enc, cb, lw.ffn_gate_up_exps.type, mb.ffn_gate_up_exps,
@@ -3618,6 +3810,7 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
                                       cfg.moe_ffn, d_model, cur_batch, cfg.top_k, cfg.n_experts,
                                       static_cast<size_t>(lw.down_exp_stride), /*x_per_slot=*/true);
                 mtl_.encoder_memory_barrier(enc);
+                }
                 struct MtlMoeCombinePc {
                     uint32_t d_model, batch, top_k, n_experts, flags, _p0, _p1, _p2;
                 };
@@ -7276,6 +7469,7 @@ void Gemma4Runner::destroy_mtp() {
     mtp_.mtl_assist_attn_out = mtp_.mtl_assist_attn_proj = mtp_.mtl_assist_attn_res = {};
     mtp_.mtl_assist_ffn_in = mtp_.mtl_assist_ffn_gate = mtp_.mtl_assist_ffn_up = {};
     mtp_.mtl_assist_ffn_act = mtp_.mtl_assist_ffn_out = mtp_.mtl_assist_out_norm = mtp_.mtl_assist_h_next = {};
+    mtp_.mtl_assist_argmax_out = {};
     mtp_.mtl_ready = false;
 #endif
     mtp_.archive.close();
@@ -7550,15 +7744,40 @@ bool Gemma4Runner::init_mtp_gpu_resources() {
 #endif
 #if STRIX_HAS_METAL && defined(__APPLE__)
     if (mtl_active_ && mtp_.is_assistant) {
-        // Zero-copy UMA aliasing over mmap'd `gemma4-assistant` GGUF (zero RAM duplication for ~1.1 GB F16 sidecar)
+        const bool has_shortlist = !mtp_.shortlist_ids.empty() && mtp_.shortlist_lm_head.valid();
+        // Auto-quantize large real F16 assistant sidecars (>= 64 MiB) to Q4_0 on Metal 4
+        // (matching Vulkan PR-A/B: cuts 3-step draft reads ~89% while preserving lossless target verify!).
+        // Small synthetic F16 test sidecars (< 64 MiB) stay exact F16 unless STRIX_MTP_QUANT overrides.
+        size_t raw_f16_bytes = mtp_.assist_pre_proj.byte_size + mtp_.assist_post_proj.byte_size +
+                               (has_shortlist ? mtp_.shortlist_lm_head.byte_size : mtp_.assist_tok_embd.byte_size);
+        for (const auto& al : mtp_.assist_layers) {
+            raw_f16_bytes += al.attn_q.byte_size + al.attn_output.byte_size +
+                             al.ffn_gate.byte_size + al.ffn_up.byte_size + al.ffn_down.byte_size;
+        }
+        GgmlType assist_q_target = (raw_f16_bytes >= (64ULL << 20)) ? GgmlType::Q4_0 : GgmlType::F16;
+        if (const char* mq = std::getenv("STRIX_MTP_QUANT"); mq && mq[0] != '\0') {
+            if (std::strcmp(mq, "f16") == 0 || std::strcmp(mq, "F16") == 0 || std::strcmp(mq, "none") == 0) {
+                assist_q_target = GgmlType::F16;
+            } else if (std::strcmp(mq, "q8_0") == 0 || std::strcmp(mq, "Q8_0") == 0) {
+                assist_q_target = GgmlType::Q8_0;
+            } else if (std::strcmp(mq, "q4_0") == 0 || std::strcmp(mq, "Q4_0") == 0) {
+                assist_q_target = GgmlType::Q4_0;
+            }
+        }
+        if (assist_q_target == GgmlType::Q4_0 && !mp_gemv_q4_0_.valid()) assist_q_target = GgmlType::F16;
+        if (assist_q_target == GgmlType::Q8_0 && !mp_gemv_q8_0_.valid()) assist_q_target = GgmlType::F16;
+
+        // Zero-copy UMA aliasing over mmap'd `gemma4-assistant` GGUF when staying native F16/quant
         const uint64_t max_buf_len = mtl_.caps().max_buffer_length;
-        for (const auto& mf : mtp_.archive.files()) {
-            if (mf.borrowed || mf.no_mmap || !mf.mmap_base || mf.file_size == 0) continue;
-            const size_t aligned_sz = (mf.file_size + kDarwinPageSize - 1ULL) & ~(kDarwinPageSize - 1ULL);
-            if (max_buf_len > 0 && aligned_sz > max_buf_len) continue;
-            MetalBufferRef wrapped = mtl_.wrap_no_copy(mf.mmap_base, aligned_sz, nullptr);
-            if (wrapped.valid()) {
-                mtp_.mtl_mmap_files.push_back(wrapped);
+        if (assist_q_target == GgmlType::F16) {
+            for (const auto& mf : mtp_.archive.files()) {
+                if (mf.borrowed || mf.no_mmap || !mf.mmap_base || mf.file_size == 0) continue;
+                const size_t aligned_sz = (mf.file_size + kDarwinPageSize - 1ULL) & ~(kDarwinPageSize - 1ULL);
+                if (max_buf_len > 0 && aligned_sz > max_buf_len) continue;
+                MetalBufferRef wrapped = mtl_.wrap_no_copy(mf.mmap_base, aligned_sz, nullptr);
+                if (wrapped.valid()) {
+                    mtp_.mtl_mmap_files.push_back(wrapped);
+                }
             }
         }
         auto try_alias_mtp_mmap = [&](const uint8_t* ptr, size_t byte_size, GgmlType t) -> MetalBufferRef {
@@ -7595,8 +7814,29 @@ bool Gemma4Runner::init_mtp_gpu_resources() {
             if (v.empty()) return {};
             return mtp_.mtl_weight_arena.alloc_copy(v.data(), v.size() * sizeof(float), 256);
         };
-        auto up_tv = [&](const Gemma4TensorView& tv) -> MetalBufferRef {
+        std::vector<uint8_t> quant_tmp;
+        auto up_tv = [&](Gemma4TensorView& tv) -> MetalBufferRef {
             if (!tv.valid() || !metal_gemv_supported(tv.type, static_cast<int32_t>(tv.ne[0]))) return {};
+            tv.has_mtl_type = false;
+            tv.mtl_type     = tv.type;
+
+            if (tv.type == GgmlType::F16 && assist_q_target != GgmlType::F16 &&
+                (tv.ne[0] % 32ULL) == 0ULL && tv.ne[1] > 0ULL) {
+                const int32_t k_dim = static_cast<int32_t>(tv.ne[0]);
+                const int32_t n_dim = static_cast<int32_t>(tv.ne[1]);
+                const bool q_ok = (assist_q_target == GgmlType::Q4_0)
+                    ? quantize_f16_to_q4_0(tv.host_ptr, k_dim, n_dim, quant_tmp)
+                    : quantize_f16_to_q8_0(tv.host_ptr, k_dim, n_dim, quant_tmp);
+                if (q_ok) {
+                    MetalBufferRef qr = mtp_.mtl_weight_arena.alloc_copy(quant_tmp.data(), quant_tmp.size(), 256);
+                    if (qr.valid()) {
+                        tv.mtl_type     = assist_q_target;
+                        tv.has_mtl_type = true;
+                        return qr;
+                    }
+                    return {};
+                }
+            }
             MetalBufferRef aliased = try_alias_mtp_mmap(tv.host_ptr, tv.byte_size, tv.type);
             if (aliased.valid()) return aliased;
             return mtp_.mtl_weight_arena.alloc_copy(tv.host_ptr, tv.byte_size, 256);
@@ -7606,15 +7846,17 @@ bool Gemma4Runner::init_mtp_gpu_resources() {
         mtp_.mtl_assist_rope_freqs  = up_vec(mtp_.assist_rope_freqs);
         mtp_.mtl_assist_pre_proj    = up_tv(mtp_.assist_pre_proj);
         mtp_.mtl_assist_post_proj   = up_tv(mtp_.assist_post_proj);
-        mtp_.mtl_assist_tok_embd    = up_tv(mtp_.assist_tok_embd);
-        if (mtp_.shortlist_lm_head.valid()) {
+        if (has_shortlist) {
             mtp_.mtl_shortlist_lm_head = up_tv(mtp_.shortlist_lm_head);
+        } else {
+            mtp_.mtl_assist_tok_embd = up_tv(mtp_.assist_tok_embd);
         }
 
+        const bool lm_ok = has_shortlist ? mtp_.mtl_shortlist_lm_head.valid() : mtp_.mtl_assist_tok_embd.valid();
         bool ok = mtp_.mtl_assist_output_norm.valid() &&
                   mtp_.mtl_assist_pre_proj.valid() &&
                   mtp_.mtl_assist_post_proj.valid() &&
-                  mtp_.mtl_assist_tok_embd.valid();
+                  lm_ok;
 
         int32_t max_q_dim = 1;
         int32_t max_ffn   = std::max(1, mtp_.assist_ffn_dim);
@@ -7658,9 +7900,11 @@ bool Gemma4Runner::init_mtp_gpu_resources() {
         mtp_.mtl_assist_ffn_out   = mtp_.mtl_weight_arena.alloc_zeroed(d_a_bytes, 256);
         mtp_.mtl_assist_out_norm  = mtp_.mtl_weight_arena.alloc_zeroed(d_a_bytes, 256);
         mtp_.mtl_assist_h_next    = mtp_.mtl_weight_arena.alloc_zeroed(d_t_bytes, 256);
+        mtp_.mtl_assist_argmax_out = mtp_.mtl_weight_arena.alloc_zeroed(64, 64);
         ok = ok && mtp_.mtl_assist_xh.valid() && mtp_.mtl_assist_x.valid() &&
              mtp_.mtl_assist_q.valid() && mtp_.mtl_assist_attn_out.valid() &&
-             mtp_.mtl_assist_ffn_gate.valid() && mtp_.mtl_assist_h_next.valid();
+             mtp_.mtl_assist_ffn_gate.valid() && mtp_.mtl_assist_h_next.valid() &&
+             mtp_.mtl_assist_argmax_out.valid();
         mtp_.mtl_ready = ok;
         if (!ok) {
             for (auto& mf : mtp_.mtl_mmap_files) mtl_.free_buffer(mf);
@@ -8992,7 +9236,7 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
     };
 
     // 1. Pre-projection: [2 * d_target] -> [assist_d_model]
-    dispatch_gemv_mtl(enc, cb, mtp_.assist_pre_proj.type, mtp_.mtl_assist_pre_proj,
+    dispatch_gemv_mtl(enc, cb, mtp_.assist_pre_proj.mtl_dispatch_type(), mtp_.mtl_assist_pre_proj,
                       mtp_.mtl_assist_xh, 0, mtp_.mtl_assist_x, 0, 2 * E, Da, 0u, 1);
     mtl_.encoder_memory_barrier(enc);
 
@@ -9011,7 +9255,7 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
         m_rmsnorm(mtp_.mtl_assist_x, al.mtl_attn_norm, mtp_.mtl_assist_attn_in, uDa);
         mtl_.encoder_memory_barrier(enc);
 
-        dispatch_gemv_mtl(enc, cb, al.attn_q.type, al.mtl_attn_q,
+        dispatch_gemv_mtl(enc, cb, al.attn_q.mtl_dispatch_type(), al.mtl_attn_q,
                           mtp_.mtl_assist_attn_in, 0, mtp_.mtl_assist_q, 0, Da, static_cast<int32_t>(uQ), 0u, 1);
         mtl_.encoder_memory_barrier(enc);
 
@@ -9093,7 +9337,7 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
         }
         mtl_.encoder_memory_barrier(enc);
 
-        dispatch_gemv_mtl(enc, cb, al.attn_output.type, al.mtl_attn_output,
+        dispatch_gemv_mtl(enc, cb, al.attn_output.mtl_dispatch_type(), al.mtl_attn_output,
                           mtp_.mtl_assist_attn_out, 0, mtp_.mtl_assist_attn_proj, 0, static_cast<int32_t>(uQ), Da, 0u, 1);
         mtl_.encoder_memory_barrier(enc);
         if (al.mtl_attn_post_norm.valid()) {
@@ -9105,9 +9349,9 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
 
         m_rmsnorm(mtp_.mtl_assist_attn_res, al.mtl_ffn_norm, mtp_.mtl_assist_ffn_in, uDa);
         mtl_.encoder_memory_barrier(enc);
-        dispatch_gemv_mtl(enc, cb, al.ffn_gate.type, al.mtl_ffn_gate,
+        dispatch_gemv_mtl(enc, cb, al.ffn_gate.mtl_dispatch_type(), al.mtl_ffn_gate,
                           mtp_.mtl_assist_ffn_in, 0, mtp_.mtl_assist_ffn_gate, 0, Da, static_cast<int32_t>(uFfn), 0u, 1);
-        dispatch_gemv_mtl(enc, cb, al.ffn_up.type, al.mtl_ffn_up,
+        dispatch_gemv_mtl(enc, cb, al.ffn_up.mtl_dispatch_type(), al.mtl_ffn_up,
                           mtp_.mtl_assist_ffn_in, 0, mtp_.mtl_assist_ffn_up, 0, Da, static_cast<int32_t>(uFfn), 0u, 1);
         mtl_.encoder_memory_barrier(enc);
 
@@ -9120,7 +9364,7 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
         mtl_.encoder_dispatch_threads(enc, uFfn, 1u, 1u, 256u, 1u, 1u);
         mtl_.encoder_memory_barrier(enc);
 
-        dispatch_gemv_mtl(enc, cb, al.ffn_down.type, al.mtl_ffn_down,
+        dispatch_gemv_mtl(enc, cb, al.ffn_down.mtl_dispatch_type(), al.mtl_ffn_down,
                           mtp_.mtl_assist_ffn_act, 0, mtp_.mtl_assist_ffn_out, 0, static_cast<int32_t>(uFfn), Da, 0u, 1);
         mtl_.encoder_memory_barrier(enc);
         if (al.mtl_ffn_post_norm.valid()) {
@@ -9142,11 +9386,17 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
     const bool use_sl = !mtp_.shortlist_ids.empty() && mtp_.shortlist_lm_head.valid() && mtp_.mtl_shortlist_lm_head.valid();
     const int32_t lm_rows = use_sl ? static_cast<int32_t>(mtp_.shortlist_ids.size()) : cfg.vocab_size;
     const MetalBufferRef& lm_buf = use_sl ? mtp_.mtl_shortlist_lm_head : mtp_.mtl_assist_tok_embd;
-    const GgmlType lm_type = use_sl ? mtp_.shortlist_lm_head.type : mtp_.assist_tok_embd.type;
+    const GgmlType lm_type = use_sl ? mtp_.shortlist_lm_head.mtl_dispatch_type() : mtp_.assist_tok_embd.mtl_dispatch_type();
     dispatch_gemv_mtl(enc, cb, lm_type, lm_buf, mtp_.mtl_assist_out_norm, 0, mtl_logits_, 0, Da, lm_rows, 0u, 1);
     if (out_h) {
-        dispatch_gemv_mtl(enc, cb, mtp_.assist_post_proj.type, mtp_.mtl_assist_post_proj,
+        dispatch_gemv_mtl(enc, cb, mtp_.assist_post_proj.mtl_dispatch_type(), mtp_.mtl_assist_post_proj,
                           mtp_.mtl_assist_out_norm, 0, mtp_.mtl_assist_h_next, 0, Da, E, 0u, 1);
+    }
+    const bool use_gpu_argmax = (out_tok != nullptr) && mtp_.mtl_assist_argmax_out.valid() && mp_gemma4_ops_.valid();
+    if (use_gpu_argmax) {
+        mtl_.encoder_memory_barrier(enc);
+        MtlOpsPc pca{5u, 0u, static_cast<uint32_t>(lm_rows), 0u, 0u, 0u, 0u, 0u, 0.0f, 0.0f};
+        ops_dispatch(pca, &mtl_logits_, nullptr, &mtp_.mtl_assist_argmax_out, nullptr, 1u);
     }
 
     mtl_.end_encoder(enc);
@@ -9155,9 +9405,10 @@ bool Gemma4Runner::mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const
     if (out_h) {
         std::memcpy(out_h, mtp_.mtl_assist_h_next.host_ptr, d_t_bytes);
     }
-    const float* lptr = static_cast<const float*>(mtl_logits_.host_ptr);
     if (out_tok) {
-        const int32_t best = avx512::sample_greedy(lptr, lm_rows, nullptr);
+        const int32_t best = use_gpu_argmax
+            ? static_cast<int32_t>(static_cast<const uint32_t*>(mtp_.mtl_assist_argmax_out.host_ptr)[0])
+            : avx512::sample_greedy(static_cast<const float*>(mtl_logits_.host_ptr), lm_rows, nullptr);
         *out_tok = (use_sl && best >= 0 && best < lm_rows)
             ? mtp_.shortlist_ids[static_cast<size_t>(best)]
             : best;

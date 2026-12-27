@@ -151,8 +151,16 @@ int main() {
                 lib_kernels.emplace_back(stem, "strixe2_htq2_gemv");
                 lib_kernels.emplace_back(stem, "strixe2_htq2_moe_swiglu");
                 lib_kernels.emplace_back(stem, "strixe2_htq2_moe_down");
+                lib_kernels.emplace_back(stem, "strixe2_htq2_gemma4_geglu_grouped");
+                lib_kernels.emplace_back(stem, "strixe2_htq2_gemma4_down_grouped");
             } else {
                 lib_kernels.emplace_back(stem, stem);
+                if (stem == "gemma4_moe") {
+                    lib_kernels.emplace_back(stem, "gemma4_moe_group_experts");
+                    lib_kernels.emplace_back(stem, "gemma4_moe_group_experts_budgeted");
+                    lib_kernels.emplace_back(stem, "gemma4_moe_gemv_q4_0");
+                    lib_kernels.emplace_back(stem, "gemma4_moe_gemv_q4_0_grouped");
+                }
                 if (stem == "gemma4_attn") {
                     lib_kernels.emplace_back(stem, "gemma4_flash_attn_prefill");
                     if (caps.supports_tensor_ops) {
@@ -1857,6 +1865,316 @@ int main() {
             rt.free_buffer(b_x); rt.free_buffer(b_xrot); rt.free_buffer(b_q2); rt.free_buffer(b_sc); rt.free_buffer(b_y);
             rt.free_buffer(b_exps); rt.free_buffer(b_grps); rt.free_buffer(b_mid); rt.free_buffer(b_mrot); rt.free_buffer(b_outp);
             rt.destroy_pipeline(p_wht); rt.destroy_pipeline(p_gemv); rt.destroy_pipeline(p_swg); rt.destroy_pipeline(p_dn);
+        }
+    }
+
+    // 18. Live GPU parity: Gemma 4 Wave32 Router Top-K (exact + MoDES Top-P) + Mode 5 Argmax + MoE-Spec Budget + HTQ2 Gemma 4 GeGLU/Down
+    {
+        auto p_ops   = rt.create_pipeline("gemma4_ops", "gemma4_ops", {}, &err);
+        auto p_mbud  = rt.create_pipeline("gemma4_moe_group_experts_budgeted", "gemma4_moe", {}, &err);
+        auto p_wht   = rt.create_pipeline("wht64_transform_f32", "strixe2_htq2_gemv", {}, &err);
+        auto p_ggegl = rt.create_pipeline("strixe2_htq2_gemma4_geglu_grouped", "strixe2_htq2_gemv", {}, &err);
+        auto p_gdown = rt.create_pipeline("strixe2_htq2_gemma4_down_grouped",  "strixe2_htq2_gemv", {}, &err);
+        EXPECT_TRUE(p_ops.valid() && p_mbud.valid() && p_wht.valid() && p_ggegl.valid() && p_gdown.valid(),
+                    "create Gemma 4 Wave32 router/argmax/MoE-Spec/HTQ2-GeGLU pipelines");
+        if (p_ops.valid() && p_mbud.valid() && p_wht.valid() && p_ggegl.valid() && p_gdown.valid()) {
+            // (a) Mode 4 Wave32 Router Top-K (exact parity + tie-break) & MoDES Top-P
+            constexpr uint32_t kB = 4u, kExp = 128u, kTopK = 8u;
+            auto b_logits = rt.alloc_buffer(kB * kExp * sizeof(float));
+            auto b_ids    = rt.alloc_buffer(kB * kTopK * sizeof(uint32_t));
+            auto b_wts    = rt.alloc_buffer(kB * kTopK * sizeof(float));
+            auto b_probs  = rt.alloc_buffer(kB * kExp * sizeof(float));
+            float* lp = static_cast<float*>(b_logits.host_ptr);
+            for (uint32_t b = 0; b < kB; ++b) {
+                for (uint32_t e = 0; e < kExp; ++e) {
+                    lp[b * kExp + e] = std::sin(float(b * 37u + e * 11u) * 0.17f) * 2.5f;
+                }
+                // Create deliberate tie on two high logits to verify lower-index deterministic tie-break
+                lp[b * kExp + 5u]  = 4.25f;
+                lp[b * kExp + 17u] = 4.25f;
+            }
+            struct OpsPc { uint32_t mode, sub_op, p0, p1, p2, p3, flags, pad; float f0, f1; };
+            OpsPc pcr{4u, 0u, kExp, kTopK, kB, 0u, 0u, 0u, 0.0f, 0.0f};
+            void* cb  = rt.begin_step_command_buffer();
+            void* enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_ops);
+            rt.encoder_set_bytes(enc, &pcr, sizeof(pcr), 0, cb);
+            rt.encoder_set_buffer(enc, &b_logits, 0, 1);
+            rt.encoder_set_buffer(enc, nullptr, 0, 2);
+            rt.encoder_set_buffer(enc, &b_ids, 0, 3);
+            rt.encoder_set_buffer(enc, &b_wts, 0, 4);
+            rt.encoder_set_buffer(enc, &b_probs, 0, 5);
+            rt.encoder_dispatch_threadgroups(enc, kB, 1u, 1u, 256u, 1u, 1u);
+            rt.end_encoder(enc);
+            rt.commit_and_wait(cb);
+
+            const uint32_t* id_gpu = static_cast<const uint32_t*>(b_ids.host_ptr);
+            const float*    wt_gpu = static_cast<const float*>(b_wts.host_ptr);
+            bool topk_exact = true;
+            float max_wt_err = 0.0f;
+            for (uint32_t b = 0; b < kB; ++b) {
+                std::vector<float> pr(kExp);
+                float mx = lp[b * kExp];
+                for (uint32_t e = 1; e < kExp; ++e) mx = std::max(mx, lp[b * kExp + e]);
+                double s = 0.0;
+                for (uint32_t e = 0; e < kExp; ++e) { pr[e] = std::exp(lp[b * kExp + e] - mx); s += pr[e]; }
+                for (uint32_t e = 0; e < kExp; ++e) pr[e] /= static_cast<float>(s);
+                std::vector<uint32_t> order(kExp);
+                for (uint32_t e = 0; e < kExp; ++e) order[e] = e;
+                std::partial_sort(order.begin(), order.begin() + kTopK, order.end(),
+                                  [&](uint32_t a, uint32_t c) { return (pr[a] != pr[c]) ? (pr[a] > pr[c]) : (a < c); });
+                float ws = 0.0f;
+                for (uint32_t k = 0; k < kTopK; ++k) ws += pr[order[k]];
+                for (uint32_t k = 0; k < kTopK; ++k) {
+                    if (id_gpu[b * kTopK + k] != order[k]) topk_exact = false;
+                    max_wt_err = std::max(max_wt_err, std::fabs(wt_gpu[b * kTopK + k] - pr[order[k]] / ws));
+                }
+            }
+            std::printf("[PARITY] gemma4_ops Wave32 Mode4 TopK: exact_ids=%d maxWtErr=%.3e\n", topk_exact ? 1 : 0, max_wt_err);
+            EXPECT_TRUE(topk_exact && max_wt_err <= 1e-5f, "gemma4_ops Wave32 Mode 4 exact parity");
+
+            // (a2) Mode 4 MoDES Top-P skipping (flags |= 16u, f0 = 0.75f on peaked logits -> skips tail experts)
+            {
+                auto b_mlog = rt.alloc_buffer(kB * kExp * sizeof(float));
+                auto b_mids = rt.alloc_buffer(kB * kTopK * sizeof(uint32_t));
+                auto b_mwts = rt.alloc_buffer(kB * kTopK * sizeof(float));
+                float* mlp = static_cast<float*>(b_mlog.host_ptr);
+                for (uint32_t b = 0; b < kB; ++b) {
+                    for (uint32_t e = 0; e < kExp; ++e) mlp[b * kExp + e] = -4.0f;
+                    mlp[b * kExp + (b * 10u + 1u)] = 5.0f; // dominant ~0.64
+                    mlp[b * kExp + (b * 10u + 2u)] = 4.2f; // second ~0.29 -> cumsum ~0.93 >= 0.75 -> stops at 2!
+                    mlp[b * kExp + (b * 10u + 3u)] = 2.0f;
+                }
+                OpsPc pcm{4u, 0u, kExp, kTopK, kB, 0u, 16u, 0u, 0.75f, 0.0f};
+                cb = rt.begin_step_command_buffer();
+                enc = rt.begin_compute_encoder(cb);
+                rt.encoder_set_pipeline(enc, p_ops);
+                rt.encoder_set_bytes(enc, &pcm, sizeof(pcm), 0, cb);
+                rt.encoder_set_buffer(enc, &b_mlog, 0, 1);
+                rt.encoder_set_buffer(enc, nullptr, 0, 2);
+                rt.encoder_set_buffer(enc, &b_mids, 0, 3);
+                rt.encoder_set_buffer(enc, &b_mwts, 0, 4);
+                rt.encoder_set_buffer(enc, &b_probs, 0, 5);
+                rt.encoder_dispatch_threadgroups(enc, kB, 1u, 1u, 256u, 1u, 1u);
+                rt.end_encoder(enc);
+                rt.commit_and_wait(cb);
+                const uint32_t* mid_gpu = static_cast<const uint32_t*>(b_mids.host_ptr);
+                const float*    mwt_gpu = static_cast<const float*>(b_mwts.host_ptr);
+                bool modes_ok = true;
+                for (uint32_t b = 0; b < kB; ++b) {
+                    uint32_t kept = 0u;
+                    float ws = 0.0f;
+                    for (uint32_t k = 0; k < kTopK; ++k) {
+                        if (mid_gpu[b * kTopK + k] != 0xFFFFFFFFu && mwt_gpu[b * kTopK + k] > 0.0f) ++kept;
+                        ws += mwt_gpu[b * kTopK + k];
+                    }
+                    if (kept != 2u || std::fabs(ws - 1.0f) > 1e-4f) modes_ok = false;
+                }
+                std::printf("[PARITY] gemma4_ops Wave32 Mode4 MoDES(top_p=0.75): ok=%d\n", modes_ok ? 1 : 0);
+                EXPECT_TRUE(modes_ok, "gemma4_ops Wave32 Mode 4 MoDES Top-P skipping & renorm");
+                rt.free_buffer(b_mlog); rt.free_buffer(b_mids); rt.free_buffer(b_mwts);
+            }
+
+            // (b) Mode 5 Argmax over 32,768 logits
+            constexpr uint32_t kArgN = 32768u;
+            auto b_arg_in  = rt.alloc_buffer(kArgN * sizeof(float));
+            auto b_arg_out = rt.alloc_buffer(sizeof(uint32_t));
+            float* aip = static_cast<float*>(b_arg_in.host_ptr);
+            for (uint32_t i = 0; i < kArgN; ++i) aip[i] = std::sin(float(i) * 0.013f) * 5.0f;
+            aip[21947u] = 9.75f;
+            aip[30111u] = 9.75f; // tie: lower index 21947 must win
+            OpsPc pca{5u, 0u, kArgN, 0u, 0u, 0u, 0u, 0u, 0.0f, 0.0f};
+            cb = rt.begin_step_command_buffer();
+            enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_ops);
+            rt.encoder_set_bytes(enc, &pca, sizeof(pca), 0, cb);
+            rt.encoder_set_buffer(enc, &b_arg_in, 0, 1);
+            rt.encoder_set_buffer(enc, nullptr, 0, 2);
+            rt.encoder_set_buffer(enc, &b_arg_out, 0, 3);
+            rt.encoder_set_buffer(enc, nullptr, 0, 4);
+            rt.encoder_set_buffer(enc, nullptr, 0, 5);
+            rt.encoder_dispatch_threadgroups(enc, 1u, 1u, 1u, 256u, 1u, 1u);
+            rt.end_encoder(enc);
+            rt.commit_and_wait(cb);
+            const uint32_t arg_res = static_cast<const uint32_t*>(b_arg_out.host_ptr)[0];
+            std::printf("[PARITY] gemma4_ops Mode5 Argmax(N=%u): got=%u expected=21947\n", kArgN, arg_res);
+            EXPECT_TRUE(arg_res == 21947u, "gemma4_ops Mode 5 Argmax exact + tie-break");
+
+            // (c) MoE-Spec Budgeted Grouping (B=4, top_k=8 -> 24 distinct experts pruned cleanly to budget=10)
+            constexpr uint32_t kBudget = 10u;
+            uint32_t* id_mut = static_cast<uint32_t*>(b_ids.host_ptr);
+            float*    wt_mut = static_cast<float*>(b_wts.host_ptr);
+            for (uint32_t b = 0; b < kB; ++b) {
+                float s = 0.0f;
+                for (uint32_t k = 0; k < kTopK; ++k) {
+                    // Experts 0,1 shared by all tokens; remaining 6 per token are distinct -> 2 + 24 = 26 unique experts!
+                    id_mut[b * kTopK + k] = (k < 2u) ? k : (2u + b * 6u + (k - 2u));
+                    wt_mut[b * kTopK + k] = 1.0f / float(k + 1u);
+                    s += wt_mut[b * kTopK + k];
+                }
+                for (uint32_t k = 0; k < kTopK; ++k) wt_mut[b * kTopK + k] /= s;
+            }
+            auto b_ecnt = rt.alloc_buffer(kExp * sizeof(uint32_t));
+            auto b_eslt = rt.alloc_buffer(kExp * kB * sizeof(uint32_t));
+            struct MoeGrpPc { uint32_t K, N, batch, top_k, exp_stride_elems, x_per_slot, n_experts, max_per_exp; };
+            MoeGrpPc mgpc{0u, 0u, kB, kTopK, 0u, kBudget, kExp, kB};
+            cb = rt.begin_step_command_buffer();
+            enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_mbud);
+            rt.encoder_set_bytes(enc, &mgpc, sizeof(mgpc), 0, cb);
+            rt.encoder_set_buffer(enc, &b_ids, 0, 1);
+            rt.encoder_set_buffer(enc, &b_wts, 0, 2);
+            rt.encoder_set_buffer(enc, &b_ecnt, 0, 3);
+            rt.encoder_set_buffer(enc, &b_eslt, 0, 4);
+            rt.encoder_dispatch_threadgroups(enc, 1u, 1u, 1u, 256u, 1u, 1u);
+            rt.end_encoder(enc);
+            rt.commit_and_wait(cb);
+
+            const uint32_t* ec = static_cast<const uint32_t*>(b_ecnt.host_ptr);
+            uint32_t n_active = 0u;
+            for (uint32_t e = 0; e < kExp; ++e) if (ec[e] > 0u) ++n_active;
+            bool w_renorm_ok = true;
+            for (uint32_t b = 0; b < kB; ++b) {
+                float s = 0.0f;
+                for (uint32_t k = 0; k < kTopK; ++k) s += wt_gpu[b * kTopK + k];
+                if (std::fabs(s - 1.0f) > 1e-4f) w_renorm_ok = false;
+                if (wt_gpu[b * kTopK + 0u] <= 0.0f) w_renorm_ok = false; // top-1 protected!
+            }
+            std::printf("[PARITY] gemma4_moe_group_experts_budgeted(26->budget=%u): active=%u renorm_ok=%d\n",
+                        kBudget, n_active, w_renorm_ok ? 1 : 0);
+            EXPECT_TRUE(n_active == kBudget && w_renorm_ok, "MoE-Spec budgeted grouping exact budget & renorm");
+
+            // (d) Gemma 4 HTQ2 Grouped GeGLU + WHT-64 + Down at realistic K_in=704 (non-power-of-two, multiple of 64!)
+            constexpr uint32_t kGD = 256u, kGM = 704u, kGExp = 4u, kGB = 2u, kGTK = 2u;
+            const size_t g_stride = strix::htq2_soa_expert_stride_bytes(kGD, kGM);
+            const size_t g_mat    = strix::htq2_soa_mat_bytes(kGM, kGD);
+            auto b_gx   = rt.alloc_buffer(size_t(kGB) * kGD * sizeof(float));
+            auto b_gxr  = rt.alloc_buffer(size_t(kGB) * kGD * sizeof(float));
+            auto b_gexp = rt.alloc_buffer(size_t(kGExp) * g_stride);
+            auto b_gmid = rt.alloc_buffer(size_t(kGB) * kGTK * kGM * sizeof(float));
+            auto b_gmr  = rt.alloc_buffer(size_t(kGB) * kGTK * kGM * sizeof(float));
+            auto b_gout = rt.alloc_buffer(size_t(kGB) * kGTK * kGD * sizeof(float));
+            auto b_gec  = rt.alloc_buffer(kGExp * sizeof(uint32_t));
+            auto b_ges  = rt.alloc_buffer(kGExp * kGB * sizeof(uint32_t));
+
+            float* gxp = static_cast<float*>(b_gx.host_ptr);
+            std::vector<float> gxr_ref(size_t(kGB) * kGD);
+            for (size_t i = 0; i < size_t(kGB) * kGD; ++i) gxp[i] = std::cos(float(i) * 0.031f) * 0.9f;
+            for (uint32_t b = 0; b < kGB; ++b) strix::wht64_vector(gxp + b * kGD, gxr_ref.data() + b * kGD, kGD);
+
+            uint8_t* gep = static_cast<uint8_t*>(b_gexp.host_ptr);
+            std::vector<float> rw_d(kGD), rw_m(kGM);
+            for (uint32_t e = 0; e < kGExp; ++e) {
+                uint8_t* eb = gep + size_t(e) * g_stride;
+                uint8_t* gq = eb;
+                auto*    gs = reinterpret_cast<uint16_t*>(eb + strix::htq2_soa_q2_bytes(kGM, kGD));
+                uint8_t* uq = eb + g_mat;
+                auto*    us = reinterpret_cast<uint16_t*>(uq + strix::htq2_soa_q2_bytes(kGM, kGD));
+                uint8_t* dq = eb + 2u * g_mat;
+                auto*    ds = reinterpret_cast<uint16_t*>(dq + strix::htq2_soa_q2_bytes(kGD, kGM));
+                for (uint32_t n = 0; n < kGM; ++n) {
+                    for (uint32_t k = 0; k < kGD; ++k) rw_d[k] = std::sin(float(e * 17u + n * 3u + k) * 0.021f) * 0.35f;
+                    strix::encode_htq2_soa_row(rw_d.data(), kGD, gq + n * (kGD / 4u), gs + n * (kGD / 64u));
+                    for (uint32_t k = 0; k < kGD; ++k) rw_d[k] = std::cos(float(e * 13u + n * 5u + k) * 0.019f) * 0.35f;
+                    strix::encode_htq2_soa_row(rw_d.data(), kGD, uq + n * (kGD / 4u), us + n * (kGD / 64u));
+                }
+                for (uint32_t k = 0; k < kGD; ++k) {
+                    for (uint32_t n = 0; n < kGM; ++n) rw_m[n] = std::sin(float(e * 11u + k * 7u + n) * 0.017f) * 0.25f;
+                    strix::encode_htq2_soa_row(rw_m.data(), kGM, dq + k * (kGM / 4u), ds + k * (kGM / 64u));
+                }
+            }
+            const uint32_t g_ids[kGB * kGTK] = { 1u, 3u, 1u, 2u };
+            uint32_t* gecp = static_cast<uint32_t*>(b_gec.host_ptr);
+            uint32_t* gesp = static_cast<uint32_t*>(b_ges.host_ptr);
+            std::memset(gecp, 0, kGExp * sizeof(uint32_t));
+            for (uint32_t s = 0; s < kGB * kGTK; ++s) {
+                uint32_t e = g_ids[s];
+                gesp[e * kGB + gecp[e]++] = s;
+            }
+
+            struct WhtPc2 { uint32_t dim, batch, p0, p1; };
+            struct G4HtqPc { uint64_t expert_stride; uint32_t K, N, batch, top_k, n_experts, max_per_exp, flags, pad; };
+            WhtPc2  gw1{kGD, kGB, 0u, 0u};
+            G4HtqPc ggp{g_stride, kGD, kGM, kGB, kGTK, kGExp, kGB, 0u, 0u};
+            WhtPc2  gw2{kGM, kGB * kGTK, 0u, 0u};
+            G4HtqPc gdp{g_stride, kGM, kGD, kGB, kGTK, kGExp, kGB, 0u, 0u};
+
+            cb = rt.begin_step_command_buffer();
+            enc = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(enc, p_wht);
+            rt.encoder_set_bytes(enc, &gw1, sizeof(gw1), 0, cb);
+            rt.encoder_set_buffer(enc, &b_gx, 0, 1);
+            rt.encoder_set_buffer(enc, &b_gxr, 0, 2);
+            rt.encoder_dispatch_threadgroups(enc, kGD / 64u, kGB, 1u, 32u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_ggegl);
+            rt.encoder_set_bytes(enc, &ggp, sizeof(ggp), 0, cb);
+            rt.encoder_set_buffer(enc, &b_gexp, 0, 1);
+            rt.encoder_set_buffer(enc, &b_gxr, 0, 2);
+            rt.encoder_set_buffer(enc, &b_gec, 0, 3);
+            rt.encoder_set_buffer(enc, &b_ges, 0, 4);
+            rt.encoder_set_buffer(enc, &b_gmid, 0, 5);
+            rt.encoder_dispatch_threadgroups(enc, (kGM + 7u) / 8u, kGExp, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_wht);
+            rt.encoder_set_bytes(enc, &gw2, sizeof(gw2), 0, cb);
+            rt.encoder_set_buffer(enc, &b_gmid, 0, 1);
+            rt.encoder_set_buffer(enc, &b_gmr, 0, 2);
+            rt.encoder_dispatch_threadgroups(enc, kGM / 64u, kGB * kGTK, 1u, 32u, 1u, 1u);
+            rt.encoder_memory_barrier(enc);
+            rt.encoder_set_pipeline(enc, p_gdown);
+            rt.encoder_set_bytes(enc, &gdp, sizeof(gdp), 0, cb);
+            rt.encoder_set_buffer(enc, &b_gexp, 0, 1);
+            rt.encoder_set_buffer(enc, &b_gmr, 0, 2);
+            rt.encoder_set_buffer(enc, &b_gec, 0, 3);
+            rt.encoder_set_buffer(enc, &b_ges, 0, 4);
+            rt.encoder_set_buffer(enc, &b_gout, 0, 5);
+            rt.encoder_dispatch_threadgroups(enc, (kGD + 7u) / 8u, kGExp, 1u, 128u, 1u, 1u);
+            rt.end_encoder(enc);
+            const double ms_g4 = rt.commit_and_wait(cb);
+
+            auto dot_soa_ref2 = [&](const uint8_t* mb, uint32_t rows, uint32_t dk, uint32_t r, const float* xr) -> float {
+                const uint8_t* rq2 = mb + size_t(r) * (dk / 4u);
+                const auto*    rsc = reinterpret_cast<const uint16_t*>(mb + strix::htq2_soa_q2_bytes(rows, dk)) + size_t(r) * (dk / 64u);
+                std::vector<strix::BlockHtq2_64> blks(dk / 64u);
+                for (uint32_t bi = 0; bi < dk / 64u; ++bi) {
+                    blks[bi].fp16_scale = rsc[bi];
+                    std::memcpy(blks[bi].q2, rq2 + bi * 16u, 16u);
+                }
+                return strix::decode_htq2_dot_f32(blks.data(), xr, dk);
+            };
+            std::vector<float> gout_ref(size_t(kGB) * kGTK * kGD, 0.0f);
+            const float* gout_gpu = static_cast<const float*>(b_gout.host_ptr);
+            float max_g4 = 0.0f;
+            for (uint32_t s = 0; s < kGB * kGTK; ++s) {
+                uint32_t tok = s / kGTK;
+                uint32_t eid = g_ids[s];
+                const uint8_t* eb = gep + size_t(eid) * g_stride;
+                std::vector<float> mid(kGM), mrot(kGM);
+                for (uint32_t n = 0; n < kGM; ++n) {
+                    float g = dot_soa_ref2(eb, kGM, kGD, n, gxr_ref.data() + tok * kGD);
+                    float u = dot_soa_ref2(eb + g_mat, kGM, kGD, n, gxr_ref.data() + tok * kGD);
+                    mid[n] = gelu_tanh_ref(g) * u;
+                }
+                strix::wht64_vector(mid.data(), mrot.data(), kGM);
+                for (uint32_t k = 0; k < kGD; ++k) {
+                    float d = dot_soa_ref2(eb + 2u * g_mat, kGD, kGM, k, mrot.data());
+                    gout_ref[s * kGD + k] = d;
+                    max_g4 = std::max(max_g4, std::fabs(gout_gpu[s * kGD + k] - d));
+                }
+            }
+            const double cos_g4 = cosine_sim(gout_gpu, gout_ref.data(), gout_ref.size());
+            std::printf("[PARITY] strixe2_htq2_gemma4(GeGLU+Down,K_in=%u): %.3fms | finite=%d | maxErr=%.3e cos=%.6f\n",
+                        kGM, ms_g4, all_finite(gout_gpu, gout_ref.size()) ? 1 : 0, max_g4, cos_g4);
+            EXPECT_TRUE(all_finite(gout_gpu, gout_ref.size()) && max_g4 <= 1e-4f && cos_g4 >= 0.999999,
+                        "strixe2_htq2_gemma4 GeGLU+Down parity");
+
+            rt.free_buffer(b_logits); rt.free_buffer(b_ids); rt.free_buffer(b_wts); rt.free_buffer(b_probs);
+            rt.free_buffer(b_arg_in); rt.free_buffer(b_arg_out); rt.free_buffer(b_ecnt); rt.free_buffer(b_eslt);
+            rt.free_buffer(b_gx); rt.free_buffer(b_gxr); rt.free_buffer(b_gexp); rt.free_buffer(b_gmid);
+            rt.free_buffer(b_gmr); rt.free_buffer(b_gout); rt.free_buffer(b_gec); rt.free_buffer(b_ges);
+            rt.destroy_pipeline(p_ops); rt.destroy_pipeline(p_mbud); rt.destroy_pipeline(p_wht);
+            rt.destroy_pipeline(p_ggegl); rt.destroy_pipeline(p_gdown);
         }
     }
 

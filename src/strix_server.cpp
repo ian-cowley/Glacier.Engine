@@ -4945,8 +4945,8 @@ int main(int argc, char** argv) {
             std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s htq2=%s dp4a=%s moespec=%d modes=%.2f mtp=%s(gpu=%s,depth=%d,sl=%d) "
                         "KV=%s(lean=%s) %.1f MiB (vs %.1f MiB naive F32, -%.1f%%; swa=%d win=%d global=%d shared=%d host_freed=%s)\n",
                         srv_ctx.gemma4->execution_backend(),
-                        srv_ctx.gemma4->has_vulkan_direct_moe() ? "on" : "off",
-                        srv_ctx.gemma4->has_vulkan_htq2_moe() ? "on" : "off",
+                        (srv_ctx.gemma4->has_vulkan_direct_moe() || srv_ctx.gemma4->has_metal_direct_moe()) ? "on" : "off",
+                        (srv_ctx.gemma4->has_vulkan_htq2_moe() || srv_ctx.gemma4->has_metal_htq2_moe()) ? "on" : "off",
                         srv_ctx.gemma4->has_vulkan_q4_dp4a() ? "on" : "off",
                         srv_ctx.gemma4->moe_spec_budget(),
                         srv_ctx.gemma4->modes_top_p(),
