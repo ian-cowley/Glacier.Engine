@@ -552,6 +552,7 @@ public:
     }
     int32_t mtp_depth() const noexcept { return mtp_.depth; }
     int32_t mtp_shortlist_size() const noexcept { return static_cast<int32_t>(mtp_.shortlist_ids.size()); }
+    bool has_vulkan_q4_dp4a() const noexcept { return vk_use_q4_dp4a_; }
     bool mtp_draft_chain(int32_t anchor_tok, int32_t start_pos, int32_t max_nodes, DraftTree* out_tree);
     int64_t mtp_rounds() const noexcept { return mtp_.rounds; }
     int64_t mtp_accepted_tokens() const noexcept { return mtp_.accepted_tokens; }
@@ -675,6 +676,8 @@ private:
     // Apple Silicon Metal batched prefill limit (uses Metal 4 Neural Accelerators / simdgroup_matrix GEMM + FlashAttention-2)
     static constexpr int32_t kMtlMaxBatch = 512;
 
+    bool use_q4_dp4a_for(int32_t batch, int32_t k) const noexcept;
+    bool dispatch_quantize_q8_1_vk(VkCommandBuffer cb, uint64_t x_bda, int32_t k, int32_t batch);
     bool dispatch_gemv_vk(VkCommandBuffer cb,
                           GgmlType type,
                           uint64_t w_bda,
@@ -683,7 +686,9 @@ private:
                           int32_t k,
                           int32_t n,
                           uint32_t flags = 0u,
-                          int32_t batch = 1);
+                          int32_t batch = 1,
+                          bool prequant_q8 = false,
+                          bool barrier_before_q8 = true);
     bool forward_batch_vulkan(const int32_t* token_ids,
                               const float* input_embeds,
                               int32_t batch,
@@ -822,8 +827,11 @@ private:
     VkComputePipeline p_gemma4_attn_flash_wmma_512_{};
     VkComputePipeline p_gemma4_tq3_pack_{};
     VkComputePipeline p_gemma4_ops_{};
+    VkComputePipeline p_quantize_q8_1_{};
+    VkComputePipeline p_argmax_{};
     VkComputePipeline p_gemma4_moe_q4_0_{};
     VkComputePipeline p_gemma4_moe_q4_0_grp_{};
+    VkComputePipeline p_gemma4_moe_q4_0_grp_dp4a_{};
     VkComputePipeline p_gemma4_moe_q4_0_wmma_{};
     VkComputePipeline p_gemm_wmma_f32_{};
     VkComputePipeline p_gemm_wmma_f16_{};
@@ -850,6 +858,10 @@ private:
     VkComputePipeline p_gemv_q3_k_b8_{};
     VkComputePipeline p_gemv_q4_0_b4_{};
     VkComputePipeline p_gemv_q4_0_b8_{};
+    VkComputePipeline p_gemv_q4_0_dp4a_b1_{};
+    VkComputePipeline p_gemv_q4_0_dp4a_b4_{};
+    VkComputePipeline p_gemv_q4_0_dp4a_b8_{};
+    VkComputePipeline p_gemv_q6_k_b4_{};
     VkComputePipeline p_gemv_q4_k_b8_{};
     VkComputePipeline p_gemv_q5_1_b8_{};
     VkComputePipeline p_gemv_q5_k_b8_{};
@@ -860,6 +872,8 @@ private:
     VkBufferRef       vk_ple_tok_staging_{};
     VkBufferRef       vk_x_host_{};
     VkBufferRef       vk_logits_host_{};
+    VkBufferRef       vk_argmax_id_host_{};
+    VkBufferRef       vk_argmax_val_host_{};
     VkBufferRef       vk_node_pos_host_{};
     VkBufferRef       vk_tree_mask_host_{};
     VkBufferRef       vk_causal_mask_host_{};
@@ -887,6 +901,10 @@ private:
     VkBufferRef       vk_router_probs_{};
     VkBufferRef       vk_moe_exp_counts_{};
     VkBufferRef       vk_moe_exp_slots_{};
+    VkBufferRef       vk_moe_active_meta_{};
+    VkBufferRef       vk_q8_xq_{};
+    VkBufferRef       vk_q8_xds_{};
+    size_t            vk_q8_max_elems_ = 0;
     VkBufferRef       vk_moe_sg_{};
     VkBufferRef       vk_moe_su_{};
     VkBufferRef       vk_moe_act_{};
@@ -910,6 +928,7 @@ private:
     bool              vk_shaders_ready_  = false;
     bool              vk_lean_attn_active_ = false;
     bool              vk_ple_gpu_proj_   = false;
+    bool              vk_use_q4_dp4a_    = false;
     int32_t           vk_max_batch_      = kVkMaxBatch;
 
     void dispatch_gemma4_attn_vk(uint64_t q_bda,

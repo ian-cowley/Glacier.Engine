@@ -1,4 +1,5 @@
 #include "strix/gemma4_model.h"
+#include "strix/gemma4_frspec_top32k.h"
 #include "strix/speculative_drafter.h"
 #include "strix/strix_api.h"
 
@@ -2713,6 +2714,290 @@ void test_pr_a_wave32_ops_and_lean_attn_ctx1024() {
     rt.destroy_pipeline(p_ops);
     rt.destroy();
 }
+
+void test_pr_b_dp4a_indirect_moe_frspec_argmax() {
+    std::printf("[TEST] test_pr_b_dp4a_indirect_moe_frspec_argmax...\n");
+
+    // 1. Validate embedded FR-Spec top-32K table (zero duplicates, bounds, key Gemma 4 punctuation/digit IDs)
+    {
+        EXPECT_TRUE(strix::kGemma4FrSpecTop32KCount == 32768u, "FR-Spec table has 32768 entries");
+        std::vector<uint8_t> seen(262144u, 0u);
+        bool bounds_ok = true, unique_ok = true;
+        bool has_236743 = false, has_236761 = false, has_236764 = false;
+        for (uint32_t i = 0; i < 16384u; ++i) {
+            const uint32_t id = strix::kGemma4FrSpecTop32K[i];
+            if (id >= 262144u) { bounds_ok = false; break; }
+            if (seen[id]) { unique_ok = false; break; }
+            seen[id] = 1u;
+            if (id == 236743u) has_236743 = true;
+            if (id == 236761u) has_236761 = true;
+            if (id == 236764u) has_236764 = true;
+        }
+        EXPECT_TRUE(bounds_ok && unique_ok, "FR-Spec top-16K IDs unique and < 262144");
+        EXPECT_TRUE(has_236743 && has_236761 && has_236764,
+                    "FR-Spec top-16K covers Gemma 4 punctuation/digit block (236743/236761/236764)");
+    }
+
+    strix::VkRuntime rt;
+    std::string vk_err;
+    if (!rt.init(0, &vk_err, false) || !rt.caps().has_bda) {
+        std::printf("  [SKIP] No BDA Vulkan device for PR-B shader test.\n");
+        return;
+    }
+
+#pragma pack(push, 1)
+    struct PcQ8 { uint64_t x, xq, xds; uint32_t K, B; };
+    struct PcGemv { uint64_t w, x, xds, y; uint32_t K, N, B, flags; };
+    struct PcArgmax { uint64_t logits, ids, vals; uint32_t n_cols, batch; };
+    struct PcMoeGrp {
+        uint64_t w_gate, w_up, x, y, ids, wts, down_scale, exp_counts, exp_slots, exp_stride, up_off, active_meta;
+        uint32_t K, N, batch, top_k, n_experts, max_per_exp, mode, pad;
+    };
+#pragma pack(pop)
+    static_assert(sizeof(PcQ8) == 32 && sizeof(PcGemv) == 48 && sizeof(PcArgmax) == 32 && sizeof(PcMoeGrp) == 128,
+                  "PR-B test PC struct sizes");
+
+    const std::string sdir = STRIX_DEFAULT_SHADER_DIR;
+    std::string perr;
+    auto p_q8   = rt.create_pipeline_from_file(sdir + "/quantize_q8_1.spv", sizeof(PcQ8), 32, {}, &perr);
+    auto p_argm = rt.create_pipeline_from_file(sdir + "/argmax.spv", sizeof(PcArgmax), 32, {}, &perr);
+    auto p_g_f1 = rt.create_pipeline_from_file(sdir + "/gemv_q4_0.spv", sizeof(PcGemv), 32, {{0, 1u}, {1, 0u}}, &perr);
+    auto p_g_f4 = rt.create_pipeline_from_file(sdir + "/gemv_q4_0.spv", sizeof(PcGemv), 32, {{0, 4u}, {1, 0u}}, &perr);
+    auto p_m_fp = rt.create_pipeline_from_file(sdir + "/gemma4_moe_q4_0_grp.spv", sizeof(PcMoeGrp), 32, {{0, 0u}}, &perr);
+    strix::VkComputePipeline p_g_d1{}, p_g_d4{}, p_m_dp{};
+    if (rt.caps().has_dp4a) {
+        p_g_d1 = rt.create_pipeline_from_file(sdir + "/gemv_q4_0.spv", sizeof(PcGemv), 32, {{0, 1u}, {1, 1u}}, &perr);
+        p_g_d4 = rt.create_pipeline_from_file(sdir + "/gemv_q4_0.spv", sizeof(PcGemv), 32, {{0, 4u}, {1, 1u}}, &perr);
+        p_m_dp = rt.create_pipeline_from_file(sdir + "/gemma4_moe_q4_0_grp.spv", sizeof(PcMoeGrp), 32, {{0, 1u}}, &perr);
+    }
+    EXPECT_TRUE(p_q8.valid() && p_argm.valid() && p_g_f1.valid() && p_g_f4.valid() && p_m_fp.valid(),
+                "PR-B base shaders load cleanly");
+
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    uint32_t rng = 0x51A7B00Bu;
+    auto randf = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+    };
+    auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t bits = 0; std::memcpy(&bits, &f, 4);
+        uint32_t sign = (bits >> 16) & 0x8000u;
+        int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 112;
+        uint32_t man = bits & 0x7FFFFFu;
+        if (exp <= 0) return static_cast<uint16_t>(sign);
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13));
+    };
+    auto make_q4_0 = [&](uint32_t rows, uint32_t cols) {
+        const uint32_t nb32 = cols / 32u;
+        std::vector<uint8_t> out(static_cast<size_t>(rows) * nb32 * 18u);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t b = 0; b < nb32; ++b) {
+                uint8_t* dst = out.data() + (static_cast<size_t>(r) * nb32 + b) * 18u;
+                float d = 0.02f + std::fabs(randf()) * 0.08f;
+                uint16_t dh = f32_to_f16(d);
+                dst[0] = static_cast<uint8_t>(dh & 0xFFu);
+                dst[1] = static_cast<uint8_t>(dh >> 8);
+                for (int j = 0; j < 16; ++j) {
+                    rng = rng * 1664525u + 1013904223u;
+                    dst[2 + j] = static_cast<uint8_t>((rng >> 16) & 0xFFu);
+                }
+            }
+        }
+        return out;
+    };
+    auto cosine_sim = [](const float* a, const float* b, size_t n) -> double {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            dot += static_cast<double>(a[i]) * b[i];
+            na  += static_cast<double>(a[i]) * a[i];
+            nb  += static_cast<double>(b[i]) * b[i];
+        }
+        return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+    };
+
+    // 2. GPU argmax.spv deterministic tie-breaking test (n_cols=16384, batch=4)
+    {
+        constexpr uint32_t V = 16384u, B = 4u;
+        auto b_log = rt.alloc_buffer(static_cast<size_t>(B) * V * sizeof(float), true);
+        auto b_id  = rt.alloc_buffer(B * sizeof(uint32_t), true);
+        auto b_val = rt.alloc_buffer(B * sizeof(float), true);
+        float* lp = static_cast<float*>(b_log.host_ptr);
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t i = 0; i < V; ++i) lp[b * V + i] = randf();
+        }
+        // Inject exact ties on batch 1 and extreme tail max on batch 3
+        lp[0 * V + 7777u]  = 9.5f;
+        lp[1 * V + 512u]   = 12.25f;
+        lp[1 * V + 12345u] = 12.25f; // tie: must pick smaller index 512
+        lp[2 * V + 0u]     = 4.0f;
+        lp[3 * V + 16383u] = 15.0f;
+
+        rt.begin_cmd(cb, true);
+        PcArgmax pca{b_log.bda, b_id.bda, b_val.bda, V, B};
+        rt.cmd_dispatch(cb, p_argm, &pca, sizeof(pca), B, 1u, 1u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        const uint32_t* ids = static_cast<const uint32_t*>(b_id.host_ptr);
+        EXPECT_TRUE(ids[0] == 7777u && ids[1] == 512u && ids[2] == 0u && ids[3] == 16383u,
+                    "PR-B GPU argmax.spv exact indices + deterministic smallest-index tie-break");
+        rt.free_buffer(b_val); rt.free_buffer(b_id); rt.free_buffer(b_log);
+    }
+
+    // 3. Wave32 Q4_0 DP4A GEMV parity vs FP32 (both nb32>=32 K=2816 and nb32=22<32 K=704; B=1 == B=4 exact!)
+    if (rt.caps().has_dp4a && p_g_d1.valid() && p_g_d4.valid()) {
+        for (uint32_t K : {2816u, 704u}) {
+            constexpr uint32_t N = 128u, B = 4u;
+            const auto w_bytes = make_q4_0(N, K);
+            auto b_w   = rt.alloc_buffer(w_bytes.size(), true);
+            auto b_x   = rt.alloc_buffer(static_cast<size_t>(B) * K * sizeof(float), true);
+            auto b_xq  = rt.alloc_buffer(static_cast<size_t>(B) * K, true);
+            auto b_xds = rt.alloc_buffer(static_cast<size_t>(B) * (K / 32u) * 2u * sizeof(float), true);
+            auto b_yfp = rt.alloc_buffer(static_cast<size_t>(B) * N * sizeof(float), true);
+            auto b_yd4 = rt.alloc_buffer(static_cast<size_t>(B) * N * sizeof(float), true);
+            auto b_yd1 = rt.alloc_buffer(static_cast<size_t>(N) * sizeof(float), true);
+            std::memcpy(b_w.host_ptr, w_bytes.data(), w_bytes.size());
+            float* xp = static_cast<float*>(b_x.host_ptr);
+            for (size_t i = 0; i < static_cast<size_t>(B) * K; ++i) xp[i] = randf();
+
+            rt.begin_cmd(cb, true);
+            PcQ8 pcq{b_x.bda, b_xq.bda, b_xds.bda, K, B};
+            rt.cmd_dispatch(cb, p_q8, &pcq, sizeof(pcq), (B * (K >> 5) + 31u) / 32u, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            PcGemv pcf{b_w.bda, b_x.bda, 0ULL, b_yfp.bda, K, N, B, 0u};
+            rt.cmd_dispatch(cb, p_g_f4, &pcf, sizeof(pcf), (N + 3u) / 4u, 1u, 1u);
+            PcGemv pcd4{b_w.bda, b_xq.bda, b_xds.bda, b_yd4.bda, K, N, B, 0u};
+            rt.cmd_dispatch(cb, p_g_d4, &pcd4, sizeof(pcd4), (N + 3u) / 4u, 1u, 1u);
+            PcGemv pcd1{b_w.bda, b_xq.bda, b_xds.bda, b_yd1.bda, K, N, 1u, 0u};
+            rt.cmd_dispatch(cb, p_g_d1, &pcd1, sizeof(pcd1), (N + 3u) / 4u, 1u, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            const float* yfp = static_cast<const float*>(b_yfp.host_ptr);
+            const float* yd4 = static_cast<const float*>(b_yd4.host_ptr);
+            const float* yd1 = static_cast<const float*>(b_yd1.host_ptr);
+            const double cos_fp_dp = cosine_sim(yfp, yd4, static_cast<size_t>(B) * N);
+            float max_b1_b4 = 0.0f;
+            for (uint32_t i = 0; i < N; ++i) max_b1_b4 = std::max(max_b1_b4, std::fabs(yd1[i] - yd4[i]));
+            std::printf("  [PR-B Q4_0 DP4A K=%u nb32=%u] cos(DP4A,FP32)=%.6f max|B1-B4|=%.3e\n",
+                        K, K >> 5, cos_fp_dp, max_b1_b4);
+            EXPECT_TRUE(cos_fp_dp >= 0.9995 && max_b1_b4 < 1e-4f,
+                        K == 2816u ? "PR-B Q4_0 DP4A K=2816 parity + B1==B4"
+                                   : "PR-B Q4_0 DP4A K=704 (2-lanes/blk) parity + B1==B4");
+            rt.free_buffer(b_yd1); rt.free_buffer(b_yd4); rt.free_buffer(b_yfp);
+            rt.free_buffer(b_xds); rt.free_buffer(b_xq);  rt.free_buffer(b_x); rt.free_buffer(b_w);
+        }
+    }
+
+    // 4. Zero-Spill Indirect Grouped MoE (Mode 0 compact + Mode 1 Gate+Up + Mode 2 Down nb32=22, FP32 & DP4A)
+    {
+        constexpr uint32_t D = 256u, MFFN = 704u, B = 4u, TOPK = 4u, NEXP = 32u, MAXPE = 8u;
+        const size_t gu_stride = static_cast<size_t>(2u * MFFN) * (D / 32u) * 18u;
+        const size_t dn_stride = static_cast<size_t>(D) * (MFFN / 32u) * 18u;
+        const auto w_gu = make_q4_0(NEXP * 2u * MFFN, D);
+        const auto w_dn = make_q4_0(NEXP * D, MFFN);
+
+        auto b_gu   = rt.alloc_buffer(w_gu.size(), true);
+        auto b_dn   = rt.alloc_buffer(w_dn.size(), true);
+        auto b_x    = rt.alloc_buffer(static_cast<size_t>(B) * D * sizeof(float), true);
+        auto b_act  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * MFFN * sizeof(float), true);
+        auto b_yfp  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * D * sizeof(float), true);
+        auto b_ydp  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * D * sizeof(float), true);
+        auto b_ids  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * sizeof(uint32_t), true);
+        auto b_wts  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * sizeof(float), true);
+        auto b_dsc  = rt.alloc_buffer(NEXP * sizeof(float), true);
+        auto b_cnt  = rt.alloc_buffer(NEXP * sizeof(uint32_t), true);
+        auto b_slt  = rt.alloc_buffer(static_cast<size_t>(NEXP) * MAXPE * sizeof(uint32_t), true);
+        auto b_meta = rt.alloc_buffer((8u + NEXP) * sizeof(uint32_t), true);
+        const size_t q8_n = std::max<size_t>(static_cast<size_t>(B) * D, static_cast<size_t>(B) * TOPK * MFFN);
+        auto b_xq   = rt.alloc_buffer(q8_n, true);
+        auto b_xds  = rt.alloc_buffer((q8_n / 32u) * 2u * sizeof(float), true);
+
+        std::memcpy(b_gu.host_ptr, w_gu.data(), w_gu.size());
+        std::memcpy(b_dn.host_ptr, w_dn.data(), w_dn.size());
+        for (size_t i = 0; i < static_cast<size_t>(B) * D; ++i) static_cast<float*>(b_x.host_ptr)[i] = randf();
+        for (uint32_t e = 0; e < NEXP; ++e) static_cast<float*>(b_dsc.host_ptr)[e] = 0.85f + 0.01f * float(e);
+        // Mix of cnt==1, cnt==2, cnt==3, cnt==4 experts (10 unique experts out of 32!)
+        const uint32_t host_ids[B * TOPK] = {
+            1, 5, 10, 20,
+            1, 5, 11, 21,
+            1, 5, 10, 22,
+            1, 6, 12, 23
+        };
+        std::memcpy(b_ids.host_ptr, host_ids, sizeof(host_ids));
+        for (uint32_t i = 0; i < B * TOPK; ++i) static_cast<float*>(b_wts.host_ptr)[i] = 0.15f + 0.05f * float(i % 4u);
+
+        const uint64_t up_off = static_cast<uint64_t>(MFFN) * (D / 32u) * 18u;
+        // FP32 indirect run
+        rt.begin_cmd(cb, true);
+        PcMoeGrp pc0{b_gu.bda, 0ULL, b_x.bda, b_act.bda, b_ids.bda, b_wts.bda, 0ULL,
+                     b_cnt.bda, b_slt.bda, gu_stride, up_off, b_meta.bda,
+                     D, MFFN, B, TOPK, NEXP, MAXPE, 0u, 0u};
+        rt.cmd_dispatch(cb, p_m_fp, &pc0, sizeof(pc0), 1u, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        pc0.mode = 1u;
+        rt.cmd_dispatch_indirect(cb, p_m_fp, &pc0, sizeof(pc0), b_meta.buffer, b_meta.offset);
+        rt.cmd_barrier_compute(cb);
+        PcMoeGrp pc2{b_dn.bda, 0ULL, b_act.bda, b_yfp.bda, b_ids.bda, b_wts.bda, b_dsc.bda,
+                     b_cnt.bda, b_slt.bda, dn_stride, 0ULL, b_meta.bda,
+                     MFFN, D, B, TOPK, NEXP, MAXPE, 2u, 0u};
+        rt.cmd_dispatch_indirect(cb, p_m_fp, &pc2, sizeof(pc2), b_meta.buffer, b_meta.offset + 16u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        const uint32_t* meta = static_cast<const uint32_t*>(b_meta.host_ptr);
+        EXPECT_TRUE(meta[0] == (MFFN + 3u) / 4u && meta[1] == 10u && meta[2] == 1u &&
+                    meta[4] == (D + 3u) / 4u    && meta[5] == 10u && meta[6] == 1u && meta[7] == 10u,
+                    "PR-B MoE Mode 0 compacts 10/32 active experts + exact VkDispatchIndirectCommands");
+
+        // DP4A indirect run vs FP32 indirect run
+        if (rt.caps().has_dp4a && p_m_dp.valid()) {
+            rt.begin_cmd(cb, true);
+            PcQ8 pq1{b_x.bda, b_xq.bda, b_xds.bda, D, B};
+            rt.cmd_dispatch(cb, p_q8, &pq1, sizeof(pq1), (B * (D >> 5) + 31u) / 32u, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            PcMoeGrp pd1 = pc0;
+            pd1.mode = 1u; pd1.x = b_xq.bda; pd1.ids = b_xds.bda;
+            rt.cmd_dispatch_indirect(cb, p_m_dp, &pd1, sizeof(pd1), b_meta.buffer, b_meta.offset);
+            rt.cmd_barrier_compute(cb);
+            PcQ8 pq2{b_act.bda, b_xq.bda, b_xds.bda, MFFN, B * TOPK};
+            rt.cmd_dispatch(cb, p_q8, &pq2, sizeof(pq2), (B * TOPK * (MFFN >> 5) + 31u) / 32u, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            PcMoeGrp pd2 = pc2;
+            pd2.x = b_xq.bda; pd2.ids = b_xds.bda; pd2.y = b_ydp.bda;
+            rt.cmd_dispatch_indirect(cb, p_m_dp, &pd2, sizeof(pd2), b_meta.buffer, b_meta.offset + 16u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            const double cos_moe = cosine_sim(static_cast<const float*>(b_yfp.host_ptr),
+                                              static_cast<const float*>(b_ydp.host_ptr),
+                                              static_cast<size_t>(B) * TOPK * D);
+            std::printf("  [PR-B Indirect Grouped MoE DP4A (nb32=22, 10/32 active)] cos(DP4A,FP32)=%.6f\n", cos_moe);
+            EXPECT_TRUE(cos_moe >= 0.999, "PR-B Indirect Grouped MoE DP4A matches FP32 reference (cos >= 0.999)");
+        }
+
+        rt.free_buffer(b_xds); rt.free_buffer(b_xq);  rt.free_buffer(b_meta); rt.free_buffer(b_slt);
+        rt.free_buffer(b_cnt); rt.free_buffer(b_dsc); rt.free_buffer(b_wts);  rt.free_buffer(b_ids);
+        rt.free_buffer(b_ydp); rt.free_buffer(b_yfp); rt.free_buffer(b_act);  rt.free_buffer(b_x);
+        rt.free_buffer(b_dn);  rt.free_buffer(b_gu);
+    }
+
+    rt.free_command_buffer(cb);
+    rt.destroy_pipeline(p_m_dp);
+    rt.destroy_pipeline(p_g_d4);
+    rt.destroy_pipeline(p_g_d1);
+    rt.destroy_pipeline(p_m_fp);
+    rt.destroy_pipeline(p_g_f4);
+    rt.destroy_pipeline(p_g_f1);
+    rt.destroy_pipeline(p_argm);
+    rt.destroy_pipeline(p_q8);
+    rt.destroy();
+}
 #endif
 
 } // namespace
@@ -2767,6 +3052,7 @@ int main() {
     test_vulkan_lean_attn_and_turboquant_parity();
     test_phase_a_vulkan_prefill_kernels();
     test_pr_a_wave32_ops_and_lean_attn_ctx1024();
+    test_pr_b_dp4a_indirect_moe_frspec_argmax();
 #endif
 #if STRIX_HAS_METAL && defined(__APPLE__)
     test_metal_vs_cpu_parity();

@@ -4914,7 +4914,10 @@ int main(int argc, char** argv) {
             gopts.use_mtp_shortlist  = true;
             gopts.mtp_shortlist_rows = mtp_shortlist_rows;
         } else {
-            gopts.use_mtp_shortlist  = false;
+            // PR-B default: FR-Spec frequency-ranked 16K draft shortlist (99.95% coverage, 100% lossless target verify).
+            // Pass --mtp-shortlist-rows 0 to disable.
+            gopts.use_mtp_shortlist  = true;
+            gopts.mtp_shortlist_rows = 16384;
         }
         gopts.arena_budget_mb       = opts.arena_budget_mb;
         gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
@@ -4933,13 +4936,15 @@ int main(int argc, char** argv) {
         {
             const auto kvs = srv_ctx.gemma4->kv_memory_stats();
             const char* kv_label = kvs.kv_turboquant ? "TQ3-SWA" : (kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA");
-            std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s mtp=%s(gpu=%s,depth=%d) "
+            std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s dp4a=%s mtp=%s(gpu=%s,depth=%d,sl=%d) "
                         "KV=%s(lean=%s) %.1f MiB (vs %.1f MiB naive F32, -%.1f%%; swa=%d win=%d global=%d shared=%d host_freed=%s)\n",
                         srv_ctx.gemma4->execution_backend(),
                         srv_ctx.gemma4->has_vulkan_direct_moe() ? "on" : "off",
+                        srv_ctx.gemma4->has_vulkan_q4_dp4a() ? "on" : "off",
                         srv_ctx.gemma4->has_mtp() ? "on" : "off",
                         srv_ctx.gemma4->has_mtp_gpu() ? "on" : "off",
                         srv_ctx.gemma4->mtp_depth(),
+                        srv_ctx.gemma4->mtp_shortlist_size(),
                         kv_label,
                         kvs.lean_attn_streamk ? "on" : "off",
                         static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
