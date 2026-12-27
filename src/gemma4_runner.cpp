@@ -6217,7 +6217,10 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
     const int32_t max_tokens = gen_params.max_tokens > 0 ? gen_params.max_tokens : 128;
     const int32_t vocab_size = weights_.cfg.vocab_size;
 
-    // Optional thinking suppression prefix if enable_thinking == 0 and caller didn't already close `<|channel>thought\n<channel|>`
+    // Optional thinking suppression when enable_thinking == 0: close an already-open `<|channel>thought`
+    // block with `<channel|>`, but do NOT inject `<|channel>thought\n<channel|>` after `<|turn>model\n`.
+    // Official Gemma 4 chat_template ends cleanly on `<|turn>model\n` when thinking is disabled;
+    // injecting a synthetic `<|channel>thought\n<channel|>` causes E4B to leak chain-of-thought narration.
     std::vector<int32_t> effective_prompt(prompt_tokens, prompt_tokens + n_prompt);
     if (gen_params.enable_thinking == 0 && tokenizer_.vocab_size() > 0) {
         const std::string ptxt = tokenizer_.decode(effective_prompt, false);
@@ -6228,9 +6231,6 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
             if (open_pos != std::string::npos && (close_pos == std::string::npos || close_pos < open_pos)) {
                 auto end_ch = tokenizer_.encode("<channel|>", true);
                 effective_prompt.insert(effective_prompt.end(), end_ch.begin(), end_ch.end());
-            } else if (ptxt.size() >= 13 && ptxt.compare(ptxt.size() - 13, 13, "<|turn>model\n") == 0) {
-                auto skip_ch = tokenizer_.encode("<|channel>thought\n<channel|>", true);
-                effective_prompt.insert(effective_prompt.end(), skip_ch.begin(), skip_ch.end());
             }
         }
     }

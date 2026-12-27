@@ -2124,12 +2124,11 @@ std::string format_gemma4_chat_prompt(const strix::Qwen4Tokenizer&     tok,
 
     if (add_generation_prompt) {
         oss << "<|turn>model\n";
-        if (has_ch_open && has_ch_close) {
-            if (enable_thinking) {
-                oss << "<|channel>thought\n";
-            } else {
-                oss << "<|channel>thought\n<channel|>";
-            }
+        // Official Gemma 4 chat_template omits <|think|> and ends cleanly on `<|turn>model\n`
+        // when thinking is disabled (effort=off). Artificially injecting `<|channel>thought\n<channel|>`
+        // causes Gemma 4 E4B to enter chain-of-thought narration and leak thinking tokens.
+        if (has_ch_open && has_ch_close && enable_thinking) {
+            oss << "<|channel>thought\n";
         }
     }
     return oss.str();
@@ -3427,6 +3426,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
         bool                filter_tool_xml;
         bool                in_tool_call;
         bool                in_thinking;
+        bool                trim_think_lead_nl;
         std::string         chunk_pfx;
         std::string         full_text;
         std::string         hold_buf;
@@ -3479,7 +3479,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
         }
     };
     StreamCtx sctx{&sink, is_g4, is_nc, is_d2 || is_nh, !p.tools.compact_defs.empty(), false,
-                   is_nc ? false : p.enable_thinking_eff, chunk_pfx, "", "", "", "", ""};
+                   is_nc ? false : p.enable_thinking_eff, false, chunk_pfx, "", "", "", "", ""};
     sctx.full_text.reserve(static_cast<size_t>(std::max<int32_t>(64, max_tok)) * 6);
     sctx.pending_sse.reserve(4096);
 
@@ -3491,6 +3491,18 @@ bool handle_local_chat_http(ServerContext&      ctx,
             s->hold_buf.append(piece);
             while (!s->hold_buf.empty()) {
                 if (s->in_thinking) {
+                    if (s->trim_think_lead_nl) {
+                        while (!s->hold_buf.empty() && (s->hold_buf[0] == '\r' || s->hold_buf[0] == '\n')) {
+                            const char ch = s->hold_buf[0];
+                            s->hold_buf.erase(0, 1);
+                            if (ch == '\n') {
+                                s->trim_think_lead_nl = false;
+                                break;
+                            }
+                        }
+                        if (!s->hold_buf.empty()) s->trim_think_lead_nl = false;
+                        if (s->hold_buf.empty()) break;
+                    }
                     const size_t end_ch = s->hold_buf.find("<channel|>");
                     if (end_ch == std::string::npos) {
                         const size_t keep = partial_tag_suffix_len(s->hold_buf, "<channel|>", 10);
@@ -3505,6 +3517,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
                     s->flush_utf8_field("reasoning_content", s->utf8_pending_r);
                     s->hold_buf.erase(0, end_ch + 10);
                     s->in_thinking = false;
+                    s->trim_think_lead_nl = false;
                 } else {
                     const size_t ch_pos   = s->hold_buf.find("<|channel>thought");
                     const size_t tc_pipe  = s->filter_tool_xml ? s->hold_buf.find("<|tool_call>call:") : std::string::npos;
@@ -3520,9 +3533,12 @@ bool handle_local_chat_http(ServerContext&      ctx,
                         if (earliest > 0) s->emit_content(s->hold_buf.substr(0, earliest));
                         if (kind == 1) {
                             size_t skip = earliest + 17;
-                            if (skip < s->hold_buf.size() && s->hold_buf[skip] == '\n') ++skip;
+                            bool consumed_nl = false;
+                            if (skip < s->hold_buf.size() && s->hold_buf[skip] == '\r') ++skip;
+                            if (skip < s->hold_buf.size() && s->hold_buf[skip] == '\n') { ++skip; consumed_nl = true; }
                             s->hold_buf.erase(0, skip);
                             s->in_thinking = true;
+                            s->trim_think_lead_nl = !consumed_nl;
                         } else if (kind == 2) {
                             s->hold_buf.clear();
                             s->in_tool_call = true;

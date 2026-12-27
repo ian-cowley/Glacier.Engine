@@ -627,12 +627,16 @@ void test_dense_ple_iswa_and_c_api() {
     EXPECT_TRUE(tok.is_gemma() && tok.has_gemma4_turns(), "tokenizer detects Gemma 4 turns");
     const std::string tmpl_nothink = tok.apply_chat_template({{"user", "hello"}}, true, false);
     EXPECT_TRUE(tmpl_nothink.find("<|turn>user\n") != std::string::npos &&
-                tmpl_nothink.find("<|channel>thought\n<channel|>") != std::string::npos,
-                "apply_chat_template suppress thinking emits closed channel");
+                tmpl_nothink.size() >= 13 &&
+                tmpl_nothink.compare(tmpl_nothink.size() - 13, 13, "<|turn>model\n") == 0 &&
+                tmpl_nothink.find("<|think|>") == std::string::npos &&
+                tmpl_nothink.find("<|channel>thought") == std::string::npos,
+                "apply_chat_template suppress thinking matches official Gemma 4 (<|turn>model\\n without <|think|> or synthetic channel)");
     const std::string tmpl_think = tok.apply_chat_template({{"user", "hello"}}, true, true);
-    EXPECT_TRUE(tmpl_think.rfind("<|channel>thought\n") != std::string::npos &&
+    EXPECT_TRUE(tmpl_think.find("<|think|>\n") != std::string::npos &&
+                tmpl_think.rfind("<|channel>thought\n") != std::string::npos &&
                 tmpl_think.find("<channel|>") == std::string::npos,
-                "apply_chat_template enable_thinking opens thought channel");
+                "apply_chat_template enable_thinking emits <|think|> and opens thought channel");
     const std::vector<int32_t> sp_ids = tok.encode("<|turn>model\n<|channel>thought<channel|><|think|><|call:get_weather><call|>", true);
     EXPECT_TRUE(!sp_ids.empty(), "Gemma 4 turn/channel/tool tokens encode non-empty");
     const std::string sp_dec = tok.decode(sp_ids, false);
@@ -730,18 +734,17 @@ void test_dense_ple_iswa_and_c_api() {
                     gen_text.find("<|think|>") == std::string::npos,
                     "enable_thinking == 0 open-thought continuation does not open reasoning");
 
-        // Regression check for 13-char "<|turn>model\n" suffix suppression:
-        // enable_thinking == 0 must inject "<|channel>thought\n<channel|>" before prefill.
+        // Regression check for official Gemma 4 effort=off (`<|turn>model\n` suffix):
+        // enable_thinking == 0 must preserve `<|turn>model\n` without injecting a synthetic
+        // `<|channel>thought\n<channel|>` suffix (which triggers thought-chain leakage on E4B).
         const std::vector<int32_t> model_prompt = tok.encode(
             "<bos><|turn>user\nhi<turn|>\n<|turn>model\n", true);
-        const auto skip_ch_toks = tok.encode("<|channel>thought\n<channel|>", true);
-        EXPECT_TRUE(!skip_ch_toks.empty(), "<|channel>thought\\n<channel|> encodes to non-empty tokens");
         gen_text.clear();
         strix_metrics_t met_model{};
         const int32_t ng_model = runner.generate(model_prompt.data(), static_cast<int32_t>(model_prompt.size()), gp, cb, &gen_text, &met_model);
         EXPECT_TRUE(ng_model > 0, "enable_thinking == 0 generates cleanly on <|turn>model\\n prompt");
-        EXPECT_TRUE(met_model.prompt_tokens == static_cast<int32_t>(model_prompt.size() + skip_ch_toks.size()),
-                    "enable_thinking == 0 injects <|channel>thought\\n<channel|> after 13-char <|turn>model\\n");
+        EXPECT_TRUE(met_model.prompt_tokens == static_cast<int32_t>(model_prompt.size()),
+                    "enable_thinking == 0 preserves <|turn>model\\n without synthetic <|channel>thought\\n<channel|> injection");
         EXPECT_TRUE(gen_text.find("<|channel>thought") == std::string::npos &&
                     gen_text.find("<|think|>") == std::string::npos,
                     "enable_thinking == 0 <|turn>model\\n output does not open reasoning");
