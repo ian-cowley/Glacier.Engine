@@ -401,6 +401,27 @@ void main() {
                 for (uint k = 0u; k < topK; ++k) {
                     W.d[kOff + k] *= invW;
                 }
+                // Opt-in MoDES (arXiv:2511.15690): confidence-gated top-p expert skipping (pc.f1 in (0, 1))
+                if (pc.f1 > 0.0 && pc.f1 < 1.0) {
+                    float cum = 0.0;
+                    float keptSum = 0.0;
+                    for (uint k = 0u; k < topK; ++k) {
+                        float wk = W.d[kOff + k];
+                        if (k > 0u && cum >= pc.f1) {
+                            I.d[kOff + k] = 0xFFFFFFFFu;
+                            W.d[kOff + k] = 0.0;
+                        } else {
+                            cum += wk;
+                            keptSum += wk;
+                        }
+                    }
+                    if (keptSum > 0.0 && keptSum < 1.0) {
+                        float invK = 1.0 / keptSum;
+                        for (uint k = 0u; k < topK; ++k) {
+                            if (I.d[kOff + k] < nExp) W.d[kOff + k] *= invK;
+                        }
+                    }
+                }
             }
             return;
         }
@@ -456,12 +477,33 @@ void main() {
             for (uint k = 0u; k < topK; ++k) {
                 W.d[kOff + k] *= invW;
             }
+            if (pc.f1 > 0.0 && pc.f1 < 1.0) {
+                float cum = 0.0;
+                float keptSum = 0.0;
+                for (uint k = 0u; k < topK; ++k) {
+                    float wk = W.d[kOff + k];
+                    if (k > 0u && cum >= pc.f1) {
+                        I.d[kOff + k] = 0xFFFFFFFFu;
+                        W.d[kOff + k] = 0.0;
+                    } else {
+                        cum += wk;
+                        keptSum += wk;
+                    }
+                }
+                if (keptSum > 0.0 && keptSum < 1.0) {
+                    float invK = 1.0 / keptSum;
+                    for (uint k = 0u; k < topK; ++k) {
+                        if (I.d[kOff + k] < nExp) W.d[kOff + k] *= invK;
+                    }
+                }
+            }
         }
         return;
     }
 
     // ------------------------------------------------------------------------
     // Mode 5: MoE Top-K Combine (sum [batch, top_k, d_model] -> [batch, d_model])
+    //   When pc.b_addr != 0 (wts_addr), skips slots with W[slot] <= 0.0 (MoDES / MoE-Spec pruned slots!).
     // ------------------------------------------------------------------------
     if (pc.mode == 5u) {
         uint gid = gl_GlobalInvocationID.x;
@@ -474,10 +516,14 @@ void main() {
         uint topK = pc.p2;
         F32ROBuf A = F32ROBuf(pc.a_addr);
         F32Buf   C = F32Buf(pc.c_addr);
+        bool hasWts = (pc.b_addr != 0ul);
+        F32ROBuf W = F32ROBuf(pc.b_addr);
         float sum = 0.0;
         uint base = tok * topK;
         for (uint k = 0u; k < topK; ++k) {
-            sum += A.d[(base + k) * dModel + d];
+            if (!hasWts || W.d[base + k] > 0.0) {
+                sum += A.d[(base + k) * dModel + d];
+            }
         }
         C.d[gid] = sum;
         return;

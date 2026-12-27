@@ -2,6 +2,22 @@
 
 All notable changes to `Glacier.Engine` *(formerly `Glacier.Strix`)* are documented here chronologically.
 
+## 2026-12-27
+
+### Added & Changed
+- **Strix Point Tier 2 Bandwidth-Wall Breakers — Direct-GPU `FlatQuant + STRIXE2 HTQ2 (2.25 bpw)` Gemma 4 MoE, `MoE-Spec` & `MoDES` (`PR-C`):**
+  - Added `shaders/gemma4_moe_htq2_grp.comp` (4-mode Wave32 BDA shader: bucket-group + compact indirect commands + opt-in `MoE-Spec` budget; grouped fused `STRIXE2` SoA `HTQ2` Gate+Up+`GeLU-tanh` and 1-lane/`uint32` Down×`down_scale`; zero-barrier register-only `WHT-64` fused with `Q8_1` quantization; `USE_DP4A=1` `1 KiB` LDS 256-entry packed `int8x4` LUT `{-10,-3,+3,+10}*0.15104176` with `dotPacked4x8EXT`).
+  - Wired `--strixe2-dir` and `--flatquant-factors` directly into `Gemma4Runner` Vulkan execution (skipping `~12.5 GiB` `Q4_0` routed MoE upload when `30/30` `STRIXE2 v2` layers are present), shrinking live `Gemma 4 26B-A4B` total VRAM from `14.49 GiB` to **`8.30–8.45 GiB`** (`-6.04 GiB`, `0.03 GiB` GTT) on AMD Radeon 890M RADV while reaching `44.66 tok/s` (`70.9 ms/round` with MTP + `--moe-spec-budget 16`).
+  - Added opt-in `--moe-spec-budget <N>` (`MoE-Spec`, `arXiv:2602.16052`, caps unique experts/layer during `B>=2` speculative verify; `Gemma 4 26B-A4B Q4_0 + MTP` **`48.76 tok/s`**, `acc=2.48/3`) and `--modes-top-p <tau>` (`MoDES`, `arXiv:2511.15690`, router top-p tail-expert skipping + renormalization in `gemma4_ops.comp` Mode 4/5 & CPU fallback; **`49.41 tok/s`**, `2.03x` over pre-PR-A `24.28 tok/s`).
+- **Strix Point Tier 1b — Wave32 `Q4_0` DP4A, Zero-Spill Indirect Grouped MoE, Embedded `FR-Spec` 16K Shortlist & GPU `argmax.comp` (`PR #83`, `9fbc975`):**
+  - Added `USE_DP4A=1` (`quantize_q8_1.spv` + `dotPacked4x8EXT` + exact `-8*xds.y`/`-4*xds.y` identity + 2-lanes/blk for `nb32 < 32`) to `shaders/gemv_q4_0.comp` and `shaders/gemma4_moe_q4_0_grp.comp`, with shared-input Q8_1 reuse across `attn_q/k/v` and `ffn_gate/up` and exact FP32 preserved for `k < 512` and `Q6_K` LM head (`p_gemv_q6_k_b4_`).
+  - Rewrote `shaders/gemma4_moe_q4_0_grp.comp` to compact `active_eids[]` + `VkDispatchIndirectCommand[2]` in Mode 0 (`cmd_dispatch_indirect` offsets `0`/`16`) with zero-spill 4-scalar-reg tiles and 2-lanes/blk Down (`moe_ffn=704`), and scoped TDR mid-pass flushes strictly to `cur_batch >= 16`.
+  - Embedded zero-leakage `FR-Spec` (`arXiv:2502.14856`) top-32K frequency-ranked Gemma 4 shortlist (`include/strix/gemma4_frspec_top32k.h`, `99.95%` coverage at `16K`, default-enabled in `strix-serve` with `--mtp-shortlist-rows 0` to disable) and wired SIMD8/Wave32/Wave64-safe GPU `shaders/argmax.comp` (4 B host readback) into MTP draft steps.
+  - Lifted live `evo-200` `Gemma 4 26B-A4B Q4_0` lossless MTP (`depth=3`) to **`44.20 tok/s`** (`+37.5%` over PR-A, **`+82.0%`** over pre-PR-A `24.28 tok/s`, `0.03 GiB` GTT, `EXACT_MATCH` greedy parity).
+- **Strix Point Tier 1a — Zero-Spill VRAM Hygiene, Wave32 `gemma4_ops` & Zero-Barrier `LeanAttention` (`PR #81`, `9ed24f7`):**
+  - Eliminated the `3.55x` GTT bandwidth cliff on 16 GiB UMA (`17.66 -> 14.49 GiB` VRAM, `0.03 GiB` GTT) via `128 MiB` weight slabs, compact `vk_max_batch_ <= 128`, skipping full `512 MiB` `assist_tok_embd` upload when shortlisted, and auto-quantizing real F16 MTP sidecars (`>= 64 MiB`) to `Q4_0` on Vulkan (`STRIX_MTP_QUANT`).
+  - Replaced multi-barrier `gemma4_attn_lean.comp` with Wave32-per-token zero-barrier online softmax (`15.2x` FP16 / `6.2x` TQ3 at `ctx=1024`) and upgraded `gemma4_ops.comp` Mode 4 router top-K (`16.8x`) and Mode 0 vec4 RMSNorm (`2.65x`), lifting `Gemma 4 26B-A4B` `B=1` `22.29 -> 30.55 tok/s` (`+37.1%`) and `MTP=ON` `24.28 -> 32.15 tok/s` (`EXACT_MATCH`).
+
 ## 2026-12-26
 
 ### Fixed

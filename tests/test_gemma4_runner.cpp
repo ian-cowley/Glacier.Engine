@@ -2998,6 +2998,336 @@ void test_pr_b_dp4a_indirect_moe_frspec_argmax() {
     rt.destroy_pipeline(p_q8);
     rt.destroy();
 }
+
+void test_pr_c_htq2_flatquant_moespec_modes() {
+    std::printf("[TEST] test_pr_c_htq2_flatquant_moespec_modes...\n");
+    strix::VkRuntime rt;
+    std::string vk_err;
+    if (!rt.init(0, &vk_err, false) || !rt.caps().has_bda) {
+        std::printf("  [SKIP] No BDA Vulkan device for PR-C shader test.\n");
+        return;
+    }
+
+#pragma pack(push, 1)
+    struct PcOps {
+        uint64_t a, b, c, d, e;
+        uint32_t mode, sub_op, p0, p1, p2, p3;
+        float    f0, f1;
+    };
+    struct PcFq { uint64_t x, pl, pr, y; uint32_t batch, km, kn, mode; };
+    struct PcHtq2 {
+        uint64_t w_exp, x, y, ids, wts, down_scale, exp_counts, exp_slots, exp_stride, active_meta;
+        uint32_t K, N, batch, top_k, n_experts, max_per_exp, mode, spec_budget;
+    };
+#pragma pack(pop)
+    static_assert(sizeof(PcOps) == 72 && sizeof(PcFq) == 48 && sizeof(PcHtq2) == 112, "PR-C PC sizes");
+
+    const std::string sdir = STRIX_DEFAULT_SHADER_DIR;
+    std::string perr;
+    auto p_ops  = rt.create_pipeline_from_file(sdir + "/gemma4_ops.spv", sizeof(PcOps), 32, {}, &perr);
+    auto p_fq   = rt.create_pipeline_from_file(sdir + "/flatquant_kronecker.spv", sizeof(PcFq), 32, {}, &perr);
+    auto p_htq2 = rt.create_pipeline_from_file(sdir + "/gemma4_moe_htq2_grp.spv", sizeof(PcHtq2), 32, {{0, 0u}}, &perr);
+    strix::VkComputePipeline p_htq2_dp4a{};
+    if (rt.caps().has_dp4a) {
+        p_htq2_dp4a = rt.create_pipeline_from_file(sdir + "/gemma4_moe_htq2_grp.spv", sizeof(PcHtq2), 32, {{0, 1u}}, &perr);
+    }
+    EXPECT_TRUE(p_ops.valid() && p_fq.valid() && p_htq2.valid(), "PR-C shaders load cleanly");
+
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    uint32_t rng = 0xC0FFEE42u;
+    auto randf = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+    };
+    auto gelu_t = [](float x) -> float {
+        if (x > 10.0f) return x;
+        if (x < -10.0f) return 0.0f;
+        return 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+    };
+
+    // 1. Zero-barrier Wave32 WHT-64 parity vs CPU wht64_vector (2816 = 44 blocks of 64)
+    {
+        constexpr uint32_t N = 2816u;
+        auto b_x = rt.alloc_buffer(N * sizeof(float), true);
+        auto b_y = rt.alloc_buffer(N * sizeof(float), true);
+        std::vector<float> ref(N);
+        float* xp = static_cast<float*>(b_x.host_ptr);
+        for (uint32_t i = 0; i < N; ++i) xp[i] = randf();
+        strix::wht64_vector(xp, ref.data(), N);
+
+        rt.begin_cmd(cb, true);
+        PcHtq2 pcw{};
+        pcw.x = b_x.bda; pcw.y = b_y.bda; pcw.K = N / 64u; pcw.mode = 3u;
+        rt.cmd_dispatch(cb, p_htq2, &pcw, sizeof(pcw), (pcw.K + 3u) / 4u, 1u, 1u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        float max_e = 0.0f;
+        const float* yp = static_cast<const float*>(b_y.host_ptr);
+        for (uint32_t i = 0; i < N; ++i) max_e = std::max(max_e, std::fabs(yp[i] - ref[i]));
+        std::printf("  [PR-C Wave32 WHT-64 N=%u] max_abs=%.3e\n", N, max_e);
+        EXPECT_TRUE(max_e < 1e-5f, "PR-C Wave32 register-only WHT-64 matches CPU");
+        rt.free_buffer(b_y); rt.free_buffer(b_x);
+    }
+
+    // 2. Opt-in MoDES (gemma4_ops Mode 4 f1 = 0.70f) pruning + renormalization
+    {
+        constexpr uint32_t NEXP = 128u, TOPK = 8u;
+        auto b_l = rt.alloc_buffer(NEXP * sizeof(float), true);
+        auto b_i = rt.alloc_buffer(TOPK * sizeof(uint32_t), true);
+        auto b_w = rt.alloc_buffer(TOPK * sizeof(float), true);
+        auto b_p = rt.alloc_buffer(NEXP * sizeof(float), true);
+        float* lp = static_cast<float*>(b_l.host_ptr);
+        for (uint32_t e = 0; e < NEXP; ++e) lp[e] = -5.0f;
+        // Expert 7 carries ~75% of top-8 mass, expert 19 ~15%, remaining 6 carry tiny tail
+        lp[7] = 3.0f; lp[19] = 1.4f; lp[3] = 0.0f; lp[42] = -0.2f;
+        lp[5] = -0.5f; lp[9] = -0.7f; lp[11] = -0.9f; lp[15] = -1.0f;
+
+        rt.begin_cmd(cb, true);
+        PcOps pco{b_l.bda, 0ULL, b_i.bda, b_w.bda, b_p.bda, 4u, 0u, NEXP, TOPK, 1u, 0u, 0.0f, 0.70f};
+        rt.cmd_dispatch(cb, p_ops, &pco, sizeof(pco), 1u, 1u, 1u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        const uint32_t* ids = static_cast<const uint32_t*>(b_i.host_ptr);
+        const float*    wts = static_cast<const float*>(b_w.host_ptr);
+        uint32_t kept = 0u;
+        float wsum = 0.0f;
+        for (uint32_t k = 0; k < TOPK; ++k) {
+            if (ids[k] < NEXP && wts[k] > 0.0f) { ++kept; wsum += wts[k]; }
+        }
+        std::printf("  [PR-C MoDES tau=0.70] kept=%u/8 top0=%u wsum=%.6f\n", kept, ids[0], wsum);
+        EXPECT_TRUE(ids[0] == 7u && kept >= 1u && kept < TOPK && std::fabs(wsum - 1.0f) < 1e-5f,
+                    "PR-C MoDES top-p prunes low-mass tail experts and renormalizes to 1.0");
+        rt.free_buffer(b_p); rt.free_buffer(b_w); rt.free_buffer(b_i); rt.free_buffer(b_l);
+    }
+
+    // 3. Direct-GPU FlatQuant + STRIXE2 HTQ2 Grouped MoE (GeLU-tanh, down_scale, nb=704 1-lane/u32) + MoE-Spec budget!
+    {
+        constexpr uint32_t D = 256u, KM = 4u, KN = 64u, MFFN = 704u, B = 4u, TOPK = 4u, NEXP = 16u, MAXPE = 8u;
+        const size_t stride = strix::htq2_soa_expert_stride_bytes(D, MFFN);
+        std::vector<uint8_t> exps(static_cast<size_t>(NEXP) * stride, 0u);
+        const size_t gq2 = strix::htq2_soa_q2_bytes(MFFN, D);
+        const size_t gsc = strix::htq2_soa_scale_bytes(MFFN, D);
+        const size_t gmat = gq2 + gsc;
+        const size_t doff = 2u * gmat;
+        const size_t dq2 = strix::htq2_soa_q2_bytes(D, MFFN);
+
+        std::vector<float> row_d(D), row_f(MFFN);
+        for (uint32_t e = 0; e < NEXP; ++e) {
+            uint8_t* ep = exps.data() + static_cast<size_t>(e) * stride;
+            auto fill_m = [&](uint8_t* q2, uint16_t* sc, uint32_t rows, uint32_t cols) {
+                std::vector<float>& buf = (cols == D) ? row_d : row_f;
+                for (uint32_t r = 0; r < rows; ++r) {
+                    for (uint32_t c = 0; c < cols; ++c) buf[c] = randf() * 0.4f;
+                    strix::encode_htq2_soa_row(buf.data(), cols,
+                                               q2 + static_cast<size_t>(r) * (cols / 4u),
+                                               sc + static_cast<size_t>(r) * (cols / 64u));
+                }
+            };
+            fill_m(ep, reinterpret_cast<uint16_t*>(ep + gq2), MFFN, D);
+            fill_m(ep + gmat, reinterpret_cast<uint16_t*>(ep + gmat + gq2), MFFN, D);
+            fill_m(ep + doff, reinterpret_cast<uint16_t*>(ep + doff + dq2), D, MFFN);
+        }
+
+        // Orthogonal Kronecker P_L [4,4] and P_R [64,64] (Givens rotations)
+        auto make_orth = [](uint32_t n, float ang) {
+            std::vector<float> p(static_cast<size_t>(n) * n, 0.0f);
+            for (uint32_t i = 0; i < n; ++i) p[i * n + i] = 1.0f;
+            for (uint32_t i = 0; i + 1u < n; ++i) {
+                float c = std::cos(ang + 0.13f * float(i)), s = std::sin(ang + 0.13f * float(i));
+                for (uint32_t col = 0; col < n; ++col) {
+                    float a = p[i * n + col], b = p[(i + 1u) * n + col];
+                    p[i * n + col] = c * a - s * b;
+                    p[(i + 1u) * n + col] = s * a + c * b;
+                }
+            }
+            return p;
+        };
+        const auto pl = make_orth(KM, 0.41f);
+        const auto pr = make_orth(KN, 0.77f);
+
+        auto b_exp  = rt.alloc_buffer(exps.size(), true);
+        auto b_pl   = rt.alloc_buffer(pl.size() * sizeof(float), true);
+        auto b_pr   = rt.alloc_buffer(pr.size() * sizeof(float), true);
+        auto b_x    = rt.alloc_buffer(static_cast<size_t>(B) * D * sizeof(float), true);
+        auto b_xr   = rt.alloc_buffer(static_cast<size_t>(B) * D * sizeof(float), true);
+        auto b_act  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * MFFN * sizeof(float), true);
+        auto b_eo   = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * D * sizeof(float), true);
+        auto b_out  = rt.alloc_buffer(static_cast<size_t>(B) * D * sizeof(float), true);
+        auto b_ids  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * sizeof(uint32_t), true);
+        auto b_wts  = rt.alloc_buffer(static_cast<size_t>(B) * TOPK * sizeof(float), true);
+        auto b_dsc  = rt.alloc_buffer(NEXP * sizeof(float), true);
+        auto b_cnt  = rt.alloc_buffer(NEXP * sizeof(uint32_t), true);
+        auto b_slt  = rt.alloc_buffer(static_cast<size_t>(NEXP) * MAXPE * sizeof(uint32_t), true);
+        auto b_meta = rt.alloc_buffer((8u + NEXP) * sizeof(uint32_t), true);
+
+        std::memcpy(b_exp.host_ptr, exps.data(), exps.size());
+        std::memcpy(b_pl.host_ptr, pl.data(), pl.size() * sizeof(float));
+        std::memcpy(b_pr.host_ptr, pr.data(), pr.size() * sizeof(float));
+        std::vector<float> x_host(static_cast<size_t>(B) * D);
+        for (size_t i = 0; i < x_host.size(); ++i) x_host[i] = randf();
+        std::memcpy(b_x.host_ptr, x_host.data(), x_host.size() * sizeof(float));
+        std::vector<float> dsc_host(NEXP);
+        for (uint32_t e = 0; e < NEXP; ++e) dsc_host[e] = 0.8f + 0.02f * float(e);
+        std::memcpy(b_dsc.host_ptr, dsc_host.data(), dsc_host.size() * sizeof(float));
+
+        // 10 unique experts out of 16 across 4 tokens (cnt=1..4)
+        const uint32_t host_ids[B * TOPK] = {
+            0, 2, 5, 10,
+            0, 2, 6, 11,
+            0, 2, 5, 12,
+            0, 3, 7, 13
+        };
+        const float host_wts[B * TOPK] = {
+            0.45f, 0.30f, 0.15f, 0.10f,
+            0.40f, 0.35f, 0.15f, 0.10f,
+            0.50f, 0.25f, 0.15f, 0.10f,
+            0.40f, 0.30f, 0.20f, 0.10f
+        };
+
+        auto run_htq2 = [&](uint32_t spec_bud, std::vector<float>& gpu_out, uint32_t& n_act_out) {
+            std::memcpy(b_ids.host_ptr, host_ids, sizeof(host_ids));
+            std::memcpy(b_wts.host_ptr, host_wts, sizeof(host_wts));
+            // Fill b_eo with sentinel garbage so Mode 5 skipping pruned slots is strictly tested!
+            std::fill_n(static_cast<float*>(b_eo.host_ptr), static_cast<size_t>(B) * TOPK * D, 7777.0f);
+
+            rt.begin_cmd(cb, true);
+            PcHtq2 pc0{b_exp.bda, b_xr.bda, b_act.bda, b_ids.bda, b_wts.bda, 0ULL,
+                       b_cnt.bda, b_slt.bda, stride, b_meta.bda,
+                       D, MFFN, B, TOPK, NEXP, MAXPE, 0u, spec_bud};
+            rt.cmd_dispatch(cb, p_htq2, &pc0, sizeof(pc0), 1u, 1u, 1u);
+            PcFq pcfq{b_x.bda, b_pl.bda, b_pr.bda, b_xr.bda, B, KM, KN, 0u};
+            rt.cmd_dispatch(cb, p_fq, &pcfq, sizeof(pcfq), B, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            PcHtq2 pcw1 = pc0; pcw1.x = b_xr.bda; pcw1.y = b_xr.bda; pcw1.K = B * (D / 64u); pcw1.mode = 3u;
+            rt.cmd_dispatch(cb, p_htq2, &pcw1, sizeof(pcw1), (pcw1.K + 3u) / 4u, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            pc0.mode = 1u;
+            rt.cmd_dispatch_indirect(cb, p_htq2, &pc0, sizeof(pc0), b_meta.buffer, b_meta.offset);
+            rt.cmd_barrier_compute(cb);
+            PcHtq2 pcw2 = pc0; pcw2.x = b_act.bda; pcw2.y = b_act.bda; pcw2.K = B * TOPK * (MFFN / 64u); pcw2.mode = 3u;
+            rt.cmd_dispatch(cb, p_htq2, &pcw2, sizeof(pcw2), (pcw2.K + 3u) / 4u, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            PcHtq2 pc2{b_exp.bda, b_act.bda, b_eo.bda, b_ids.bda, b_wts.bda, b_dsc.bda,
+                       b_cnt.bda, b_slt.bda, stride, b_meta.bda,
+                       MFFN, D, B, TOPK, NEXP, MAXPE, 2u, 0u};
+            rt.cmd_dispatch_indirect(cb, p_htq2, &pc2, sizeof(pc2), b_meta.buffer, b_meta.offset + 16u);
+            rt.cmd_barrier_compute(cb);
+            PcOps pcomb{b_eo.bda, b_wts.bda, b_out.bda, 0ULL, 0ULL, 5u, 0u, D, B, TOPK, 0u, 0.0f, 0.0f};
+            rt.cmd_dispatch(cb, p_ops, &pcomb, sizeof(pcomb), (B * D + 255u) / 256u, 1u, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            n_act_out = static_cast<const uint32_t*>(b_meta.host_ptr)[7];
+            gpu_out.assign(static_cast<const float*>(b_out.host_ptr),
+                           static_cast<const float*>(b_out.host_ptr) + static_cast<size_t>(B) * D);
+        };
+
+        // Full (spec_budget=0 -> 10/16 active) vs exact CPU reference
+        std::vector<float> gpu_full, gpu_bud;
+        uint32_t na_full = 0u, na_bud = 0u;
+        run_htq2(0u, gpu_full, na_full);
+
+        std::vector<float> cpu_ref(static_cast<size_t>(B) * D, 0.0f);
+        std::vector<float> fq_tmp(D), x_wht(D), mid(MFFN), mid_wht(MFFN);
+        for (uint32_t b = 0; b < B; ++b) {
+            strix::flatquant_kronecker_apply_cpu(x_host.data() + b * D, pl.data(), pr.data(), KM, KN, fq_tmp.data(), false);
+            strix::wht64_vector(fq_tmp.data(), x_wht.data(), D);
+            for (uint32_t k = 0; k < TOPK; ++k) {
+                const uint32_t eid = host_ids[b * TOPK + k];
+                const float wt = host_wts[b * TOPK + k] * dsc_host[eid];
+                const uint8_t* ep = exps.data() + static_cast<size_t>(eid) * stride;
+                const uint16_t* wg_sc = reinterpret_cast<const uint16_t*>(ep + gq2);
+                const uint8_t*  wu_q2 = ep + gmat;
+                const uint16_t* wu_sc = reinterpret_cast<const uint16_t*>(ep + gmat + gq2);
+                const uint8_t*  wd_q2 = ep + doff;
+                const uint16_t* wd_sc = reinterpret_cast<const uint16_t*>(ep + doff + dq2);
+                for (uint32_t r = 0; r < MFFN; ++r) {
+                    const float g = strix::decode_htq2_soa_dot_f32(ep + r * (D / 4u), wg_sc + r * (D / 64u), x_wht.data(), D);
+                    const float u = strix::decode_htq2_soa_dot_f32(wu_q2 + r * (D / 4u), wu_sc + r * (D / 64u), x_wht.data(), D);
+                    mid[r] = gelu_t(g) * u;
+                }
+                strix::wht64_vector(mid.data(), mid_wht.data(), MFFN);
+                for (uint32_t r = 0; r < D; ++r) {
+                    const float d = strix::decode_htq2_soa_dot_f32(wd_q2 + r * (MFFN / 4u), wd_sc + r * (MFFN / 64u), mid_wht.data(), MFFN);
+                    cpu_ref[b * D + r] += wt * d;
+                }
+            }
+        }
+        float max_e = 0.0f;
+        for (size_t i = 0; i < cpu_ref.size(); ++i) max_e = std::max(max_e, std::fabs(gpu_full[i] - cpu_ref[i]));
+        const double cos_htq2 = cosine_sim(gpu_full.data(), cpu_ref.data(), cpu_ref.size());
+        std::printf("  [PR-C FlatQuant+HTQ2 Grouped MoE (nb=704, na=%u/16)] max_abs=%.3e cos=%.8f\n", na_full, max_e, cos_htq2);
+        EXPECT_TRUE(na_full == 10u && max_e < 1e-4f && cos_htq2 >= 0.999999,
+                    "PR-C FlatQuant+STRIXE2 HTQ2 Grouped MoE (GeLU-tanh + down_scale) matches CPU");
+
+        // MoE-Spec budget=6 out of 10 active experts: verify na==6, finite, zero sentinel leak!
+        run_htq2(6u, gpu_bud, na_bud);
+        bool bud_fin = true;
+        for (float v : gpu_bud) { if (!std::isfinite(v) || std::fabs(v) > 1000.0f) { bud_fin = false; break; } }
+        std::printf("  [PR-C MoE-Spec budget=6/10] na=%u finite_no_sentinel=%d\n", na_bud, bud_fin ? 1 : 0);
+        EXPECT_TRUE(na_bud == 6u && bud_fin,
+                    "PR-C MoE-Spec caps active experts to budget=6 and skips pruned slots without sentinel leak");
+
+        // Wave32 INT8 DP4A (1 KiB LDS LUT + fused WHT-64+Q8_1) parity vs exact CPU reference
+        if (rt.caps().has_dp4a && p_htq2_dp4a.valid()) {
+            const size_t q8_n = std::max<size_t>(static_cast<size_t>(B) * D, static_cast<size_t>(B) * TOPK * MFFN);
+            auto b_xq  = rt.alloc_buffer(q8_n, true);
+            auto b_xds = rt.alloc_buffer((q8_n / 32u) * 2u * sizeof(float), true);
+            std::memcpy(b_ids.host_ptr, host_ids, sizeof(host_ids));
+            std::memcpy(b_wts.host_ptr, host_wts, sizeof(host_wts));
+
+            rt.begin_cmd(cb, true);
+            PcHtq2 pc0{b_exp.bda, b_xq.bda, b_act.bda, b_ids.bda, b_wts.bda, 0ULL,
+                       b_cnt.bda, b_slt.bda, stride, b_meta.bda,
+                       D, MFFN, B, TOPK, NEXP, MAXPE, 0u, 0u};
+            rt.cmd_dispatch(cb, p_htq2, &pc0, sizeof(pc0), 1u, 1u, 1u);
+            PcFq pcfq{b_x.bda, b_pl.bda, b_pr.bda, b_xr.bda, B, KM, KN, 0u};
+            rt.cmd_dispatch(cb, p_fq, &pcfq, sizeof(pcfq), B, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            PcHtq2 pcw1 = pc0; pcw1.x = b_xr.bda; pcw1.y = b_xq.bda; pcw1.ids = b_xds.bda; pcw1.K = B * (D / 64u); pcw1.mode = 3u;
+            rt.cmd_dispatch(cb, p_htq2_dp4a, &pcw1, sizeof(pcw1), (pcw1.K + 3u) / 4u, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            pc0.mode = 1u; pc0.x = b_xq.bda; pc0.ids = b_xds.bda;
+            rt.cmd_dispatch_indirect(cb, p_htq2_dp4a, &pc0, sizeof(pc0), b_meta.buffer, b_meta.offset);
+            rt.cmd_barrier_compute(cb);
+            PcHtq2 pcw2 = pc0; pcw2.x = b_act.bda; pcw2.y = b_xq.bda; pcw2.ids = b_xds.bda; pcw2.K = B * TOPK * (MFFN / 64u); pcw2.mode = 3u;
+            rt.cmd_dispatch(cb, p_htq2_dp4a, &pcw2, sizeof(pcw2), (pcw2.K + 3u) / 4u, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            PcHtq2 pc2{b_exp.bda, b_xq.bda, b_eo.bda, b_xds.bda, b_wts.bda, b_dsc.bda,
+                       b_cnt.bda, b_slt.bda, stride, b_meta.bda,
+                       MFFN, D, B, TOPK, NEXP, MAXPE, 2u, 0u};
+            rt.cmd_dispatch_indirect(cb, p_htq2_dp4a, &pc2, sizeof(pc2), b_meta.buffer, b_meta.offset + 16u);
+            rt.cmd_barrier_compute(cb);
+            PcOps pcomb{b_eo.bda, b_wts.bda, b_out.bda, 0ULL, 0ULL, 5u, 0u, D, B, TOPK, 0u, 0.0f, 0.0f};
+            rt.cmd_dispatch(cb, p_ops, &pcomb, sizeof(pcomb), (B * D + 255u) / 256u, 1u, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            const double cos_dp = cosine_sim(static_cast<const float*>(b_out.host_ptr), cpu_ref.data(), cpu_ref.size());
+            std::printf("  [PR-C FlatQuant+HTQ2 DP4A (1 KiB LDS LUT + fused WHT64+Q8_1)] cos=%.6f\n", cos_dp);
+            EXPECT_TRUE(cos_dp >= 0.999, "PR-C FlatQuant+HTQ2 DP4A matches exact CPU reference (cos >= 0.999)");
+            rt.free_buffer(b_xds); rt.free_buffer(b_xq);
+        }
+
+        rt.free_buffer(b_meta); rt.free_buffer(b_slt); rt.free_buffer(b_cnt); rt.free_buffer(b_dsc);
+        rt.free_buffer(b_wts);  rt.free_buffer(b_ids); rt.free_buffer(b_out); rt.free_buffer(b_eo);
+        rt.free_buffer(b_act);  rt.free_buffer(b_xr);  rt.free_buffer(b_x);   rt.free_buffer(b_pr);
+        rt.free_buffer(b_pl);   rt.free_buffer(b_exp);
+    }
+
+    rt.free_command_buffer(cb);
+    rt.destroy_pipeline(p_htq2_dp4a);
+    rt.destroy_pipeline(p_htq2);
+    rt.destroy_pipeline(p_fq);
+    rt.destroy_pipeline(p_ops);
+    rt.destroy();
+}
 #endif
 
 } // namespace
@@ -3053,6 +3383,7 @@ int main() {
     test_phase_a_vulkan_prefill_kernels();
     test_pr_a_wave32_ops_and_lean_attn_ctx1024();
     test_pr_b_dp4a_indirect_moe_frspec_argmax();
+    test_pr_c_htq2_flatquant_moespec_modes();
 #endif
 #if STRIX_HAS_METAL && defined(__APPLE__)
     test_metal_vs_cpu_parity();

@@ -4688,6 +4688,7 @@ int main(int argc, char** argv) {
     int32_t     dory2_min_loops      = 2;     // minimum loops before Ouro early-exit check
     bool        kv_force_f32         = false;
     bool        kv_turboquant        = false;
+    float       modes_top_p          = 0.0f;  // Opt-in MoDES (arXiv:2511.15690) top-p expert skipping
     bool        force_cpu       = false;
 
     strix::RuntimeOptions opts{};
@@ -4794,7 +4795,8 @@ int main(int argc, char** argv) {
         else if (a == "--use-csv-svd")            opts.use_csv_svd = true;
         else if (a == "--adaptive-k")             opts.adaptive_k_threshold = std::strtof(next_val().c_str(), nullptr);
         else if (a == "--adaptive-k-min")         opts.adaptive_k_min = std::atoi(next_val().c_str());
-        else if (a == "--moe-spec")               opts.moe_spec_budget = std::atoi(next_val().c_str());
+        else if (a == "--moe-spec" || a == "--moe-spec-budget") opts.moe_spec_budget = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--modes-top-p")            modes_top_p = std::clamp(std::strtof(next_val().c_str(), nullptr), 0.0f, 1.0f);
         else if (a == "--moe-cpu-layers")         opts.moe_cpu_layers = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--vram-budget-gb")         opts.vram_budget_gb = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
         else if (a == "--arena-mb")               opts.arena_budget_mb = static_cast<uint32_t>(std::max(0, std::atoi(next_val().c_str())));
@@ -4924,6 +4926,10 @@ int main(int argc, char** argv) {
         gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
         gopts.moe_cpu_layers        = opts.moe_cpu_layers;
         gopts.gmoe_profile_path     = opts.gmoe_profile_path;
+        gopts.strixe2_cold_dir      = opts.strixe2_cold_dir;
+        gopts.flatquant_factors_path = opts.flatquant_factors_path;
+        gopts.moe_spec_budget       = opts.moe_spec_budget;
+        gopts.modes_top_p           = modes_top_p;
         gopts.use_fp16_kv           = !kv_force_f32;
         gopts.use_turboquant_kv     = kv_turboquant;
         gopts.force_cpu             = force_cpu;
@@ -4936,11 +4942,14 @@ int main(int argc, char** argv) {
         {
             const auto kvs = srv_ctx.gemma4->kv_memory_stats();
             const char* kv_label = kvs.kv_turboquant ? "TQ3-SWA" : (kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA");
-            std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s dp4a=%s mtp=%s(gpu=%s,depth=%d,sl=%d) "
+            std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s htq2=%s dp4a=%s moespec=%d modes=%.2f mtp=%s(gpu=%s,depth=%d,sl=%d) "
                         "KV=%s(lean=%s) %.1f MiB (vs %.1f MiB naive F32, -%.1f%%; swa=%d win=%d global=%d shared=%d host_freed=%s)\n",
                         srv_ctx.gemma4->execution_backend(),
                         srv_ctx.gemma4->has_vulkan_direct_moe() ? "on" : "off",
+                        srv_ctx.gemma4->has_vulkan_htq2_moe() ? "on" : "off",
                         srv_ctx.gemma4->has_vulkan_q4_dp4a() ? "on" : "off",
+                        srv_ctx.gemma4->moe_spec_budget(),
+                        srv_ctx.gemma4->modes_top_p(),
                         srv_ctx.gemma4->has_mtp() ? "on" : "off",
                         srv_ctx.gemma4->has_mtp_gpu() ? "on" : "off",
                         srv_ctx.gemma4->mtp_depth(),
