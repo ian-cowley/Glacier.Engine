@@ -58,7 +58,7 @@ shared float sFwht[512];
 shared float sMergeO[8][512];
 shared float sMergeM[8];
 shared float sMergeL[8];
-shared float sSgRed[8];
+shared float sSgRed[16];
 
 const float C2[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
 const float C3[8] = float[8](

@@ -71,8 +71,8 @@ layout(push_constant) uniform PC {
     float    f1;
 } pc;
 
-shared float sRed[16];
-shared uint  sIdx[16];
+shared float sRed[32];
+shared uint  sIdx[32];
 
 float wgSum(float v) {
     float sg = subgroupAdd(v);
@@ -440,15 +440,16 @@ void main() {
             }
             float gMax = wgMax(bestP);
             uint  winE = wgMinU32((bestP == gMax) ? bestE : 0xFFFFFFFFu);
+            uint chosen = (winE < nExp) ? winE : 0u;
             if (t == 0u) {
                 float pw = (gMax > 0.0) ? gMax : 0.0;
-                uint chosen = (winE < nExp) ? winE : 0u;
                 I.d[kOff + k] = chosen;
                 W.d[kOff + k] = pw;
                 wSum += pw;
+            }
+            if (t == (chosen & 255u)) {
                 P.d[lOff + chosen] = -2.0;
             }
-            barrier();
         }
         if (t == 0u && wSum > 0.0) {
             float invW = 1.0 / wSum;
