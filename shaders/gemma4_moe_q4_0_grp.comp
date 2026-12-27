@@ -48,11 +48,13 @@ layout(push_constant) uniform PC {
     uint     top_k;
     uint     n_experts;
     uint     max_per_exp;      // >= batch
-    uint     mode;             // 0 = group+compact, 1 = gate+up+GeGLU, 2 = down * wt * scale
-    uint     _pad;
+    uint     mode;             // 0 = group+compact+MoE-Spec, 1 = gate+up+GeGLU, 2 = down * wt * scale
+    uint     spec_budget;      // 0 = disabled; >0 caps active experts during batch>=2 verify (MoE-Spec)
 } pc;
 
-shared uint sActiveCnt;
+shared uint  sActiveCnt;
+shared uint  sActEids[256];
+shared float sActScores[256];
 
 float gelu_tanh(float x) {
     if (x > 10.0) return x;
@@ -101,12 +103,13 @@ void main() {
     uint t = gl_LocalInvocationID.x;
 
     // ------------------------------------------------------------------------
-    // Mode 0: Bucket-group (batch * top_k) slots + compact active_eids[] + indirect cmds
+    // Mode 0: Bucket-group (batch * top_k) slots + compact active_eids[] + opt-in MoE-Spec + indirect cmds
     // ------------------------------------------------------------------------
     if (pc.mode == 0u) {
         U32Buf   Counts = U32Buf(pc.exp_counts_addr);
         U32Buf   Slots  = U32Buf(pc.exp_slots_addr);
         U32ROBuf Ids    = U32ROBuf(pc.ids_addr);
+        F32Buf   Wts    = F32Buf(pc.wts_addr);
 
         for (uint e = t; e < pc.n_experts; e += 128u) {
             Counts.d[e] = 0u;
@@ -118,7 +121,7 @@ void main() {
         uint totalSlots = pc.batch * pc.top_k;
         for (uint s = t; s < totalSlots; s += 128u) {
             uint eid = Ids.d[s];
-            if (eid < pc.n_experts) {
+            if (eid < pc.n_experts && Wts.d[s] > 0.0) {
                 uint pos = atomicAdd(Counts.d[eid], 1u);
                 if (pos < pc.max_per_exp) {
                     Slots.d[eid * pc.max_per_exp + pos] = s;
@@ -131,14 +134,60 @@ void main() {
         if (pc.active_meta_addr != 0ul) {
             U32Buf Meta = U32Buf(pc.active_meta_addr);
             for (uint e = t; e < pc.n_experts; e += 128u) {
-                if (Counts.d[e] > 0u) {
+                uint c = Counts.d[e];
+                if (c > 0u) {
                     uint idx = atomicAdd(sActiveCnt, 1u);
+                    if (idx < 256u) {
+                        sActEids[idx] = e;
+                        float sc = 0.0;
+                        uint cc = min(c, pc.max_per_exp);
+                        for (uint p = 0u; p < cc; ++p) {
+                            sc += Wts.d[Slots.d[e * pc.max_per_exp + p]];
+                        }
+                        sActScores[idx] = sc;
+                    }
                     Meta.d[8u + idx] = e;
                 }
             }
             barrier();
             if (t == 0u) {
                 uint na = sActiveCnt;
+                // Opt-in MoE-Spec (arXiv:2602.16052): cap unique experts during batch>=2 verify
+                if (pc.batch >= 2u && pc.spec_budget > 0u && na > pc.spec_budget && na <= 256u) {
+                    uint bud = pc.spec_budget;
+                    for (uint i = 0u; i < bud; ++i) {
+                        uint best = i;
+                        float bestSc = sActScores[i];
+                        uint  bestE  = sActEids[i];
+                        for (uint j = i + 1u; j < na; ++j) {
+                            float sj = sActScores[j];
+                            uint  ej = sActEids[j];
+                            if (sj > bestSc || (sj == bestSc && ej < bestE)) {
+                                best = j;
+                                bestSc = sj;
+                                bestE = ej;
+                            }
+                        }
+                        if (best != i) {
+                            sActEids[best] = sActEids[i];
+                            sActScores[best] = sActScores[i];
+                            sActEids[i] = bestE;
+                            sActScores[i] = bestSc;
+                        }
+                    }
+                    for (uint i = 0u; i < bud; ++i) {
+                        Meta.d[8u + i] = sActEids[i];
+                    }
+                    for (uint i = bud; i < na; ++i) {
+                        uint pe = sActEids[i];
+                        uint cc = min(Counts.d[pe], pc.max_per_exp);
+                        for (uint p = 0u; p < cc; ++p) {
+                            Wts.d[Slots.d[pe * pc.max_per_exp + p]] = 0.0;
+                        }
+                        Counts.d[pe] = 0u;
+                    }
+                    na = bud;
+                }
                 // Offset 0: Mode 1 Gate+Up indirect command {(N+3)/4, n_active, 1}
                 Meta.d[0] = (pc.N + 3u) / 4u;
                 Meta.d[1] = na;

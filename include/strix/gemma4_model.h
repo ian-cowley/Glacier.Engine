@@ -2,6 +2,7 @@
 
 #include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
+#include "strix/htq2_format.h"
 #include "strix/ple_engram.h"
 #include "strix/qwen4_model.h"
 #include "strix/speculative_drafter.h"
@@ -198,6 +199,10 @@ struct Gemma4LoadOptions {
     uint32_t    enable_async_prefetch = 1;
     int32_t     moe_cpu_layers        = 0;
     std::string gmoe_profile_path;
+    std::string strixe2_cold_dir;           // Optional directory of STRIXE2 v2 layer_XX_cold.strixe HTQ2 experts
+    std::string flatquant_factors_path;     // Optional flatquant_factors.safetensors (auto-detected in strixe2_cold_dir)
+    int32_t     moe_spec_budget       = 0;  // Opt-in MoE-Spec (arXiv:2602.16052) unique expert cap during B>=2 verify (0=off)
+    float       modes_top_p           = 0.0f; // Opt-in MoDES (arXiv:2511.15690) router top-p expert skipping (0=off)
     bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan/Metal (2x smaller than F32 on top of SWA ring)
     bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Vulkan/Metal (~5.1-5.2x smaller than FP16)
     bool        force_cpu             = false;
@@ -553,6 +558,9 @@ public:
     int32_t mtp_depth() const noexcept { return mtp_.depth; }
     int32_t mtp_shortlist_size() const noexcept { return static_cast<int32_t>(mtp_.shortlist_ids.size()); }
     bool has_vulkan_q4_dp4a() const noexcept { return vk_use_q4_dp4a_; }
+    bool has_vulkan_htq2_moe() const noexcept { return vk_all_moe_htq2_; }
+    int32_t moe_spec_budget() const noexcept { return opts_.moe_spec_budget; }
+    float modes_top_p() const noexcept { return opts_.modes_top_p; }
     bool mtp_draft_chain(int32_t anchor_tok, int32_t start_pos, int32_t max_nodes, DraftTree* out_tree);
     int64_t mtp_rounds() const noexcept { return mtp_.rounds; }
     int64_t mtp_accepted_tokens() const noexcept { return mtp_.accepted_tokens; }
@@ -804,8 +812,29 @@ private:
         uint64_t ffn_post_norm       = 0;
         uint64_t ple_post_norm       = 0;
         uint64_t ffn_down_exps_scale = 0;
+        uint64_t strixe2_experts_bda = 0;
+        uint64_t strixe2_exp_stride  = 0;
+        uint64_t flatquant_pl_bda    = 0;
+        uint64_t flatquant_pr_bda    = 0;
+        uint32_t flatquant_kron_m    = 0;
+        uint32_t flatquant_kron_n    = 0;
+        bool     strixe2_flatquant_absorbed = false;
+        bool     vk_htq2_moe         = false;
         bool     vk_direct_moe       = false;
     };
+
+    struct Strixe2LayerPlan {
+        std::string           file_path;
+        uint64_t              payload_offset     = 0;
+        uint32_t              expert_stride      = 0;
+        bool                  flatquant_absorbed = false;
+        std::vector<uint32_t> cold_expert_ids;
+        bool                  valid              = false;
+    };
+    bool load_strixe2_and_flatquant_plans(const Gemma4LoadOptions& opts, std::string* err);
+    std::vector<Strixe2LayerPlan> strixe2_plans_;
+    FlatQuantFactorSet            flatquant_factors_{};
+    bool                          strixe2_all_layers_ready_ = false;
 
     VkRuntime         rt_{};
     VkMegaArena       vk_weight_arena_{};
@@ -833,6 +862,9 @@ private:
     VkComputePipeline p_gemma4_moe_q4_0_grp_{};
     VkComputePipeline p_gemma4_moe_q4_0_grp_dp4a_{};
     VkComputePipeline p_gemma4_moe_q4_0_wmma_{};
+    VkComputePipeline p_gemma4_moe_htq2_grp_{};
+    VkComputePipeline p_gemma4_moe_htq2_grp_dp4a_{};
+    VkComputePipeline p_flatquant_kronecker_{};
     VkComputePipeline p_gemm_wmma_f32_{};
     VkComputePipeline p_gemm_wmma_f16_{};
     VkComputePipeline p_gemm_wmma_bf16_{};
@@ -904,6 +936,7 @@ private:
     VkBufferRef       vk_moe_active_meta_{};
     VkBufferRef       vk_q8_xq_{};
     VkBufferRef       vk_q8_xds_{};
+    VkBufferRef       vk_moe_htq2_x_{};
     size_t            vk_q8_max_elems_ = 0;
     VkBufferRef       vk_moe_sg_{};
     VkBufferRef       vk_moe_su_{};
@@ -925,6 +958,7 @@ private:
     std::vector<LayerGpuBdAs> vk_layer_bdas_;
     bool              vk_active_         = false;
     bool              vk_all_moe_direct_ = false;
+    bool              vk_all_moe_htq2_   = false;
     bool              vk_shaders_ready_  = false;
     bool              vk_lean_attn_active_ = false;
     bool              vk_ple_gpu_proj_   = false;

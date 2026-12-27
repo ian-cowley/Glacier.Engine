@@ -48,7 +48,7 @@ layout(push_constant) uniform PC {
     uint     n_experts;
     uint     max_per_exp;     // >= batch
     uint     mode;            // 1 = gate+up+GeGLU, 2 = down * wt * scale
-    uint     _pad;
+    uint     spec_budget;     // unused in WMMA path (keeps uniform 128B PcGemma4MoeQ4_0Grp ABI)
 } pc;
 
 // Total LDS = 2560 + 5120 + 5120 + 8192 + 384 = 21,376 B (<= 32 KiB)
