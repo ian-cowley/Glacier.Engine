@@ -1294,12 +1294,21 @@ bool Gemma4Runner::load_strixe2_and_flatquant_plans(const Gemma4LoadOptions& opt
 
     for (int32_t l = 0; l < cfg.n_layers; ++l) {
         const Strixe2LayerPlan& plan = strixe2_plans_[static_cast<size_t>(l)];
-        if (plan.valid && plan.flatquant_absorbed && flatquant_factors_.for_layer(static_cast<uint32_t>(l)) == nullptr) {
-            if (err) {
-                *err = "STRIXE2 layer " + std::to_string(l) +
-                       " has FLATQUANT_ABSORBED flag set but no valid FlatQuant P_L/P_R factors were found";
+        if (plan.valid && plan.flatquant_absorbed) {
+            if (static_cast<uint32_t>(cfg.d_model) > kFlatQuantKroneckerMaxDim) {
+                if (err) {
+                    *err = "FlatQuant Kronecker Vulkan shader supports d_model <= " +
+                           std::to_string(kFlatQuantKroneckerMaxDim) + " (got " + std::to_string(cfg.d_model) + ")";
+                }
+                return false;
             }
-            return false;
+            if (flatquant_factors_.for_layer(static_cast<uint32_t>(l)) == nullptr) {
+                if (err) {
+                    *err = "STRIXE2 layer " + std::to_string(l) +
+                           " has FLATQUANT_ABSORBED flag set but no valid FlatQuant P_L/P_R factors were found";
+                }
+                return false;
+            }
         }
     }
 
@@ -5800,7 +5809,8 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 const uint32_t u_n_exp = static_cast<uint32_t>(cfg.n_experts);
                 const uint32_t u_mffn  = static_cast<uint32_t>(cfg.moe_ffn);
                 const uint32_t u_slots = cur_u_batch * u_k;
-                const uint32_t spec_bud = (cur_batch >= 2 && opts_.moe_spec_budget > 0)
+                // Strictly gate MoE-Spec (arXiv:2602.16052) to speculative tree verify passes (never prune prompt prefill!)
+                const uint32_t spec_bud = (is_tree_verify && cur_batch >= 2 && opts_.moe_spec_budget > 0)
                     ? static_cast<uint32_t>(opts_.moe_spec_budget) : 0u;
 
                 if (lb.vk_htq2_moe && p_gemma4_moe_htq2_grp_.valid() && vk_moe_htq2_x_.valid() &&
