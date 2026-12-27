@@ -1043,11 +1043,10 @@ std::string Qwen4Tokenizer::apply_chat_template(const std::vector<ChatMessage>& 
             }
             if (add_generation_prompt) {
                 oss << "<|turn>model\n";
-                if (!enable_thinking) {
-                    if (piece_to_id("<|channel>") >= 0 && piece_to_id("<channel|>") >= 0) {
-                        oss << "<|channel>thought\n<channel|>";
-                    }
-                } else if (piece_to_id("<|channel>") >= 0) {
+                // Match official Gemma 4 chat_template: when enable_thinking == false, omit
+                // `<|think|>` and end cleanly on `<|turn>model\n` (do NOT inject a synthetic
+                // `<|channel>thought\n<channel|>`, which causes Gemma 4 E4B to leak thought chains).
+                if (enable_thinking && piece_to_id("<|channel>") >= 0) {
                     oss << "<|channel>thought\n";
                 }
             }
