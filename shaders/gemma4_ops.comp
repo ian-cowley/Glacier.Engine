@@ -2,17 +2,20 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
 
-// Gemma 4 General GPU Ops (BDA, zero descriptor sets):
-//   mode 0: rms_norm
-//     Dispatch: gx = batch, local_size_x = 256
+// Gemma 4 General GPU Ops (BDA, zero descriptor sets, Wave32 subgroup-accelerated):
+//   mode 0: rms_norm (Wave32 subgroupAdd + vec4 vectorized I/O)
+//     Dispatch: gx = batch, local_size_x = 256 (requiredSubgroupSize = 32)
 //     a_addr = x [batch, dim], b_addr = norm_w [dim] (0 = unweighted),
 //     c_addr = dst [batch, dim] (may alias a_addr),
 //     d_addr = optional post_scale_vec [dim] (0 = none),
 //     p0 = dim, p1 = batch, f0 = eps, f1 = scalar_mul (pass 1.0 when unused).
 //
 //   mode 1: per_head_norm_rope (Q/K per-head RMSNorm + NeoX / p-RoPE)
-//     Dispatch: gx = batch * n_heads, local_size_x = 128
+//     Dispatch: gx = batch * n_heads, local_size_x = 256
 //     a_addr = heads [batch, n_heads, head_dim] (in-place),
 //     b_addr = norm_w [head_dim] (0 = unweighted),
 //     c_addr = rope_freqs [rope_dim / 2] (0 = standard RoPE),
@@ -24,14 +27,7 @@
 //   mode 2: kv_scatter / kv_commit
 //     (sub_op & 2u) != 0: write FP16 (uint16_t) into c_addr / d_addr; otherwise F32.
 //     (sub_op & 1u) == 0 (scatter): Dispatch gx = (batch * kv_dim + 255) / 256, local_size_x = 256
-//       a_addr = k_src [batch, kv_dim] F32, b_addr = v_src [batch, kv_dim] F32,
-//       c_addr = k_dst [cap, kv_dim],       d_addr = v_dst [cap, kv_dim],
-//       e_addr = node_pos [batch] uint32 (0 = use p3 + tok),
-//       p0 = kv_dim, p1 = batch, p2 = swa_cap (0 = linear), p3 = base_pos (0xFFFFFFFFu = slot=tok).
-//     (sub_op & 1u) == 1 (commit): Dispatch gx = (n_accept * kv_dim + 255) / 256, local_size_x = 256
-//       a_addr = k_verify F32, b_addr = v_verify F32, c_addr = k_cache, d_addr = v_cache,
-//       e_addr = accept_nodes [n_accept] uint32,
-//       p0 = kv_dim, p1 = n_accept, p2 = swa_cap (0 = linear), p3 = start_pos.
+//     (sub_op & 1u) == 1 (commit):  Dispatch gx = (n_accept * kv_dim + 255) / 256, local_size_x = 256
 //
 //   mode 3: elementwise (add, scale, softcap, scaled_acc, zero)
 //     Dispatch: gx = (p0 + 255) / 256, local_size_x = 256
@@ -40,18 +36,21 @@
 //     sub_op 2: c[i] = f0 * tanh(a[i] / f0) (final_logit_softcapping)
 //     sub_op 3: c[i] += a[i] * f0 * (b_addr != 0 ? b[0] : 1.0)
 //     sub_op 4: c[i] = 0.0
-//     p0 = count, f0 = scalar.
 //
-//   mode 4: router_softmax_topk
-//     Dispatch: gx = batch, local_size_x = 1 (single-thread exact tie-break parity with CPU)
+//   mode 4: router_softmax_topk (parallel Wave32 subgroup softmax + exact tie-break Top-K!)
+//     Dispatch: gx = batch, local_size_x = 256 (requiredSubgroupSize = 32)
 //     a_addr = logits [batch, n_experts], b_addr = bias [n_experts] (0 = none),
 //     c_addr = out_ids [batch, top_k] uint32, d_addr = out_wts [batch, top_k] float,
 //     e_addr = scratch_probs [batch, n_experts] float,
 //     p0 = n_experts, p1 = top_k, p2 = batch.
+//
+//   mode 5: MoE Top-K Combine (sum [batch, top_k, d_model] -> [batch, d_model])
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4ROBuf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
@@ -72,29 +71,80 @@ layout(push_constant) uniform PC {
     float    f1;
 } pc;
 
-shared float sRed[256];
+shared float sRed[32];
+shared uint  sIdx[32];
 
-float wgSum(float v, uint t, uint wgSize) {
-    sRed[t] = v;
+float wgSum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = sg;
     barrier();
-    for (uint s = wgSize >> 1u; s > 0u; s >>= 1u) {
-        if (t < s) sRed[t] += sRed[t + s];
-        barrier();
-    }
-    return sRed[0];
+    float tot = 0.0;
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) tot += sRed[i];
+    barrier();
+    return tot;
+}
+
+float wgMax(float v) {
+    float sg = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = sg;
+    barrier();
+    float mx = -3.402823466e38;
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) mx = max(mx, sRed[i]);
+    barrier();
+    return mx;
+}
+
+uint wgMinU32(uint v) {
+    uint sg = subgroupMin(v);
+    if (gl_SubgroupInvocationID == 0u) sIdx[gl_SubgroupID] = sg;
+    barrier();
+    uint mn = 0xFFFFFFFFu;
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) mn = min(mn, sIdx[i]);
+    barrier();
+    return mn;
 }
 
 void main() {
     uint t = gl_LocalInvocationID.x;
 
     // ------------------------------------------------------------------------
-    // Mode 0: RMSNorm (with optional weight, scalar mul, and post-scale vec)
+    // Mode 0: RMSNorm (Wave32 subgroupAdd + vec4 vectorized I/O)
     // ------------------------------------------------------------------------
     if (pc.mode == 0u) {
         uint b = gl_WorkGroupID.x;
         if (b >= pc.p1) return;
-        uint dim = pc.p0;
+        uint dim  = pc.p0;
         uint base = b * dim;
+        float mul = pc.f1;
+        bool hasW = (pc.b_addr != 0ul);
+        bool hasS = (pc.d_addr != 0ul);
+
+        if ((dim & 3u) == 0u && ((pc.a_addr & 15ul) == 0ul) && ((pc.c_addr & 15ul) == 0ul) &&
+            (!hasW || ((pc.b_addr & 15ul) == 0ul)) && (!hasS || ((pc.d_addr & 15ul) == 0ul))) {
+            uint dim4  = dim >> 2u;
+            uint base4 = base >> 2u;
+            Vec4ROBuf X4 = Vec4ROBuf(pc.a_addr);
+            Vec4ROBuf W4 = Vec4ROBuf(pc.b_addr);
+            Vec4Buf   Y4 = Vec4Buf(pc.c_addr);
+            Vec4ROBuf S4 = Vec4ROBuf(pc.d_addr);
+
+            float ss = 0.0;
+            for (uint i = t; i < dim4; i += 256u) {
+                vec4 v = X4.d[base4 + i];
+                ss += dot(v, v);
+            }
+            float scale = inversesqrt(wgSum(ss) / float(dim) + pc.f0) * mul;
+            for (uint i = t; i < dim4; i += 256u) {
+                vec4 y = X4.d[base4 + i] * scale;
+                if (hasW) y *= W4.d[i];
+                if (hasS) y *= S4.d[i];
+                Y4.d[base4 + i] = y;
+            }
+            return;
+        }
 
         F32ROBuf X = F32ROBuf(pc.a_addr);
         F32ROBuf W = F32ROBuf(pc.b_addr);
@@ -106,12 +156,9 @@ void main() {
             float v = X.d[base + i];
             ss += v * v;
         }
-        float invRms = inversesqrt(wgSum(ss, t, 256u) / float(dim) + pc.f0);
-        float mul = pc.f1;
-        bool hasW = (pc.b_addr != 0ul);
-        bool hasS = (pc.d_addr != 0ul);
+        float scale = inversesqrt(wgSum(ss) / float(dim) + pc.f0) * mul;
         for (uint i = t; i < dim; i += 256u) {
-            float y = X.d[base + i] * invRms * mul;
+            float y = X.d[base + i] * scale;
             if (hasW) y *= W.d[i];
             if (hasS) y *= S.d[i];
             Y.d[base + i] = y;
@@ -130,8 +177,8 @@ void main() {
         uint h       = wg - tok * nHeads;
         uint base    = (tok * nHeads + h) * headDim;
 
-        F32Buf   H = F32Buf(pc.a_addr);
-        F32ROBuf W = F32ROBuf(pc.b_addr);
+        F32Buf   H  = F32Buf(pc.a_addr);
+        F32ROBuf W  = F32ROBuf(pc.b_addr);
         F32ROBuf RF = F32ROBuf(pc.c_addr);
 
         bool doNorm = (pc.sub_op & 1u) != 0u;
@@ -143,7 +190,7 @@ void main() {
                 float v = H.d[base + i];
                 ss += v * v;
             }
-            float invRms = inversesqrt(wgSum(ss, t, 256u) / float(headDim) + pc.f0);
+            float invRms = inversesqrt(wgSum(ss) / float(headDim) + pc.f0);
             bool hasW = (pc.b_addr != 0ul);
             for (uint i = t; i < headDim; i += 256u) {
                 float y = H.d[base + i] * invRms;
@@ -271,15 +318,15 @@ void main() {
     }
 
     // ------------------------------------------------------------------------
-    // Mode 4: Router Softmax + Top-K with renormalization (exact CPU parity)
+    // Mode 4: Parallel Wave32 Subgroup Softmax + Top-K (exact lowest-index tie-break!)
     // ------------------------------------------------------------------------
     if (pc.mode == 4u) {
-        if (t != 0u) return;
         uint b = gl_WorkGroupID.x;
         if (b >= pc.p2) return;
 
         uint nExp = pc.p0;
         uint topK = min(pc.p1, nExp);
+        if (nExp == 0u || topK == 0u) return;
         uint lOff = b * nExp;
         uint kOff = b * pc.p1;
 
@@ -288,42 +335,123 @@ void main() {
         U32Buf   I = U32Buf(pc.c_addr);
         F32Buf   W = F32Buf(pc.d_addr);
         F32Buf   P = F32Buf(pc.e_addr);
-
         bool hasBias = (pc.b_addr != 0ul);
-        float mx = L.d[lOff] + (hasBias ? B.d[0] : 0.0);
-        for (uint e = 1u; e < nExp; ++e) {
-            float v = L.d[lOff + e] + (hasBias ? B.d[e] : 0.0);
-            if (v > mx) mx = v;
+
+        // Fast register-resident single-Wave32 path for nExp <= 256 (e.g. Gemma 4 26B-A4B: nExp=128!)
+        // Zero workgroup barriers, zero DRAM scratch roundtrips!
+        if (nExp <= 256u && gl_SubgroupSize >= 32u) {
+            if (gl_SubgroupID != 0u) return;
+            uint lane   = gl_SubgroupInvocationID;
+            uint sgSize = gl_SubgroupSize;
+
+            float vals[8];
+            uint  eids[8];
+            float localMax = -3.402823466e38;
+            [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                uint e = lane + s * sgSize;
+                eids[s] = e;
+                if (e < nExp) {
+                    float v = L.d[lOff + e] + (hasBias ? B.d[e] : 0.0);
+                    vals[s] = v;
+                    localMax = max(localMax, v);
+                } else {
+                    vals[s] = -2.0;
+                }
+            }
+            float mx = subgroupMax(localMax);
+
+            float localSum = 0.0;
+            [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                if (eids[s] < nExp) {
+                    float p = exp(vals[s] - mx);
+                    vals[s] = p;
+                    localSum += p;
+                }
+            }
+            float sum = subgroupAdd(localSum);
+            float invSum = (sum > 0.0) ? (1.0 / sum) : 0.0;
+            [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                if (eids[s] < nExp) vals[s] *= invSum;
+            }
+
+            float wSum = 0.0;
+            for (uint k = 0u; k < topK; ++k) {
+                float bestP = -1.0;
+                uint  bestE = 0xFFFFFFFFu;
+                [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                    if (eids[s] < nExp && vals[s] > bestP) {
+                        bestP = vals[s];
+                        bestE = eids[s];
+                    }
+                }
+                float gMax = subgroupMax(bestP);
+                uint  winE = subgroupMin((bestP == gMax) ? bestE : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    float pw = (gMax > 0.0) ? gMax : 0.0;
+                    I.d[kOff + k] = (winE < nExp) ? winE : 0u;
+                    W.d[kOff + k] = pw;
+                    wSum += pw;
+                }
+                [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                    if (eids[s] == winE) vals[s] = -2.0;
+                }
+            }
+            if (lane == 0u && wSum > 0.0) {
+                float invW = 1.0 / wSum;
+                for (uint k = 0u; k < topK; ++k) {
+                    W.d[kOff + k] *= invW;
+                }
+            }
+            return;
         }
-        float sum = 0.0;
-        for (uint e = 0u; e < nExp; ++e) {
+
+        // General workgroup-parallel path for arbitrary nExp > 256 (or sub-32 subgroup width)
+        float localMax = -3.402823466e38;
+        for (uint e = t; e < nExp; e += 256u) {
+            float v = L.d[lOff + e] + (hasBias ? B.d[e] : 0.0);
+            localMax = max(localMax, v);
+        }
+        float mx = wgMax(localMax);
+
+        float localSum = 0.0;
+        for (uint e = t; e < nExp; e += 256u) {
             float v = L.d[lOff + e] + (hasBias ? B.d[e] : 0.0);
             float p = exp(v - mx);
             P.d[lOff + e] = p;
-            sum += p;
+            localSum += p;
         }
+        float sum = wgSum(localSum);
         float invSum = (sum > 0.0) ? (1.0 / sum) : 0.0;
-        for (uint e = 0u; e < nExp; ++e) {
+        for (uint e = t; e < nExp; e += 256u) {
             P.d[lOff + e] *= invSum;
         }
+        barrier();
 
         float wSum = 0.0;
         for (uint k = 0u; k < topK; ++k) {
             float bestP = -1.0;
-            uint  bestE = 0u;
-            for (uint e = 0u; e < nExp; ++e) {
+            uint  bestE = 0xFFFFFFFFu;
+            for (uint e = t; e < nExp; e += 256u) {
                 float p = P.d[lOff + e];
                 if (p > bestP) {
                     bestP = p;
                     bestE = e;
                 }
             }
-            I.d[kOff + k] = bestE;
-            W.d[kOff + k] = (bestP > 0.0) ? bestP : 0.0;
-            wSum += (bestP > 0.0) ? bestP : 0.0;
-            P.d[lOff + bestE] = -2.0;
+            float gMax = wgMax(bestP);
+            uint  winE = wgMinU32((bestP == gMax) ? bestE : 0xFFFFFFFFu);
+            uint chosen = (winE < nExp) ? winE : 0u;
+            if (t == 0u) {
+                float pw = (gMax > 0.0) ? gMax : 0.0;
+                I.d[kOff + k] = chosen;
+                W.d[kOff + k] = pw;
+                wSum += pw;
+            }
+            if (t == (chosen & 255u)) {
+                P.d[lOff + chosen] = -2.0;
+            }
         }
-        if (wSum > 0.0) {
+        if (t == 0u && wSum > 0.0) {
             float invW = 1.0 / wSum;
             for (uint k = 0u; k < topK; ++k) {
                 W.d[kOff + k] *= invW;
@@ -334,9 +462,6 @@ void main() {
 
     // ------------------------------------------------------------------------
     // Mode 5: MoE Top-K Combine (sum [batch, top_k, d_model] -> [batch, d_model])
-    //   Dispatch: gx = (batch * d_model + 255) / 256, local_size_x = 256
-    //   a_addr = per_slot_out [batch * top_k, d_model], c_addr = moe_out [batch, d_model]
-    //   p0 = d_model, p1 = batch, p2 = top_k
     // ------------------------------------------------------------------------
     if (pc.mode == 5u) {
         uint gid = gl_GlobalInvocationID.x;
@@ -349,12 +474,12 @@ void main() {
         uint topK = pc.p2;
         F32ROBuf A = F32ROBuf(pc.a_addr);
         F32Buf   C = F32Buf(pc.c_addr);
-
         float sum = 0.0;
-        uint baseSlot = tok * topK;
+        uint base = tok * topK;
         for (uint k = 0u; k < topK; ++k) {
-            sum += A.d[(baseSlot + k) * dModel + d];
+            sum += A.d[(base + k) * dModel + d];
         }
         C.d[gid] = sum;
+        return;
     }
 }
