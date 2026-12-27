@@ -3,22 +3,23 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Gemma 4 LeanAttention Stream-K Split-Sequence Decode + 3-bit TurboQuant KV Shader:
 //   - KV_MODE == 0: F32 KV cache
-//   - KV_MODE == 1: FP16 (uint16_t) KV cache
+//   - KV_MODE == 1: FP16 (uint16_t) KV cache (coalesced 32-bit half2 loads!)
 //   - KV_MODE == 2: Authentic 3-bit TurboQuant KV (2-bit Beta Lloyd-Max + 1-bit QJL unbiased K;
 //                   3-bit 8-level Lloyd-Max rotated V with single post-loop Pi_1^{-1} inverse FWHT!)
-//   - Stream-K split-sequence execution (arXiv:2405.10480):
-//       Dispatch: gx = batch * n_heads * n_splits, local_size_x = 128
-//       * When n_splits == 1: writes final normalized output directly to out_addr (zero merge pass!).
-//       * When n_splits > 1 : each split sp in [0, n_splits) processes a contiguous KV chunk and
-//         writes unnormalized (already un-rotated for TQ3) partial_o[head_idx * n_splits + sp, hd]
-//         and partial_ml[(head_idx * n_splits + sp) * 2 + {0:m, 1:l}] for gemma4_attn_reduce.comp!
-//   - Wave32 subgroupAdd reduction replaces 7-barrier shared tree with 1-barrier 4-subgroup reduce.
+//   - MAX_HD_256 == 1: compile-time 8-elem/lane unroll (hd <= 256 -> low VGPRs, max RDNA 3.5 occupancy)
+//   - MAX_HD_256 == 0: compile-time 16-elem/lane unroll (hd <= 512)
+//   - Zero inner workgroup barriers: 1 Wave32 subgroup processes each KV token independently using
+//     hardware subgroupAdd (4 KV tokens in flight per 128T WG), with ONE post-loop subgroup merge!
+//   - Dispatch: gx = batch * n_heads * n_splits, local_size_x = 128 (requiredSubgroupSize = 32).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(constant_id = 0) const uint KV_MODE = 0u; // 0 = F32, 1 = FP16, 2 = TQ3
+layout(constant_id = 0) const uint KV_MODE    = 0u; // 0 = F32, 1 = FP16, 2 = TQ3
+layout(constant_id = 1) const uint MAX_HD_256 = 0u; // 1 = hd <= 256 (8 regs/lane), 0 = hd <= 512 (16 regs/lane)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
@@ -49,9 +50,15 @@ layout(push_constant) uniform PC {
     uint     _pad;
 } pc;
 
-shared float sSgRed[8];
-shared vec2  sSgRed2[8];
+// Shared memory budget: sQ (2K) + sQRot (2K) + sQQjl (2K) + sFwht (2K) + sMergeO (16K) = 24 KiB (< 32 KiB!)
+shared float sQ[512];
+shared float sQRot[512];
+shared float sQQjl[512];
 shared float sFwht[512];
+shared float sMergeO[8][512];
+shared float sMergeM[8];
+shared float sMergeL[8];
+shared float sSgRed[8];
 
 const float C2[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
 const float C3[8] = float[8](
@@ -69,26 +76,11 @@ float rademacherSign(uint seed, uint idx) {
 
 float wgSum(float v) {
     float sg = subgroupAdd(v);
-    uint lane = gl_SubgroupInvocationID;
-    uint sgId = gl_SubgroupID;
-    if (lane == 0u) sSgRed[sgId] = sg;
+    if (gl_SubgroupInvocationID == 0u) sSgRed[gl_SubgroupID] = sg;
     barrier();
     float tot = 0.0;
     uint nSg = gl_NumSubgroups;
     for (uint i = 0u; i < nSg; ++i) tot += sSgRed[i];
-    barrier();
-    return tot;
-}
-
-vec2 wgSum2(vec2 v) {
-    vec2 sg = subgroupAdd(v);
-    uint lane = gl_SubgroupInvocationID;
-    uint sgId = gl_SubgroupID;
-    if (lane == 0u) sSgRed2[sgId] = sg;
-    barrier();
-    vec2 tot = vec2(0.0);
-    uint nSg = gl_NumSubgroups;
-    for (uint i = 0u; i < nSg; ++i) tot += sSgRed2[i];
     barrier();
     return tot;
 }
@@ -116,13 +108,6 @@ void fwhtShared(uint hd, uint t) {
     barrier();
 }
 
-float readKvScalar(uint64_t baseAddr, uint idx) {
-    if (KV_MODE == 1u) {
-        return unpackHalf2x16(uint(U16ROBuf(baseAddr).d[idx])).x;
-    }
-    return F32ROBuf(baseAddr).d[idx];
-}
-
 float applySoftcap(float s) {
     if (pc.softcap <= 0.0) return s;
     float r = s / pc.softcap;
@@ -133,6 +118,11 @@ float applySoftcap(float s) {
 
 void main() {
     uint t       = gl_LocalInvocationID.x; // 0..127
+    uint sgId    = gl_SubgroupID;
+    uint lane    = gl_SubgroupInvocationID;
+    uint sgSize  = gl_SubgroupSize;
+    uint nSg     = gl_NumSubgroups;
+
     uint nSplits = max(1u, pc.n_splits);
     uint wg      = gl_WorkGroupID.x;
     uint headIdx = wg / nSplits;           // 0 .. batch * n_heads - 1
@@ -163,7 +153,6 @@ void main() {
     uint committedEnd = (isTree || isCausalStage || onlyCommitted) ? pc.base_pos : (qPos + 1u);
     uint totalComm    = (committedEnd > winStart) ? (committedEnd - winStart) : 0u;
 
-    // Partition committed KV range [winStart .. committedEnd) evenly across nSplits
     uint chunk   = (totalComm + nSplits - 1u) / nSplits;
     uint spStart = winStart + min(totalComm, sp * chunk);
     uint spEnd   = winStart + min(totalComm, (sp + 1u) * chunk);
@@ -172,19 +161,13 @@ void main() {
     F32Buf   YO = F32Buf(pc.out_addr);
 
     uint qOff = (tok * pc.n_heads + qh) * hd;
-    float qv[4];
-    float qRot[4];
-    float qQjl[4];
-    float acc[4];
-    float accVer[4];
     for (uint s = 0u; s < 4u; ++s) {
         uint d = t + s * 128u;
-        qv[s]     = (d < hd) ? (Q.d[qOff + d] * pc.attn_scale) : 0.0;
-        qRot[s]   = 0.0;
-        qQjl[s]   = 0.0;
-        acc[s]    = 0.0;
-        accVer[s] = 0.0;
+        if (d < hd) {
+            sQ[d] = Q.d[qOff + d] * pc.attn_scale;
+        }
     }
+    barrier();
 
     uint seedK1 = 0x9E3779B9u ^ (kvh * 0x85EBCA6Bu);
     uint seedK2 = 0x517CC1B7u ^ (kvh * 0xC2B2AE35u);
@@ -194,101 +177,287 @@ void main() {
     if (KV_MODE == 2u) {
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
-            if (d < hd) sFwht[d] = qv[s] * rademacherSign(seedK1, d);
+            if (d < hd) sFwht[d] = sQ[d] * rademacherSign(seedK1, d);
         }
         fwhtShared(hd, t);
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
             if (d < hd) {
-                qRot[s]  = sFwht[d];
-                sFwht[d] = qRot[s] * rademacherSign(seedK2, d);
+                float r = sFwht[d];
+                sQRot[d] = r;
+                sFwht[d] = r * rademacherSign(seedK2, d);
             }
         }
         fwhtShared(hd, t);
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
-            if (d < hd) qQjl[s] = sFwht[d];
+            if (d < hd) sQQjl[d] = sFwht[d];
         }
+        barrier();
     }
 
+    // ------------------------------------------------------------------------
+    // 1. Zero-barrier committed KV loop: 1 subgroup per KV token!
+    //    Each lane holds MAX_S elements (8 for hd<=256, 16 for hd<=512 on Wave32+).
+    // ------------------------------------------------------------------------
     float mVal = -1e30;
     float lVal = 0.0;
 
-    // 1. Attend over this split's committed KV slice [spStart .. spEnd)
-    if (KV_MODE == 2u) {
-        U32ROBuf KC = U32ROBuf(pc.k_cache_addr);
-        U32ROBuf VC = U32ROBuf(pc.v_cache_addr);
+    const uint MAX_S = (MAX_HD_256 != 0u) ? 8u : 16u;
+    const uint MAX_P = (MAX_HD_256 != 0u) ? 4u : 8u; // half2 pairs for FP16
+
+    if (sgSize >= 32u && nSg <= 8u) {
+        if (KV_MODE == 1u && (hd & 1u) == 0u) {
+            // Fast FP16 path: coalesced 32-bit half2 loads (2 elems/load, ZERO inner barriers!)
+            U32ROBuf KC32 = U32ROBuf(pc.k_cache_addr);
+            U32ROBuf VC32 = U32ROBuf(pc.v_cache_addr);
+            uint hd2 = hd >> 1u;
+            vec2 acc2[MAX_P];
+            [[unroll]] for (uint s = 0u; s < MAX_P; ++s) acc2[s] = vec2(0.0);
+
+            for (uint p = spStart + sgId; p < spEnd; p += nSg) {
+                uint slot   = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                uint kvOff2 = (slot * pc.n_kv_heads + kvh) * hd2;
+
+                float dotP = 0.0;
+                [[unroll]] for (uint s = 0u; s < MAX_P; ++s) {
+                    uint d2 = lane + s * sgSize;
+                    if (d2 < hd2) {
+                        vec2 kv = unpackHalf2x16(KC32.d[kvOff2 + d2]);
+                        uint d0 = d2 << 1u;
+                        dotP = fma(sQ[d0], kv.x, fma(sQ[d0 + 1u], kv.y, dotP));
+                    }
+                }
+                float score = applySoftcap(subgroupAdd(dotP));
+                float mNew  = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w     = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                [[unroll]] for (uint s = 0u; s < MAX_P; ++s) {
+                    uint d2 = lane + s * sgSize;
+                    if (d2 < hd2) {
+                        vec2 vv = unpackHalf2x16(VC32.d[kvOff2 + d2]);
+                        acc2[s] = acc2[s] * alpha + w * vv;
+                    }
+                }
+                mVal = mNew;
+            }
+            [[unroll]] for (uint s = 0u; s < MAX_P; ++s) {
+                uint d2 = lane + s * sgSize;
+                if (d2 < hd2) {
+                    uint d0 = d2 << 1u;
+                    sMergeO[sgId][d0]      = acc2[s].x;
+                    sMergeO[sgId][d0 + 1u] = acc2[s].y;
+                }
+            }
+        } else if (KV_MODE == 2u) {
+            // Fast 3-bit TurboQuant path: 1 subgroup per KV token, ZERO inner barriers!
+            U32ROBuf KC = U32ROBuf(pc.k_cache_addr);
+            U32ROBuf VC = U32ROBuf(pc.v_cache_addr);
+            uint words2Bit = hd >> 4u;
+            uint words1Bit = hd >> 5u;
+            uint slotWords = 2u + words2Bit + words1Bit;
+            float qjlConst = sqrt(1.57079632679 / float(hd));
+
+            float acc[MAX_S];
+            [[unroll]] for (uint s = 0u; s < MAX_S; ++s) acc[s] = 0.0;
+
+            for (uint p = spStart + sgId; p < spEnd; p += nSg) {
+                uint slot    = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                uint kvBase  = (slot * pc.n_kv_heads + kvh) * slotWords;
+                vec2 kScales = unpackHalf2x16(KC.d[kvBase + 0u]);
+                float sigK   = kScales.x;
+                float rNormK = kScales.y;
+
+                float dotMse = 0.0;
+                float dotQjl = 0.0;
+                [[unroll]] for (uint s = 0u; s < MAX_S; ++s) {
+                    uint d = lane + s * sgSize;
+                    if (d < hd) {
+                        uint w2 = KC.d[kvBase + 2u + (d >> 4u)];
+                        uint q2 = (w2 >> ((d & 15u) * 2u)) & 3u;
+                        dotMse = fma(sQRot[d], C2[q2], dotMse);
+
+                        uint w1 = KC.d[kvBase + 2u + words2Bit + (d >> 5u)];
+                        float sgn = (((w1 >> (d & 31u)) & 1u) != 0u) ? 1.0 : -1.0;
+                        dotQjl = fma(sQQjl[d], sgn, dotQjl);
+                    }
+                }
+                float sumMse   = subgroupAdd(dotMse);
+                float sumQjl   = subgroupAdd(dotQjl);
+                float rawScore = sigK * sumMse + (qjlConst * rNormK) * sumQjl;
+                float score    = applySoftcap(rawScore);
+                float mNew     = max(mVal, score);
+                float alpha    = exp(mVal - mNew);
+                float w        = exp(score - mNew);
+                lVal = lVal * alpha + w;
+
+                float sigV  = unpackHalf2x16(VC.d[kvBase + 0u]).x;
+                float wSigV = w * sigV;
+                [[unroll]] for (uint s = 0u; s < MAX_S; ++s) {
+                    uint d = lane + s * sgSize;
+                    if (d < hd) {
+                        uint w2 = VC.d[kvBase + 2u + (d >> 4u)];
+                        uint w1 = VC.d[kvBase + 2u + words2Bit + (d >> 5u)];
+                        uint q3 = ((w2 >> ((d & 15u) * 2u)) & 3u) | (((w1 >> (d & 31u)) & 1u) << 2u);
+                        acc[s] = fma(acc[s], alpha, wSigV * C3[q3]);
+                    }
+                }
+                mVal = mNew;
+            }
+            [[unroll]] for (uint s = 0u; s < MAX_S; ++s) {
+                uint d = lane + s * sgSize;
+                if (d < hd) sMergeO[sgId][d] = acc[s];
+            }
+        } else {
+            // Fast F32 (or odd-hd FP16) path: 1 subgroup per KV token, ZERO inner barriers!
+            F32ROBuf KCF = F32ROBuf(pc.k_cache_addr);
+            F32ROBuf VCF = F32ROBuf(pc.v_cache_addr);
+            U16ROBuf KC16 = U16ROBuf(pc.k_cache_addr);
+            U16ROBuf VC16 = U16ROBuf(pc.v_cache_addr);
+
+            float acc[MAX_S];
+            [[unroll]] for (uint s = 0u; s < MAX_S; ++s) acc[s] = 0.0;
+
+            for (uint p = spStart + sgId; p < spEnd; p += nSg) {
+                uint slot  = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
+
+                float dotP = 0.0;
+                [[unroll]] for (uint s = 0u; s < MAX_S; ++s) {
+                    uint d = lane + s * sgSize;
+                    if (d < hd) {
+                        float kv = (KV_MODE == 1u) ? unpackHalf2x16(uint(KC16.d[kvOff + d])).x : KCF.d[kvOff + d];
+                        dotP = fma(sQ[d], kv, dotP);
+                    }
+                }
+                float score = applySoftcap(subgroupAdd(dotP));
+                float mNew  = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w     = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                [[unroll]] for (uint s = 0u; s < MAX_S; ++s) {
+                    uint d = lane + s * sgSize;
+                    if (d < hd) {
+                        float vv = (KV_MODE == 1u) ? unpackHalf2x16(uint(VC16.d[kvOff + d])).x : VCF.d[kvOff + d];
+                        acc[s] = fma(acc[s], alpha, w * vv);
+                    }
+                }
+                mVal = mNew;
+            }
+            [[unroll]] for (uint s = 0u; s < MAX_S; ++s) {
+                uint d = lane + s * sgSize;
+                if (d < hd) sMergeO[sgId][d] = acc[s];
+            }
+        }
+        if (lane == 0u) {
+            sMergeM[sgId] = mVal;
+            sMergeL[sgId] = lVal;
+        }
+        barrier();
+    }
+
+    // Merge the nSg subgroups across all 128 threads (4 elements per thread -> covers hd <= 512)
+    float mTot = -1e30;
+    float lTot = 0.0;
+    float sgW[8];
+    float accFinal[4];
+    float accVer[4];
+    for (uint s = 0u; s < 4u; ++s) {
+        accFinal[s] = 0.0;
+        accVer[s]   = 0.0;
+    }
+
+    if (sgSize >= 32u && nSg <= 8u) {
+        for (uint i = 0u; i < nSg; ++i) {
+            if (sMergeL[i] > 0.0) mTot = max(mTot, sMergeM[i]);
+        }
+        for (uint i = 0u; i < nSg; ++i) {
+            float li = sMergeL[i];
+            if (li > 0.0) {
+                float wi = exp(sMergeM[i] - mTot);
+                sgW[i] = wi;
+                lTot += li * wi;
+            } else {
+                sgW[i] = 0.0;
+            }
+        }
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = t + s * 128u;
+            if (d < hd) {
+                float v = 0.0;
+                for (uint i = 0u; i < nSg; ++i) {
+                    if (sgW[i] > 0.0) v = fma(sgW[i], sMergeO[i][d], v);
+                }
+                accFinal[s] = v;
+            }
+        }
+    } else {
+        // Fallback for rare sub-32 subgroup widths (e.g. 16-wide GPUs): exact cooperative loop
+        F32ROBuf KCF = F32ROBuf(pc.k_cache_addr);
+        F32ROBuf VCF = F32ROBuf(pc.v_cache_addr);
+        U16ROBuf KC16 = U16ROBuf(pc.k_cache_addr);
+        U16ROBuf VC16 = U16ROBuf(pc.v_cache_addr);
+        U32ROBuf KC32 = U32ROBuf(pc.k_cache_addr);
+        U32ROBuf VC32 = U32ROBuf(pc.v_cache_addr);
         uint words2Bit = hd >> 4u;
         uint words1Bit = hd >> 5u;
         uint slotWords = 2u + words2Bit + words1Bit;
-        float qjlConst = sqrt(1.57079632679 / float(hd)); // sqrt(pi / (2 * hd))
-
+        float qjlConst = sqrt(1.57079632679 / float(hd));
         for (uint p = spStart; p < spEnd; ++p) {
-            uint slot    = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
-            uint kvBase  = (slot * pc.n_kv_heads + kvh) * slotWords;
-            vec2 kScales = unpackHalf2x16(KC.d[kvBase + 0u]);
-            float sigK   = kScales.x;
-            float rNormK = kScales.y;
-
-            float dotMse = 0.0;
-            float dotQjl = 0.0;
-            for (uint s = 0u; s < 4u; ++s) {
-                uint d = t + s * 128u;
-                if (d < hd) {
-                    uint w2 = KC.d[kvBase + 2u + (d >> 4u)];
-                    uint q2 = (w2 >> ((d & 15u) * 2u)) & 3u;
-                    dotMse += qRot[s] * C2[q2];
-
-                    uint w1 = KC.d[kvBase + 2u + words2Bit + (d >> 5u)];
-                    float sgn = (((w1 >> (d & 31u)) & 1u) != 0u) ? 1.0 : -1.0;
-                    dotQjl += qQjl[s] * sgn;
+            uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+            float score = 0.0;
+            if (KV_MODE == 2u) {
+                uint kvBase = (slot * pc.n_kv_heads + kvh) * slotWords;
+                vec2 ks = unpackHalf2x16(KC32.d[kvBase + 0u]);
+                float dm = 0.0, dq = 0.0;
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint d = t + s * 128u;
+                    if (d < hd) {
+                        uint w2 = KC32.d[kvBase + 2u + (d >> 4u)];
+                        dm += sQRot[d] * C2[(w2 >> ((d & 15u) * 2u)) & 3u];
+                        uint w1 = KC32.d[kvBase + 2u + words2Bit + (d >> 5u)];
+                        dq += sQQjl[d] * ((((w1 >> (d & 31u)) & 1u) != 0u) ? 1.0 : -1.0);
+                    }
                 }
-            }
-            vec2 dots      = wgSum2(vec2(dotMse, dotQjl));
-            float rawScore = sigK * dots.x + (qjlConst * rNormK) * dots.y;
-            float score    = applySoftcap(rawScore);
-            float mNew     = max(mVal, score);
-            float alpha    = exp(mVal - mNew);
-            float w        = exp(score - mNew);
-            lVal = lVal * alpha + w;
-
-            float sigV = unpackHalf2x16(VC.d[kvBase + 0u]).x;
-            float wSigV = w * sigV;
-            for (uint s = 0u; s < 4u; ++s) {
-                uint d = t + s * 128u;
-                if (d < hd) {
-                    uint w2 = VC.d[kvBase + 2u + (d >> 4u)];
-                    uint w1 = VC.d[kvBase + 2u + words2Bit + (d >> 5u)];
-                    uint q3 = ((w2 >> ((d & 15u) * 2u)) & 3u) | (((w1 >> (d & 31u)) & 1u) << 2u);
-                    acc[s] = acc[s] * alpha + wSigV * C3[q3];
+                score = applySoftcap(ks.x * wgSum(dm) + (qjlConst * ks.y) * wgSum(dq));
+                float mNew = max(mTot, score);
+                float alpha = exp(mTot - mNew), w = exp(score - mNew);
+                lTot = lTot * alpha + w;
+                float wSigV = w * unpackHalf2x16(VC32.d[kvBase + 0u]).x;
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint d = t + s * 128u;
+                    if (d < hd) {
+                        uint w2 = VC32.d[kvBase + 2u + (d >> 4u)];
+                        uint w1 = VC32.d[kvBase + 2u + words2Bit + (d >> 5u)];
+                        uint q3 = ((w2 >> ((d & 15u) * 2u)) & 3u) | (((w1 >> (d & 31u)) & 1u) << 2u);
+                        accFinal[s] = accFinal[s] * alpha + wSigV * C3[q3];
+                    }
                 }
-            }
-            mVal = mNew;
-        }
-    } else {
-        for (uint p = spStart; p < spEnd; ++p) {
-            uint slot  = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
-            uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
-
-            float dotP = 0.0;
-            for (uint s = 0u; s < 4u; ++s) {
-                uint d = t + s * 128u;
-                if (d < hd) {
-                    dotP += qv[s] * readKvScalar(pc.k_cache_addr, kvOff + d);
+                mTot = mNew;
+            } else {
+                uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
+                float dp = 0.0;
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint d = t + s * 128u;
+                    if (d < hd) {
+                        float kv = (KV_MODE == 1u) ? unpackHalf2x16(uint(KC16.d[kvOff + d])).x : KCF.d[kvOff + d];
+                        dp += sQ[d] * kv;
+                    }
                 }
-            }
-            float score = applySoftcap(wgSum(dotP));
-            float mNew  = max(mVal, score);
-            float alpha = exp(mVal - mNew);
-            float w     = exp(score - mNew);
-            lVal = lVal * alpha + w;
-            for (uint s = 0u; s < 4u; ++s) {
-                uint d = t + s * 128u;
-                if (d < hd) {
-                    acc[s] = acc[s] * alpha + w * readKvScalar(pc.v_cache_addr, kvOff + d);
+                score = applySoftcap(wgSum(dp));
+                float mNew = max(mTot, score);
+                float alpha = exp(mTot - mNew), w = exp(score - mNew);
+                lTot = lTot * alpha + w;
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint d = t + s * 128u;
+                    if (d < hd) {
+                        float vv = (KV_MODE == 1u) ? unpackHalf2x16(uint(VC16.d[kvOff + d])).x : VCF.d[kvOff + d];
+                        accFinal[s] = accFinal[s] * alpha + w * vv;
+                    }
                 }
+                mTot = mNew;
             }
-            mVal = mNew;
         }
     }
 
@@ -309,72 +478,65 @@ void main() {
             float dotP = 0.0;
             for (uint s = 0u; s < 4u; ++s) {
                 uint d = t + s * 128u;
-                if (d < hd) {
-                    dotP += qv[s] * KV.d[kvOff + d];
-                }
+                if (d < hd) dotP += sQ[d] * KV.d[kvOff + d];
             }
             float score = applySoftcap(wgSum(dotP));
-            float mNew  = max(mVal, score);
-            float alpha = exp(mVal - mNew);
+            float mNew  = max(mTot, score);
+            float alpha = exp(mTot - mNew);
             float w     = exp(score - mNew);
-            lVal = lVal * alpha + w;
+            lTot = lTot * alpha + w;
             if (KV_MODE == 2u) {
                 for (uint s = 0u; s < 4u; ++s) {
                     uint d = t + s * 128u;
                     if (d < hd) {
-                        acc[s]    = acc[s] * alpha;
-                        accVer[s] = accVer[s] * alpha + w * VV.d[kvOff + d];
+                        accFinal[s] = accFinal[s] * alpha;
+                        accVer[s]   = accVer[s] * alpha + w * VV.d[kvOff + d];
                     }
                 }
             } else {
                 for (uint s = 0u; s < 4u; ++s) {
                     uint d = t + s * 128u;
                     if (d < hd) {
-                        acc[s] = acc[s] * alpha + w * VV.d[kvOff + d];
+                        accFinal[s] = accFinal[s] * alpha + w * VV.d[kvOff + d];
                     }
                 }
             }
-            mVal = mNew;
+            mTot = mNew;
         }
     }
 
     // 3. For TQ3, apply inverse orthogonal transform Pi_1^{-1} ONCE to accumulated rotated Value vector
-    //    and add any unrotated verify contribution (exact by linearity of Pi_1^{-1}!)
-    if (KV_MODE == 2u && lVal > 0.0) {
+    if (KV_MODE == 2u && lTot > 0.0) {
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
-            if (d < hd) sFwht[d] = acc[s];
+            if (d < hd) sFwht[d] = accFinal[s];
         }
         fwhtShared(hd, t);
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
             if (d < hd) {
-                acc[s] = sFwht[d] * rademacherSign(seedV1, d) + accVer[s];
+                accFinal[s] = sFwht[d] * rademacherSign(seedV1, d) + accVer[s];
             }
         }
     }
 
     // 4. Write final output (n_splits == 1) or Stream-K partial state (n_splits > 1)
     if (nSplits == 1u) {
-        float invL = (lVal > 0.0) ? (1.0 / lVal) : 0.0;
+        float invL = (lTot > 0.0) ? (1.0 / lTot) : 0.0;
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
-            if (d < hd) {
-                YO.d[qOff + d] = acc[s] * invL;
-            }
+            if (d < hd) YO.d[qOff + d] = accFinal[s] * invL;
         }
     } else {
         uint poOff = wg * hd;
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
-            if (d < hd) {
-                YO.d[poOff + d] = acc[s];
-            }
+            if (d < hd) YO.d[poOff + d] = accFinal[s];
         }
         if (t == 0u) {
             F32Buf ML = F32Buf(pc.partial_ml_addr);
-            ML.d[wg * 2u + 0u] = mVal;
-            ML.d[wg * 2u + 1u] = lVal;
+            ML.d[wg * 2u + 0u] = mTot;
+            ML.d[wg * 2u + 1u] = lTot;
         }
     }
 }

@@ -2522,6 +2522,199 @@ void test_phase_a_e4b_scalar_kv_and_ple_gpu_parity() {
 #endif
 }
 
+#if STRIX_HAS_VULKAN
+void test_pr_a_wave32_ops_and_lean_attn_ctx1024() {
+    std::printf("[test] PR-A. Wave32 gemma4_ops (RMSNorm + Router TopK Tie-Break) & Zero-Barrier LeanAttn Parity...\n");
+    strix::VkRuntime rt;
+    std::string vk_err;
+    if (!rt.init(0, &vk_err)) {
+        std::printf("  [skip] no Vulkan device: %s\n", vk_err.c_str());
+        return;
+    }
+    const std::string sdir = STRIX_DEFAULT_SHADER_DIR;
+    struct PcOps {
+        uint64_t a, b, c, d, e;
+        uint32_t mode, sub_op, p0, p1, p2, p3;
+        float f0, f1;
+    };
+    struct PcLean {
+        uint64_t q, kc, vc, kv, vv, out, pml, tm, np;
+        uint32_t nh, nkvh, hd, bpos, batch, swa, flags, nsplits;
+        float scale, softcap;
+        uint32_t vnode, pad;
+    };
+    struct PcRed {
+        uint64_t po, pml, out;
+        uint32_t total_heads, hd, nsplits, pad;
+    };
+
+    auto p_ops   = rt.create_pipeline_from_file(sdir + "/gemma4_ops.spv", sizeof(PcOps), 32, {}, &vk_err);
+    auto p_l256  = rt.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcLean), 32, {{0, 0u}, {1, 1u}}, &vk_err);
+    auto p_l512  = rt.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcLean), 32, {{0, 1u}, {1, 0u}}, &vk_err);
+    auto p_red   = rt.create_pipeline_from_file(sdir + "/gemma4_attn_reduce.spv", sizeof(PcRed), 0, {}, &vk_err);
+    EXPECT_TRUE(p_ops.valid() && p_l256.valid() && p_l512.valid() && p_red.valid(),
+                "PR-A pipelines load cleanly");
+    if (!p_ops.valid() || !p_l256.valid() || !p_l512.valid() || !p_red.valid()) return;
+
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+
+    // 1. Router Mode 4 Wave32 fast path (nExp=128) + exact lowest-index tie-break + general fallback (nExp=300)
+    for (uint32_t nExp : {128u, 300u}) {
+        const uint32_t topK = 8u;
+        auto b_in   = rt.alloc_buffer(nExp * sizeof(float), true, false);
+        auto b_bias = rt.alloc_buffer(nExp * sizeof(float), true, false);
+        auto b_ids  = rt.alloc_buffer(topK * sizeof(uint32_t), true, false);
+        auto b_wts  = rt.alloc_buffer(topK * sizeof(float), true, false);
+        auto b_prob = rt.alloc_buffer(nExp * sizeof(float), true, false);
+        float* in_p   = static_cast<float*>(b_in.host_ptr);
+        float* bias_p = static_cast<float*>(b_bias.host_ptr);
+        for (uint32_t e = 0; e < nExp; ++e) {
+            in_p[e]   = std::sin(static_cast<float>(e) * 0.37f) * 1.5f;
+            bias_p[e] = std::cos(static_cast<float>(e) * 0.19f) * 0.25f;
+        }
+        // Inject deliberate exact ties at indices 5, 37, 69, 101 (same lane across 4 strides!)
+        in_p[5] = in_p[37] = in_p[69] = in_p[101] = 4.25f;
+        bias_p[5] = bias_p[37] = bias_p[69] = bias_p[101] = 0.0f;
+
+        // Exact CPU reference
+        std::vector<float> probs(nExp);
+        float mx = -1e30f;
+        for (uint32_t e = 0; e < nExp; ++e) mx = std::max(mx, in_p[e] + bias_p[e]);
+        float s = 0.0f;
+        for (uint32_t e = 0; e < nExp; ++e) { probs[e] = std::exp(in_p[e] + bias_p[e] - mx); s += probs[e]; }
+        for (uint32_t e = 0; e < nExp; ++e) probs[e] /= s;
+        std::vector<uint32_t> ref_ids(topK);
+        std::vector<float> ref_wts(topK);
+        float ws = 0.0f;
+        for (uint32_t k = 0; k < topK; ++k) {
+            float bp = -1.0f; uint32_t be = 0u;
+            for (uint32_t e = 0; e < nExp; ++e) {
+                if (probs[e] > bp) { bp = probs[e]; be = e; }
+            }
+            ref_ids[k] = be; ref_wts[k] = bp; ws += bp; probs[be] = -2.0f;
+        }
+        for (uint32_t k = 0; k < topK; ++k) ref_wts[k] /= ws;
+
+        rt.begin_cmd(cb, true);
+        PcOps pc{b_in.bda, b_bias.bda, b_ids.bda, b_wts.bda, b_prob.bda, 4u, 0u, nExp, topK, 1u, 0u, 0.0f, 0.0f};
+        rt.cmd_dispatch(cb, p_ops, &pc, sizeof(pc), 1u, 1u, 1u);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        const uint32_t* gpu_ids = static_cast<const uint32_t*>(b_ids.host_ptr);
+        const float*    gpu_wts = static_cast<const float*>(b_wts.host_ptr);
+        bool ids_ok = true;
+        float max_wdiff = 0.0f;
+        for (uint32_t k = 0; k < topK; ++k) {
+            if (gpu_ids[k] != ref_ids[k]) ids_ok = false;
+            max_wdiff = std::max(max_wdiff, std::fabs(gpu_wts[k] - ref_wts[k]));
+        }
+        EXPECT_TRUE(ids_ok && max_wdiff < 1e-5f,
+                    (nExp == 128u) ? "PR-A Wave32 router Mode 4 (nExp=128) exact tie-break == CPU"
+                                   : "PR-A router Mode 4 fallback (nExp=300) exact tie-break == CPU");
+        rt.free_buffer(b_prob); rt.free_buffer(b_wts); rt.free_buffer(b_ids);
+        rt.free_buffer(b_bias); rt.free_buffer(b_in);
+    }
+
+    // 2. Zero-barrier LeanAttn Stream-K split parity at ctx=600 (hd=256 F32 & hd=512 FP16)
+    auto test_lean = [&](uint32_t hd, bool fp16) {
+        const uint32_t nh = 4u, nkvh = 2u, ctx = 600u, nsplits = 5u;
+        auto b_q   = rt.alloc_buffer(nh * hd * sizeof(float), true, false);
+        auto b_kc  = rt.alloc_buffer(ctx * nkvh * hd * (fp16 ? 2u : 4u), true, false);
+        auto b_vc  = rt.alloc_buffer(ctx * nkvh * hd * (fp16 ? 2u : 4u), true, false);
+        auto b_po  = rt.alloc_buffer(nh * nsplits * hd * sizeof(float), true, false);
+        auto b_pml = rt.alloc_buffer(nh * nsplits * 2u * sizeof(float), true, false);
+        auto b_out = rt.alloc_buffer(nh * hd * sizeof(float), true, false);
+
+        float* qp = static_cast<float*>(b_q.host_ptr);
+        for (uint32_t i = 0; i < nh * hd; ++i) qp[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.25f;
+
+        auto f32_to_f16 = [](float f) -> uint16_t {
+            uint32_t bits = 0; std::memcpy(&bits, &f, 4);
+            uint32_t sign = (bits >> 16) & 0x8000u;
+            int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 112;
+            uint32_t man = bits & 0x7FFFFFu;
+            if (exp <= 0) return static_cast<uint16_t>(sign);
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13));
+        };
+        auto f16_to_f32 = [](uint16_t h) -> float {
+            uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+            uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+            uint32_t bits = (e == 0u) ? s : (s | ((e + 112u) << 23) | (m << 13));
+            float out = 0.0f; std::memcpy(&out, &bits, 4); return out;
+        };
+
+        std::vector<float> k_ref(ctx * nkvh * hd), v_ref(ctx * nkvh * hd);
+        for (size_t i = 0; i < k_ref.size(); ++i) {
+            float kv = std::cos(static_cast<float>(i) * 0.071f) * 0.3f;
+            float vv = std::sin(static_cast<float>(i) * 0.053f) * 0.4f;
+            if (fp16) {
+                uint16_t kh = f32_to_f16(kv), vh = f32_to_f16(vv);
+                static_cast<uint16_t*>(b_kc.host_ptr)[i] = kh;
+                static_cast<uint16_t*>(b_vc.host_ptr)[i] = vh;
+                k_ref[i] = f16_to_f32(kh);
+                v_ref[i] = f16_to_f32(vh);
+            } else {
+                static_cast<float*>(b_kc.host_ptr)[i] = kv;
+                static_cast<float*>(b_vc.host_ptr)[i] = vv;
+                k_ref[i] = kv;
+                v_ref[i] = vv;
+            }
+        }
+
+        rt.begin_cmd(cb, true);
+        PcLean pcl{b_q.bda, b_kc.bda, b_vc.bda, 0, 0, b_po.bda, b_pml.bda, 0, 0,
+                   nh, nkvh, hd, ctx - 1u, 1u, 0u, 0u, nsplits, 1.0f, 50.0f, 0u, 0u};
+        rt.cmd_dispatch(cb, fp16 ? p_l512 : p_l256, &pcl, sizeof(pcl), nh * nsplits, 1u, 1u);
+        rt.cmd_barrier_compute(cb);
+        PcRed pcr{b_po.bda, b_pml.bda, b_out.bda, nh, hd, nsplits, 0u};
+        rt.cmd_dispatch(cb, p_red, &pcr, sizeof(pcr), nh, 1u, 1u);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        // Exact CPU attention reference
+        float max_err = 0.0f;
+        const float* gout = static_cast<const float*>(b_out.host_ptr);
+        for (uint32_t h = 0; h < nh; ++h) {
+            uint32_t kvh = h / (nh / nkvh);
+            std::vector<float> sc(ctx);
+            float mx = -1e30f;
+            for (uint32_t p = 0; p < ctx; ++p) {
+                float dp = 0.0f;
+                for (uint32_t d = 0; d < hd; ++d) dp += qp[h * hd + d] * k_ref[(p * nkvh + kvh) * hd + d];
+                float s = 50.0f * std::tanh(dp / 50.0f);
+                sc[p] = s; mx = std::max(mx, s);
+            }
+            float ls = 0.0f;
+            for (uint32_t p = 0; p < ctx; ++p) { sc[p] = std::exp(sc[p] - mx); ls += sc[p]; }
+            for (uint32_t d = 0; d < hd; ++d) {
+                float ref = 0.0f;
+                for (uint32_t p = 0; p < ctx; ++p) ref += (sc[p] / ls) * v_ref[(p * nkvh + kvh) * hd + d];
+                max_err = std::max(max_err, std::fabs(gout[h * hd + d] - ref));
+            }
+        }
+        std::printf("  [PR-A LeanAttn hd=%u %s ctx=%u splits=%u] max_abs=%.3e\n",
+                    hd, fp16 ? "FP16" : "F32", ctx, nsplits, max_err);
+        EXPECT_TRUE(max_err < (fp16 ? 2e-3f : 1e-4f),
+                    fp16 ? "PR-A Zero-Barrier LeanAttn FP16 hd=512 ctx=600 splits=5 == CPU"
+                         : "PR-A Zero-Barrier LeanAttn F32 hd=256 ctx=600 splits=5 == CPU");
+
+        rt.free_buffer(b_out); rt.free_buffer(b_pml); rt.free_buffer(b_po);
+        rt.free_buffer(b_vc);  rt.free_buffer(b_kc);  rt.free_buffer(b_q);
+    };
+    test_lean(256u, false);
+    test_lean(512u, true);
+
+    rt.free_command_buffer(cb);
+    rt.destroy_pipeline(p_red);
+    rt.destroy_pipeline(p_l512);
+    rt.destroy_pipeline(p_l256);
+    rt.destroy_pipeline(p_ops);
+    rt.destroy();
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -2573,6 +2766,7 @@ int main() {
     test_vulkan_vs_cpu_parity();
     test_vulkan_lean_attn_and_turboquant_parity();
     test_phase_a_vulkan_prefill_kernels();
+    test_pr_a_wave32_ops_and_lean_attn_ctx1024();
 #endif
 #if STRIX_HAS_METAL && defined(__APPLE__)
     test_metal_vs_cpu_parity();

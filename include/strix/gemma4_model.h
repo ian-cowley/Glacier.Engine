@@ -83,13 +83,16 @@ struct Gemma4Config {
 
 // Host/GPU tensor descriptor for Gemma 4 weights
 struct Gemma4TensorView {
-    const uint8_t* host_ptr  = nullptr;
-    GgmlType       type      = GgmlType::F32;
-    uint64_t       ne[4]     = {1, 1, 1, 1};
-    size_t         byte_size = 0;
-    uint64_t       bda       = 0; // Optional GPU BDA when resident in Vulkan memory
+    const uint8_t* host_ptr     = nullptr;
+    GgmlType       type         = GgmlType::F32;
+    uint64_t       ne[4]        = {1, 1, 1, 1};
+    size_t         byte_size    = 0;
+    uint64_t       bda          = 0; // Optional GPU BDA when resident in Vulkan memory
+    GgmlType       vk_type      = GgmlType::F32;
+    bool           has_vk_type  = false;
 
     bool valid() const noexcept { return host_ptr != nullptr && byte_size > 0; }
+    GgmlType vk_dispatch_type() const noexcept { return has_vk_type ? vk_type : type; }
 };
 
 struct Gemma4LayerWeights {
@@ -811,6 +814,7 @@ private:
     VkComputePipeline p_gemma4_attn_{};
     VkComputePipeline p_gemma4_attn_f32_{};
     VkComputePipeline p_gemma4_attn_lean_{};
+    VkComputePipeline p_gemma4_attn_lean_256_{};
     VkComputePipeline p_gemma4_attn_reduce_{};
     VkComputePipeline p_gemma4_attn_flash_256_{};
     VkComputePipeline p_gemma4_attn_flash_512_{};
@@ -906,6 +910,7 @@ private:
     bool              vk_shaders_ready_  = false;
     bool              vk_lean_attn_active_ = false;
     bool              vk_ple_gpu_proj_   = false;
+    int32_t           vk_max_batch_      = kVkMaxBatch;
 
     void dispatch_gemma4_attn_vk(uint64_t q_bda,
                                  uint64_t k_cache_bda,
