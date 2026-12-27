@@ -2,9 +2,10 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
 
 // Deterministic GPU-side Greedy ArgMax over [batch, n_cols] -> out_ids[batch], out_vals[batch].
-// Tie-breaks by smallest column index.
+// Tie-breaks by smallest column index. Supports SIMD8/Wave32/Wave64 cleanly.
 // Dispatch: gx = batch, gy = 1, gz = 1, local_size_x = 256 (requiredSubgroupSize = 32).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -20,8 +21,8 @@ layout(push_constant) uniform PC {
     uint batch;
 } pc;
 
-shared float sVal[8];
-shared uint  sIdx[8];
+shared float sVal[32];
+shared uint  sIdx[32];
 
 void main() {
     uint b = gl_WorkGroupID.x;
@@ -55,7 +56,8 @@ void main() {
     if (t == 0u) {
         float gMax = sVal[0];
         uint  gIdx = sIdx[0];
-        for (uint j = 1u; j < 8u; j++) {
+        uint  nSg  = gl_NumSubgroups;
+        for (uint j = 1u; j < nSg; j++) {
             if (sVal[j] > gMax || (sVal[j] == gMax && sIdx[j] < gIdx)) {
                 gMax = sVal[j];
                 gIdx = sIdx[j];

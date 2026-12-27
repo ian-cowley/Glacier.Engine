@@ -40,6 +40,7 @@ layout(push_constant) uniform PC {
     uint64_t exp_slots_addr;  // [n_experts * max_per_exp] uint32
     uint64_t exp_stride;      // byte stride between experts
     uint64_t up_off_bytes;    // mode1 fused: moe_ffn * row_bytes; split: 0
+    uint64_t active_meta_addr;// unused in WMMA path (keeps uniform 128B PcGemma4MoeQ4_0Grp ABI)
     uint     K;               // multiple of 32
     uint     N;
     uint     batch;
