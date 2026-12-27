@@ -61,6 +61,120 @@ kernel void gemma4_moe_group_experts(
     exp_counts[eid] = cnt;
 }
 
+// MoE-Spec (arXiv:2602.16052) GPU-side verification-time unique-expert budgeting:
+//   - Ranks all active experts across the batch by aggregate router probability sum(W[slot]).
+//   - Enforces a hard cap of `budget = pc.x_per_slot` unique experts per layer (when 0 < budget < n_experts),
+//     plus guarantees every token retains at least its top-1 expert (slot b * top_k + 0) so no token collapses.
+//   - Zeros exp_counts[eid] for pruned experts AND zeros/renormalizes topk_wts[slot] in-place.
+//   - Threadgroup memory audit: sScore[256] (1024 B) + sKeep[256] (1024 B) = 2,048 B (<= 32 KiB cap).
+//   - Dispatch: threadgroups = (1, 1, 1), threadsPerThreadgroup = (256, 1, 1).
+constant uint kMoeSpecMaxExperts = 256u;
+constant uint kMoeSpecTgBytes    = kMoeSpecMaxExperts * (sizeof(float) + sizeof(uint));
+static_assert(kMoeSpecTgBytes == 2048u && kMoeSpecTgBytes <= 32768u,
+              "gemma4_moe_group_experts_budgeted exceeds 32 KiB TG cap");
+
+kernel void gemma4_moe_group_experts_budgeted(
+    constant Gemma4MoeGemvParams& pc [[buffer(0)]],
+    device uint*                  T  [[buffer(1)]], // topk_ids [batch * top_k] (pruned slots set to 0xFFFFFFFFu)
+    device float*                 W  [[buffer(2)]], // topk_wts [batch * top_k] (masked & renormed in-place)
+    device uint*          exp_counts [[buffer(3)]], // [n_experts]
+    device uint*          exp_slots  [[buffer(4)]], // [n_experts * max_per_exp]
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    threadgroup float sScore[kMoeSpecMaxExperts];
+    threadgroup uint  sKeep[kMoeSpecMaxExperts];
+
+    uint nExp       = min(pc.n_experts, kMoeSpecMaxExperts);
+    uint totalSlots = pc.batch * pc.top_k;
+    uint budget     = pc.x_per_slot; // 0 or >= nExp -> keep all active experts
+
+    // 1. Group active slots per expert + compute aggregate router weight per expert
+    for (uint eid = tid; eid < pc.n_experts; eid += 256u) {
+        uint cnt   = 0u;
+        float sc   = 0.0f;
+        uint base  = eid * pc.max_per_exp;
+        for (uint s = 0u; s < totalSlots; ++s) {
+            float wt = W[s];
+            if (T[s] == eid && wt > 0.0f) {
+                if (cnt < pc.max_per_exp) {
+                    exp_slots[base + cnt] = s;
+                    ++cnt;
+                }
+                sc += wt;
+            }
+        }
+        exp_counts[eid] = cnt;
+        if (eid < kMoeSpecMaxExperts) {
+            sScore[eid] = (cnt > 0u) ? sc : -1.0f;
+            sKeep[eid]  = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (budget == 0u || budget >= nExp || pc.n_experts > kMoeSpecMaxExperts) {
+        return;
+    }
+
+    // 2. Always protect every token's top-1 expert first (prevents zero-output token collapse),
+    //    then fill remaining budget slots by highest aggregate batch router probability (deterministic tie-break).
+    if (tid == 0u) {
+        uint kept = 0u;
+        for (uint b = 0u; b < pc.batch; ++b) {
+            uint e0 = T[b * pc.top_k];
+            if (e0 < nExp && sScore[e0] > 0.0f && sKeep[e0] == 0u) {
+                sKeep[e0]  = 1u;
+                sScore[e0] = -2.0f;
+                ++kept;
+            }
+        }
+        while (kept < budget) {
+            float bestS = 0.0f;
+            uint  bestE = 0xFFFFFFFFu;
+            for (uint e = 0u; e < nExp; ++e) {
+                float sc = sScore[e];
+                if (sc > bestS) {
+                    bestS = sc;
+                    bestE = e;
+                }
+            }
+            if (bestE == 0xFFFFFFFFu) break;
+            sKeep[bestE]  = 1u;
+            sScore[bestE] = -2.0f;
+            ++kept;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Zero exp_counts for pruned experts
+    for (uint eid = tid; eid < nExp; eid += 256u) {
+        if (sKeep[eid] == 0u) {
+            exp_counts[eid] = 0u;
+        }
+    }
+
+    // 4. Mask pruned topk_ids/topk_wts & renormalize kept weights per token so sum_k w[b, k] == 1.0
+    for (uint b = tid; b < pc.batch; b += 256u) {
+        uint base = b * pc.top_k;
+        float wSum = 0.0f;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            uint eid = T[base + k];
+            bool keep = (eid < nExp && sKeep[eid] != 0u);
+            float wt = keep ? W[base + k] : 0.0f;
+            if (!keep) T[base + k] = 0xFFFFFFFFu;
+            W[base + k] = wt;
+            wSum += wt;
+        }
+        if (wSum > 0.0f) {
+            float invW = 1.0f / wSum;
+            for (uint k = 0u; k < pc.top_k; ++k) {
+                W[base + k] *= invW;
+            }
+        }
+    }
+}
+
 // Deterministic weighted reduction across top_k experts (zero atomics, exact CPU summation order)
 kernel void gemma4_moe(
     constant Gemma4MoeCombineParams& pc [[buffer(0)]],

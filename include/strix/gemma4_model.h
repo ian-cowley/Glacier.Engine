@@ -94,6 +94,11 @@ struct Gemma4TensorView {
 
     bool valid() const noexcept { return host_ptr != nullptr && byte_size > 0; }
     GgmlType vk_dispatch_type() const noexcept { return has_vk_type ? vk_type : type; }
+#if STRIX_HAS_METAL
+    GgmlType mtl_type     = GgmlType::F32;
+    bool     has_mtl_type = false;
+    GgmlType mtl_dispatch_type() const noexcept { return has_mtl_type ? mtl_type : type; }
+#endif
 };
 
 struct Gemma4LayerWeights {
@@ -429,6 +434,7 @@ struct Gemma4MtpState {
     MetalBufferRef mtl_assist_ffn_out{};
     MetalBufferRef mtl_assist_out_norm{};
     MetalBufferRef mtl_assist_h_next{};
+    MetalBufferRef mtl_assist_argmax_out{};
     bool           mtl_ready = false;
 #endif
 
@@ -491,6 +497,8 @@ public:
     bool has_vulkan() const noexcept { return vk_active_; }
     bool has_vulkan_direct_moe() const noexcept { return vk_all_moe_direct_; }
     bool has_metal() const noexcept { return mtl_active_; }
+    bool has_metal_direct_moe() const noexcept { return mtl_all_moe_direct_; }
+    bool has_metal_htq2_moe() const noexcept { return mtl_all_moe_htq2_; }
     bool has_vulkan_verify_shaders() const noexcept { return vk_shaders_ready_; }
     Gemma4KvMemoryStats kv_memory_stats() const noexcept;
     const char* execution_backend() const noexcept {
@@ -1030,7 +1038,15 @@ private:
         MetalBufferRef ffn_up_exps{};
         MetalBufferRef ffn_down_exps{};
         MetalBufferRef ffn_down_exps_scale{};
-        bool           mtl_direct_moe = false;
+        MetalBufferRef mtl_strixe2_experts{};
+        MetalBufferRef mtl_fq_pl{};
+        MetalBufferRef mtl_fq_pr{};
+        uint64_t       strixe2_exp_stride         = 0;
+        uint32_t       flatquant_kron_m           = 0;
+        uint32_t       flatquant_kron_n           = 0;
+        bool           strixe2_flatquant_absorbed = false;
+        bool           mtl_htq2_moe               = false;
+        bool           mtl_direct_moe             = false;
     };
     bool dispatch_gemv_mtl(void* enc,
                            void* cmd_buf,
@@ -1137,6 +1153,7 @@ private:
     MetalComputePipeline mp_gemv_q8_0_{};
     MetalComputePipeline mp_moe_combine_{};
     MetalComputePipeline mp_moe_group_{};
+    MetalComputePipeline mp_moe_group_budgeted_{};
     MetalComputePipeline mp_moe_f32_{};
     MetalComputePipeline mp_moe_bf16_{};
     MetalComputePipeline mp_moe_q4_0_{};
@@ -1151,6 +1168,8 @@ private:
     MetalComputePipeline mp_strixe2_htq2_gemv_{};
     MetalComputePipeline mp_strixe2_htq2_moe_swiglu_{};
     MetalComputePipeline mp_strixe2_htq2_moe_down_{};
+    MetalComputePipeline mp_strixe2_htq2_gemma4_geglu_{};
+    MetalComputePipeline mp_strixe2_htq2_gemma4_down_{};
     MetalBufferRef       mtl_output_norm_{};
     MetalBufferRef       mtl_rope_freqs_{};
     MetalBufferRef       mtl_output_weight_{};
@@ -1182,6 +1201,7 @@ private:
     MetalBufferRef       mtl_topk_wts_{};
     MetalBufferRef       mtl_moe_exp_counts_{};
     MetalBufferRef       mtl_moe_exp_slots_{};
+    MetalBufferRef       mtl_moe_htq2_x_{};
     MetalBufferRef       mtl_moe_sg_{};
     MetalBufferRef       mtl_moe_su_{};
     MetalBufferRef       mtl_moe_gu_{};
@@ -1205,6 +1225,7 @@ private:
 #endif
     bool              mtl_active_         = false;
     bool              mtl_all_moe_direct_ = false;
+    bool              mtl_all_moe_htq2_   = false;
     bool              mtl_kv_fp16_        = false;
     bool              mtl_kv_tq3_         = false;
 

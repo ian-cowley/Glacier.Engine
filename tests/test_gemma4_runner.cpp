@@ -1217,6 +1217,70 @@ void test_metal_vs_cpu_parity() {
                         "Strata/Fate tight-budget Metal MoE parity, hits & Fate prefetch active");
         }
     }
+
+    // Verify Metal 4 MoDES Top-P parity (Metal == CPU) and MoE-Spec verify-only gating (prefill unpruned!)
+    {
+        const auto q40_bytes = build_q4_0_moe_gemma4_gguf(vf);
+        strix::Gemma4LoadOptions opts_cpu{};
+        opts_cpu.force_cpu   = true;
+        opts_cpu.max_seq_len = 64;
+        opts_cpu.max_batch   = 16;
+        opts_cpu.modes_top_p = 0.70f;
+
+        strix::Gemma4LoadOptions opts_mtl = opts_cpu;
+        opts_mtl.force_cpu = false;
+
+        strix::Gemma4Runner cpu_m, mtl_m;
+        std::string err;
+        EXPECT_TRUE(cpu_m.init_from_buffer(opts_cpu, q40_bytes.data(), q40_bytes.size(), &err), "MoDES CPU init");
+        EXPECT_TRUE(mtl_m.init_from_buffer(opts_mtl, q40_bytes.data(), q40_bytes.size(), &err), "MoDES Metal init");
+        if (mtl_m.has_metal()) {
+            const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+            std::vector<float> lc(cpu_m.config().vocab_size), lm(mtl_m.config().vocab_size);
+            EXPECT_TRUE(cpu_m.prefill(prompt, 6, 0, lc.data(), true), "MoDES CPU prefill");
+            EXPECT_TRUE(mtl_m.prefill(prompt, 6, 0, lm.data(), true), "MoDES Metal prefill");
+            const double cos_modes = cosine_sim(lc.data(), lm.data(), lc.size());
+            const int32_t gc = cpu_m.forward_single(vf.tok_world, 6, lc.data(), true);
+            const int32_t gm = mtl_m.forward_single(vf.tok_world, 6, lm.data(), true);
+            std::printf("  [Metal MoDES tau=0.70] prefill cos=%.6f greedy cpu=%d mtl=%d\n", cos_modes, gc, gm);
+            EXPECT_TRUE(cos_modes >= 0.9999 && gc == gm, "Metal MoDES Top-P matches CPU parity");
+        }
+
+        // MoE-Spec: prefill MUST remain 100% unpruned (identical to baseline), tree verify runs cleanly
+        strix::Gemma4LoadOptions opts_base{};
+        opts_base.force_cpu   = false;
+        opts_base.max_seq_len = 64;
+        opts_base.max_batch   = 16;
+        strix::Gemma4LoadOptions opts_spec = opts_base;
+        opts_spec.moe_spec_budget = 2;
+
+        strix::Gemma4Runner mtl_base, mtl_spec;
+        EXPECT_TRUE(mtl_base.init_from_buffer(opts_base, q40_bytes.data(), q40_bytes.size(), &err), "MoE-Spec base Metal init");
+        EXPECT_TRUE(mtl_spec.init_from_buffer(opts_spec, q40_bytes.data(), q40_bytes.size(), &err), "MoE-Spec budgeted Metal init");
+        if (mtl_base.has_metal() && mtl_spec.has_metal()) {
+            EXPECT_TRUE(mtl_base.has_metal_direct_moe() && mtl_spec.has_metal_direct_moe(), "Metal direct MoE active");
+            const int32_t prompt[6] = {vf.bos_id, vf.turn_id, vf.tok_user, vf.tok_hello, vf.turn_end_id, vf.turn_id};
+            std::vector<float> lb(mtl_base.config().vocab_size), ls(mtl_spec.config().vocab_size);
+            EXPECT_TRUE(mtl_base.prefill(prompt, 6, 0, lb.data(), true), "MoE-Spec base prefill");
+            EXPECT_TRUE(mtl_spec.prefill(prompt, 6, 0, ls.data(), true), "MoE-Spec budgeted prefill");
+            float prefill_diff = 0.0f;
+            for (size_t i = 0; i < lb.size(); ++i) prefill_diff = std::max(prefill_diff, std::fabs(lb[i] - ls[i]));
+            std::printf("  [Metal MoE-Spec budget=2] prefill max_diff=%.3e (must be 0)\n", prefill_diff);
+            EXPECT_TRUE(prefill_diff <= 1e-6f, "Metal MoE-Spec never prunes prompt prefill");
+
+            strix::DraftTree tree{};
+            tree.num_nodes = 4;
+            tree.token_ids[0] = vf.tok_model; tree.parent_idx[0] = -1; tree.depth[0] = 0;
+            tree.token_ids[1] = 20;           tree.parent_idx[1] = 0;  tree.depth[1] = 1;
+            tree.token_ids[2] = 21;           tree.parent_idx[2] = 1;  tree.depth[2] = 2;
+            tree.token_ids[3] = 22;           tree.parent_idx[3] = 2;  tree.depth[3] = 3;
+            tree.rebuild_masks();
+            EXPECT_TRUE(mtl_spec.forward_verify_tree(tree, 6, true), "Metal MoE-Spec tree verify succeeds");
+            bool all_fin = true;
+            for (float v : mtl_spec.logits_buffer()) { if (!std::isfinite(v)) { all_fin = false; break; } }
+            EXPECT_TRUE(all_fin, "Metal MoE-Spec tree verify logits finite");
+        }
+    }
 }
 #endif
 
