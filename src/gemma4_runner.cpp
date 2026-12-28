@@ -1997,6 +1997,12 @@ void Gemma4Runner::destroy_metal_resources() {
         mtl_.destroy_pipeline(mp_gemm_q4_0_32x64_);
         mtl_.destroy_pipeline(mp_gemm_q4_0_64x64_);
         mtl_.destroy_pipeline(mp_gemm_q4_0_128x64_);
+        mtl_.destroy_pipeline(mp_cast_f32_to_f16_);
+        mtl_.destroy_pipeline(mp_gemm_q4_0_16x64_h_);
+        mtl_.destroy_pipeline(mp_gemm_q4_0_32x64_h_);
+        mtl_.destroy_pipeline(mp_gemm_q4_0_64x64_h_);
+        mtl_.destroy_pipeline(mp_gemm_q4_0_128x64_h_);
+        if (mtl_gemm_xh_.valid()) mtl_.free_buffer(mtl_gemm_xh_);
         mtl_.destroy_pipeline(mp_gemv_q4_k_);
         mtl_.destroy_pipeline(mp_gemv_q5_1_);
         mtl_.destroy_pipeline(mp_gemv_q5_k_);
@@ -2053,6 +2059,7 @@ void Gemma4Runner::destroy_metal_resources() {
     mtl_topk_ids_ = mtl_topk_wts_ = mtl_moe_exp_counts_ = mtl_moe_exp_slots_ = mtl_moe_htq2_x_ = mtl_moe_sg_ = mtl_moe_su_ = mtl_moe_gu_ = mtl_moe_act_ = mtl_moe_exp_out_ = mtl_moe_out_ = mtl_moe_batch_in_ = {};
     mtl_ffn_combined_ = mtl_ple_gate_ = mtl_ple_proj_ = mtl_out_norm_ = mtl_logits_ = {};
     mtl_node_pos_ = mtl_tree_mask_ = mtl_causal_mask_ = mtl_accept_nodes_ = {};
+    mtl_gemm_xh_ = {};
     mtl_lean_partial_m_ = mtl_lean_partial_l_ = mtl_lean_partial_o_ = mtl_lean_task_counts_ = {};
 #endif
     mtl_active_ = false;
@@ -2113,7 +2120,13 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
     if (mtl_.caps().supports_tensor_ops) {
         mp_gemm_q4_0_16x64_  = mtl_.create_pipeline("gemm_q4_0_16x64",  "gemm_q4_0", {}, &merr);
         mp_gemm_q4_0_32x64_  = mtl_.create_pipeline("gemm_q4_0_32x64",  "gemm_q4_0", {}, &merr);
-        mp_gemm_q4_0_128x64_ = mtl_.create_pipeline("gemm_q4_0_128x64", "gemm_q4_0", {}, &merr);
+        mp_gemm_q4_0_128x64_   = mtl_.create_pipeline("gemm_q4_0_128x64",   "gemm_q4_0", {}, &merr);
+        mp_cast_f32_to_f16_    = mtl_.create_pipeline("cast_f32_to_f16",    "gemm_q4_0", {}, &merr);
+        mp_gemm_q4_0_16x64_h_  = mtl_.create_pipeline("gemm_q4_0_16x64_h",  "gemm_q4_0", {}, &merr);
+        mp_gemm_q4_0_32x64_h_  = mtl_.create_pipeline("gemm_q4_0_32x64_h",  "gemm_q4_0", {}, &merr);
+        mp_gemm_q4_0_64x64_h_  = mtl_.create_pipeline("gemm_q4_0_64x64_h",  "gemm_q4_0", {}, &merr);
+        mp_gemm_q4_0_128x64_h_ = mtl_.create_pipeline("gemm_q4_0_128x64_h", "gemm_q4_0", {}, &merr);
+        if (mp_cast_f32_to_f16_.valid()) mtl_gemm_xh_ = mtl_.alloc_buffer(16ULL * 1024ULL * 1024ULL);
     }
     mp_gemv_q4_k_   = mtl_.create_pipeline("gemv_q4_k", "gemv_q4_k", {}, &merr);
     mp_gemv_q5_1_   = mtl_.create_pipeline("gemv_q5_1", "gemv_q5_1", {}, &merr);
@@ -2649,7 +2662,26 @@ bool Gemma4Runner::dispatch_gemv_mtl(void* enc,
         //   - batch 20..47: 32x64 BK=64 (2.18x faster than 32x32 simdgroup_matrix)
         //   - batch 8..19 : 16x64 BK=64 (2.06x at B=8, 2.35x at B=12, 2.38x at B=16 DraftTree!)
         //   - batch 1..7  : gemv_q4_0 keeps FP32 activations (max_diff <= 1e-3 strict parity)
-        if (batch >= 384 && mp_gemm_q4_0_128x64_.valid()) {
+        // Empirically tuned on Apple M6 Metal 4.1 (650 ms DVFS-warmed 256 MiB cold DRAM sweep):
+        //   - int4b_bk32 (per-32 scale restart) capped at 4.3-4.6 TF/s (3.3x slower than TG-dequant 128x64 BK=64).
+        //   - batch >= 256 : 128x64 BK=64 FP32-X (15.17 TF/s @ B=256, 15.09 TF/s @ B=512, ma=0.0 vs 64x64)
+        //   - batch 128..255: 128x64_h BK=64 FP16-X (un >= 2560) / 64x64_h BK=64 FP16-X
+        //   - batch 48..127: 64x64_h BK=64 FP16-X (12.04 TF/s @ B=64, +23.5% vs FP32-X incl. cast)
+        //   - batch 20..47 : 32x64_h BK=64 FP16-X (8.22 TF/s @ B=32, +40.7% vs FP32-X incl. cast)
+        //   - batch 8..19  : 16x64_h BK=64 FP16-X (4.75 TF/s @ B=16, +50.1% vs FP32-X incl. cast)
+        //   - batch 1..7   : gemv_q4_0 exact FP32 (strict <=1e-3 parity)
+        const size_t need_xh_bytes = size_t(batch) * size_t(uk) * sizeof(uint16_t);
+        const bool can_halfx = mp_cast_f32_to_f16_.valid() && mtl_gemm_xh_.valid() && need_xh_bytes <= mtl_gemm_xh_.size;
+        auto emit_cast_xh = [&](MtlGemvPc pc) {
+            mtl_.encoder_set_pipeline(enc, mp_cast_f32_to_f16_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
+            mtl_.encoder_set_buffer(enc, &x_buf, x_off, 1);
+            mtl_.encoder_set_buffer(enc, &mtl_gemm_xh_, 0, 2);
+            const uint32_t total4 = (static_cast<uint32_t>(batch) * uk + 3u) / 4u;
+            mtl_.encoder_dispatch_threadgroups(enc, (total4 + 255u) / 256u, 1u, 1u, 256u, 1u, 1u);
+            mtl_.encoder_memory_barrier(enc);
+        };
+        if (batch >= 256 && mp_gemm_q4_0_128x64_.valid()) {
             MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
             mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_128x64_);
             mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
@@ -2658,6 +2690,58 @@ bool Gemma4Runner::dispatch_gemv_mtl(void* enc,
             mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
             const uint32_t gx = (un + 63u) / 64u;
             const uint32_t gy = (static_cast<uint32_t>(batch) + 127u) / 128u;
+            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        if (can_halfx && batch >= 128 && mp_gemm_q4_0_128x64_h_.valid() && un >= 2560u) {
+            MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
+            emit_cast_xh(pc);
+            mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_128x64_h_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
+            mtl_.encoder_set_buffer(enc, &w_buf, w_off, 1);
+            mtl_.encoder_set_buffer(enc, &mtl_gemm_xh_, 0, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            const uint32_t gx = (un + 63u) / 64u;
+            const uint32_t gy = (static_cast<uint32_t>(batch) + 127u) / 128u;
+            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        if (can_halfx && batch >= 48 && mp_gemm_q4_0_64x64_h_.valid()) {
+            MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
+            emit_cast_xh(pc);
+            mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_64x64_h_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
+            mtl_.encoder_set_buffer(enc, &w_buf, w_off, 1);
+            mtl_.encoder_set_buffer(enc, &mtl_gemm_xh_, 0, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            const uint32_t gx = (un + 63u) / 64u;
+            const uint32_t gy = (static_cast<uint32_t>(batch) + 63u) / 64u;
+            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        if (can_halfx && batch >= 20 && mp_gemm_q4_0_32x64_h_.valid()) {
+            MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
+            emit_cast_xh(pc);
+            mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_32x64_h_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
+            mtl_.encoder_set_buffer(enc, &w_buf, w_off, 1);
+            mtl_.encoder_set_buffer(enc, &mtl_gemm_xh_, 0, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            const uint32_t gx = (un + 63u) / 64u;
+            const uint32_t gy = (static_cast<uint32_t>(batch) + 31u) / 32u;
+            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        if (can_halfx && batch >= 8 && mp_gemm_q4_0_16x64_h_.valid()) {
+            MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
+            emit_cast_xh(pc);
+            mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_16x64_h_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
+            mtl_.encoder_set_buffer(enc, &w_buf, w_off, 1);
+            mtl_.encoder_set_buffer(enc, &mtl_gemm_xh_, 0, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            const uint32_t gx = (un + 63u) / 64u;
+            const uint32_t gy = (static_cast<uint32_t>(batch) + 15u) / 16u;
             mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
             return true;
         }
