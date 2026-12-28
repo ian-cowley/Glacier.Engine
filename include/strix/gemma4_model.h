@@ -210,6 +210,7 @@ struct Gemma4LoadOptions {
     float       modes_top_p           = 0.0f; // Opt-in MoDES (arXiv:2511.15690) router top-p expert skipping (0=off)
     bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan/Metal (2x smaller than F32 on top of SWA ring)
     bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Vulkan/Metal (~5.1-5.2x smaller than FP16)
+    bool        use_tq3_key_centering = false; // Opt-in per-head Key mean centering for TQ3 (exact softmax shift invariance when softcap==0)
     bool        force_cpu             = false;
 };
 

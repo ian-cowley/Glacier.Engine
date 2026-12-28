@@ -177,6 +177,7 @@ set(STRIX_CORE_SOURCES
     src/ple_engram.cpp
     src/tokenizer.cpp
     src/expert_memory_manager.cpp
+    src/exact_bithead.cpp
 )
 
 add_library(strix_core STATIC ${STRIX_CORE_SOURCES})
@@ -513,6 +514,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_dispatch_policy.cpp")
     endif()
     target_link_libraries(test_vk_dispatch_policy PRIVATE strix_core Threads::Threads)
     add_test(NAME test_vk_dispatch_policy COMMAND test_vk_dispatch_policy)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pr1_upgrades.cpp")
+    enable_testing()
+    add_executable(test_pr1_upgrades tests/test_pr1_upgrades.cpp)
+    target_include_directories(test_pr1_upgrades PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_pr1_upgrades PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_pr1_upgrades PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_pr1_upgrades PRIVATE strix_core Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_pr1_upgrades strix_shaders)
+    endif()
+    add_test(NAME test_pr1_upgrades COMMAND test_pr1_upgrades)
 endif()
 
 if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_draft_tree_speculation.cpp")

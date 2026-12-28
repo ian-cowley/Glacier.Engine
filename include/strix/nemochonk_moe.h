@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #if defined(_WIN32)
   #if defined(STRIX_BUILD_SHARED)
@@ -25,8 +26,70 @@ inline constexpr float kMistral5RoutedScale = 3.1600000858306885f;
 inline constexpr float kMistral5ReluClamp = 16.0f;
 inline constexpr uint64_t kMistral5HeaderBytes = 4096ull;
 inline constexpr uint32_t kMistral5ExpertStrideBytes = 2162688u;
+inline constexpr uint32_t kMistral5ExpertStride2Bytes = 1769472u; // 2+2 bpw (HTQ2+HTQ2)
 inline constexpr uint64_t kMistral5ExpectedFileBytes =
     kMistral5HeaderBytes + static_cast<uint64_t>(kMistral5NumExperts) * kMistral5ExpertStrideBytes;
+
+struct NemochonkSlotPoolPlan {
+    uint64_t hi_stride_bytes       = 0;
+    uint64_t lo_stride_bytes       = 0;
+    uint32_t hi_layers             = 0;
+    uint32_t lo_layers             = 0;
+    uint32_t experts_per_layer     = 0;
+    uint64_t uniform_pool_bytes    = 0;
+    uint64_t two_bucket_pool_bytes = 0;
+    uint64_t reclaimed_bytes       = 0;
+    uint64_t bda_table_meta_bytes  = 0;
+    std::vector<uint8_t> layer_bucket; // 0 = hi stride, 1 = lo stride
+    bool is_mixed() const noexcept { return lo_layers > 0u && hi_stride_bytes > lo_stride_bytes; }
+};
+
+inline NemochonkSlotPoolPlan compute_nemochonk_slot_pool_plan(
+    const std::vector<uint32_t>& layer_strides,
+    uint32_t experts_per_layer) {
+    NemochonkSlotPoolPlan plan{};
+    plan.experts_per_layer = experts_per_layer;
+    if (layer_strides.empty() || experts_per_layer == 0u) return plan;
+
+    uint64_t hi = 0ULL;
+    uint64_t lo = UINT64_MAX;
+    for (uint32_t raw : layer_strides) {
+        if (raw == 0u) continue;
+        const uint64_t aligned = (static_cast<uint64_t>(raw) + 255ULL) & ~255ULL;
+        if (aligned > hi) hi = aligned;
+        if (aligned < lo) lo = aligned;
+    }
+    if (hi == 0ULL) return plan;
+
+    uint64_t lo_bucket_max = 0ULL;
+    plan.layer_bucket.assign(layer_strides.size(), 0u);
+    for (size_t i = 0; i < layer_strides.size(); ++i) {
+        if (layer_strides[i] == 0u) continue;
+        const uint64_t aligned = (static_cast<uint64_t>(layer_strides[i]) + 255ULL) & ~255ULL;
+        if (hi > lo && aligned < hi) {
+            plan.layer_bucket[i] = 1u;
+            if (aligned > lo_bucket_max) lo_bucket_max = aligned;
+            plan.lo_layers++;
+        } else {
+            plan.layer_bucket[i] = 0u;
+            plan.hi_layers++;
+        }
+    }
+
+    plan.hi_stride_bytes = hi;
+    plan.lo_stride_bytes = (plan.lo_layers > 0u) ? lo_bucket_max : hi;
+    const uint64_t n_exp = static_cast<uint64_t>(experts_per_layer);
+    const uint64_t total_layers = static_cast<uint64_t>(plan.hi_layers) + static_cast<uint64_t>(plan.lo_layers);
+    plan.uniform_pool_bytes = total_layers * n_exp * plan.hi_stride_bytes;
+    plan.two_bucket_pool_bytes =
+        static_cast<uint64_t>(plan.hi_layers) * n_exp * plan.hi_stride_bytes +
+        static_cast<uint64_t>(plan.lo_layers) * n_exp * plan.lo_stride_bytes;
+    plan.reclaimed_bytes = (plan.uniform_pool_bytes >= plan.two_bucket_pool_bytes)
+        ? (plan.uniform_pool_bytes - plan.two_bucket_pool_bytes)
+        : 0ULL;
+    plan.bda_table_meta_bytes = total_layers * n_exp * sizeof(uint64_t);
+    return plan;
+}
 
 inline constexpr uint32_t kMistral5FlagHasUpInvS = 1u;
 

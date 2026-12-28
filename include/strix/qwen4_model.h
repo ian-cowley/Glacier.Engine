@@ -113,6 +113,7 @@ struct RuntimeOptions {
     bool        use_shortlist_lmhead = true;  // 16K Q4_K shadow lm_head for MTP draft steps
     bool        use_cpu_shortlist    = false; // A/B toggle: Zen 5 L3 140us vs 890M Vulkan 197us
     bool        use_csv_svd          = false; // Exact CSV-SVD branch-and-bound verify lm_head
+    bool        use_exact_bithead    = false; // ExactBitHead v2 (M=32 outlier-split + b_hi=4 + FP16-ceil CS_1)
     bool        use_prerecorded_cb   = true;  // Pre-recorded single-token BDA command buffer
     std::string shortlist_path;               // strix_shortlist_16k.bin
     std::string csv_svd_path;                 // strix_csv_svd.bin

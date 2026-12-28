@@ -702,6 +702,26 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     };
 
     const bool ext_coop_mat = has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    const bool ext_host_mem = has_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    caps_.has_host_cached_mem_type = false;
+    for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+        if ((mem_props_.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u) {
+            caps_.has_host_cached_mem_type = true;
+            break;
+        }
+    }
+    caps_.has_ext_external_memory_host = ext_host_mem;
+    if (ext_host_mem) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{};
+        hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &hp;
+        vkGetPhysicalDeviceProperties2(phys_dev_, &p2);
+        if (hp.minImportedHostPointerAlignment > 0) {
+            caps_.min_imported_host_ptr_align = hp.minImportedHostPointerAlignment;
+        }
+    }
 
     // Query Vulkan 1.2 + 1.3 + Cooperative Matrix features
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_feat{};
@@ -828,6 +848,10 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     if (en_cm.cooperativeMatrix) {
         enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     }
+    const bool enable_ext_host = ext_host_mem && !caps_.has_host_cached_mem_type;
+    if (enable_ext_host) {
+        enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
 
     float q_prio = 1.0f;
     std::vector<VkDeviceQueueCreateInfo> queue_cis;
@@ -942,6 +966,19 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     vkCreatePipelineCache(device_, &cache_ci, nullptr, &pipe_cache_);
 
     default_fence_ = create_fence(false);
+
+    // When the driver exposes zero VK_MEMORY_PROPERTY_HOST_CACHED_BIT memory types (e.g. Mesa RADV 26.2.8),
+    // verify VK_EXT_external_memory_host bit-exact GPU<->CPU coherency once command pool & queue exist.
+    caps_.ext_host_coherent_verified = false;
+    caps_.ext_host_mem_type_idx = UINT32_MAX;
+    if (enable_ext_host) {
+        const char* dis_env = std::getenv("STRIX_DISABLE_EXT_HOST");
+        const bool disabled = dis_env && (dis_env[0] == '1' || dis_env[0] == 't' || dis_env[0] == 'T' ||
+                                          dis_env[0] == 'y' || dis_env[0] == 'Y');
+        if (!disabled) {
+            (void)verify_ext_host_coherency();
+        }
+    }
     return true;
 }
 
@@ -1043,6 +1080,12 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached, bool device_
 
     size_t alloc_sz = (bytes >= kHugePageAlign) ? align_up(bytes, kHugePageAlign) : align_up(bytes, 256);
 
+    const bool use_dev_only = device_only && !caps_.has_large_rebar_uma;
+    if (host_cached && !use_dev_only && !caps_.has_host_cached_mem_type && caps_.ext_host_coherent_verified) {
+        VkBufferRef imp = alloc_imported_host_buffer(alloc_sz);
+        if (imp.valid()) return imp;
+    }
+
     VkBufferCreateInfo bci{};
     bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size        = alloc_sz;
@@ -1066,8 +1109,6 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached, bool device_
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, ref.buffer, &req);
-
-    const bool use_dev_only = device_only && !caps_.has_large_rebar_uma;
 
     uint32_t candidates[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
     uint32_t n_cand = 0;
@@ -1181,7 +1222,7 @@ void VkRuntime::free_buffer(VkBufferRef& ref) {
         return;
     }
     if (ref.memory != VK_NULL_HANDLE) {
-        if (ref.host_ptr) {
+        if (ref.host_ptr && !ref.imported_host_ptr) {
             vkUnmapMemory(device_, ref.memory);
         }
         vkFreeMemory(device_, ref.memory, nullptr);
@@ -1189,7 +1230,258 @@ void VkRuntime::free_buffer(VkBufferRef& ref) {
     if (ref.buffer != VK_NULL_HANDLE) {
         vkDestroyBuffer(device_, ref.buffer, nullptr);
     }
+    if (ref.imported_host_ptr) {
+#if defined(_WIN32)
+        _aligned_free(ref.imported_host_ptr);
+#else
+        std::free(ref.imported_host_ptr);
+#endif
+    }
     ref = {};
+}
+
+VkBufferRef VkRuntime::alloc_imported_host_buffer(size_t alloc_sz) {
+    VkBufferRef ref{};
+    if (device_ == VK_NULL_HANDLE || caps_.ext_host_mem_type_idx == UINT32_MAX || alloc_sz == 0) {
+        return ref;
+    }
+
+    VkExternalMemoryBufferCreateInfo emb{};
+    emb.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    VkBufferCreateInfo bci{};
+    bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext       = &emb;
+    bci.size        = alloc_sz;
+    bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    const uint32_t concurrent_qfs[2] = {queue_family_, transfer_queue_family_};
+    if (has_dedicated_transfer_queue_ && transfer_queue_family_ != queue_family_) {
+        bci.sharingMode           = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices   = concurrent_qfs;
+    } else {
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+
+    if (vkCreateBuffer(device_, &bci, nullptr, &ref.buffer) != VK_SUCCESS) {
+        return {};
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, ref.buffer, &req);
+
+    // Verify selected memory type is compatible with buffer requirements before host import.
+    if ((req.memoryTypeBits & (1u << caps_.ext_host_mem_type_idx)) == 0u) {
+        vkDestroyBuffer(device_, ref.buffer, nullptr);
+        return {};
+    }
+
+    // Allocate host backing strictly respecting max(minImportedHostPointerAlignment, req.alignment)
+    // and max(alloc_sz, req.size) rounded up to final_align (prevents OOB import / VUID-01751).
+    const size_t min_align   = std::max<size_t>(4096ULL, static_cast<size_t>(caps_.min_imported_host_ptr_align));
+    const size_t final_align = std::max<size_t>(min_align, static_cast<size_t>(req.alignment));
+    const size_t final_sz    = align_up(std::max<size_t>(alloc_sz, static_cast<size_t>(req.size)), final_align);
+
+    void* ptr = nullptr;
+#if defined(_WIN32)
+    ptr = _aligned_malloc(final_sz, final_align);
+#else
+    if (posix_memalign(&ptr, final_align, final_sz) != 0) ptr = nullptr;
+#endif
+    if (!ptr) {
+        vkDestroyBuffer(device_, ref.buffer, nullptr);
+        return {};
+    }
+    std::memset(ptr, 0, final_sz);
+
+    auto free_raw = [&]() {
+#if defined(_WIN32)
+        _aligned_free(ptr);
+#else
+        std::free(ptr);
+#endif
+    };
+
+    VkImportMemoryHostPointerInfoEXT imp{};
+    imp.sType        = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.handleType   = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = ptr;
+
+    VkMemoryAllocateFlagsInfo flags_info{};
+    flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags_info.pNext = &imp;
+    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext           = &flags_info;
+    mai.allocationSize  = final_sz;
+    mai.memoryTypeIndex = caps_.ext_host_mem_type_idx;
+
+    if (vkAllocateMemory(device_, &mai, nullptr, &ref.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(device_, ref.buffer, ref.memory, 0) != VK_SUCCESS) {
+        if (ref.memory != VK_NULL_HANDLE) vkFreeMemory(device_, ref.memory, nullptr);
+        vkDestroyBuffer(device_, ref.buffer, nullptr);
+        free_raw();
+        return {};
+    }
+
+    VkBufferDeviceAddressInfo bda_info{};
+    bda_info.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bda_info.buffer = ref.buffer;
+    ref.bda               = pfn_get_bda_(device_, &bda_info);
+    ref.host_ptr          = ptr;
+    ref.imported_host_ptr = ptr;
+    ref.size              = alloc_sz;
+    ref.offset            = 0;
+    ref.mem_type_idx      = caps_.ext_host_mem_type_idx;
+    ref.is_suballoc       = false;
+    return ref;
+}
+
+bool VkRuntime::verify_ext_host_coherency() {
+    if (device_ == VK_NULL_HANDLE || cmd_pool_ == VK_NULL_HANDLE || !caps_.has_ext_external_memory_host) {
+        return false;
+    }
+    const size_t align = std::max<size_t>(4096ULL, static_cast<size_t>(caps_.min_imported_host_ptr_align));
+    const size_t test_sz = align_up(65536ULL, align);
+    void* ptr = nullptr;
+#if defined(_WIN32)
+    ptr = _aligned_malloc(test_sz, align);
+#else
+    if (posix_memalign(&ptr, align, test_sz) != 0) ptr = nullptr;
+#endif
+    if (!ptr) return false;
+    auto free_raw = [&]() {
+#if defined(_WIN32)
+        _aligned_free(ptr);
+#else
+        std::free(ptr);
+#endif
+    };
+
+    auto pfn_props = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+        vkGetDeviceProcAddr(device_, "vkGetMemoryHostPointerPropertiesEXT"));
+    uint32_t prop_bits = 0u;
+    if (pfn_props) {
+        VkMemoryHostPointerPropertiesEXT mhp{};
+        mhp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+        if (pfn_props(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &mhp) == VK_SUCCESS) {
+            prop_bits = mhp.memoryTypeBits;
+        }
+    }
+
+    VkExternalMemoryBufferCreateInfo emb{};
+    emb.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    VkBufferCreateInfo bci{};
+    bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext       = &emb;
+    bci.size        = test_sz;
+    bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {
+        free_raw();
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, buf, &req);
+    vkDestroyBuffer(device_, buf, nullptr);
+
+    // Candidate memory types: prefer driver-reported intersection first; if Mesa RADV 26.2.8
+    // returns memoryTypeBits==0x0 from vkGetMemoryHostPointerPropertiesEXT, probe DEVICE_LOCAL
+    // / HOST_VISIBLE candidates with a real bit-exact GPU->CPU and CPU->GPU coherency check.
+    std::vector<uint32_t> cands;
+    const uint32_t inter = req.memoryTypeBits & prop_bits;
+    if (inter != 0u) {
+        for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+            if ((inter & (1u << i)) != 0u) cands.push_back(i);
+        }
+    } else {
+        for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) != 0u) cands.push_back(i);
+        }
+    }
+    free_raw();
+
+    // Scratch standard buffer for CPU->GPU round-trip verification
+    VkBufferRef scratch = alloc_buffer(test_sz, /*host_cached=*/false, /*device_only=*/false);
+    if (!scratch.valid() || !scratch.host_ptr) {
+        if (scratch.valid()) free_buffer(scratch);
+        return false;
+    }
+
+    VkCommandBuffer cb = alloc_command_buffer();
+    VkFence fence = create_fence(false);
+    if (cb == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) {
+        if (cb != VK_NULL_HANDLE) free_command_buffer(cb);
+        if (fence != VK_NULL_HANDLE) destroy_fence(fence);
+        free_buffer(scratch);
+        return false;
+    }
+
+    bool ok = false;
+    for (uint32_t mt : cands) {
+        caps_.ext_host_mem_type_idx = mt;
+        VkBufferRef test = alloc_imported_host_buffer(test_sz);
+        if (!test.valid()) continue;
+
+        auto* p32 = static_cast<uint32_t*>(test.host_ptr);
+        const size_t n32 = test_sz / sizeof(uint32_t);
+        std::memset(p32, 0x11, test_sz);
+
+        // 1. GPU->CPU coherency: GPU fills 0xDEADBEEF, CPU reads directly from imported host pointer
+        begin_cmd(cb, true);
+        vkCmdFillBuffer(cb, test.buffer, 0, test_sz, 0xDEADBEEFu);
+        cmd_barrier_host_read(cb);
+        end_cmd(cb);
+        submit_and_wait(cb, fence);
+        bool g2c = true;
+        for (size_t i = 0; i < n32; ++i) {
+            if (p32[i] != 0xDEADBEEFu) { g2c = false; break; }
+        }
+
+        // 2. CPU->GPU coherency: CPU writes 0xCAFEBABE, GPU copies into scratch, CPU checks scratch
+        bool c2g = false;
+        if (g2c) {
+            for (size_t i = 0; i < n32; ++i) p32[i] = 0xCAFEBABEu;
+            std::memset(scratch.host_ptr, 0, test_sz);
+            begin_cmd(cb, true);
+            VkBufferCopy cp{0, 0, test_sz};
+            vkCmdCopyBuffer(cb, test.buffer, scratch.buffer, 1, &cp);
+            cmd_barrier_host_read(cb);
+            end_cmd(cb);
+            submit_and_wait(cb, fence);
+            auto* s32 = static_cast<const uint32_t*>(scratch.host_ptr);
+            c2g = true;
+            for (size_t i = 0; i < n32; ++i) {
+                if (s32[i] != 0xCAFEBABEu) { c2g = false; break; }
+            }
+        }
+
+        free_buffer(test);
+        if (g2c && c2g) {
+            caps_.ext_host_coherent_verified = true;
+            ok = true;
+            break;
+        }
+    }
+
+    if (!ok) caps_.ext_host_mem_type_idx = UINT32_MAX;
+    free_command_buffer(cb);
+    destroy_fence(fence);
+    free_buffer(scratch);
+    return ok;
 }
 
 VkBufferRef VkRuntime::create_pinned_host_buffer(size_t bytes, bool host_cached) {

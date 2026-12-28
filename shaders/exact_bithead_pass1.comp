@@ -1,0 +1,121 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// ExactBitHead Pass 1 (M=32 Outlier-Channel Split, b_hi=4 midpoint, CS_1 2B/row FP16 r_i):
+//   Packed row layout (aligned, exact 2340 bytes/row vs 4352 bytes/row Q8_0 = 0.538x!):
+//     - w_hi[V, K/2]:   2048 B (4-bit MSB nibbles for all 4096 elems; midpoint q_hi = msb*16 - 120.5)
+//     - scales[V, 128]:  256 B (exact original Q8_0 fp16 scales)
+//     - w_out[V, 32]:     32 B (exact original Q8_0 int8 weights for the 32 fixed sink channels)
+//     - r_i[V]:            2 B (fp16 ceil-rounded ||D_tame||_2 — certified upper bound!)
+//   Inputs:
+//     - x_tame[K]:       float32 h with the 32 outlier channels zeroed out
+//     - x_out[32]:       float32 h[out_idx[0..31]]
+//     - out_blk[32]:     uint32 block index (out_idx[m] >> 5) for scaling w_out[m]
+//     - h_tame_norm:     float32 ||h_tame||_2
+//   Outputs:
+//     - z_hi[V], U[V], L[V], plus global per-WG top-16 candidate (via chunk_zhi[n_wg], chunk_id[n_wg])
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32WOBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t whi_addr;     // [V, K/2] bytes (K/8 uint32 per row)
+    uint64_t sc_addr;      // [V, nb32] uint16 fp16 scales
+    uint64_t wout_addr;    // [V, 32] int8 (8 uint32 per row)
+    uint64_t ri_addr;      // [V] uint16 fp16 ceil residual L2 norm
+    uint64_t xtame_addr;   // [K] float32 (outlier slots zeroed)
+    uint64_t xout_addr;    // [32] float32
+    uint64_t oblk_addr;    // [32] uint32 block indices of outliers
+    uint64_t zhi_addr;     // [V] float32
+    uint64_t u_addr;       // [V] float32 upper bound
+    uint64_t wg_val_addr;  // [n_wg] float32 best z_hi per WG (for Pass 1.5 seed)
+    uint64_t wg_id_addr;   // [n_wg] uint32 best row per WG
+    float    h_tame_norm;
+    uint     K;
+    uint     N;
+} pc;
+
+shared float sV[4];
+shared uint  sI[4];
+
+float dotMsb4(uint pk, vec4 x0, vec4 x1) {
+    // 8 x 4-bit unsigned nibbles in [0..15] -> midpoint q_hi = msb*16 - 120.5
+    vec4 a = vec4(float(pk & 15u), float((pk>>4)&15u), float((pk>>8)&15u), float((pk>>12)&15u)) * 16.0 - 120.5;
+    vec4 b = vec4(float((pk>>16)&15u), float((pk>>20)&15u), float((pk>>24)&15u), float((pk>>28)&15u)) * 16.0 - 120.5;
+    return dot(a, x0) + dot(b, x1);
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    uint wgId = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint row  = wgId * 4u + warp;
+
+    float my_zhi = -3.402823466e+38;
+    uint  my_id  = 0xFFFFFFFFu;
+
+    if (row < pc.N) {
+        uint nb32 = pc.K >> 5;
+        uint k8   = pc.K >> 3;
+        U32Buf   WHI   = U32Buf(pc.whi_addr + uint64_t(row) * uint64_t(k8) * 4ul);
+        U16Buf   SC    = U16Buf(pc.sc_addr  + uint64_t(row) * uint64_t(nb32) * 2ul);
+        U32Buf   WOUT  = U32Buf(pc.wout_addr + uint64_t(row) * 32ul);
+        U16Buf   RI    = U16Buf(pc.ri_addr);
+        Vec4Buf  XT    = Vec4Buf(pc.xtame_addr);
+        F32ROBuf XO    = F32ROBuf(pc.xout_addr);
+        U32Buf   OBLK  = U32Buf(pc.oblk_addr);
+
+        float acc = 0.0;
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            float wd = unpackHalf2x16(uint(SC.d[blk])).x;
+            uint qo = blk * 4u;
+            uint xb = blk * 8u;
+            float s = dotMsb4(WHI.d[qo + 0u], XT.d[xb + 0u], XT.d[xb + 1u])
+                    + dotMsb4(WHI.d[qo + 1u], XT.d[xb + 2u], XT.d[xb + 3u])
+                    + dotMsb4(WHI.d[qo + 2u], XT.d[xb + 4u], XT.d[xb + 5u])
+                    + dotMsb4(WHI.d[qo + 3u], XT.d[xb + 6u], XT.d[xb + 7u]);
+            acc = fma(wd, s, acc);
+        }
+
+        // Exact 32 outlier channel contribution (1 channel per lane — 3 instructions!)
+        uint ow = WOUT.d[lane >> 2];
+        int  ov = bitfieldExtract(int(ow), int((lane & 3u) * 8u), 8);
+        float od = unpackHalf2x16(uint(SC.d[OBLK.d[lane]])).x;
+        acc = fma(od * float(ov), XO.d[lane], acc);
+
+        float zhi = subgroupAdd(acc);
+        if (lane == 0u) {
+            float ri = unpackHalf2x16(uint(RI.d[row])).x;
+            float eb = ri * pc.h_tame_norm * 1.00001 + 0.0001;
+            F32Buf ZHI = F32Buf(pc.zhi_addr);
+            F32Buf UB  = F32Buf(pc.u_addr);
+            ZHI.d[row] = zhi;
+            UB.d[row]  = zhi + eb;
+            my_zhi = zhi;
+            my_id  = row;
+        }
+    }
+
+    if (lane == 0u) { sV[warp] = my_zhi; sI[warp] = my_id; }
+    barrier();
+    if (tid == 0u && wgId < ((pc.N + 3u) >> 2)) {
+        float bv = sV[0]; uint bi = sI[0];
+        for (uint w = 1u; w < 4u; ++w) {
+            if (sV[w] > bv) { bv = sV[w]; bi = sI[w]; }
+        }
+        F32Buf WGV = F32Buf(pc.wg_val_addr);
+        U32WOBuf WGI = U32WOBuf(pc.wg_id_addr);
+        WGV.d[wgId] = bv;
+        WGI.d[wgId] = bi;
+    }
+}

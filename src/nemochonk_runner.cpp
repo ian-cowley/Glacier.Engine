@@ -667,7 +667,7 @@ bool NemochonkRunner::init(const RuntimeOptions& opts,
         return false;
     }
 
-    if (opts_.use_prerecorded_cb && !has_cpu_moe_ && !expert_mgr_.is_initialized()) {
+    if (opts_.use_prerecorded_cb && !has_cpu_moe_ && !expert_mgr_.is_initialized() && !expert_mgr_lo_.is_initialized()) {
         if (!record_single_cb(err)) {
             destroy();
             return false;
@@ -688,6 +688,7 @@ bool NemochonkRunner::init(const RuntimeOptions& opts,
 
 void NemochonkRunner::destroy() {
     expert_mgr_.shutdown();
+    expert_mgr_lo_.shutdown();
     active_drafter_ = nullptr;
     lookup_drafter_.reset();
     if (rt_ && rt_->device() != VK_NULL_HANDLE) {
@@ -1468,7 +1469,7 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
 
         bool run_gpu_moe = lw.moe_on_gpu;
         bool cpu_split_ran = false;
-        if (lw.moe_on_gpu && expert_mgr_.is_initialized() && host_cpu_moe_in_.valid()) {
+        if (lw.moe_on_gpu && expert_mgr_for_layer(static_cast<uint32_t>(lw.layer_idx)).is_initialized() && host_cpu_moe_in_.valid()) {
             cmd_barrier(cb, /*host_visible=*/true);
             vk_->cmd_copy_f32(cb, sc_.moe_lat.bda, host_cpu_moe_in_.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
             vk_->cmd_copy_f32(cb, sc_.moe_logits.bda, host_cpu_moe_log_.bda, ub * static_cast<uint32_t>(cfg_.n_experts));
@@ -1728,7 +1729,7 @@ void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
 
         bool run_gpu_moe = lw.moe_on_gpu;
         bool cpu_split_ran = false;
-        if (lw.moe_on_gpu && expert_mgr_.is_initialized() && host_cpu_moe_in_.valid()) {
+        if (lw.moe_on_gpu && expert_mgr_for_layer(static_cast<uint32_t>(cfg_.n_layers)).is_initialized() && host_cpu_moe_in_.valid()) {
             cmd_barrier(cb, true);
             vk_->cmd_copy_f32(cb, sc_.moe_lat.bda, host_cpu_moe_in_.bda, ub * static_cast<uint32_t>(cfg_.d_latent));
             vk_->cmd_copy_f32(cb, sc_.moe_logits.bda, host_cpu_moe_log_.bda, ub * static_cast<uint32_t>(cfg_.n_experts));
@@ -1836,7 +1837,8 @@ bool NemochonkRunner::resolve_or_cpu_split_moe(int32_t layer_idx, int32_t batch)
     const float* bias_ptr = lw.exp_probs_b_host.empty() ? nullptr : lw.exp_probs_b_host.data();
     float* out_ptr        = static_cast<float*>(host_cpu_moe_out_.host_ptr);
 
-    if (!expert_mgr_.is_initialized() || layer_idx < 0) {
+    ExpertMemoryManager& mgr = expert_mgr_for_layer(static_cast<uint32_t>(layer_idx));
+    if (!mgr.is_initialized() || layer_idx < 0) {
         if (!lw.moe_on_gpu) {
             strix_m5_forward_moe_task(layer_idx, in_ptr, log_ptr, bias_ptr, batch, out_ptr, 0, 1);
             return true;
@@ -1883,28 +1885,28 @@ bool NemochonkRunner::resolve_or_cpu_split_moe(int32_t layer_idx, int32_t batch)
     uint32_t miss_count = 0u;
     if (uk > 0u) {
         if (opts_.enable_async_prefetch) {
-            expert_mgr_.prefetch_experts(u_layer, unique_exps.data(), uk);
+            mgr.prefetch_experts(u_layer, unique_exps.data(), uk);
         }
-        expert_mgr_.wait_and_resolve(u_layer, unique_exps.data(), uk,
-                                     resolved_slots.data(), miss_indices.data(), &miss_count);
+        mgr.wait_and_resolve(u_layer, unique_exps.data(), uk,
+                             resolved_slots.data(), miss_indices.data(), &miss_count);
     }
 
-    const bool forced_cpu = !lw.moe_on_gpu || expert_mgr_.is_layer_forced_cpu(u_layer);
+    const bool forced_cpu = !lw.moe_on_gpu || mgr.is_layer_forced_cpu(u_layer);
     const bool hit_miss_split = ExpertMemoryManager::should_cpu_split(miss_count, uk);
     const bool cpu_split = forced_cpu || hit_miss_split;
 
     if (!cpu_split) {
         for (uint32_t mi = 0; mi < miss_count; ++mi) {
-            expert_mgr_.promote_to_tier0(ExpertKey::make(u_layer, unique_exps[miss_indices[mi]]));
+            mgr.promote_to_tier0(ExpertKey::make(u_layer, unique_exps[miss_indices[mi]]));
         }
         if (uk > 0u) {
-            expert_mgr_.release_pins(u_layer, unique_exps.data(), uk);
+            mgr.release_pins(u_layer, unique_exps.data(), uk);
         }
         return false;
     }
 
     if (hit_miss_split) {
-        expert_mgr_.record_cpu_split();
+        mgr.record_cpu_split();
     }
 
     NemochonkCpuFallbackCtx fb_ctx{bias_ptr, cfg_.d_latent, cfg_.n_ff_exp, n_exp, lw.strixm5_expert_stride};
@@ -1919,11 +1921,11 @@ bool NemochonkRunner::resolve_or_cpu_split_moe(int32_t layer_idx, int32_t batch)
     req.expert_weights = log_ptr;
     req.y_out          = out_ptr;
     req.user_ctx       = &fb_ctx;
-    if (!expert_mgr_.invoke_cpu_fallback(req)) {
+    if (!mgr.invoke_cpu_fallback(req)) {
         strix_m5_forward_moe_task(layer_idx, in_ptr, log_ptr, bias_ptr, batch, out_ptr, 0, 1);
     }
     if (uk > 0u) {
-        expert_mgr_.release_pins(u_layer, unique_exps.data(), uk);
+        mgr.release_pins(u_layer, unique_exps.data(), uk);
     }
     return true;
 }
@@ -3030,6 +3032,21 @@ bool NemochonkRunner::profile_lab_stages(const int32_t* sample_tokens,
 #endif
 }
 
+NemochonkRunner::SlotPoolPlan NemochonkRunner::compute_slot_pool_plan(
+    const std::vector<uint32_t>& layer_strides,
+    uint32_t experts_per_layer) {
+    return strix::nemochonk::compute_nemochonk_slot_pool_plan(layer_strides, experts_per_layer);
+}
+
+ExpertMemoryManager& NemochonkRunner::expert_mgr_for_layer(uint32_t layer_idx) {
+    if (slot_pool_plan_.is_mixed() && expert_mgr_lo_.is_initialized() &&
+        static_cast<size_t>(layer_idx) < slot_pool_plan_.layer_bucket.size() &&
+        slot_pool_plan_.layer_bucket[static_cast<size_t>(layer_idx)] == 1u) {
+        return expert_mgr_lo_;
+    }
+    return expert_mgr_;
+}
+
 bool NemochonkRunner::init_expert_memory(std::string* err) {
     const bool need_expert_mgr = (has_cpu_moe_ ||
                                   opts_.moe_cpu_layers > 0 ||
@@ -3040,65 +3057,113 @@ bool NemochonkRunner::init_expert_memory(std::string* err) {
         return true;
     }
 
+    const int32_t total_layers = cfg_.n_layers + cfg_.nextn_predict_layers;
+    std::vector<uint32_t> layer_strides(static_cast<size_t>(std::max(0, total_layers)), 0u);
     size_t max_exp_bytes = 0;
     for (const auto& lw : layers_) {
-        if (lw.is_moe && lw.strixm5_expert_stride > 0u) {
-            max_exp_bytes = std::max(max_exp_bytes, static_cast<size_t>(lw.strixm5_expert_stride));
+        if (lw.is_moe) {
+            const uint32_t st = lw.strixm5_expert_stride > 0u
+                ? lw.strixm5_expert_stride
+                : strix::nemochonk::kMistral5ExpertStrideBytes;
+            if (lw.layer_idx >= 0 && static_cast<size_t>(lw.layer_idx) < layer_strides.size()) {
+                layer_strides[static_cast<size_t>(lw.layer_idx)] = st;
+            }
+            max_exp_bytes = std::max(max_exp_bytes, static_cast<size_t>(st));
         }
     }
     if (max_exp_bytes == 0) {
         max_exp_bytes = strix::nemochonk::kMistral5ExpertStrideBytes;
     }
 
-    ExpertMemoryConfig emc{};
-    emc.arena_budget_mb           = opts_.arena_budget_mb;
-    emc.vram_expert_budget_mb     = opts_.vram_expert_budget_mb;
-    emc.enable_async_prefetch     = opts_.enable_async_prefetch ? 1u : 0u;
-    emc.gmoe_profile_path         = opts_.gmoe_profile_path;
-    emc.moe_cpu_layers            = opts_.moe_cpu_layers;
-    emc.total_layers              = cfg_.n_layers + cfg_.nextn_predict_layers;
-    emc.experts_per_layer         = cfg_.n_experts;
-    emc.slot_size_bytes           = (max_exp_bytes + 255ULL) & ~255ULL;
-    emc.is_unified_memory         = rt_ ? rt_->caps().is_unified_memory : false;
-    emc.uma_shared_alias          = rt_ ? rt_->caps().has_large_rebar_uma : false;
-    emc.allow_host_tier0_fallback = true;
-    emc.cpu_fallback = [](const MoeCpuFallbackRequest& req) {
-        const auto* ctx = static_cast<const NemochonkCpuFallbackCtx*>(req.user_ctx);
-        const float* bias_ptr = ctx ? ctx->bias_ptr : nullptr;
-        if (strix_m5_has_layer(static_cast<int32_t>(req.layer_idx))) {
-            strix_m5_forward_moe_task(static_cast<int32_t>(req.layer_idx),
-                                      req.x_in,
-                                      req.expert_weights,
-                                      bias_ptr,
-                                      static_cast<int32_t>(req.batch),
-                                      req.y_out,
-                                      0,
-                                      1);
-        } else if (ctx && req.x_in && req.y_out) {
-            std::memset(req.y_out, 0, static_cast<size_t>(req.batch) * static_cast<size_t>(ctx->d_latent) * sizeof(float));
-        }
+    slot_pool_plan_ = compute_slot_pool_plan(layer_strides, static_cast<uint32_t>(std::max(0, cfg_.n_experts)));
+
+    auto make_cfg = [&](size_t slot_bytes, uint32_t arena_mb, uint32_t vram_mb) {
+        ExpertMemoryConfig emc{};
+        emc.arena_budget_mb           = arena_mb;
+        emc.vram_expert_budget_mb     = vram_mb;
+        emc.enable_async_prefetch     = opts_.enable_async_prefetch ? 1u : 0u;
+        emc.gmoe_profile_path         = opts_.gmoe_profile_path;
+        emc.moe_cpu_layers            = opts_.moe_cpu_layers;
+        emc.total_layers              = total_layers;
+        emc.experts_per_layer         = cfg_.n_experts;
+        emc.slot_size_bytes           = (slot_bytes + 255ULL) & ~255ULL;
+        emc.is_unified_memory         = rt_ ? rt_->caps().is_unified_memory : false;
+        emc.uma_shared_alias          = rt_ ? rt_->caps().has_large_rebar_uma : false;
+        emc.allow_host_tier0_fallback = true;
+        emc.cpu_fallback = [](const MoeCpuFallbackRequest& req) {
+            const auto* ctx = static_cast<const NemochonkCpuFallbackCtx*>(req.user_ctx);
+            const float* bias_ptr = ctx ? ctx->bias_ptr : nullptr;
+            if (strix_m5_has_layer(static_cast<int32_t>(req.layer_idx))) {
+                strix_m5_forward_moe_task(static_cast<int32_t>(req.layer_idx),
+                                          req.x_in,
+                                          req.expert_weights,
+                                          bias_ptr,
+                                          static_cast<int32_t>(req.batch),
+                                          req.y_out,
+                                          0,
+                                          1);
+            } else if (ctx && req.x_in && req.y_out) {
+                std::memset(req.y_out, 0, static_cast<size_t>(req.batch) * static_cast<size_t>(ctx->d_latent) * sizeof(float));
+            }
+        };
+        return emc;
     };
 
-    if (!expert_mgr_.init(emc, rt_, err)) {
-        return false;
+    if (slot_pool_plan_.is_mixed() && slot_pool_plan_.two_bucket_pool_bytes > 0ULL) {
+        const double hi_frac = static_cast<double>(slot_pool_plan_.hi_layers) *
+                               static_cast<double>(slot_pool_plan_.hi_stride_bytes) *
+                               static_cast<double>(slot_pool_plan_.experts_per_layer) /
+                               static_cast<double>(slot_pool_plan_.two_bucket_pool_bytes);
+        auto split_mb = [&](uint32_t total_mb, uint32_t& out_hi, uint32_t& out_lo) {
+            if (total_mb == 0u) { out_hi = 0u; out_lo = 0u; return; }
+            out_hi = std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(static_cast<double>(total_mb) * hi_frac)));
+            if (out_hi >= total_mb && total_mb > 1u) out_hi = total_mb - 1u;
+            out_lo = total_mb - out_hi;
+        };
+        uint32_t arena_hi = 0u, arena_lo = 0u, vram_hi = 0u, vram_lo = 0u;
+        split_mb(opts_.arena_budget_mb, arena_hi, arena_lo);
+        split_mb(opts_.vram_expert_budget_mb, vram_hi, vram_lo);
+        if (!expert_mgr_.init(make_cfg(static_cast<size_t>(slot_pool_plan_.hi_stride_bytes), arena_hi, vram_hi), rt_, err)) {
+            return false;
+        }
+        if (!expert_mgr_lo_.init(make_cfg(static_cast<size_t>(slot_pool_plan_.lo_stride_bytes), arena_lo, vram_lo), rt_, err)) {
+            expert_mgr_.shutdown();
+            return false;
+        }
+        std::fprintf(stderr,
+                     "[NemochonkRunner] 2-bucket slot pool active: hi=%u layers (%llu B), lo=%u layers (%llu B), "
+                     "reclaimed=%.2f MiB (%.2f%%), BDA meta=%.1f KiB\n",
+                     slot_pool_plan_.hi_layers,
+                     static_cast<unsigned long long>(slot_pool_plan_.hi_stride_bytes),
+                     slot_pool_plan_.lo_layers,
+                     static_cast<unsigned long long>(slot_pool_plan_.lo_stride_bytes),
+                     static_cast<double>(slot_pool_plan_.reclaimed_bytes) / (1024.0 * 1024.0),
+                     100.0 * static_cast<double>(slot_pool_plan_.reclaimed_bytes) /
+                         static_cast<double>(slot_pool_plan_.uniform_pool_bytes),
+                     static_cast<double>(slot_pool_plan_.bda_table_meta_bytes) / 1024.0);
+    } else {
+        if (!expert_mgr_.init(make_cfg(max_exp_bytes, opts_.arena_budget_mb, opts_.vram_expert_budget_mb), rt_, err)) {
+            return false;
+        }
     }
 
     // Register .strixm5 layer files as Tier 2 shard sources with real hdr.data_offset & hdr.expert_stride_bytes
     const std::string m5_dir = resolve_strixm5_dir(core_gguf_path_);
     for (const auto& lw : layers_) {
         if (!lw.is_moe) continue;
+        ExpertMemoryManager& mgr = expert_mgr_for_layer(static_cast<uint32_t>(lw.layer_idx));
         const size_t exp_stride = lw.strixm5_expert_stride > 0u
             ? static_cast<size_t>(lw.strixm5_expert_stride)
             : max_exp_bytes;
         const std::string shard_path = strixm5_layer_file_path(m5_dir, lw.layer_idx);
-        const int32_t shard_id = expert_mgr_.register_shard_file(shard_path);
+        const int32_t shard_id = mgr.register_shard_file(shard_path);
         if (shard_id >= 0 && cfg_.n_experts > 0) {
             for (int32_t e = 0; e < cfg_.n_experts; ++e) {
                 ExpertSliceSource src{};
                 src.shard_id   = shard_id;
                 src.abs_offset = lw.strixm5_data_offset + static_cast<uint64_t>(e) * static_cast<uint64_t>(exp_stride);
                 src.byte_size  = exp_stride;
-                (void)expert_mgr_.register_expert_slice(
+                (void)mgr.register_expert_slice(
                     ExpertKey::make(static_cast<uint32_t>(lw.layer_idx), static_cast<uint32_t>(e)), src);
             }
         }
