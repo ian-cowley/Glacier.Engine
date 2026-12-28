@@ -25,6 +25,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16ROBuf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4ROBuf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer UVec4ROBuf { uvec4 d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t q_addr;           // [batch, n_heads, head_dim] F32
@@ -301,14 +303,48 @@ void main() {
             uint tileLen    = min(8u, wgCommEnd - tileP);
             uint totalElems = tileLen * hd;
 
-            // Load K tile into sKV
-            for (uint idx = t; idx < totalElems; idx += 256u) {
-                uint c = idx / hd;
-                uint d = idx - c * hd;
-                uint p = tileP + c;
-                uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
-                uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
-                sKV[c * 512u + d] = readKvScalar(pc.k_cache_addr, kvOff + d);
+            // Load K tile into sKV (coalesced 16 B uvec4/vec4 when aligned, scalar fallback otherwise)
+            if (KV_MODE == 1u && (hd & 7u) == 0u) {
+                uint n_u4 = hd >> 3u;
+                uint total_u4 = tileLen * n_u4;
+                uint64_t kv_slot_bytes = uint64_t(pc.n_kv_heads) * uint64_t(hd) * 2ul;
+                uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(hd) * 2ul;
+                for (uint i4 = t; i4 < total_u4; i4 += 256u) {
+                    uint c = i4 / n_u4;
+                    uint d4 = i4 - c * n_u4;
+                    uint p = tileP + c;
+                    uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                    uint64_t addr = pc.k_cache_addr + uint64_t(slot) * kv_slot_bytes + kv_head_bytes;
+                    uvec4 v = UVec4ROBuf(addr).d[d4];
+                    vec2 a0 = unpackHalf2x16(v.x), a1 = unpackHalf2x16(v.y), a2 = unpackHalf2x16(v.z), a3 = unpackHalf2x16(v.w);
+                    uint dst = c * 512u + d4 * 8u;
+                    sKV[dst + 0u] = a0.x; sKV[dst + 1u] = a0.y; sKV[dst + 2u] = a1.x; sKV[dst + 3u] = a1.y;
+                    sKV[dst + 4u] = a2.x; sKV[dst + 5u] = a2.y; sKV[dst + 6u] = a3.x; sKV[dst + 7u] = a3.y;
+                }
+            } else if (KV_MODE == 0u && (hd & 3u) == 0u) {
+                uint n_v4 = hd >> 2u;
+                uint total_v4 = tileLen * n_v4;
+                uint64_t kv_slot_bytes = uint64_t(pc.n_kv_heads) * uint64_t(hd) * 4ul;
+                uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(hd) * 4ul;
+                for (uint i4 = t; i4 < total_v4; i4 += 256u) {
+                    uint c = i4 / n_v4;
+                    uint d4 = i4 - c * n_v4;
+                    uint p = tileP + c;
+                    uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                    uint64_t addr = pc.k_cache_addr + uint64_t(slot) * kv_slot_bytes + kv_head_bytes;
+                    vec4 v = Vec4ROBuf(addr).d[d4];
+                    uint dst = c * 512u + d4 * 4u;
+                    sKV[dst + 0u] = v.x; sKV[dst + 1u] = v.y; sKV[dst + 2u] = v.z; sKV[dst + 3u] = v.w;
+                }
+            } else {
+                for (uint idx = t; idx < totalElems; idx += 256u) {
+                    uint c = idx / hd;
+                    uint d = idx - c * hd;
+                    uint p = tileP + c;
+                    uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                    uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
+                    sKV[c * 512u + d] = readKvScalar(pc.k_cache_addr, kvOff + d);
+                }
             }
             barrier();
 
@@ -332,14 +368,48 @@ void main() {
             }
             barrier();
 
-            // Load V tile into sKV
-            for (uint idx = t; idx < totalElems; idx += 256u) {
-                uint c = idx / hd;
-                uint d = idx - c * hd;
-                uint p = tileP + c;
-                uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
-                uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
-                sKV[c * 512u + d] = readKvScalar(pc.v_cache_addr, kvOff + d);
+            // Load V tile into sKV (coalesced 16 B uvec4/vec4 when aligned, scalar fallback otherwise)
+            if (KV_MODE == 1u && (hd & 7u) == 0u) {
+                uint n_u4 = hd >> 3u;
+                uint total_u4 = tileLen * n_u4;
+                uint64_t kv_slot_bytes = uint64_t(pc.n_kv_heads) * uint64_t(hd) * 2ul;
+                uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(hd) * 2ul;
+                for (uint i4 = t; i4 < total_u4; i4 += 256u) {
+                    uint c = i4 / n_u4;
+                    uint d4 = i4 - c * n_u4;
+                    uint p = tileP + c;
+                    uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                    uint64_t addr = pc.v_cache_addr + uint64_t(slot) * kv_slot_bytes + kv_head_bytes;
+                    uvec4 v = UVec4ROBuf(addr).d[d4];
+                    vec2 a0 = unpackHalf2x16(v.x), a1 = unpackHalf2x16(v.y), a2 = unpackHalf2x16(v.z), a3 = unpackHalf2x16(v.w);
+                    uint dst = c * 512u + d4 * 8u;
+                    sKV[dst + 0u] = a0.x; sKV[dst + 1u] = a0.y; sKV[dst + 2u] = a1.x; sKV[dst + 3u] = a1.y;
+                    sKV[dst + 4u] = a2.x; sKV[dst + 5u] = a2.y; sKV[dst + 6u] = a3.x; sKV[dst + 7u] = a3.y;
+                }
+            } else if (KV_MODE == 0u && (hd & 3u) == 0u) {
+                uint n_v4 = hd >> 2u;
+                uint total_v4 = tileLen * n_v4;
+                uint64_t kv_slot_bytes = uint64_t(pc.n_kv_heads) * uint64_t(hd) * 4ul;
+                uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(hd) * 4ul;
+                for (uint i4 = t; i4 < total_v4; i4 += 256u) {
+                    uint c = i4 / n_v4;
+                    uint d4 = i4 - c * n_v4;
+                    uint p = tileP + c;
+                    uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                    uint64_t addr = pc.v_cache_addr + uint64_t(slot) * kv_slot_bytes + kv_head_bytes;
+                    vec4 v = Vec4ROBuf(addr).d[d4];
+                    uint dst = c * 512u + d4 * 4u;
+                    sKV[dst + 0u] = v.x; sKV[dst + 1u] = v.y; sKV[dst + 2u] = v.z; sKV[dst + 3u] = v.w;
+                }
+            } else {
+                for (uint idx = t; idx < totalElems; idx += 256u) {
+                    uint c = idx / hd;
+                    uint d = idx - c * hd;
+                    uint p = tileP + c;
+                    uint slot = (pc.sliding_window > 0u) ? (p % pc.sliding_window) : p;
+                    uint kvOff = (slot * pc.n_kv_heads + kvh) * hd;
+                    sKV[c * 512u + d] = readKvScalar(pc.v_cache_addr, kvOff + d);
+                }
             }
             barrier();
 
