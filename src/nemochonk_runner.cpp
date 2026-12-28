@@ -1,4 +1,5 @@
 #include "strix/nemochonk_runner.h"
+#include "strix/eora_sidecar.h"
 #include "engine_internal.h"
 
 #include <algorithm>
@@ -111,12 +112,29 @@ struct PcNemochonkMoe {
     float    relu_clamp;
     uint32_t pad;
 };
+
+struct PcNemochonkEora {
+    uint64_t a_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint64_t ids_addr;
+    uint64_t map_addr;
+    uint32_t mode;
+    uint32_t rank;
+    uint32_t in_dim;
+    uint32_t out_dim;
+    uint32_t n_items;
+    uint32_t top_k;
+    uint32_t flags;
+    uint32_t n_experts;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(PcNemochonkOps) == 76, "PcNemochonkOps size mismatch");
 static_assert(sizeof(PcNemochonkGdp) == 88, "PcNemochonkGdp size mismatch");
 static_assert(sizeof(PcNemochonkMqa) == 80, "PcNemochonkMqa size mismatch");
 static_assert(sizeof(PcNemochonkMoe) == 88, "PcNemochonkMoe size mismatch");
+static_assert(sizeof(PcNemochonkEora) == 72, "PcNemochonkEora size mismatch");
 
 inline size_t align256(size_t n) {
     return (n + 255ULL) & ~255ULL;
@@ -711,10 +729,16 @@ void NemochonkRunner::destroy() {
         rt_->destroy_pipeline(pipe_moe_m2_b1_);
         rt_->destroy_pipeline(pipe_moe_m2_v2_);
         rt_->destroy_pipeline(pipe_moe_m2_grp8_);
+        rt_->destroy_pipeline(pipe_moe_m2_b1_eora_);
+        rt_->destroy_pipeline(pipe_moe_m2_v2_eora_);
+        rt_->destroy_pipeline(pipe_moe_m2_grp8_eora_);
         rt_->destroy_pipeline(pipe_moe_m3_b1_);
         rt_->destroy_pipeline(pipe_moe_m3_v2_);
         rt_->destroy_pipeline(pipe_moe_m3_grp8_);
         rt_->destroy_pipeline(pipe_moe_m4_);
+        rt_->destroy_pipeline(pipe_eora_proj_shared_);
+        rt_->destroy_pipeline(pipe_eora_proj_sparse_);
+        rt_->destroy_pipeline(pipe_eora_add_down_);
         rt_->free_buffer(host_cpu_moe_in_);
         rt_->free_buffer(host_cpu_moe_log_);
         rt_->free_buffer(host_cpu_moe_out_);
@@ -731,6 +755,10 @@ void NemochonkRunner::destroy() {
     sc_ = {};
     single_cb_ready_ = false;
     has_cpu_moe_ = false;
+    has_eora_ = false;
+    eora_bytes_ = 0;
+    eora_up_layers_ = 0;
+    eora_dn_layers_ = 0;
     initialized_ = false;
     cur_pos_ = 0;
     mtp_kv_pos_ = 0;
@@ -803,6 +831,22 @@ bool NemochonkRunner::init_pipelines(const std::string& shader_dir, std::string*
     if (!pipe_moe_m3_grp8_.valid()) return false;
     pipe_moe_m4_       = rt_->create_pipeline_from_file(shader_dir + "/nemochonk_moe.spv", sizeof(PcNemochonkMoe), sg, {{0, 4u}, {1, 0u}}, err);
     if (!pipe_moe_m4_.valid()) return false;
+
+    if (!opts_.eora_path.empty()) {
+        pipe_eora_proj_shared_ = rt_->create_pipeline_from_file(shader_dir + "/nemochonk_eora.spv", sizeof(PcNemochonkEora), sg, {{0, 0u}}, err);
+        if (!pipe_eora_proj_shared_.valid()) return false;
+        pipe_eora_proj_sparse_ = rt_->create_pipeline_from_file(shader_dir + "/nemochonk_eora.spv", sizeof(PcNemochonkEora), sg, {{0, 1u}}, err);
+        if (!pipe_eora_proj_sparse_.valid()) return false;
+        pipe_eora_add_down_    = rt_->create_pipeline_from_file(shader_dir + "/nemochonk_eora.spv", sizeof(PcNemochonkEora), sg, {{0, 2u}}, err);
+        if (!pipe_eora_add_down_.valid()) return false;
+
+        pipe_moe_m2_b1_eora_   = rt_->create_pipeline_from_file(shader_dir + "/nemochonk_moe.spv", sizeof(PcNemochonkMoe), sg, {{0, 2u}, {1, 1u}, {2, 1u}}, err);
+        if (!pipe_moe_m2_b1_eora_.valid()) return false;
+        pipe_moe_m2_v2_eora_   = rt_->create_pipeline_from_file(shader_dir + "/nemochonk_moe.spv", sizeof(PcNemochonkMoe), sg, {{0, 2u}, {1, 2u}, {2, 1u}}, err);
+        if (!pipe_moe_m2_v2_eora_.valid()) return false;
+        pipe_moe_m2_grp8_eora_ = rt_->create_pipeline_from_file(shader_dir + "/nemochonk_moe.spv", sizeof(PcNemochonkMoe), sg, {{0, 2u}, {1, 8u}, {2, 1u}}, err);
+        if (!pipe_moe_m2_grp8_eora_.valid()) return false;
+    }
 
     return true;
 }
@@ -1009,6 +1053,83 @@ bool NemochonkRunner::load_weights_and_strixm5(const std::string& core_gguf_path
         }
     }
 
+    if (!opts_.eora_path.empty()) {
+        strix::eora::EoraSidecarFile eora_file;
+        if (!eora_file.load_from_file(opts_.eora_path, err)) {
+            return false;
+        }
+        const auto& ehdr = eora_file.header();
+        if (ehdr.d_latent != static_cast<uint32_t>(cfg_.d_latent) ||
+            ehdr.h_expert != static_cast<uint32_t>(cfg_.n_ff_exp) ||
+            ehdr.n_experts != static_cast<uint32_t>(cfg_.n_experts)) {
+            if (err) {
+                *err = "EoRA sidecar dims mismatch Nemochonk model (" +
+                       std::to_string(ehdr.d_latent) + "x" + std::to_string(ehdr.h_expert) +
+                       " E=" + std::to_string(ehdr.n_experts) + ")";
+            }
+            return false;
+        }
+
+        size_t uploaded_bytes = 0u;
+        uint32_t n_up = 0u;
+        uint32_t n_dn = 0u;
+        auto upload_chunked = [&](VkBufferRef& dst, const uint8_t* src, uint64_t bytes) -> bool {
+            dst = weight_arena_.alloc(static_cast<size_t>(bytes), 256);
+            if (!dst.valid()) {
+                if (err) *err = "Failed to allocate Vulkan buffer for EoRA sidecar payload";
+                return false;
+            }
+            constexpr uint64_t kChunk = 32ULL << 20;
+            for (uint64_t off = 0; off < bytes; off += kChunk) {
+                const uint64_t cur = std::min(kChunk, bytes - off);
+                if (!rt_->upload_to_buffer(dst, src + off, static_cast<size_t>(cur), static_cast<size_t>(off))) {
+                    if (err) *err = "Failed to upload EoRA sidecar payload to GPU";
+                    return false;
+                }
+            }
+            uploaded_bytes += static_cast<size_t>(bytes);
+            return true;
+        };
+
+        for (const auto& e : eora_file.entries()) {
+            if (e.layer_id >= layers_.size() || !layers_[e.layer_id].is_moe) {
+                if (err) *err = "EoRA sidecar references non-MoE layer " + std::to_string(e.layer_id);
+                return false;
+            }
+            auto& lw = layers_[e.layer_id];
+            uint64_t map_bytes = 0ull, a_bytes = 0ull, b_bytes = 0ull;
+            if (!strix::eora::compute_entry_byte_sizes(e, ehdr.n_experts, &map_bytes, &a_bytes, &b_bytes)) {
+                if (err) *err = "EoRA sidecar byte size overflow";
+                return false;
+            }
+            const bool is_sparse = (e.layout_mode == static_cast<uint32_t>(strix::eora::LayoutMode::SparseExperts));
+            const bool shared_a  = (e.entry_flags & strix::eora::kEntryFlagSharedAF32) != 0u;
+            if (e.proj_kind == static_cast<uint32_t>(strix::eora::ProjKind::MoeUp)) {
+                if (!upload_chunked(lw.eora_up_a, eora_file.ptr_at(e.a_offset), a_bytes)) return false;
+                if (!upload_chunked(lw.eora_up_b, eora_file.ptr_at(e.b_offset), b_bytes)) return false;
+                if (is_sparse && !upload_chunked(lw.eora_up_map, eora_file.ptr_at(e.map_offset), map_bytes)) return false;
+                lw.eora_up_rank     = e.rank;
+                lw.eora_up_shared_a = shared_a;
+                ++n_up;
+            } else {
+                if (!upload_chunked(lw.eora_dn_a, eora_file.ptr_at(e.a_offset), a_bytes)) return false;
+                if (!upload_chunked(lw.eora_dn_b, eora_file.ptr_at(e.b_offset), b_bytes)) return false;
+                if (is_sparse && !upload_chunked(lw.eora_dn_map, eora_file.ptr_at(e.map_offset), map_bytes)) return false;
+                lw.eora_dn_rank     = e.rank;
+                lw.eora_dn_shared_a = shared_a;
+                ++n_dn;
+            }
+        }
+
+        has_eora_       = (n_up > 0u || n_dn > 0u);
+        eora_bytes_     = uploaded_bytes;
+        eora_up_layers_ = n_up;
+        eora_dn_layers_ = n_dn;
+        std::fprintf(stderr, "[nemochonk] EoRA-Eig sidecar loaded: %s (up_layers=%u down_layers=%u gpu=%.2f MiB)\n",
+                     opts_.eora_path.c_str(), n_up, n_dn,
+                     static_cast<double>(uploaded_bytes) / (1024.0 * 1024.0));
+    }
+
     return true;
 }
 
@@ -1082,6 +1203,9 @@ bool NemochonkRunner::allocate_scratch(std::string* err) {
     sc_.moe_indirect     = state_arena_.alloc(8ULL * sizeof(uint32_t), 256);
     sc_.moe_act_rot      = state_arena_.alloc(max_b * static_cast<size_t>(cfg_.n_experts_used) * static_cast<size_t>(cfg_.n_ff_exp) * sizeof(float), 256);
     sc_.moe_partials     = state_arena_.alloc(max_b * static_cast<size_t>(cfg_.n_experts_used) * static_cast<size_t>(cfg_.d_latent) * sizeof(float), 256);
+    if (has_eora_) {
+        sc_.moe_eora_z   = state_arena_.alloc(max_b * static_cast<size_t>(cfg_.n_experts_used) * static_cast<size_t>(strix::eora::kEoraMaxRank) * sizeof(float), 256);
+    }
     sc_.moe_lat_out      = state_arena_.alloc(max_b * static_cast<size_t>(cfg_.d_latent) * sizeof(float), 256);
     sc_.moe_post_out     = state_arena_.alloc(max_b * d_mod * sizeof(float), 256);
 
@@ -1504,13 +1628,35 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
             // Launch ffn_down_shexp (writes shexp_out) concurrently with STRIXM5 MoE kernels!
             vk_->cmd_linear(cb, lw.ffn_down_shexp, sc_.shexp_mid.bda, sc_.act_q8_b_q.bda, sc_.act_q8_b_ds.bda, sc_.shexp_out.bda, ub, false);
 
+            const bool use_eora_up = (lw.eora_up_rank > 0u);
+            const uint32_t eora_up_pad = use_eora_up
+                ? (lw.eora_up_rank | (lw.eora_up_shared_a ? 0u : 0x10000u))
+                : 0u;
+            if (use_eora_up) {
+                const uint32_t topk = static_cast<uint32_t>(cfg_.n_experts_used);
+                const uint32_t n_items = lw.eora_up_shared_a ? ub : (ub * topk);
+                PcNemochonkEora pe{
+                    lw.eora_up_a.bda, sc_.moe_x_rot.bda, sc_.moe_eora_z.bda,
+                    sc_.moe_topk_ids.bda, lw.eora_up_map.valid() ? lw.eora_up_map.bda : 0ul,
+                    lw.eora_up_shared_a ? 0u : 1u, lw.eora_up_rank,
+                    static_cast<uint32_t>(cfg_.d_latent), static_cast<uint32_t>(cfg_.n_ff_exp),
+                    n_items, topk, 0u, static_cast<uint32_t>(cfg_.n_experts)
+                };
+                rt_->cmd_dispatch(cb, lw.eora_up_shared_a ? pipe_eora_proj_shared_ : pipe_eora_proj_sparse_,
+                                  &pe, sizeof(pe), lw.eora_up_rank, n_items, 1u);
+                cmd_barrier(cb);
+            }
+
             if (ub == 1u) {
                 PcNemochonkMoe pm2{
                     lw.strixm5_experts.bda, sc_.moe_x_rot.bda, sc_.moe_topk_ids.bda, sc_.moe_act_rot.bda,
-                    0ul, 0ul, 0ul, 0ul,
-                    2u, 1u, 1u | up2_flag, cfg_.routed_scale, cfg_.relu_clamp, 0u
+                    use_eora_up ? lw.eora_up_b.bda : 0ul,
+                    use_eora_up ? sc_.moe_eora_z.bda : 0ul,
+                    (use_eora_up && lw.eora_up_map.valid()) ? lw.eora_up_map.bda : 0ul,
+                    0ul,
+                    2u, 1u, 1u | up2_flag, cfg_.routed_scale, cfg_.relu_clamp, eora_up_pad
                 };
-                rt_->cmd_dispatch(cb, pipe_moe_m2_b1_, &pm2, sizeof(pm2), 64u, 10u, 1u);
+                rt_->cmd_dispatch(cb, use_eora_up ? pipe_moe_m2_b1_eora_ : pipe_moe_m2_b1_, &pm2, sizeof(pm2), 64u, 10u, 1u);
                 cmd_barrier(cb);
 
                 PcNemochonkMoe pm3{
@@ -1530,12 +1676,17 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
                 rt_->cmd_dispatch(cb, pipe_moe_m1_, &pm1, sizeof(pm1), 1u, 1u, 1u);
                 cmd_barrier(cb);
 
-                const auto& p2 = cap2 ? pipe_moe_m2_v2_ : pipe_moe_m2_grp8_;
+                const auto& p2 = use_eora_up
+                    ? (cap2 ? pipe_moe_m2_v2_eora_ : pipe_moe_m2_grp8_eora_)
+                    : (cap2 ? pipe_moe_m2_v2_ : pipe_moe_m2_grp8_);
                 const auto& p3 = cap2 ? pipe_moe_m3_v2_ : pipe_moe_m3_grp8_;
                 PcNemochonkMoe pm2{
                     lw.strixm5_experts.bda, sc_.moe_x_rot.bda, sc_.moe_groups.bda, sc_.moe_act_rot.bda,
-                    0ul, 0ul, 0ul, 0ul,
-                    2u, ub, up2_flag, cfg_.routed_scale, cfg_.relu_clamp, 0u
+                    use_eora_up ? lw.eora_up_b.bda : 0ul,
+                    use_eora_up ? sc_.moe_eora_z.bda : 0ul,
+                    (use_eora_up && lw.eora_up_map.valid()) ? lw.eora_up_map.bda : 0ul,
+                    0ul,
+                    2u, ub, up2_flag, cfg_.routed_scale, cfg_.relu_clamp, eora_up_pad
                 };
                 rt_->cmd_dispatch_indirect(cb, p2, &pm2, sizeof(pm2), sc_.moe_indirect.buffer, sc_.moe_indirect.offset);
                 cmd_barrier(cb);
@@ -1546,6 +1697,32 @@ void NemochonkRunner::record_layer_forward(VkCommandBuffer cb,
                     3u, ub, up2_flag, cfg_.routed_scale, cfg_.relu_clamp, 0u
                 };
                 rt_->cmd_dispatch_indirect(cb, p3, &pm3, sizeof(pm3), sc_.moe_indirect.buffer, sc_.moe_indirect.offset + 16u);
+                cmd_barrier(cb);
+            }
+
+            if (lw.eora_dn_rank > 0u) {
+                const uint32_t topk = static_cast<uint32_t>(cfg_.n_experts_used);
+                const uint32_t n_pairs = ub * topk;
+                PcNemochonkEora pe_a{
+                    lw.eora_dn_a.bda, sc_.moe_act_rot.bda, sc_.moe_eora_z.bda,
+                    sc_.moe_topk_ids.bda, lw.eora_dn_map.valid() ? lw.eora_dn_map.bda : 0ul,
+                    lw.eora_dn_shared_a ? 0u : 1u, lw.eora_dn_rank,
+                    static_cast<uint32_t>(cfg_.n_ff_exp), static_cast<uint32_t>(cfg_.d_latent),
+                    n_pairs, topk, 1u, static_cast<uint32_t>(cfg_.n_experts)
+                };
+                rt_->cmd_dispatch(cb, lw.eora_dn_shared_a ? pipe_eora_proj_shared_ : pipe_eora_proj_sparse_,
+                                  &pe_a, sizeof(pe_a), lw.eora_dn_rank, n_pairs, 1u);
+                cmd_barrier(cb);
+
+                PcNemochonkEora pe_b{
+                    lw.eora_dn_b.bda, sc_.moe_eora_z.bda, sc_.moe_partials.bda,
+                    sc_.moe_topk_ids.bda, lw.eora_dn_map.valid() ? lw.eora_dn_map.bda : 0ul,
+                    2u, lw.eora_dn_rank,
+                    static_cast<uint32_t>(cfg_.n_ff_exp), static_cast<uint32_t>(cfg_.d_latent),
+                    n_pairs, topk, 0u, static_cast<uint32_t>(cfg_.n_experts)
+                };
+                rt_->cmd_dispatch(cb, pipe_eora_add_down_, &pe_b, sizeof(pe_b),
+                                  (static_cast<uint32_t>(cfg_.d_latent) + 3u) >> 2u, n_pairs, 1u);
                 cmd_barrier(cb);
             }
 
@@ -1763,12 +1940,33 @@ void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
 
             vk_->cmd_linear(cb, lw.ffn_down_shexp, sc_.shexp_mid.bda, sc_.act_q8_b_q.bda, sc_.act_q8_b_ds.bda, sc_.shexp_out.bda, ub, false);
 
+            const bool use_eora_up = (lw.eora_up_rank > 0u);
+            const uint32_t eora_up_pad = use_eora_up
+                ? (lw.eora_up_rank | (lw.eora_up_shared_a ? 0u : 0x10000u))
+                : 0u;
+            if (use_eora_up) {
+                const uint32_t n_items = lw.eora_up_shared_a ? 1u : eff_k;
+                PcNemochonkEora pe{
+                    lw.eora_up_a.bda, sc_.moe_x_rot.bda, sc_.moe_eora_z.bda,
+                    sc_.moe_topk_ids.bda, lw.eora_up_map.valid() ? lw.eora_up_map.bda : 0ul,
+                    lw.eora_up_shared_a ? 0u : 1u, lw.eora_up_rank,
+                    static_cast<uint32_t>(cfg_.d_latent), static_cast<uint32_t>(cfg_.n_ff_exp),
+                    n_items, eff_k, 0u, static_cast<uint32_t>(cfg_.n_experts)
+                };
+                rt_->cmd_dispatch(cb, lw.eora_up_shared_a ? pipe_eora_proj_shared_ : pipe_eora_proj_sparse_,
+                                  &pe, sizeof(pe), lw.eora_up_rank, n_items, 1u);
+                cmd_barrier(cb);
+            }
+
             PcNemochonkMoe pm2{
                 lw.strixm5_experts.bda, sc_.moe_x_rot.bda, sc_.moe_topk_ids.bda, sc_.moe_act_rot.bda,
-                0ul, 0ul, 0ul, 0ul,
-                2u, 1u, 1u | k_flags | up2_flag, cfg_.routed_scale, cfg_.relu_clamp, 0u
+                use_eora_up ? lw.eora_up_b.bda : 0ul,
+                use_eora_up ? sc_.moe_eora_z.bda : 0ul,
+                (use_eora_up && lw.eora_up_map.valid()) ? lw.eora_up_map.bda : 0ul,
+                0ul,
+                2u, 1u, 1u | k_flags | up2_flag, cfg_.routed_scale, cfg_.relu_clamp, eora_up_pad
             };
-            rt_->cmd_dispatch(cb, pipe_moe_m2_b1_, &pm2, sizeof(pm2), 64u, eff_k, 1u);
+            rt_->cmd_dispatch(cb, use_eora_up ? pipe_moe_m2_b1_eora_ : pipe_moe_m2_b1_, &pm2, sizeof(pm2), 64u, eff_k, 1u);
             cmd_barrier(cb);
 
             PcNemochonkMoe pm3{
@@ -1778,6 +1976,30 @@ void NemochonkRunner::record_mtp_forward(VkCommandBuffer cb,
             };
             rt_->cmd_dispatch(cb, pipe_moe_m3_b1_, &pm3, sizeof(pm3), 96u, eff_k, 1u);
             cmd_barrier(cb);
+
+            if (lw.eora_dn_rank > 0u) {
+                PcNemochonkEora pe_a{
+                    lw.eora_dn_a.bda, sc_.moe_act_rot.bda, sc_.moe_eora_z.bda,
+                    sc_.moe_topk_ids.bda, lw.eora_dn_map.valid() ? lw.eora_dn_map.bda : 0ul,
+                    lw.eora_dn_shared_a ? 0u : 1u, lw.eora_dn_rank,
+                    static_cast<uint32_t>(cfg_.n_ff_exp), static_cast<uint32_t>(cfg_.d_latent),
+                    eff_k, eff_k, 1u, static_cast<uint32_t>(cfg_.n_experts)
+                };
+                rt_->cmd_dispatch(cb, lw.eora_dn_shared_a ? pipe_eora_proj_shared_ : pipe_eora_proj_sparse_,
+                                  &pe_a, sizeof(pe_a), lw.eora_dn_rank, eff_k, 1u);
+                cmd_barrier(cb);
+
+                PcNemochonkEora pe_b{
+                    lw.eora_dn_b.bda, sc_.moe_eora_z.bda, sc_.moe_partials.bda,
+                    sc_.moe_topk_ids.bda, lw.eora_dn_map.valid() ? lw.eora_dn_map.bda : 0ul,
+                    2u, lw.eora_dn_rank,
+                    static_cast<uint32_t>(cfg_.n_ff_exp), static_cast<uint32_t>(cfg_.d_latent),
+                    eff_k, eff_k, 0u, static_cast<uint32_t>(cfg_.n_experts)
+                };
+                rt_->cmd_dispatch(cb, pipe_eora_add_down_, &pe_b, sizeof(pe_b),
+                                  (static_cast<uint32_t>(cfg_.d_latent) + 3u) >> 2u, eff_k, 1u);
+                cmd_barrier(cb);
+            }
 
             PcNemochonkMoe pm4{
                 sc_.moe_partials.bda, sc_.moe_topk_wts.bda, sc_.moe_lat_out.bda, 0ul,
@@ -3236,6 +3458,141 @@ void NemochonkRunner::rollback_to_pos(int32_t new_pos) {
         active_drafter_->rollback_state(static_cast<uint32_t>(clamped));
     }
     lookup_drafter_.rollback_state(static_cast<uint32_t>(clamped));
+}
+
+bool NemochonkRunner::dump_eora_covariances(const int32_t* tokens,
+                                            int32_t n_tokens,
+                                            const std::string& out_path,
+                                            std::string* err) {
+#if !STRIX_HAS_VULKAN
+    (void)tokens; (void)n_tokens; (void)out_path;
+    if (err) *err = "dump_eora_covariances requires Vulkan build";
+    return false;
+#else
+    if (!initialized_ || !tokens || n_tokens <= 0) {
+        if (err) *err = "NemochonkRunner not initialized or empty token stream";
+        return false;
+    }
+    reset();
+
+    const uint32_t D = static_cast<uint32_t>(cfg_.d_latent);
+    const uint32_t E = static_cast<uint32_t>(cfg_.n_experts);
+    const uint32_t K = static_cast<uint32_t>(cfg_.n_experts_used);
+
+    std::vector<int32_t> moe_layers;
+    for (int32_t il = 0; il < cfg_.n_layers; ++il) {
+        if (layers_[il].is_moe && layers_[il].moe_on_gpu) {
+            moe_layers.push_back(il);
+        }
+    }
+    const size_t n_moe = moe_layers.size();
+    std::vector<std::vector<double>> covs(n_moe, std::vector<double>(static_cast<size_t>(D) * D, 0.0));
+    std::vector<std::vector<uint64_t>> exp_counts(n_moe, std::vector<uint64_t>(E, 0ull));
+
+    const int32_t max_chunk = std::min<int32_t>(cfg_.max_batch, 64);
+    VkBufferRef host_xrot = rt_->alloc_buffer(static_cast<size_t>(max_chunk) * D * sizeof(float),
+                                              /*host_cached=*/true, /*device_only=*/false);
+    if (!host_xrot.valid() || !host_xrot.host_ptr || !sc_.moe_topk_ids.host_ptr) {
+        if (host_xrot.valid()) rt_->free_buffer(host_xrot);
+        if (err) *err = "Failed to allocate host_xrot staging buffer";
+        return false;
+    }
+
+    auto* emb_host = static_cast<float*>(sc_.emb_in.host_ptr);
+    const auto* xrot_host = static_cast<const float*>(host_xrot.host_ptr);
+    const auto* ids_host  = static_cast<const uint32_t*>(sc_.moe_topk_ids.host_ptr);
+
+    std::vector<int32_t> layer_to_slot(static_cast<size_t>(cfg_.n_layers), -1);
+    for (size_t s = 0; s < n_moe; ++s) layer_to_slot[static_cast<size_t>(moe_layers[s])] = static_cast<int32_t>(s);
+
+    uint64_t total_toks = 0ull;
+    for (int32_t off = 0; off < n_tokens; off += max_chunk) {
+        const int32_t chunk = std::min(max_chunk, n_tokens - off);
+        for (int32_t b = 0; b < chunk; ++b) {
+            STRIX_MOE_CPU_NS::extract_embedding_row(GgmlType::Q8_0, tok_embd_host_.data(),
+                                                    tokens[off + b], cfg_.d_model,
+                                                    emb_host + static_cast<size_t>(b) * cfg_.d_model);
+        }
+
+        if (vk_) vk_->invalidate_q8();
+        rt_->begin_cmd(work_cb_, true);
+        cmd_ops_hc_broadcast(work_cb_, sc_.emb_in.bda, sc_.streams.bda, static_cast<uint32_t>(chunk));
+        cmd_barrier(work_cb_);
+        rt_->end_cmd(work_cb_);
+        rt_->submit_and_wait(work_cb_);
+
+        for (int32_t il = 0; il < cfg_.n_layers; ++il) {
+            const int32_t slot = layer_to_slot[static_cast<size_t>(il)];
+            if (vk_) vk_->invalidate_q8();
+            rt_->begin_cmd(work_cb_, true);
+            record_layer_forward(work_cb_, il, chunk, off, /*commit_state=*/true, false, false);
+            if (slot >= 0) {
+                vk_->cmd_copy_f32(work_cb_, sc_.moe_x_rot.bda, host_xrot.bda, static_cast<uint32_t>(chunk) * D);
+                cmd_barrier(work_cb_, /*host_visible=*/true);
+            } else {
+                cmd_barrier(work_cb_);
+            }
+            rt_->end_cmd(work_cb_);
+            rt_->submit_and_wait(work_cb_);
+
+            if (slot >= 0) {
+                auto& C = covs[static_cast<size_t>(slot)];
+                auto& ec = exp_counts[static_cast<size_t>(slot)];
+                for (int32_t b = 0; b < chunk; ++b) {
+                    const float* x = xrot_host + static_cast<size_t>(b) * D;
+                    for (uint32_t i = 0; i < D; ++i) {
+                        const double xi = static_cast<double>(x[i]);
+                        double* crow = C.data() + static_cast<size_t>(i) * D;
+                        for (uint32_t j = i; j < D; ++j) {
+                            crow[j] += xi * static_cast<double>(x[j]);
+                        }
+                    }
+                    const uint32_t* tids = ids_host + static_cast<size_t>(b) * K;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        if (tids[k] < E) ec[tids[k]] += 1ull;
+                    }
+                }
+            }
+        }
+        total_toks += static_cast<uint64_t>(chunk);
+    }
+
+    rt_->free_buffer(host_xrot);
+    reset();
+
+    // Symmetrize upper triangle to lower triangle and write compact binary covariance dump
+    // Format: "EORACOV1" (8B) | n_moe(u32) | D(u32) | E(u32) | total_toks(u64) |
+    //         for each moe layer: layer_id(u32) | exp_counts[E](u64) | C[D*D](f64)
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err) *err = "Failed to open output covariance file: " + out_path;
+        return false;
+    }
+    const char magic[8] = {'E', 'O', 'R', 'A', 'C', 'O', 'V', '1'};
+    const uint32_t n_moe_u32 = static_cast<uint32_t>(n_moe);
+    ofs.write(magic, 8);
+    ofs.write(reinterpret_cast<const char*>(&n_moe_u32), 4);
+    ofs.write(reinterpret_cast<const char*>(&D), 4);
+    ofs.write(reinterpret_cast<const char*>(&E), 4);
+    ofs.write(reinterpret_cast<const char*>(&total_toks), 8);
+    for (size_t s = 0; s < n_moe; ++s) {
+        auto& C = covs[s];
+        for (uint32_t i = 0; i < D; ++i) {
+            for (uint32_t j = 0; j < i; ++j) {
+                C[static_cast<size_t>(i) * D + j] = C[static_cast<size_t>(j) * D + i];
+            }
+        }
+        const uint32_t lid = static_cast<uint32_t>(moe_layers[s]);
+        ofs.write(reinterpret_cast<const char*>(&lid), 4);
+        ofs.write(reinterpret_cast<const char*>(exp_counts[s].data()), static_cast<std::streamsize>(E * sizeof(uint64_t)));
+        ofs.write(reinterpret_cast<const char*>(C.data()), static_cast<std::streamsize>(static_cast<size_t>(D) * D * sizeof(double)));
+    }
+    if (!ofs) {
+        if (err) *err = "Failed while writing covariance file: " + out_path;
+        return false;
+    }
+    return true;
+#endif
 }
 
 } // namespace strix

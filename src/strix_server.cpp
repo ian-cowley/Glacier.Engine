@@ -4898,7 +4898,7 @@ int main(int argc, char** argv) {
             std::printf(
                 "Usage: %s -m <trunk.gguf> [--engram <ple.gguf>] [--shortlist <bin>] [--team <team.json>] "
                 "[--host 127.0.0.1] [--port 8080] [--ctx 16384] [--batch 512] "
-                "[--arena-mb N] [--expert-vram-mb N | --vram-expert-mb N] [--gmoe-profile <path>] [--strixe2-dir <dir>] [--flatquant-factors <path>] [--no-async-prefetch] "
+                "[--arena-mb N] [--expert-vram-mb N | --vram-expert-mb N] [--gmoe-profile <path>] [--strixe2-dir <dir>] [--flatquant-factors <path>] [--eora <path>] [--no-async-prefetch] "
                 "[--moe-cpu-layers N] [--kv fp16|int8] [--num-loops K] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
                 argv[0]);
             return 0;
@@ -4980,6 +4980,7 @@ int main(int argc, char** argv) {
         else if (a == "--gmoe-profile")           opts.gmoe_profile_path = next_val();
         else if (a == "--strixe2-dir")            opts.strixe2_cold_dir = next_val();
         else if (a == "--flatquant-factors")      opts.flatquant_factors_path = next_val();
+        else if (a == "--eora")                   opts.eora_path = next_val();
         else if (a == "--no-async-prefetch")      opts.enable_async_prefetch = false;
         else if (a == "--bf16-gdn")               opts.use_bf16_deltanet_state = true;
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;

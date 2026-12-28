@@ -182,6 +182,7 @@ int main(int argc, char** argv) {
     std::string prompt_text;
     std::string prompt_file;
     std::string dump_nemochonk_lab_path;
+    std::string dump_eora_cov_path;
     std::string dump_logits_path;
     std::string eval_kl_path;
     std::string mmproj_path;
@@ -287,10 +288,12 @@ int main(int argc, char** argv) {
         else if (a == "--gmoe-profile")            opts.gmoe_profile_path = next_val();
         else if (a == "--strixe2-dir")             opts.strixe2_cold_dir = next_val();
         else if (a == "--flatquant-factors")       opts.flatquant_factors_path = next_val();
+        else if (a == "--eora")                    opts.eora_path = next_val();
         else if (a == "--mmproj")                  mmproj_path = next_val();
         else if (a == "--no-async-prefetch")       opts.enable_async_prefetch = false;
         else if (a == "--verify-golden")           golden_dir = next_val();
         else if (a == "--dump-nemochonk-lab")      dump_nemochonk_lab_path = next_val();
+        else if (a == "--dump-eora-cov")           dump_eora_cov_path = next_val();
         else if (a == "--dump-logits")             dump_logits_path = next_val();
         else if (a == "--eval-kl")                 eval_kl_path = next_val();
         else if (a == "--bench")                   run_bench = true;
@@ -511,7 +514,7 @@ int main(int argc, char** argv) {
 
 #if !STRIX_HAS_VULKAN
     (void)mtp_override_path; (void)steer_path; (void)golden_dir; (void)prompt_text; (void)prompt_file;
-    (void)dump_nemochonk_lab_path; (void)dump_logits_path; (void)eval_kl_path;
+    (void)dump_nemochonk_lab_path; (void)dump_eora_cov_path; (void)dump_logits_path; (void)eval_kl_path;
     (void)run_bench; (void)run_needle_bench; (void)run_prefix_bench; (void)mtp_adaptive;
     (void)hybrid_router_flag; (void)lookup_max; (void)lookup_max_set; (void)max_tokens;
     (void)latent_steps; (void)latent_rms_match; (void)enable_thinking; (void)max_think_tokens;
@@ -768,6 +771,38 @@ int main(int argc, char** argv) {
                         kls.size(), acc, top1_hits, kls.size(), mean_kl, p50, p99, mx);
             return 0;
         }
+    }
+
+    // ── Mode 0b: Nemochonk EoRA-Eig Activation Covariance Dumper ───────────────
+    if (!dump_eora_cov_path.empty()) {
+        auto* nc = engine.runner.nemochonk();
+        if (!nc) {
+            std::fprintf(stderr, "[eora-cov] Model is not Nemochonk.\n");
+            return 2;
+        }
+        std::string cov_prompt = prompt_text;
+        if (!prompt_file.empty()) {
+            std::ifstream pf(prompt_file);
+            if (!pf) {
+                std::fprintf(stderr, "[eora-cov] Failed to open prompt file: %s\n", prompt_file.c_str());
+                return 2;
+            }
+            std::stringstream ss;
+            ss << pf.rdbuf();
+            cov_prompt = ss.str();
+        }
+        if (cov_prompt.empty()) {
+            cov_prompt = "Write a concise explanation of Vulkan subgroup reductions, matrix eigendecomposition, and binary file validation in C++20.";
+        }
+        std::vector<int32_t> cov_toks = engine.runner.tokenizer().encode(cov_prompt, true);
+        std::string cov_err;
+        if (!nc->dump_eora_covariances(cov_toks.data(), static_cast<int32_t>(cov_toks.size()), dump_eora_cov_path, &cov_err)) {
+            std::fprintf(stderr, "[eora-cov] FAILED: %s\n", cov_err.c_str());
+            return 1;
+        }
+        std::printf("[eora-cov] Saved EoRA covariance file to %s (%zu tokens)\n",
+                    dump_eora_cov_path.c_str(), cov_toks.size());
+        return 0;
     }
 
     // ── Mode 0: Nemochonk 7-Node Lab Calibration Trace Dumper ───────────────

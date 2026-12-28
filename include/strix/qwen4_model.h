@@ -156,6 +156,8 @@ struct RuntimeOptions {
     // Phase B: Mixed-Bit STRIXE2 (2.25 bpw HTQ2) Cold-Expert Sidecars + FlatQuant Kronecker Online Rotation
     std::string strixe2_cold_dir;               // --strixe2-dir <dir>: directory containing layer_XX_cold.strixe (+ optional flatquant_factors.safetensors)
     std::string flatquant_factors_path;         // --flatquant-factors <path>: optional explicit flatquant_factors.safetensors override
+    // Opt-in EoRA-Eig (arXiv:2410.21271) STRXEORA low-rank MoE residual sidecar (empty = zero-overhead disabled)
+    std::string eora_path;                      // --eora <path>: binary STRXEORA sidecar file
 };
 
 struct Qwen4LayerWeights {
