@@ -99,6 +99,12 @@ struct Qwen4Config {
     }
 };
 
+// Pure helper for TidalDecode QSA indexer skipping:
+// Keeps slot 0 and every `stride`-th trunk QSA slot exact; never skips MTP (blk.40) or invalid slots.
+inline bool should_skip_qsa_indexer_tidal(int32_t stride, bool is_mtp, int32_t qsa_slot) noexcept {
+    return (!is_mtp && stride >= 2 && qsa_slot >= 0 && (qsa_slot % stride) != 0);
+}
+
 struct RuntimeOptions {
     int32_t     device_ordinal       = 0;
     int32_t     max_seq_len          = 8192;
@@ -114,6 +120,7 @@ struct RuntimeOptions {
     bool        use_cpu_shortlist    = false; // A/B toggle: Zen 5 L3 140us vs 890M Vulkan 197us
     bool        use_csv_svd          = false; // Exact CSV-SVD branch-and-bound verify lm_head
     bool        use_exact_bithead    = false; // ExactBitHead v2 (M=32 outlier-split + b_hi=4 + FP16-ceil CS_1)
+    int32_t     tidal_qsa_stride     = 0;     // --tidal-qsa: 0/1=off (exact), 2=Skip1 reuse prior QSA sel_cells on odd trunk QSA slots
     bool        use_prerecorded_cb   = true;  // Pre-recorded single-token BDA command buffer
     std::string shortlist_path;               // strix_shortlist_16k.bin
     std::string csv_svd_path;                 // strix_csv_svd.bin
