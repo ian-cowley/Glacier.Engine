@@ -179,6 +179,7 @@ set(STRIX_CORE_SOURCES
     src/expert_memory_manager.cpp
     src/exact_bithead.cpp
     src/suffix_decoder.cpp
+    src/eora_sidecar.cpp
 )
 
 add_library(strix_core STATIC ${STRIX_CORE_SOURCES})
@@ -418,6 +419,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_moe.cpp" AND EXISTS 
     endif()
     target_link_libraries(test_nemochonk_moe PRIVATE Threads::Threads)
     add_test(NAME test_nemochonk_moe COMMAND test_nemochonk_moe)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_eora_sidecar.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/eora_sidecar.cpp")
+    enable_testing()
+    add_executable(test_eora_sidecar tests/test_eora_sidecar.cpp)
+    target_include_directories(test_eora_sidecar PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_eora_sidecar PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_eora_sidecar PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_eora_sidecar PRIVATE strix_core Threads::Threads)
+    if(STRIX_ENABLE_VULKAN)
+        add_dependencies(test_eora_sidecar strix_shaders)
+    endif()
+    add_test(NAME test_eora_sidecar COMMAND test_eora_sidecar)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parser_regressions.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk_moe.cpp")

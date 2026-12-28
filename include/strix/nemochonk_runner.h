@@ -149,6 +149,18 @@ struct NemochonkLayerWeights {
     uint32_t    strixm5_expert_stride = 0u;
     std::vector<float> exp_probs_b_host; // host copy if moe_on_gpu == false or dynamic CPU split
 
+    // Optional EoRA-Eig (STRXEORA) low-rank MoE residual adapters (rank == 0 -> disabled, zero overhead)
+    VkBufferRef eora_up_a{};
+    VkBufferRef eora_up_b{};
+    VkBufferRef eora_up_map{};
+    uint32_t    eora_up_rank     = 0u;
+    bool        eora_up_shared_a = true;
+    VkBufferRef eora_dn_a{};
+    VkBufferRef eora_dn_b{};
+    VkBufferRef eora_dn_map{};
+    uint32_t    eora_dn_rank     = 0u;
+    bool        eora_dn_shared_a = true;
+
     // blk.40 MTP extra projections
     VkBufferRef nextn_enorm{};             // [3072] F32
     VkBufferRef nextn_hnorm{};             // [3072] F32
@@ -201,6 +213,7 @@ struct NemochonkScratch {
     VkBufferRef moe_indirect{};   // [8] U32 (Up + Down DispatchIndirect)
     VkBufferRef moe_act_rot{};    // [max_batch * 10, 4096] F32
     VkBufferRef moe_partials{};   // [max_batch * 10, 768] F32
+    VkBufferRef moe_eora_z{};     // [max_batch * 10, 128] F32 (allocated only when --eora is enabled)
     VkBufferRef moe_lat_out{};    // [max_batch, 768] F32 (host_cached for optional CPU MoE)
     VkBufferRef moe_post_out{};   // [max_batch, 3072] F32
 
@@ -340,6 +353,16 @@ public:
     int32_t  shortlist_map_token(uint32_t slot) const { return shortlist_.map_slot_to_token(slot); }
     size_t   weight_bytes() const { return weight_arena_.total_slab_bytes(); }
     size_t   state_bytes() const { return state_arena_.total_slab_bytes(); }
+    bool     has_eora() const { return has_eora_; }
+    size_t   eora_bytes() const { return eora_bytes_; }
+    uint32_t eora_up_layers() const { return eora_up_layers_; }
+    uint32_t eora_dn_layers() const { return eora_dn_layers_; }
+
+    // Offline EoRA-Eig calibration helper: captures real equilibrated WHT64 x_rot covariance & expert counts per MoE layer.
+    bool dump_eora_covariances(const int32_t* tokens,
+                               int32_t n_tokens,
+                               const std::string& out_path,
+                               std::string* err = nullptr);
 
     bool    prefix_cache_ready() const { return initialized_ && prefix_stage_.valid(); }
     void    save_prefix_checkpoint(bool is_boundary = true, bool has_end_state = false, int32_t steer_tag = -1);
@@ -489,10 +512,21 @@ private:
     VkComputePipeline pipe_moe_m2_b1_{};
     VkComputePipeline pipe_moe_m2_v2_{};
     VkComputePipeline pipe_moe_m2_grp8_{};
+    VkComputePipeline pipe_moe_m2_b1_eora_{};
+    VkComputePipeline pipe_moe_m2_v2_eora_{};
+    VkComputePipeline pipe_moe_m2_grp8_eora_{};
     VkComputePipeline pipe_moe_m3_b1_{};
     VkComputePipeline pipe_moe_m3_v2_{};
     VkComputePipeline pipe_moe_m3_grp8_{};
     VkComputePipeline pipe_moe_m4_{};
+    VkComputePipeline pipe_eora_proj_shared_{};
+    VkComputePipeline pipe_eora_proj_sparse_{};
+    VkComputePipeline pipe_eora_add_down_{};
+
+    bool     has_eora_       = false;
+    size_t   eora_bytes_     = 0;
+    uint32_t eora_up_layers_ = 0;
+    uint32_t eora_dn_layers_ = 0;
 
     int32_t mtp_draft_topk_ = 4; // Eigenswarm-selected blk.40 active experts (100% lossless via trunk verify)
 

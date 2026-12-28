@@ -1,0 +1,131 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Native Vulkan EoRA-Eig (arXiv:2410.21271) Low-Rank Residual Projection Kernels
+//   Mode 0: Shared F32 A [rank, in_dim] x X [n_items, in_dim] -> Z [n_items, rank] F32
+//           Dispatch: gx = rank, gy = n_items, gz = 1
+//   Mode 1: Per-expert FP16 A [n_stored, rank, in_dim] x X -> Z [n_pairs, rank] F32
+//           Dispatch: gx = rank, gy = n_pairs, gz = 1
+//   Mode 2: Linear residual PAR[pair, row] += B_dn[slot, row, :] . Z[pair, :] (FP16 B)
+//           Dispatch: gx = (out_dim + 3) / 4, gy = n_pairs, gz = 1
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_MODE = 99u; // 99 = dynamic pc.mode; 0..2 = specialized
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf  { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf            { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf   { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer I32Buf   { int d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;    // Mode 0: A F32; Mode 1: A FP16; Mode 2: B FP16
+    uint64_t x_addr;    // Mode 0/1: X F32; Mode 2: Z F32
+    uint64_t y_addr;    // Mode 0/1: Z F32; Mode 2: PAR F32 (in-place +=)
+    uint64_t ids_addr;  // Mode 1/2: topk_ids [n_pairs] U32
+    uint64_t map_addr;  // Mode 1/2: 0ul (dense) or expert_map [n_experts] I32
+    uint     mode;
+    uint     rank;
+    uint     in_dim;
+    uint     out_dim;
+    uint     n_items;
+    uint     top_k;
+    uint     flags;     // Mode 1 bit0: 0 = tok = pair/top_k (MoeUp), 1 = src = pair (MoeDown)
+    uint     n_experts;
+} pc;
+
+shared float sRed[4];
+
+void main() {
+    uint t    = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint mode = (SPEC_MODE != 99u) ? SPEC_MODE : pc.mode;
+
+    if (mode == 0u) {
+        uint r = gl_WorkGroupID.x;
+        uint v = gl_WorkGroupID.y;
+        if (r >= pc.rank || v >= pc.n_items) return;
+
+        uint n4 = pc.in_dim >> 2u;
+        Vec4Buf A4 = Vec4Buf(pc.a_addr + uint64_t(r) * uint64_t(pc.in_dim) * 4ul);
+        Vec4Buf X4 = Vec4Buf(pc.x_addr + uint64_t(v) * uint64_t(pc.in_dim) * 4ul);
+
+        float acc = 0.0;
+        for (uint i = t; i < n4; i += 128u) {
+            acc += dot(A4.d[i], X4.d[i]);
+        }
+        float s = subgroupAdd(acc);
+        if (lane == 0u) sRed[sg] = s;
+        barrier();
+        if (t == 0u) {
+            F32Buf(pc.y_addr).d[v * pc.rank + r] = sRed[0] + sRed[1] + sRed[2] + sRed[3];
+        }
+        return;
+    }
+
+    if (mode == 1u) {
+        uint r       = gl_WorkGroupID.x;
+        uint pairIdx = gl_WorkGroupID.y;
+        if (r >= pc.rank || pairIdx >= pc.n_items) return;
+
+        uint eid = U32Buf(pc.ids_addr).d[pairIdx];
+        int slot = -1;
+        if (eid < pc.n_experts) {
+            slot = (pc.map_addr == 0ul) ? int(eid) : I32Buf(pc.map_addr).d[eid];
+        }
+        if (slot < 0) {
+            if (t == 0u) F32Buf(pc.y_addr).d[pairIdx * pc.rank + r] = 0.0;
+            return;
+        }
+
+        uint srcIdx = ((pc.flags & 1u) != 0u) ? pairIdx : (pairIdx / max(pc.top_k, 1u));
+        uint n4 = pc.in_dim >> 2u;
+        Uvec2Buf Ah4 = Uvec2Buf(pc.a_addr + (uint64_t(uint(slot)) * uint64_t(pc.rank) + uint64_t(r)) * uint64_t(pc.in_dim) * 2ul);
+        Vec4Buf  X4  = Vec4Buf (pc.x_addr + uint64_t(srcIdx) * uint64_t(pc.in_dim) * 4ul);
+
+        float acc = 0.0;
+        for (uint i = t; i < n4; i += 128u) {
+            uvec2 pk = Ah4.d[i];
+            vec2 lo = unpackHalf2x16(pk.x);
+            vec2 hi = unpackHalf2x16(pk.y);
+            acc += dot(vec4(lo, hi), X4.d[i]);
+        }
+        float s = subgroupAdd(acc);
+        if (lane == 0u) sRed[sg] = s;
+        barrier();
+        if (t == 0u) {
+            F32Buf(pc.y_addr).d[pairIdx * pc.rank + r] = sRed[0] + sRed[1] + sRed[2] + sRed[3];
+        }
+        return;
+    }
+
+    if (mode == 2u) {
+        uint pairIdx = gl_WorkGroupID.y;
+        uint row     = gl_WorkGroupID.x * 4u + sg;
+        if (pairIdx >= pc.n_items || row >= pc.out_dim) return;
+
+        uint eid = U32Buf(pc.ids_addr).d[pairIdx];
+        if (eid >= pc.n_experts) return;
+        int slot = (pc.map_addr == 0ul) ? int(eid) : I32Buf(pc.map_addr).d[eid];
+        if (slot < 0) return;
+
+        uint64_t bRowAddr = pc.a_addr + (uint64_t(uint(slot)) * uint64_t(pc.out_dim) + uint64_t(row)) * uint64_t(pc.rank) * 2ul;
+        U32Buf BR = U32Buf(bRowAddr);
+        F32Buf Z  = F32Buf(pc.x_addr + uint64_t(pairIdx) * uint64_t(pc.rank) * 4ul);
+
+        uint halfR = pc.rank >> 1u;
+        float acc = 0.0;
+        for (uint p = lane; p < halfR; p += 32u) {
+            vec2 b2 = unpackHalf2x16(BR.d[p]);
+            acc += b2.x * Z.d[p * 2u] + b2.y * Z.d[p * 2u + 1u];
+        }
+        float sum = subgroupAdd(acc);
+        if (lane == 0u) {
+            F32Buf(pc.y_addr).d[pairIdx * pc.out_dim + row] += sum;
+        }
+    }
+}
