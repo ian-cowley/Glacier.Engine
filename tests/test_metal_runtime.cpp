@@ -2255,6 +2255,55 @@ int main() {
                 run_chk(p16, 16u, 8u,  "gemm_q4_0_16x64");
                 run_chk(p16, 16u, 16u, "gemm_q4_0_16x64");
                 run_chk(p32, 32u, 24u, "gemm_q4_0_32x64");
+
+                // Verify BK=64 gemm_q4_0_128x64 + cast_f32_to_f16 + half-X Neural Accelerator tiles
+                // (Note: on Apple Silicon M1-M6, always run >=500 ms GPU DVFS burn before timing microbenchmarks;
+                //  strixe2_htq2 already hits 132.7-141.4 GB/s hot across Gemma 4 shapes with zero padding.)
+                auto p128   = rt.create_pipeline("gemm_q4_0_128x64",   "gemm_q4_0", {}, &err);
+                auto pcast  = rt.create_pipeline("cast_f32_to_f16",    "gemm_q4_0", {}, &err);
+                auto p16h   = rt.create_pipeline("gemm_q4_0_16x64_h",  "gemm_q4_0", {}, &err);
+                auto p32h   = rt.create_pipeline("gemm_q4_0_32x64_h",  "gemm_q4_0", {}, &err);
+                auto p64h   = rt.create_pipeline("gemm_q4_0_64x64_h",  "gemm_q4_0", {}, &err);
+                auto p128h  = rt.create_pipeline("gemm_q4_0_128x64_h", "gemm_q4_0", {}, &err);
+                EXPECT_TRUE(p128.valid() && pcast.valid() && p16h.valid() && p32h.valid() && p64h.valid() && p128h.valid(),
+                            "gemm_q4_0_128x64 BK=64 and half-X pipelines created");
+                if (p128.valid() && pcast.valid() && p16h.valid() && p32h.valid() && p64h.valid() && p128h.valid()) {
+                    run_chk(p128, 128u, 24u, "gemm_q4_0_128x64_bk64");
+                    auto bxh = rt.alloc_buffer(xf.size() * 2);
+                    auto run_chk_h = [&](const strix::MetalComputePipeline& p, uint32_t bm, uint32_t bsz, const char* lbl) {
+                        struct { uint32_t K, N, M, flags; } pc{K, N, bsz, 0};
+                        std::memset(by.host_ptr, 0, size_t(bsz) * N * 4);
+                        void* cb = rt.begin_step_command_buffer();
+                        void* en = rt.begin_compute_encoder(cb);
+                        rt.encoder_set_pipeline(en, pcast);
+                        rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+                        rt.encoder_set_buffer(en, &bx, 0, 1);
+                        rt.encoder_set_buffer(en, &bxh, 0, 2);
+                        const uint32_t t4 = (bsz * K + 3u) / 4u;
+                        rt.encoder_dispatch_threadgroups(en, (t4 + 255u) / 256u, 1u, 1u, 256u, 1u, 1u);
+                        rt.encoder_memory_barrier(en);
+                        rt.encoder_set_pipeline(en, p);
+                        rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+                        rt.encoder_set_buffer(en, &bw, 0, 1);
+                        rt.encoder_set_buffer(en, &bxh, 0, 2);
+                        rt.encoder_set_buffer(en, &by, 0, 3);
+                        rt.encoder_dispatch_threadgroups(en, (N + 63u) / 64u, (bsz + bm - 1u) / bm, 1u, 128u, 1u, 1u);
+                        rt.end_encoder(en);
+                        rt.commit_and_wait(cb);
+                        const float* yp = static_cast<const float*>(by.host_ptr);
+                        const double cs = cosine_sim(yp, yref.data(), size_t(bsz) * N);
+                        std::printf("[PARITY] %s(B=%u): finite=%d cos=%.6f\n", lbl, bsz, all_finite(yp, size_t(bsz) * N) ? 1 : 0, cs);
+                        EXPECT_TRUE(all_finite(yp, size_t(bsz) * N) && cs >= 0.99999, lbl);
+                    };
+                    run_chk_h(p16h,  16u,  16u, "gemm_q4_0_16x64_h");
+                    run_chk_h(p32h,  32u,  24u, "gemm_q4_0_32x64_h");
+                    run_chk_h(p64h,  64u,  24u, "gemm_q4_0_64x64_h");
+                    run_chk_h(p128h, 128u, 24u, "gemm_q4_0_128x64_h");
+                    rt.free_buffer(bxh);
+                }
+                rt.destroy_pipeline(p128); rt.destroy_pipeline(pcast);
+                rt.destroy_pipeline(p16h); rt.destroy_pipeline(p32h);
+                rt.destroy_pipeline(p64h); rt.destroy_pipeline(p128h);
                 rt.free_buffer(bw); rt.free_buffer(bx); rt.free_buffer(by);
             }
             rt.destroy_pipeline(p16); rt.destroy_pipeline(p32);

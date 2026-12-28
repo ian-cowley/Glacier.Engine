@@ -1174,6 +1174,12 @@ private:
     MetalComputePipeline mp_gemm_q4_0_32x64_{};
     MetalComputePipeline mp_gemm_q4_0_64x64_{};
     MetalComputePipeline mp_gemm_q4_0_128x64_{};
+    MetalComputePipeline mp_cast_f32_to_f16_{};
+    MetalComputePipeline mp_gemm_q4_0_16x64_h_{};
+    MetalComputePipeline mp_gemm_q4_0_32x64_h_{};
+    MetalComputePipeline mp_gemm_q4_0_64x64_h_{};
+    MetalComputePipeline mp_gemm_q4_0_128x64_h_{};
+    MetalBufferRef       mtl_gemm_xh_{};
     MetalComputePipeline mp_gemv_q4_k_{};
     MetalComputePipeline mp_gemv_q5_1_{};
     MetalComputePipeline mp_gemv_q5_k_{};
