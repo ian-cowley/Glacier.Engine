@@ -1049,3 +1049,216 @@ kernel void turboquant_attn_streamk(
         curTile = runEnd;
     }
 }
+
+// ============================================================================
+// 6. Opt-In Per-Head Key Mean Centering for TurboQuant 3-Bit KV (Non-QK-Norm Fix)
+//    Matches PR #1 key-centering math: k_c = k - mu[kvh]; q.k = q.mu[kvh] + q.k_c.
+//    Leaves existing turboquant_kv_encode & turboquant_attn_streamk 100% ABI-unchanged.
+//    Zero extra threadgroup memory!
+// ============================================================================
+kernel void turboquant_kv_encode_centered(
+    constant TurboQuantEncodeParams& pc [[buffer(0)]],
+    const device float* K_in            [[buffer(1)]],
+    const device float* V_in            [[buffer(2)]],
+    device uint*        K_dst           [[buffer(3)]],
+    device uint*        V_dst           [[buffer(4)]],
+    const device uint*  node_pos        [[buffer(5)]],
+    const device float* K_mean          [[buffer(6)]], // [n_kv_heads, head_dim] per-head Key mean
+    uint3 tgid                          [[threadgroup_position_in_grid]],
+    uint  t                             [[thread_index_in_threadgroup]],
+    uint  sg                            [[simdgroup_index_in_threadgroup]],
+    uint  lane                          [[thread_index_in_simdgroup]])
+{
+    threadgroup float sBuf[512];
+    threadgroup float sRed[4];
+
+    const uint tok = tgid.y;
+    const uint kvh = tgid.x;
+    if (tok >= pc.batch || kvh >= pc.n_kv_heads) return;
+
+    const uint hd        = pc.head_dim;
+    const uint blocks32  = hd >> 5u;
+    const uint slotWords = 1u + 3u * blocks32;
+    const uint rowWords  = pc.n_kv_heads * slotWords;
+    const bool toVerify  = (pc.flags & 1u) != 0u;
+    const bool hasPos    = (pc.flags & 2u) != 0u;
+    const uint dstPos    = toVerify ? tok : (hasPos ? node_pos[tok] : (pc.base_pos + tok));
+    const uint dstRow    = (!toVerify && pc.sliding_window > 0u) ? (dstPos % pc.sliding_window) : dstPos;
+    const ulong inOff    = ulong(tok * pc.n_kv_heads + kvh) * ulong(hd);
+    const ulong meanOff  = ulong(kvh) * ulong(hd);
+    const ulong dstOff   = ulong(dstRow) * ulong(rowWords) + ulong(kvh * slotWords);
+    const float sqrtD    = sqrt(float(hd));
+    const float invSqrtD = 1.0f / sqrtD;
+
+    // A. Centered Key K_c = K - K_mean[kvh]
+    {
+        float sumSq = 0.0f;
+        for (uint d = t; d < hd; d += 128u) {
+            float v = K_in[inOff + d] - K_mean[meanOff + d];
+            sBuf[d] = v;
+            sumSq += v * v;
+        }
+        sumSq = simd_sum(sumSq);
+        if (lane == 0u) sRed[sg] = sumSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float kNorm    = sqrt(sRed[0] + sRed[1] + sRed[2] + sRed[3]);
+        float invKNorm = (kNorm > 1e-12f) ? (1.0f / kNorm) : 0.0f;
+
+        for (uint d = t; d < hd; d += 128u) {
+            sBuf[d] = (sBuf[d] * invKNorm) * tq_rademacher(d, kSeedPi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sBuf, hd, t);
+
+        uint nMseWords = hd >> 4u;
+        float resSq = 0.0f;
+        for (uint w = t; w < nMseWords; w += 128u) {
+            uint packed = 0u;
+            uint base = w * 16u;
+            #pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                float y = sBuf[base + i];
+                uint q  = tq_quant2(y * sqrtD, hd);
+                packed |= (q << (i * 2u));
+                float r = y - tq_beta2_centroid(hd, q, invSqrtD);
+                sBuf[base + i] = r;
+                resSq += r * r;
+            }
+            K_dst[dstOff + 1u + w] = packed;
+        }
+        resSq = simd_sum(resSq);
+        if (lane == 0u) sRed[sg] = resSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rNorm = sqrt(sRed[0] + sRed[1] + sRed[2] + sRed[3]);
+
+        if (t == 0u) {
+            K_dst[dstOff] = as_type<uint>(half2(half(kNorm), half(rNorm)));
+        }
+        for (uint d = t; d < hd; d += 128u) {
+            sBuf[d] *= tq_rademacher(d, kSeedQjl);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sBuf, hd, t);
+
+        for (uint b = t; b < blocks32; b += 128u) {
+            uint bits = 0u;
+            uint base = b * 32u;
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                if (sBuf[base + i] >= 0.0f) bits |= (1u << i);
+            }
+            K_dst[dstOff + 1u + nMseWords + b] = bits;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // B. Value V (uncentered, identical to turboquant_kv_encode)
+    {
+        float sumSq = 0.0f;
+        for (uint d = t; d < hd; d += 128u) {
+            float v = V_in[inOff + d];
+            sBuf[d] = v;
+            sumSq += v * v;
+        }
+        sumSq = simd_sum(sumSq);
+        if (lane == 0u) sRed[sg] = sumSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float vNorm    = sqrt(sRed[0] + sRed[1] + sRed[2] + sRed[3]);
+        float invVNorm = (vNorm > 1e-12f) ? (1.0f / vNorm) : 0.0f;
+
+        if (t == 0u) {
+            V_dst[dstOff] = as_type<uint>(half2(half(vNorm), half(0.0h)));
+        }
+        for (uint d = t; d < hd; d += 128u) {
+            sBuf[d] = (sBuf[d] * invVNorm) * tq_rademacher(d, kSeedPi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sBuf, hd, t);
+
+        for (uint b = t; b < blocks32; b += 128u) {
+            uint b0 = 0u, b1 = 0u, b2 = 0u;
+            uint base = b * 32u;
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                uint q = tq_quant3(sBuf[base + i] * sqrtD, hd);
+                b0 |= ((q & 1u) << i);
+                b1 |= (((q >> 1u) & 1u) << i);
+                b2 |= (((q >> 2u) & 1u) << i);
+            }
+            V_dst[dstOff + 1u + b * 3u + 0u] = b0;
+            V_dst[dstOff + 1u + b * 3u + 1u] = b1;
+            V_dst[dstOff + 1u + b * 3u + 2u] = b2;
+        }
+    }
+}
+
+kernel void turboquant_attn_score_bias_probe(
+    constant LeanAttnParams& pc     [[buffer(0)]],
+    const device float* Q           [[buffer(1)]],
+    const device uint*  K_cache     [[buffer(2)]],
+    const device float* K_mean      [[buffer(3)]], // [n_kv_heads, head_dim]
+    device float*       OutScores   [[buffer(4)]], // [batch, n_heads, n_keys]
+    uint3 tgid                      [[threadgroup_position_in_grid]],
+    uint  t                         [[thread_index_in_threadgroup]],
+    uint  sg                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    threadgroup float sQrot[512];
+    threadgroup float sQqjl[512];
+    threadgroup float sRed[4];
+
+    const uint qh  = tgid.x;
+    const uint tok = tgid.y;
+    if (qh >= pc.n_heads || tok >= pc.batch) return;
+    const uint hd        = pc.head_dim;
+    const uint blocks32  = hd >> 5u;
+    const uint nMseWords = hd >> 4u;
+    const uint slotWords = 1u + 3u * blocks32;
+    const uint rowWords  = pc.n_kv_heads * slotWords;
+    const uint kvh       = qh / max(1u, pc.n_heads / pc.n_kv_heads);
+    const uint kvhOff    = kvh * slotWords;
+    const float invSqrtD = rsqrt(float(hd));
+    const float qjlScale = sqrt(1.5707963268f / float(hd));
+    const float c2_lo    = tq_beta2_centroid(hd, 2u, invSqrtD);
+    const float c2_hi    = tq_beta2_centroid(hd, 3u, invSqrtD);
+
+    const ulong qBase = ulong(tok * pc.n_heads + qh) * ulong(hd);
+    const ulong mBase = ulong(kvh) * ulong(hd);
+    float muAcc = 0.0f;
+    for (uint d = t; d < hd; d += 128u) {
+        float qs = Q[qBase + d] * pc.attn_scale;
+        muAcc += qs * K_mean[mBase + d];
+        sQrot[d] = qs * tq_rademacher(d, kSeedPi);
+    }
+    muAcc = simd_sum(muAcc);
+    if (lane == 0u) sRed[sg] = muAcc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float muDot = sRed[0] + sRed[1] + sRed[2] + sRed[3];
+    tg_fwht_normalized(sQrot, hd, t);
+    for (uint d = t; d < hd; d += 128u) {
+        sQqjl[d] = sQrot[d] * tq_rademacher(d, kSeedQjl);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized(sQqjl, hd, t);
+
+    const uint nKeys = pc.base_pos;
+    for (uint p = sg; p < nKeys; p += 4u) {
+        const device uint* kp = K_cache + ulong(p) * ulong(rowWords) + ulong(kvhOff);
+        const half2 kn = as_type<half2>(kp[0]);
+        const float kNorm = float(kn.x);
+        const float rNorm = float(kn.y);
+        float dpMse = 0.0f, dpQjl = 0.0f;
+        for (uint b = 0u; b < blocks32; ++b) {
+            uint d = (b << 5u) + lane;
+            uint wMse = kp[1u + (b << 1u) + (lane >> 4u)];
+            uint q2   = (wMse >> ((lane & 15u) << 1u)) & 3u;
+            dpMse = fma(sQrot[d], tq_decode2_branchless(q2, c2_lo, c2_hi), dpMse);
+            uint wQjl = kp[1u + nMseWords + b];
+            dpQjl = fma(sQqjl[d], ((wQjl >> lane) & 1u) ? 1.0f : -1.0f, dpQjl);
+        }
+        float score = muDot + kNorm * (simd_sum(dpMse) + qjlScale * rNorm * simd_sum(dpQjl));
+        if (lane == 0u) {
+            OutScores[(ulong(tok * pc.n_heads + qh) * ulong(nKeys)) + ulong(p)] = lean_apply_softcap(score, pc.softcap);
+        }
+    }
+}

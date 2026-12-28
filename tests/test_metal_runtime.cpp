@@ -2178,6 +2178,233 @@ int main() {
         }
     }
 
+
+    // --- Metal 4.1 Q4_0 16x64 / 32x64, Native int4b / int2b, and TQ3 Key Centering Parity ---
+    {
+        auto f16_to_f32_t = [](uint16_t h) -> float {
+            uint32_t s = (h & 0x8000u) << 16;
+            uint32_t e = (h >> 10) & 0x1Fu;
+            uint32_t m = h & 0x3FFu;
+            uint32_t f;
+            if (e == 0) f = s;
+            else if (e == 31) f = s | 0x7F800000u | (m << 13);
+            else f = s | ((e + 112u) << 23) | (m << 13);
+            float out; std::memcpy(&out, &f, 4); return out;
+        };
+        auto f32_to_f16_t = [](float x) -> uint16_t {
+            uint32_t f; std::memcpy(&f, &x, 4);
+            uint32_t s = (f >> 16) & 0x8000u;
+            int32_t  e = static_cast<int32_t>((f >> 23) & 0xFFu) - 112;
+            uint32_t m = f & 0x7FFFFFu;
+            if (e <= 0) return static_cast<uint16_t>(s);
+            if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+            return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | ((m + 0x1000u) >> 13));
+        };
+
+        if (caps.supports_tensor_ops) {
+            auto p16 = rt.create_pipeline("gemm_q4_0_16x64", "gemm_q4_0", {}, &err);
+            auto p32 = rt.create_pipeline("gemm_q4_0_32x64", "gemm_q4_0", {}, &err);
+            EXPECT_TRUE(p16.valid() && p32.valid(), "gemm_q4_0_16x64/32x64 pipelines created");
+            if (p16.valid() && p32.valid()) {
+                constexpr uint32_t K = 256, N = 128, M = 24, nb32 = K / 32;
+                std::vector<uint8_t> wq(size_t(N) * nb32 * 18, 0);
+                std::vector<float> wf(size_t(N) * K, 0.0f), xf(size_t(M) * K, 0.0f), yref(size_t(M) * N, 0.0f);
+                for (uint32_t n = 0; n < N; ++n) {
+                    for (uint32_t b = 0; b < nb32; ++b) {
+                        uint16_t dh = f32_to_f16_t(0.05f + 0.01f * float((n + b) % 5));
+                        float d = f16_to_f32_t(dh);
+                        uint8_t* blk = wq.data() + (size_t(n) * nb32 + b) * 18;
+                        std::memcpy(blk, &dh, 2);
+                        for (uint32_t j = 0; j < 16; ++j) {
+                            uint8_t q0 = uint8_t((n * 3 + b * 5 + j * 7) & 15);
+                            uint8_t q1 = uint8_t((n * 5 + b * 2 + j * 3 + 1) & 15);
+                            blk[2 + j] = uint8_t(q0 | (q1 << 4));
+                            wf[size_t(n) * K + b * 32 + j]      = float(int(q0) - 8) * d;
+                            wf[size_t(n) * K + b * 32 + j + 16] = float(int(q1) - 8) * d;
+                        }
+                    }
+                }
+                for (size_t i = 0; i < xf.size(); ++i) xf[i] = f16_to_f32_t(f32_to_f16_t(std::sin(float(i) * 0.13f)));
+                for (uint32_t m = 0; m < M; ++m)
+                    for (uint32_t n = 0; n < N; ++n) {
+                        double a = 0.0;
+                        for (uint32_t k = 0; k < K; ++k) a += double(wf[size_t(n) * K + k]) * double(xf[size_t(m) * K + k]);
+                        yref[size_t(m) * N + n] = float(a);
+                    }
+                auto bw = rt.alloc_buffer(wq.size()); std::memcpy(bw.host_ptr, wq.data(), wq.size());
+                auto bx = rt.alloc_buffer(xf.size() * 4); std::memcpy(bx.host_ptr, xf.data(), xf.size() * 4);
+                auto by = rt.alloc_buffer(yref.size() * 4);
+                auto run_chk = [&](const strix::MetalComputePipeline& p, uint32_t bm, uint32_t bsz, const char* lbl) {
+                    struct { uint32_t K, N, M, flags; } pc{K, N, bsz, 0};
+                    std::memset(by.host_ptr, 0, size_t(bsz) * N * 4);
+                    void* cb = rt.begin_step_command_buffer();
+                    void* en = rt.begin_compute_encoder(cb);
+                    rt.encoder_set_pipeline(en, p);
+                    rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+                    rt.encoder_set_buffer(en, &bw, 0, 1);
+                    rt.encoder_set_buffer(en, &bx, 0, 2);
+                    rt.encoder_set_buffer(en, &by, 0, 3);
+                    rt.encoder_dispatch_threadgroups(en, (N + 63u) / 64u, (bsz + bm - 1u) / bm, 1u, 128u, 1u, 1u);
+                    rt.end_encoder(en);
+                    rt.commit_and_wait(cb);
+                    const float* yp = static_cast<const float*>(by.host_ptr);
+                    const double cs = cosine_sim(yp, yref.data(), size_t(bsz) * N);
+                    std::printf("[PARITY] %s(B=%u): finite=%d cos=%.6f\n", lbl, bsz, all_finite(yp, size_t(bsz) * N) ? 1 : 0, cs);
+                    EXPECT_TRUE(all_finite(yp, size_t(bsz) * N) && cs >= 0.99999, lbl);
+                };
+                run_chk(p16, 16u, 8u,  "gemm_q4_0_16x64");
+                run_chk(p16, 16u, 16u, "gemm_q4_0_16x64");
+                run_chk(p32, 32u, 24u, "gemm_q4_0_32x64");
+                rt.free_buffer(bw); rt.free_buffer(bx); rt.free_buffer(by);
+            }
+            rt.destroy_pipeline(p16); rt.destroy_pipeline(p32);
+        }
+
+        if (caps.supports_metal41_packed_ops) {
+            auto pi4 = rt.create_pipeline("gemm_int4b_rowscale_m16n64", "gemm_q4_0", {}, &err);
+            auto pi2 = rt.create_pipeline("gemm_int2b_rowscale_m16n64", "gemm_q4_0", {}, &err);
+            EXPECT_TRUE(pi4.valid() && pi2.valid(), "Metal 4.1 int4b/int2b packed pipelines created");
+            if (pi4.valid() && pi2.valid()) {
+                constexpr uint32_t K = 256, N = 128, M = 16;
+                std::vector<uint8_t> w4(size_t(N) * K / 2, 0), w2(size_t(N) * K / 4, 0);
+                std::vector<uint16_t> sc(N, 0), xh(size_t(M) * K, 0);
+                std::vector<float> wf4(size_t(N) * K), wf2(size_t(N) * K), xf(size_t(M) * K);
+                for (uint32_t n = 0; n < N; ++n) {
+                    sc[n] = f32_to_f16_t(0.05f + 0.002f * float(n % 11));
+                    float s = f16_to_f32_t(sc[n]);
+                    for (uint32_t k = 0; k < K; k += 2) {
+                        int q0 = int((n * 3 + k) % 16) - 8;
+                        int q1 = int((n * 5 + k + 1) % 16) - 8;
+                        w4[size_t(n) * (K / 2) + k / 2] = uint8_t((q0 & 0xF) | ((q1 & 0xF) << 4));
+                        wf4[size_t(n) * K + k] = float(q0) * s; wf4[size_t(n) * K + k + 1] = float(q1) * s;
+                    }
+                    for (uint32_t k = 0; k < K; k += 4) {
+                        uint8_t b = 0;
+                        for (uint32_t j = 0; j < 4; ++j) {
+                            int q = int((n + k + j) % 4) - 2;
+                            b |= uint8_t((q & 3) << (j * 2));
+                            wf2[size_t(n) * K + k + j] = float(q) * s;
+                        }
+                        w2[size_t(n) * (K / 4) + k / 4] = b;
+                    }
+                }
+                for (size_t i = 0; i < xf.size(); ++i) { xh[i] = f32_to_f16_t(std::cos(float(i) * 0.07f)); xf[i] = f16_to_f32_t(xh[i]); }
+                auto b4 = rt.alloc_buffer(w4.size()); std::memcpy(b4.host_ptr, w4.data(), w4.size());
+                auto b2 = rt.alloc_buffer(w2.size()); std::memcpy(b2.host_ptr, w2.data(), w2.size());
+                auto bs = rt.alloc_buffer(sc.size() * 2); std::memcpy(bs.host_ptr, sc.data(), sc.size() * 2);
+                auto bx = rt.alloc_buffer(xh.size() * 2); std::memcpy(bx.host_ptr, xh.data(), xh.size() * 2);
+                auto by = rt.alloc_buffer(size_t(M) * N * 4);
+                auto chk_pk = [&](const strix::MetalComputePipeline& p, const strix::MetalBufferRef& bw, const std::vector<float>& wf, const char* lbl) {
+                    struct { uint32_t K, N, M, flags; } pc{K, N, M, 0};
+                    void* cb = rt.begin_step_command_buffer();
+                    void* en = rt.begin_compute_encoder(cb);
+                    rt.encoder_set_pipeline(en, p);
+                    rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+                    rt.encoder_set_buffer(en, &bw, 0, 1);
+                    rt.encoder_set_buffer(en, &bx, 0, 2);
+                    rt.encoder_set_buffer(en, &bs, 0, 3);
+                    rt.encoder_set_buffer(en, &by, 0, 4);
+                    rt.encoder_dispatch_threadgroups(en, N / 64u, M / 16u, 1u, 128u, 1u, 1u);
+                    rt.end_encoder(en);
+                    rt.commit_and_wait(cb);
+                    std::vector<float> yref(size_t(M) * N, 0.0f);
+                    for (uint32_t m = 0; m < M; ++m)
+                        for (uint32_t n = 0; n < N; ++n) {
+                            double a = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) a += double(wf[size_t(n) * K + k]) * double(xf[size_t(m) * K + k]);
+                            yref[size_t(m) * N + n] = float(a);
+                        }
+                    const float* yp = static_cast<const float*>(by.host_ptr);
+                    const double cs = cosine_sim(yp, yref.data(), yref.size());
+                    std::printf("[PARITY] %s(Metal4.1): finite=%d cos=%.6f\n", lbl, all_finite(yp, yref.size()) ? 1 : 0, cs);
+                    EXPECT_TRUE(all_finite(yp, yref.size()) && cs >= 0.99999, lbl);
+                };
+                chk_pk(pi4, b4, wf4, "gemm_int4b_rowscale_m16n64");
+                chk_pk(pi2, b2, wf2, "gemm_int2b_rowscale_m16n64");
+                rt.free_buffer(b4); rt.free_buffer(b2); rt.free_buffer(bs); rt.free_buffer(bx); rt.free_buffer(by);
+            }
+            rt.destroy_pipeline(pi4); rt.destroy_pipeline(pi2);
+        }
+
+        // TQ3 per-head Key centering verification (huge DC-offset non-QK-Norm keys!)
+        auto ptq_enc_c = rt.create_pipeline("turboquant_kv_encode_centered", "turboquant_lean_attn", {}, &err);
+        auto ptq_enc_u = rt.create_pipeline("turboquant_kv_encode",          "turboquant_lean_attn", {}, &err);
+        auto ptq_sc    = rt.create_pipeline("turboquant_attn_score_bias_probe", "turboquant_lean_attn", {}, &err);
+        EXPECT_TRUE(ptq_enc_c.valid() && ptq_enc_u.valid() && ptq_sc.valid(), "TQ3 centered pipelines created");
+        if (ptq_enc_c.valid() && ptq_enc_u.valid() && ptq_sc.valid()) {
+            constexpr uint32_t H = 4, HKV = 2, HD = 128, NK = 16;
+            const uint32_t slotW = 1u + 3u * (HD >> 5u);
+            std::vector<float> q(H * HD), k_in(NK * HKV * HD), v_in(NK * HKV * HD), k_mean(HKV * HD, 0.0f), k_zero(HKV * HD, 0.0f);
+            for (uint32_t i = 0; i < q.size(); ++i) q[i] = std::sin(float(i) * 0.19f);
+            for (uint32_t p = 0; p < NK; ++p)
+                for (uint32_t h = 0; h < HKV; ++h)
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        // Huge DC offset (+12.0) mimicking non-QK-Norm keys!
+                        float dc = (d % 3 == 0) ? 12.0f : ((d % 3 == 1) ? -8.0f : 4.0f);
+                        float kv = dc + 0.5f * std::cos(float(p * 17 + h * 7 + d * 3) * 0.31f);
+                        k_in[(p * HKV + h) * HD + d] = kv;
+                        v_in[(p * HKV + h) * HD + d] = std::sin(float(p + d) * 0.11f);
+                        k_mean[h * HD + d] += kv / float(NK);
+                    }
+            auto bq = rt.alloc_buffer(q.size() * 4); std::memcpy(bq.host_ptr, q.data(), q.size() * 4);
+            auto bk = rt.alloc_buffer(k_in.size() * 4); std::memcpy(bk.host_ptr, k_in.data(), k_in.size() * 4);
+            auto bv = rt.alloc_buffer(v_in.size() * 4); std::memcpy(bv.host_ptr, v_in.data(), v_in.size() * 4);
+            auto bm = rt.alloc_buffer(k_mean.size() * 4); std::memcpy(bm.host_ptr, k_mean.data(), k_mean.size() * 4);
+            auto bz = rt.alloc_buffer(k_zero.size() * 4); std::memset(bz.host_ptr, 0, k_zero.size() * 4);
+            auto bkc = rt.alloc_buffer(NK * HKV * slotW * 4), bku = rt.alloc_buffer(NK * HKV * slotW * 4);
+            auto bvc = rt.alloc_buffer(NK * HKV * slotW * 4), bvu = rt.alloc_buffer(NK * HKV * slotW * 4);
+            auto bsc = rt.alloc_buffer(H * NK * 4), bsu = rt.alloc_buffer(H * NK * 4);
+            struct { uint32_t n_kv_heads, head_dim, batch, base_pos, swa, flags, p0, p1; } ep{HKV, HD, NK, 0, 0, 0, 0, 0};
+            struct { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, swa, flags, ncta, tile, msp; float scale, softcap; uint32_t p0, p1; }
+                ap{H, HKV, HD, NK, 1, 0, 0, 1, 64, 1, 1.0f / std::sqrt(float(HD)), 0.0f, 0, 0};
+            void* cb = rt.begin_step_command_buffer();
+            void* en = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(en, ptq_enc_c);
+            rt.encoder_set_bytes(en, &ep, sizeof(ep), 0, cb);
+            rt.encoder_set_buffer(en, &bk, 0, 1); rt.encoder_set_buffer(en, &bv, 0, 2);
+            rt.encoder_set_buffer(en, &bkc, 0, 3); rt.encoder_set_buffer(en, &bvc, 0, 4);
+            rt.encoder_set_buffer(en, nullptr, 0, 5); rt.encoder_set_buffer(en, &bm, 0, 6);
+            rt.encoder_dispatch_threadgroups(en, HKV, NK, 1u, 128u, 1u, 1u);
+            rt.encoder_set_pipeline(en, ptq_enc_u);
+            rt.encoder_set_bytes(en, &ep, sizeof(ep), 0, cb);
+            rt.encoder_set_buffer(en, &bk, 0, 1); rt.encoder_set_buffer(en, &bv, 0, 2);
+            rt.encoder_set_buffer(en, &bku, 0, 3); rt.encoder_set_buffer(en, &bvu, 0, 4);
+            rt.encoder_set_buffer(en, nullptr, 0, 5);
+            rt.encoder_dispatch_threadgroups(en, HKV, NK, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+            rt.encoder_set_pipeline(en, ptq_sc);
+            rt.encoder_set_bytes(en, &ap, sizeof(ap), 0, cb);
+            rt.encoder_set_buffer(en, &bq, 0, 1); rt.encoder_set_buffer(en, &bkc, 0, 2);
+            rt.encoder_set_buffer(en, &bm, 0, 3); rt.encoder_set_buffer(en, &bsc, 0, 4);
+            rt.encoder_dispatch_threadgroups(en, H, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_set_buffer(en, &bku, 0, 2); rt.encoder_set_buffer(en, &bz, 0, 3); rt.encoder_set_buffer(en, &bsu, 0, 4);
+            rt.encoder_dispatch_threadgroups(en, H, 1u, 1u, 128u, 1u, 1u);
+            rt.end_encoder(en);
+            rt.commit_and_wait(cb);
+
+            double mse_c = 0.0, mse_u = 0.0;
+            const float* sc_c = static_cast<const float*>(bsc.host_ptr);
+            const float* sc_u = static_cast<const float*>(bsu.host_ptr);
+            for (uint32_t h = 0; h < H; ++h) {
+                uint32_t kvh = h / (H / HKV);
+                for (uint32_t p = 0; p < NK; ++p) {
+                    double ref = 0.0;
+                    for (uint32_t d = 0; d < HD; ++d) ref += double(q[h * HD + d]) * double(k_in[(p * HKV + kvh) * HD + d]);
+                    ref /= std::sqrt(double(HD));
+                    mse_c += (sc_c[h * NK + p] - ref) * (sc_c[h * NK + p] - ref);
+                    mse_u += (sc_u[h * NK + p] - ref) * (sc_u[h * NK + p] - ref);
+                }
+            }
+            mse_c /= double(H * NK); mse_u /= double(H * NK);
+            std::printf("[PARITY] tq3_key_centering(non-QKNorm DC): MSE_uncentered=%.4f -> MSE_centered=%.6f (%.1fx lower!)\n",
+                        mse_u, mse_c, mse_u / std::max(mse_c, 1e-12));
+            EXPECT_TRUE(all_finite(sc_c, H * NK) && mse_c * 50.0 < mse_u, "TQ3 key centering cuts non-QKNorm ScoreMSE >50x");
+            rt.free_buffer(bq); rt.free_buffer(bk); rt.free_buffer(bv); rt.free_buffer(bm); rt.free_buffer(bz);
+            rt.free_buffer(bkc); rt.free_buffer(bku); rt.free_buffer(bvc); rt.free_buffer(bvu); rt.free_buffer(bsc); rt.free_buffer(bsu);
+        }
+        rt.destroy_pipeline(ptq_enc_c); rt.destroy_pipeline(ptq_enc_u); rt.destroy_pipeline(ptq_sc);
+    }
+
     rt.destroy();
     if (g_failures == 0) {
         std::printf("[PASS] test_metal_runtime all checks passed!\n");

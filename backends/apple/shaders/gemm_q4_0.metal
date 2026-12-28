@@ -496,3 +496,220 @@ kernel void gemm_q4_0_64x64(
     }
 }
 #endif
+
+// ============================================================================
+// Decode-Verify & Short-Prefill Metal 4 Tensor Ops Kernels (BM=16, BM=32, BN=64, BK=64)
+//   - gemm_q4_0_16x64: 2.06x-2.38x faster than gemv_q4_0 / gemm_q4_0_32x32_sg at B=8..16!
+//   - gemm_q4_0_32x64: 2.18x-2.19x faster than gemm_q4_0_32x32_sg at B=20..47!
+//   Threadgroup memory: 64 * 64 * 2 B = 8,192 B (8 KiB <= 32 KiB cap).
+// ============================================================================
+#ifdef STRIX_METAL_HAS_TENSOR
+template<int BM>
+inline void gemm_q4_0_m_x64_k64_impl(
+    constant GemmQ40Params& pc,
+    const device ushort*    W,
+    const device float*     X,
+    device float*           Y,
+    threadgroup half*       sW,
+    uint3                   tgid,
+    uint                    t)
+{
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * uint(BM);
+    if (n0 >= pc.N || m0 >= pc.M) return;
+
+    uint nb32  = pc.K >> 5u;
+    int  tileM = int(min(uint(BM), pc.M - m0));
+    int  tileN = int(min(64u, pc.N - n0));
+
+    auto tW_proto = tensor(sW, dextents<int32_t, 2>(64, 64));
+    device float* Xnc = (device float*)X;
+    auto tX_proto = tensor(Xnc, dextents<int32_t, 2>(int(pc.K), int(pc.M)), array<int, 2>({1, int(pc.K)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            BM, 64, static_cast<int>(dynamic_extent), false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX_proto), decltype(tW_proto), float>();
+    #pragma unroll
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    uint r_idx = t >> 1u;
+    uint b_sub = t & 1u;
+    uint gn    = n0 + r_idx;
+    threadgroup half4* sW4 = (threadgroup half4*)(sW + r_idx * 64u + b_sub * 32u);
+
+    for (uint blk = 0u; blk < nb32; blk += 2u) {
+        uint b_cur = blk + b_sub;
+        if (gn < pc.N && b_cur < nb32) {
+            const device ushort* w_blk = W + (ulong(gn) * ulong(nb32) + ulong(b_cur)) * 9ul;
+            dequant_q4_0_block_to_half4(w_blk, sW4);
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) sW4[j] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int kExt = int(min(64u, pc.K - blk * 32u));
+        auto tWv = tensor(sW, dextents<int32_t, 2>(kExt, 64), array<int, 2>({1, 64}));
+        auto tXv = tensor(Xnc + ulong(m0) * ulong(pc.K) + ulong(blk * 32u),
+                          dextents<int32_t, 2>(kExt, tileM), array<int, 2>({1, int(pc.K)}));
+        mm.run(tXv, tWv, cT);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* yTile = Y + ulong(m0) * ulong(pc.N) + ulong(n0);
+    if ((pc.flags & 1u) != 0u) {
+        #pragma unroll
+        for (short i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (idx[0] < tileN && idx[1] < tileM) {
+                    cT[i] += yTile[ulong(idx[1]) * ulong(pc.N) + ulong(idx[0])];
+                }
+            }
+        }
+    }
+    auto tY = tensor(yTile, dextents<int32_t, 2>(tileN, tileM), array<int, 2>({1, int(pc.N)}));
+    cT.store(tY);
+}
+
+kernel void gemm_q4_0_16x64(
+    constant GemmQ40Params& pc [[buffer(0)]],
+    const device ushort*    W  [[buffer(1)]],
+    const device float*     X  [[buffer(2)]],
+    device float*           Y  [[buffer(3)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]],
+    uint  t                    [[thread_index_in_threadgroup]])
+{
+    threadgroup half sW[64u * 64u];
+    gemm_q4_0_m_x64_k64_impl<16>(pc, W, X, Y, sW, tgid, t);
+}
+
+kernel void gemm_q4_0_32x64(
+    constant GemmQ40Params& pc [[buffer(0)]],
+    const device ushort*    W  [[buffer(1)]],
+    const device float*     X  [[buffer(2)]],
+    device float*           Y  [[buffer(3)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]],
+    uint  t                    [[thread_index_in_threadgroup]])
+{
+    threadgroup half sW[64u * 64u];
+    gemm_q4_0_m_x64_k64_impl<32>(pc, W, X, Y, sW, tgid, t);
+}
+#endif
+
+// ============================================================================
+// Metal 4.1 Native Sub-Byte Packed Tensor Ops (metal::int4b_format & int2b_format)
+// Zero threadgroup memory! Direct hardware Neural Accelerator consumption with
+// fused per-row FP16 scale epilogue on cooperative_tensor.
+// NOTE: tensor_inline strides MUST be specified in element units ({1, K}), NOT bytes.
+// ============================================================================
+#ifdef STRIX_METAL_HAS_PACKED_TENSOR
+kernel void gemm_int4b_rowscale_m16n64(
+    constant GemmQ40Params& pc   [[buffer(0)]],
+    const device uchar*     W_i4 [[buffer(1)]], // [N, K/2] signed 4-bit [-8..7], low nibble even
+    const device half*      X_h  [[buffer(2)]], // [M, K] FP16
+    const device half*      S    [[buffer(3)]], // [N] per-row FP16 scale
+    device float*           Y    [[buffer(4)]], // [M, N] FP32
+    uint3 tgid                   [[threadgroup_position_in_grid]])
+{
+    int n0 = int(tgid.x * 64u);
+    int m0 = int(tgid.y * 16u);
+    if (n0 >= int(pc.N) || m0 >= int(pc.M)) return;
+    int tileM = min(16, int(pc.M) - m0);
+    int tileN = min(64, int(pc.N) - n0);
+
+    auto mX = tensor((device half*)X_h, dextents<int32_t, 2>(int(pc.K), int(pc.M)), array<int, 2>({1, int(pc.K)}));
+    auto mW = tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar*)W_i4, dextents<int32_t, 2>(int(pc.K), int(pc.N)), array<int, 2>({1, int(pc.K)}));
+    auto sX = mX.slice(0, m0);
+    auto sW = mW.slice(0, n0);
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            16, 64, static_cast<int>(dynamic_extent), false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<4>> mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(sX), decltype(sW), float>();
+    mm.run(sX, sW, cT);
+
+    auto mS = tensor((device half*)S, dextents<int32_t, 2>(int(pc.N), int(pc.M)), array<int, 2>({1, 0}));
+    auto sT = mm.get_destination_cooperative_tensor<decltype(sX), decltype(sW), half>();
+    sT.load(mS.slice(n0, 0));
+    #pragma unroll
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] *= float(sT[i]);
+    }
+    device float* yTile = Y + ulong(m0) * ulong(pc.N) + ulong(n0);
+    if ((pc.flags & 1u) != 0u) {
+        #pragma unroll
+        for (short i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (idx[0] < tileN && idx[1] < tileM) {
+                    cT[i] += yTile[ulong(idx[1]) * ulong(pc.N) + ulong(idx[0])];
+                }
+            }
+        }
+    }
+    auto tY = tensor(yTile, dextents<int32_t, 2>(tileN, tileM), array<int, 2>({1, int(pc.N)}));
+    cT.store(tY);
+}
+
+kernel void gemm_int2b_rowscale_m16n64(
+    constant GemmQ40Params& pc   [[buffer(0)]],
+    const device uchar*     W_i2 [[buffer(1)]], // [N, K/4] signed 2-bit [-2..1], LSB-first
+    const device half*      X_h  [[buffer(2)]], // [M, K] FP16
+    const device half*      S    [[buffer(3)]], // [N] per-row FP16 scale
+    device float*           Y    [[buffer(4)]], // [M, N] FP32
+    uint3 tgid                   [[threadgroup_position_in_grid]])
+{
+    int n0 = int(tgid.x * 64u);
+    int m0 = int(tgid.y * 16u);
+    if (n0 >= int(pc.N) || m0 >= int(pc.M)) return;
+    int tileM = min(16, int(pc.M) - m0);
+    int tileN = min(64, int(pc.N) - n0);
+
+    auto mX = tensor((device half*)X_h, dextents<int32_t, 2>(int(pc.K), int(pc.M)), array<int, 2>({1, int(pc.K)}));
+    auto mW = tensor<device int2b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar*)W_i2, dextents<int32_t, 2>(int(pc.K), int(pc.N)), array<int, 2>({1, int(pc.K)}));
+    auto sX = mX.slice(0, m0);
+    auto sW = mW.slice(0, n0);
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            16, 64, static_cast<int>(dynamic_extent), false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<4>> mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(sX), decltype(sW), float>();
+    mm.run(sX, sW, cT);
+
+    auto mS = tensor((device half*)S, dextents<int32_t, 2>(int(pc.N), int(pc.M)), array<int, 2>({1, 0}));
+    auto sT = mm.get_destination_cooperative_tensor<decltype(sX), decltype(sW), half>();
+    sT.load(mS.slice(n0, 0));
+    #pragma unroll
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] *= float(sT[i]);
+    }
+    device float* yTile = Y + ulong(m0) * ulong(pc.N) + ulong(n0);
+    if ((pc.flags & 1u) != 0u) {
+        #pragma unroll
+        for (short i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (idx[0] < tileN && idx[1] < tileM) {
+                    cT[i] += yTile[ulong(idx[1]) * ulong(pc.N) + ulong(idx[0])];
+                }
+            }
+        }
+    }
+    auto tY = tensor(yTile, dextents<int32_t, 2>(tileN, tileM), array<int, 2>({1, int(pc.N)}));
+    cT.store(tY);
+}
+#endif

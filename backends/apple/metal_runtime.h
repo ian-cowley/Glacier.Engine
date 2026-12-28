@@ -66,6 +66,7 @@ struct MetalCapabilities {
     bool        supports_metal3                = false; // MTLGPUFamilyMetal3 = 5001
     bool        supports_metal4                = false; // M6 Metal 4 (MTLGPUFamilyMetal4 = 5002)
     bool        supports_tensor_ops            = false; // Metal 4 Neural Accelerators (mpp::tensor_ops::matmul2d)
+    bool        supports_metal41_packed_ops    = false; // Metal 4.1 sub-byte packed tensor ops (int4b/int2b)
     uint32_t    thread_execution_width         = 32;
     uint32_t    max_threads_per_threadgroup    = 1024;
     uint32_t    max_threadgroup_memory_length  = kMetalMaxThreadgroupMem;
