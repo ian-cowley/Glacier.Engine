@@ -179,6 +179,23 @@ struct ExpertSliceSource {
     }
 };
 
+struct ExpertSizeClassSpec {
+    size_t   slot_size_bytes = 0;  // Aligned up to 256B; holds experts with byte_size <= slot_size_bytes
+    uint32_t max_experts     = 0;  // Total experts belonging to this class (caps slots & weights proportional budget split)
+    uint64_t budget_bytes    = 0;  // Optional explicit Tier 0 byte budget (0 = auto-share remaining tier0_budget_bytes)
+};
+
+struct ExpertSizeClassInfo {
+    size_t   slot_size_bytes = 0;
+    uint32_t slot_begin      = 0;
+    uint32_t slot_end        = 0;
+    uint32_t resident_count  = 0;
+
+    uint32_t capacity() const noexcept {
+        return (slot_end >= slot_begin) ? (slot_end - slot_begin) : 0u;
+    }
+};
+
 struct ExpertMemoryConfig {
     uint32_t         arena_budget_mb              = 0;     // 0 = env STRIX_ARENA_BUDGET_MB or auto (avail_ram - 4096 MiB)
     uint32_t         vram_expert_budget_mb        = 0;     // 0 = auto; >0 = explicit Tier 0 budget in MiB
@@ -188,6 +205,8 @@ struct ExpertMemoryConfig {
     int32_t          total_layers                 = 0;     // Total trunk MoE layers
     int32_t          experts_per_layer            = 0;     // Routed experts per layer
     size_t           slot_size_bytes              = 0;     // Max expert bytes across routed experts (aligned up to 256B)
+    std::vector<ExpertSizeClassSpec> size_classes;         // Optional multi-size-class Tier 0 pools (empty = legacy single uniform pool)
+    std::function<size_t(uint32_t layer, uint32_t expert)> expert_size_lookup; // Optional per-(layer,expert) byte size for pre-seeding
     bool             is_unified_memory            = false; // True on APUs / Apple Silicon UMA
     bool             uma_shared_alias             = false; // Alias Tier 0 and Tier 1 on large-ReBAR UMA / Metal shared
     uint64_t         trunk_resident_bytes         = 0;     // Trunk non-expert resident DRAM footprint (for UMA cap)
@@ -290,6 +309,8 @@ public:
     uint32_t tier1_capacity() const noexcept { return budgets_.tier1_slots; }
     uint32_t tier0_resident_count() const;
     uint32_t tier1_resident_count() const;
+    uint16_t size_class_count() const noexcept;
+    ExpertSizeClassInfo size_class_info(uint16_t class_idx) const;
 
     // Register an isolated read-only Tier 2 shard file (FILE_FLAG_OVERLAPPED|NO_BUFFERING on Win32,
     // F_NOCACHE/pread on POSIX). Returns shard_id >= 0 on success, -1 on failure.
@@ -364,6 +385,20 @@ public:
     // Return a direct host pointer if cached in Tier 1 (or UMA Tier 0 / host source), else copy into `scratch`.
     const uint8_t* acquire_host_slice(ExpertKey key, std::vector<uint8_t>& scratch, size_t* out_bytes = nullptr);
 
+    // Zero-copy Host-Pinned PCIe GPU BDA fallback for Tier 0 cold misses (e.g. STRIXE2 HTQ2):
+    // Materializes `key` into the Vulkan pinned host Tier-1 arena (HOST_VISIBLE|COHERENT with GPU BDA)
+    // and returns its 64-bit GPU BDA (0 if Tier 1 Vulkan BDA arena is unavailable).
+    uint64_t acquire_tier1_gpu_bda(ExpertKey key);
+
+    // Zero-CPU-sync GPU-Direct Dual-Precision BDA Table builder:
+    // Fills all remaining Tier 0 VRAM slots, preloads every remaining non-Tier-0 expert into pinned
+    // Tier 1 Vulkan BDA slabs, and writes (base_bda | is_htq2) for all n_layers * n_experts experts.
+    // Returns true iff 100% of experts have valid non-zero GPU BDAs (strictly fail-closed).
+    bool build_gpu_direct_bda_table(uint32_t n_layers, uint32_t n_experts,
+                                    std::vector<uint64_t>& out_table,
+                                    uint32_t* out_tier0_count = nullptr,
+                                    uint32_t* out_tier1_count = nullptr);
+
     // Low-level 4 KiB sector-aligned enclosing-span bounce read from a registered Tier 2 shard.
     bool read_shard_aligned(int32_t shard_id, uint64_t abs_offset, size_t byte_size, void* dst, std::string* err = nullptr);
 
@@ -398,6 +433,8 @@ private:
         uint64_t            inflight_seq        = 0;
         uint32_t            slab_idx            = 0;
         size_t              offset_in_slab      = 0;
+        size_t              slot_capacity_bytes = 0;
+        uint16_t            size_class          = 0;
         uint64_t            bda                 = 0;
         void*               host_ptr            = nullptr;
         uint64_t            aux_tag             = 0;
@@ -407,10 +444,23 @@ private:
         bool                seeded_pending_load = false;
     };
 
+    struct Tier0SizeClass {
+        size_t   slot_size_bytes = 0;
+        uint32_t slot_begin      = 0;
+        uint32_t slot_end        = 0;
+        uint32_t resident_count  = 0;
+
+        uint32_t capacity() const noexcept {
+            return (slot_end >= slot_begin) ? (slot_end - slot_begin) : 0u;
+        }
+    };
+
     struct Tier1Entry {
         ExpertKey key{};
         size_t    offset_bytes = 0;
         size_t    byte_size    = 0;
+        uint8_t*  host_ptr     = nullptr;
+        uint64_t  bda          = 0;
         uint64_t  last_step    = 0;
         double    freq         = 0.0;
         bool      occupied     = false;
@@ -459,8 +509,13 @@ private:
         void operator()(uint8_t* p) const noexcept;
     };
 
-    uint32_t select_tier0_victim_locked() const noexcept;
-    uint32_t allocate_or_evict_tier0_locked(ExpertKey key, double init_freq, bool* out_was_eviction = nullptr);
+    uint16_t find_size_class_for_bytes_locked(size_t byte_size) const noexcept;
+    uint16_t size_class_for_key_locked(ExpertKey key, size_t hint_bytes = 0) const noexcept;
+    uint32_t class_resident_count_locked(uint16_t size_class) const noexcept;
+    bool     is_class_full_locked(uint16_t size_class) const noexcept;
+    void     release_tier0_slot_locked(uint32_t slot_idx) noexcept;
+    uint32_t select_tier0_victim_locked(uint16_t size_class) const noexcept;
+    uint32_t allocate_or_evict_tier0_locked(ExpertKey key, double init_freq, uint16_t size_class, bool* out_was_eviction = nullptr);
     double   compute_eviction_score(const Tier0Slot& slot) const noexcept;
     bool     load_source_bytes_unlocked(const ExpertSliceSource& src, void* dst, size_t max_bytes, size_t* out_bytes);
     bool     upload_tier0_slot_sync(Tier0Slot& slot, const void* src_bytes, size_t bytes);
@@ -483,6 +538,7 @@ private:
     // Tier 0 storage & slot map
     std::vector<VkBufferRef> tier0_slabs_;
     std::vector<std::unique_ptr<uint8_t, AlignedDeleter>> tier0_host_slabs_;
+    std::vector<Tier0SizeClass> tier0_classes_;
     std::vector<Tier0Slot> tier0_slots_;
     std::unordered_map<ExpertKey, uint32_t, ExpertKeyHash> key_to_tier0_;
 
@@ -493,10 +549,13 @@ private:
     };
     std::unordered_map<ExpertKey, MissEntry, ExpertKeyHash> miss_tracker_;
 
-    // Tier 1 pinned host arena
-    VkBufferRef tier1_vk_arena_{};
+    // Tier 1 pinned host arena (multi-slab Vulkan pinned BDA or aligned host fallback)
+    std::vector<VkBufferRef> tier1_vk_slabs_;
     std::unique_ptr<uint8_t, AlignedDeleter> tier1_host_arena_;
     uint8_t* tier1_base_ptr_ = nullptr;
+    size_t tier1_slot_size_bytes_ = 0;
+    uint32_t tier1_free_cursor_ = 0;
+    uint32_t tier1_evict_cursor_ = 0;
     std::vector<Tier1Entry> tier1_slots_;
     std::unordered_map<ExpertKey, uint32_t, ExpertKeyHash> key_to_tier1_;
 

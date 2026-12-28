@@ -1,0 +1,429 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Wave32 BDA STRIXE2 SoA HTQ2-LUT256-DP4A + Inline EoRA-Eig Shared-A (r=16) Compute Shader.
+//   MODE == 0: Shared-A projection Z[row, 16] = A[16, K] @ X[row, K] (F32 -> F32).
+//              Dispatch: gx = num_rows, gy = 1, gz = 1 (local_size_x = 128 = 4 warps).
+//   MODE == 1: Fused HTQ2-DP4A Gate + Up + optional Inline FP16 B_gate/B_up (r=16) + SwiGLU.
+//              Dispatch: gx = ceil(N / 4), gy = num_groups, gz = 1 (local_size_x = 128).
+//   MODE == 2: Grouped HTQ2-DP4A Down + optional Inline FP16 B_down (r=16) * routing weight.
+//              Fast 4-row-per-warp path when N == 512 (nb == 8 -> 100% of 32 lanes active, 4x occupancy!).
+//              Dispatch: gx = (N == 512) ? ceil(K / 16) : ceil(K / 4), gy = num_groups, gz = 1.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_or_w_addr;        // MODE 0: A [16, K] F32 | MODE 1/2: unused (per-group BDA in groups_addr)
+    uint64_t x_addr;             // MODE 0: X [num_rows, K] F32 | MODE 1/2: Q8_64 q8 plane
+    uint64_t groups_addr;        // MODE 1/2: StrixExpertGroup [num_groups]
+    uint64_t out_addr;           // MODE 0: Z [num_rows, 16] F32 | MODE 1: mid [P, N] | MODE 2: partial [P, K]
+    uint64_t eora_z_addr;        // MODE 1: Z_in [B, 16] F32 | MODE 2: Z_mid [P, 16] F32 (0ul = plain HTQ2)
+    uint64_t expert_stride;      // Full slab stride (unused when per-group BDA is set)
+    uint     K;                  // MODE 0: K | MODE 1: dim | MODE 2: dim
+    uint     N;                  // MODE 0: num_rows | MODE 1: inter_dim | MODE 2: inter_dim
+    uint     num_groups;         // MODE 1/2: number of StrixExpertGroup entries
+    uint     q8_sc_offset_bytes; // MODE 1/2: byte offset of Q8_64 float scales from x_addr
+    float    swiglu_limit;       // MODE 1: SwiGLU clamp limit
+    uint     eora_b_offset;      // MODE 1/2: byte offset of inline B block inside expert slab (htq2_soa_stride)
+} pc;
+
+const uint HTQ2_I8CODE[4] = uint[4](0x81u, 0xDAu, 0x26u, 0x7Fu); // {-127, -38, +38, +127}
+shared uint sLut[(MODE == 0u) ? 1u : 256u];
+
+int dp4aU32V4(uint w32, uvec4 xv) {
+    return dotPacked4x8EXT(int(sLut[w32 & 0xFFu]),          int(xv.x))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 8u) & 0xFFu]),  int(xv.y))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 16u) & 0xFFu]), int(xv.z))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 24u) & 0xFFu]), int(xv.w));
+}
+
+float swiglu(float g_tot, float u_tot, float limit) {
+    float gc = min(g_tot, limit);
+    float uc = clamp(u_tot, -limit, limit);
+    return (gc / (1.0 + exp(-gc))) * uc;
+}
+
+float sub8Add(float v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float sub16Add(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+// Compute dot(B_fp16[row, 0..15], Z_f32[z_row, 0..15]) using lanes 0..7 (2 elements/lane) -> valid on lane 0.
+float eora16Dot32(uint64_t b_row_addr, F32ROBuf Z, uint z_row, uint lane) {
+    float p = 0.0;
+    if (lane < 8u) {
+        uint pk = U32Buf(b_row_addr).d[lane];
+        vec2 bv = unpackHalf2x16(pk);
+        uint zb = z_row * 16u + lane * 2u;
+        p = fma(bv.x, Z.d[zb], bv.y * Z.d[zb + 1u]);
+    }
+    return sub8Add(p);
+}
+
+// Compute dot(B_fp16[row, 0..15], Z_f32[z_row, 0..15]) using an 8-lane sub-warp (sub_lane in 0..7) -> valid on sub_lane 0.
+float eora16Dot8(uint64_t b_row_addr, F32ROBuf Z, uint z_row, uint sub_lane) {
+    uint pk = U32Buf(b_row_addr).d[sub_lane];
+    vec2 bv = unpackHalf2x16(pk);
+    uint zb = z_row * 16u + sub_lane * 2u;
+    return sub8Add(fma(bv.x, Z.d[zb], bv.y * Z.d[zb + 1u]));
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    // =========================================================================
+    // MODE 0: Shared-A Projection Z[row, 0..15] = A[0..15, K] @ X[row, K]
+    // =========================================================================
+    if (MODE == 0u) {
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.N) return;
+        F32ROBuf A = F32ROBuf(pc.a_or_w_addr);
+        F32ROBuf X = F32ROBuf(pc.x_addr);
+        F32Buf   Z = F32Buf(pc.out_addr);
+        uint x_base = row * pc.K;
+        [[unroll]] for (uint r_step = 0u; r_step < 4u; ++r_step) {
+            uint r = warp * 4u + r_step;
+            uint a_base = r * pc.K;
+            float acc = 0.0;
+            for (uint j = lane; j < pc.K; j += 32u) {
+                acc = fma(A.d[a_base + j], X.d[x_base + j], acc);
+            }
+            float tot = subgroupAdd(acc);
+            if (lane == 0u) {
+                Z.d[row * 16u + r] = tot;
+            }
+        }
+        return;
+    }
+
+    // Populate 1 KiB LDS 256-entry packed int8x4 LUT
+    for (uint idx = t; idx < 256u; idx += 128u) {
+        sLut[idx] = HTQ2_I8CODE[idx & 3u]
+                  | (HTQ2_I8CODE[(idx >> 2u) & 3u] << 8u)
+                  | (HTQ2_I8CODE[(idx >> 4u) & 3u] << 16u)
+                  | (HTQ2_I8CODE[(idx >> 6u) & 3u] << 24u);
+    }
+    barrier();
+
+    uint grp_idx = gl_WorkGroupID.y;
+    if (grp_idx >= pc.num_groups) return;
+
+    U32Buf Grp = U32Buf(pc.groups_addr);
+    uint gbase = grp_idx * 28u;
+    uint cnt = min(Grp.d[gbase + 1u], 5u);
+    if (cnt == 0u) return;
+
+    uint lo = Grp.d[gbase + 2u];
+    uint hi = Grp.d[gbase + 3u];
+    uint64_t exp_base = uint64_t(lo) | (uint64_t(hi) << 32);
+    if (exp_base == 0ul) return;
+
+    bool has_eora = (pc.eora_z_addr != 0ul);
+    F32ROBuf ZBuf = F32ROBuf(pc.eora_z_addr);
+
+    // =========================================================================
+    // MODE 1: Fused HTQ2-DP4A Gate + Up + Inline FP16 EoRA-16 + SwiGLU
+    // =========================================================================
+    if (MODE == 1u) {
+        uint n = gl_WorkGroupID.x * 4u + warp;
+        bool active_row = (n < pc.N);
+
+        uint nb = pc.K >> 6u;
+        uint64_t q2_mat_bytes = uint64_t(pc.N) * uint64_t(pc.K >> 2u);
+        uint64_t sc_mat_bytes = uint64_t(pc.N) * uint64_t(nb) * 2ul;
+        uint64_t up_base = exp_base + q2_mat_bytes + sc_mat_bytes;
+
+        uint64_t row_q2_off = active_row ? (uint64_t(n) * uint64_t(nb) * 16ul) : 0ul;
+        uint64_t row_sc_off = active_row ? (uint64_t(n) * uint64_t(nb) * 2ul) : 0ul;
+
+        Uvec4Buf WG_q4 = Uvec4Buf(exp_base + row_q2_off);
+        U16Buf   WG_sc = U16Buf(exp_base + q2_mat_bytes + row_sc_off);
+        Uvec4Buf WU_q4 = Uvec4Buf(up_base + row_q2_off);
+        U16Buf   WU_sc = U16Buf(up_base + q2_mat_bytes + row_sc_off);
+        Uvec4Buf XQ4   = Uvec4Buf(pc.x_addr);
+        F32ROBuf XSC   = F32ROBuf(pc.x_addr + uint64_t(pc.q8_sc_offset_bytes));
+        F32Buf   Out   = F32Buf(pc.out_addr);
+
+        uint64_t bg_row_addr = exp_base + uint64_t(pc.eora_b_offset) + uint64_t(n) * 32ul;
+        uint64_t bu_row_addr = exp_base + uint64_t(pc.eora_b_offset) + uint64_t(pc.N) * 32ul + uint64_t(n) * 32ul;
+
+        uint k16 = pc.K >> 4u;
+        uint p0 = Grp.d[gbase + 4u];
+        uint t0 = Grp.d[gbase + 12u];
+
+        if (cnt == 1u) {
+            float g0 = 0.0, u0 = 0.0;
+            if (active_row) {
+                uint v0 = t0 * k16, s0i = t0 * nb;
+                for (uint b = lane; b < nb; b += 32u) {
+                    uvec4 gp = WG_q4.d[b];
+                    uvec4 up = WU_q4.d[b];
+                    float xs0 = XSC.d[s0i + b];
+                    float g_sc = unpackHalf2x16(uint(WG_sc.d[b])).x * xs0;
+                    float u_sc = unpackHalf2x16(uint(WU_sc.d[b])).x * xs0;
+                    uint xo = v0 + b * 4u;
+                    uvec4 x0 = XQ4.d[xo + 0u], x1 = XQ4.d[xo + 1u], x2 = XQ4.d[xo + 2u], x3 = XQ4.d[xo + 3u];
+                    g0 = fma(g_sc, float(dp4aU32V4(gp.x, x0) + dp4aU32V4(gp.y, x1) + dp4aU32V4(gp.z, x2) + dp4aU32V4(gp.w, x3)), g0);
+                    u0 = fma(u_sc, float(dp4aU32V4(up.x, x0) + dp4aU32V4(up.y, x1) + dp4aU32V4(up.z, x2) + dp4aU32V4(up.w, x3)), u0);
+                }
+            }
+            float gt0 = subgroupAdd(g0);
+            float ut0 = subgroupAdd(u0);
+            if (has_eora && active_row) {
+                gt0 += eora16Dot32(bg_row_addr, ZBuf, t0, lane);
+                ut0 += eora16Dot32(bu_row_addr, ZBuf, t0, lane);
+            }
+            if (active_row && lane == 0u) {
+                Out.d[p0 * pc.N + n] = swiglu(gt0, ut0, pc.swiglu_limit);
+            }
+            return;
+        }
+
+        uint p1 = Grp.d[gbase + 5u];
+        uint t1 = Grp.d[gbase + 13u];
+        if (cnt == 2u) {
+            float g0 = 0.0, g1 = 0.0, u0 = 0.0, u1 = 0.0;
+            if (active_row) {
+                uint v0 = t0 * k16, v1 = t1 * k16;
+                uint s0i = t0 * nb, s1i = t1 * nb;
+                for (uint b = lane; b < nb; b += 32u) {
+                    uvec4 gp = WG_q4.d[b];
+                    uvec4 up = WU_q4.d[b];
+                    float g_sc = unpackHalf2x16(uint(WG_sc.d[b])).x;
+                    float u_sc = unpackHalf2x16(uint(WU_sc.d[b])).x;
+                    uint xo = b * 4u;
+                    float xs0 = XSC.d[s0i + b], xs1 = XSC.d[s1i + b];
+                    uvec4 a0 = XQ4.d[v0+xo+0u], a1 = XQ4.d[v0+xo+1u], a2 = XQ4.d[v0+xo+2u], a3 = XQ4.d[v0+xo+3u];
+                    uvec4 b0 = XQ4.d[v1+xo+0u], b1 = XQ4.d[v1+xo+1u], b2 = XQ4.d[v1+xo+2u], b3 = XQ4.d[v1+xo+3u];
+                    g0 = fma(g_sc * xs0, float(dp4aU32V4(gp.x, a0) + dp4aU32V4(gp.y, a1) + dp4aU32V4(gp.z, a2) + dp4aU32V4(gp.w, a3)), g0);
+                    u0 = fma(u_sc * xs0, float(dp4aU32V4(up.x, a0) + dp4aU32V4(up.y, a1) + dp4aU32V4(up.z, a2) + dp4aU32V4(up.w, a3)), u0);
+                    g1 = fma(g_sc * xs1, float(dp4aU32V4(gp.x, b0) + dp4aU32V4(gp.y, b1) + dp4aU32V4(gp.z, b2) + dp4aU32V4(gp.w, b3)), g1);
+                    u1 = fma(u_sc * xs1, float(dp4aU32V4(up.x, b0) + dp4aU32V4(up.y, b1) + dp4aU32V4(up.z, b2) + dp4aU32V4(up.w, b3)), u1);
+                }
+            }
+            float gt0 = subgroupAdd(g0), ut0 = subgroupAdd(u0);
+            float gt1 = subgroupAdd(g1), ut1 = subgroupAdd(u1);
+            if (has_eora && active_row) {
+                gt0 += eora16Dot32(bg_row_addr, ZBuf, t0, lane);
+                ut0 += eora16Dot32(bu_row_addr, ZBuf, t0, lane);
+                gt1 += eora16Dot32(bg_row_addr, ZBuf, t1, lane);
+                ut1 += eora16Dot32(bu_row_addr, ZBuf, t1, lane);
+            }
+            if (active_row && lane == 0u) {
+                Out.d[p0 * pc.N + n] = swiglu(gt0, ut0, pc.swiglu_limit);
+                Out.d[p1 * pc.N + n] = swiglu(gt1, ut1, pc.swiglu_limit);
+            }
+            return;
+        }
+
+        // cnt in 3..5
+        uint p2 = Grp.d[gbase + 6u];
+        uint p3 = (cnt >= 4u) ? Grp.d[gbase + 7u] : 0u;
+        uint p4 = (cnt >= 5u) ? Grp.d[gbase + 8u] : 0u;
+        uint t2 = Grp.d[gbase + 14u];
+        uint t3 = (cnt >= 4u) ? Grp.d[gbase + 15u] : 0u;
+        uint t4 = (cnt >= 5u) ? Grp.d[gbase + 16u] : 0u;
+
+        float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0, g4 = 0.0;
+        float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0, u4 = 0.0;
+        if (active_row) {
+            uint v0 = t0 * k16, v1 = t1 * k16, v2 = t2 * k16, v3 = t3 * k16, v4 = t4 * k16;
+            uint s0i = t0 * nb, s1i = t1 * nb, s2i = t2 * nb, s3i = t3 * nb, s4i = t4 * nb;
+            for (uint b = lane; b < nb; b += 32u) {
+                uvec4 gp = WG_q4.d[b];
+                uvec4 up = WU_q4.d[b];
+                float g_sc = unpackHalf2x16(uint(WG_sc.d[b])).x;
+                float u_sc = unpackHalf2x16(uint(WU_sc.d[b])).x;
+                uint xo = b * 4u;
+                { uvec4 x0 = XQ4.d[v0+xo+0u], x1 = XQ4.d[v0+xo+1u], x2 = XQ4.d[v0+xo+2u], x3 = XQ4.d[v0+xo+3u]; float xs = XSC.d[s0i+b];
+                  g0 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g0);
+                  u0 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u0); }
+                { uvec4 x0 = XQ4.d[v1+xo+0u], x1 = XQ4.d[v1+xo+1u], x2 = XQ4.d[v1+xo+2u], x3 = XQ4.d[v1+xo+3u]; float xs = XSC.d[s1i+b];
+                  g1 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g1);
+                  u1 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u1); }
+                { uvec4 x0 = XQ4.d[v2+xo+0u], x1 = XQ4.d[v2+xo+1u], x2 = XQ4.d[v2+xo+2u], x3 = XQ4.d[v2+xo+3u]; float xs = XSC.d[s2i+b];
+                  g2 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g2);
+                  u2 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u2); }
+                if (cnt >= 4u) { uvec4 x0 = XQ4.d[v3+xo+0u], x1 = XQ4.d[v3+xo+1u], x2 = XQ4.d[v3+xo+2u], x3 = XQ4.d[v3+xo+3u]; float xs = XSC.d[s3i+b];
+                  g3 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g3);
+                  u3 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u3); }
+                if (cnt >= 5u) { uvec4 x0 = XQ4.d[v4+xo+0u], x1 = XQ4.d[v4+xo+1u], x2 = XQ4.d[v4+xo+2u], x3 = XQ4.d[v4+xo+3u]; float xs = XSC.d[s4i+b];
+                  g4 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g4);
+                  u4 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u4); }
+            }
+        }
+        float gt0 = subgroupAdd(g0), ut0 = subgroupAdd(u0);
+        float gt1 = subgroupAdd(g1), ut1 = subgroupAdd(u1);
+        float gt2 = subgroupAdd(g2), ut2 = subgroupAdd(u2);
+        float gt3 = (cnt >= 4u) ? subgroupAdd(g3) : 0.0, ut3 = (cnt >= 4u) ? subgroupAdd(u3) : 0.0;
+        float gt4 = (cnt >= 5u) ? subgroupAdd(g4) : 0.0, ut4 = (cnt >= 5u) ? subgroupAdd(u4) : 0.0;
+        if (has_eora && active_row) {
+            gt0 += eora16Dot32(bg_row_addr, ZBuf, t0, lane); ut0 += eora16Dot32(bu_row_addr, ZBuf, t0, lane);
+            gt1 += eora16Dot32(bg_row_addr, ZBuf, t1, lane); ut1 += eora16Dot32(bu_row_addr, ZBuf, t1, lane);
+            gt2 += eora16Dot32(bg_row_addr, ZBuf, t2, lane); ut2 += eora16Dot32(bu_row_addr, ZBuf, t2, lane);
+            if (cnt >= 4u) { gt3 += eora16Dot32(bg_row_addr, ZBuf, t3, lane); ut3 += eora16Dot32(bu_row_addr, ZBuf, t3, lane); }
+            if (cnt >= 5u) { gt4 += eora16Dot32(bg_row_addr, ZBuf, t4, lane); ut4 += eora16Dot32(bu_row_addr, ZBuf, t4, lane); }
+        }
+        if (active_row && lane == 0u) {
+            Out.d[p0 * pc.N + n] = swiglu(gt0, ut0, pc.swiglu_limit);
+            Out.d[p1 * pc.N + n] = swiglu(gt1, ut1, pc.swiglu_limit);
+            Out.d[p2 * pc.N + n] = swiglu(gt2, ut2, pc.swiglu_limit);
+            if (cnt >= 4u) Out.d[p3 * pc.N + n] = swiglu(gt3, ut3, pc.swiglu_limit);
+            if (cnt >= 5u) Out.d[p4 * pc.N + n] = swiglu(gt4, ut4, pc.swiglu_limit);
+        }
+        return;
+    }
+
+    // =========================================================================
+    // MODE 2: Grouped HTQ2-DP4A Down + Inline FP16 EoRA-16 * Routing Weight
+    //   Fast 4-row-per-warp path when N == 512 (nb == 8 -> 100% lane occupancy!)
+    // =========================================================================
+    uint nb = pc.N >> 6u;
+    uint gate_nb = pc.K >> 6u;
+    uint64_t gate_mat_bytes = uint64_t(pc.N) * (uint64_t(pc.K >> 2u) + uint64_t(gate_nb) * 2ul);
+    uint64_t exp_down_base = exp_base + 2ul * gate_mat_bytes;
+    uint64_t down_q2_bytes = uint64_t(pc.K) * uint64_t(pc.N >> 2u);
+    uint64_t bd_base = exp_base + uint64_t(pc.eora_b_offset) + 2ul * uint64_t(pc.N) * 32ul;
+
+    Uvec4Buf MQ4 = Uvec4Buf(pc.x_addr);
+    F32ROBuf MSC = F32ROBuf(pc.x_addr + uint64_t(pc.q8_sc_offset_bytes));
+    F32Buf   Out = F32Buf(pc.out_addr);
+
+    uint p0 = Grp.d[gbase + 4u];
+    uint p1 = (cnt >= 2u) ? Grp.d[gbase + 5u] : 0u;
+    uint p2 = (cnt >= 3u) ? Grp.d[gbase + 6u] : 0u;
+    uint p3 = (cnt >= 4u) ? Grp.d[gbase + 7u] : 0u;
+    uint p4 = (cnt >= 5u) ? Grp.d[gbase + 8u] : 0u;
+    float w0 = uintBitsToFloat(Grp.d[gbase + 20u]);
+    float w1 = (cnt >= 2u) ? uintBitsToFloat(Grp.d[gbase + 21u]) : 0.0;
+    float w2 = (cnt >= 3u) ? uintBitsToFloat(Grp.d[gbase + 22u]) : 0.0;
+    float w3 = (cnt >= 4u) ? uintBitsToFloat(Grp.d[gbase + 23u]) : 0.0;
+    float w4 = (cnt >= 5u) ? uintBitsToFloat(Grp.d[gbase + 24u]) : 0.0;
+    uint n16 = pc.N >> 4u;
+
+    if (nb == 8u) {
+        // 4 rows per Wave32 warp (sub_row in 0..3, sub_lane = block b in 0..7): 100% lane utilization!
+        uint sub_row  = lane >> 3u;
+        uint sub_lane = lane & 7u;
+        uint k = (gl_WorkGroupID.x * 4u + warp) * 4u + sub_row;
+        bool active_row = (k < pc.K);
+        uint64_t row_q2_off = active_row ? (uint64_t(k) * 128ul) : 0ul;
+        uint64_t row_sc_off = active_row ? (uint64_t(k) * 16ul)  : 0ul;
+        Uvec4Buf WD_q4 = Uvec4Buf(exp_down_base + row_q2_off);
+        U16Buf   WD_sc = U16Buf(exp_down_base + down_q2_bytes + row_sc_off);
+        uint64_t bd_row = bd_base + uint64_t(k) * 32ul;
+
+        uvec4 dp = active_row ? WD_q4.d[sub_lane] : uvec4(0u);
+        float d_sc = active_row ? unpackHalf2x16(uint(WD_sc.d[sub_lane])).x : 0.0;
+        uint xo = sub_lane * 4u;
+
+        uint m0 = p0 * n16, s0i = p0 * 8u;
+        float dt0 = sub8Add(active_row ? (d_sc * MSC.d[s0i + sub_lane] * float(
+            dp4aU32V4(dp.x, MQ4.d[m0+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m0+xo+1u]) +
+            dp4aU32V4(dp.z, MQ4.d[m0+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m0+xo+3u]))) : 0.0);
+        if (has_eora && active_row) dt0 += eora16Dot8(bd_row, ZBuf, p0, sub_lane);
+        if (active_row && sub_lane == 0u) Out.d[p0 * pc.K + k] = w0 * dt0;
+        if (cnt == 1u) return;
+
+        uint m1 = p1 * n16, s1i = p1 * 8u;
+        float dt1 = sub8Add(active_row ? (d_sc * MSC.d[s1i + sub_lane] * float(
+            dp4aU32V4(dp.x, MQ4.d[m1+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m1+xo+1u]) +
+            dp4aU32V4(dp.z, MQ4.d[m1+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m1+xo+3u]))) : 0.0);
+        if (has_eora && active_row) dt1 += eora16Dot8(bd_row, ZBuf, p1, sub_lane);
+        if (active_row && sub_lane == 0u) Out.d[p1 * pc.K + k] = w1 * dt1;
+        if (cnt == 2u) return;
+
+        uint m2 = p2 * n16, s2i = p2 * 8u;
+        float dt2 = sub8Add(active_row ? (d_sc * MSC.d[s2i + sub_lane] * float(
+            dp4aU32V4(dp.x, MQ4.d[m2+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m2+xo+1u]) +
+            dp4aU32V4(dp.z, MQ4.d[m2+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m2+xo+3u]))) : 0.0);
+        if (has_eora && active_row) dt2 += eora16Dot8(bd_row, ZBuf, p2, sub_lane);
+        if (active_row && sub_lane == 0u) Out.d[p2 * pc.K + k] = w2 * dt2;
+        if (cnt == 3u) return;
+
+        uint m3 = p3 * n16, s3i = p3 * 8u;
+        float dt3 = sub8Add(active_row ? (d_sc * MSC.d[s3i + sub_lane] * float(
+            dp4aU32V4(dp.x, MQ4.d[m3+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m3+xo+1u]) +
+            dp4aU32V4(dp.z, MQ4.d[m3+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m3+xo+3u]))) : 0.0);
+        if (has_eora && active_row) dt3 += eora16Dot8(bd_row, ZBuf, p3, sub_lane);
+        if (active_row && sub_lane == 0u) Out.d[p3 * pc.K + k] = w3 * dt3;
+        if (cnt == 4u) return;
+
+        uint m4 = p4 * n16, s4i = p4 * 8u;
+        float dt4 = sub8Add(active_row ? (d_sc * MSC.d[s4i + sub_lane] * float(
+            dp4aU32V4(dp.x, MQ4.d[m4+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m4+xo+1u]) +
+            dp4aU32V4(dp.z, MQ4.d[m4+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m4+xo+3u]))) : 0.0);
+        if (has_eora && active_row) dt4 += eora16Dot8(bd_row, ZBuf, p4, sub_lane);
+        if (active_row && sub_lane == 0u) Out.d[p4 * pc.K + k] = w4 * dt4;
+        return;
+    }
+
+    // General nb != 8 fallback (1 row per Wave32 warp)
+    uint k = gl_WorkGroupID.x * 4u + warp;
+    bool active_row = (k < pc.K);
+    uint64_t row_q2_off = active_row ? (uint64_t(k) * uint64_t(nb) * 16ul) : 0ul;
+    uint64_t row_sc_off = active_row ? (uint64_t(k) * uint64_t(nb) * 2ul)  : 0ul;
+    Uvec4Buf WD_q4 = Uvec4Buf(exp_down_base + row_q2_off);
+    U16Buf   WD_sc = U16Buf(exp_down_base + down_q2_bytes + row_sc_off);
+    uint64_t bd_row = bd_base + uint64_t(k) * 32ul;
+
+    float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0;
+    if (active_row) {
+        uint m0 = p0 * n16, m1 = p1 * n16, m2 = p2 * n16, m3 = p3 * n16, m4 = p4 * n16;
+        uint s0i = p0 * nb, s1i = p1 * nb, s2i = p2 * nb, s3i = p3 * nb, s4i = p4 * nb;
+        for (uint b = lane; b < nb; b += 32u) {
+            uvec4 dp = WD_q4.d[b];
+            float d_sc = unpackHalf2x16(uint(WD_sc.d[b])).x;
+            uint xo = b * 4u;
+            d0 = fma(d_sc * MSC.d[s0i + b], float(dp4aU32V4(dp.x, MQ4.d[m0+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m0+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m0+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m0+xo+3u])), d0);
+            if (cnt >= 2u) d1 = fma(d_sc * MSC.d[s1i + b], float(dp4aU32V4(dp.x, MQ4.d[m1+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m1+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m1+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m1+xo+3u])), d1);
+            if (cnt >= 3u) d2 = fma(d_sc * MSC.d[s2i + b], float(dp4aU32V4(dp.x, MQ4.d[m2+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m2+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m2+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m2+xo+3u])), d2);
+            if (cnt >= 4u) d3 = fma(d_sc * MSC.d[s3i + b], float(dp4aU32V4(dp.x, MQ4.d[m3+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m3+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m3+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m3+xo+3u])), d3);
+            if (cnt >= 5u) d4 = fma(d_sc * MSC.d[s4i + b], float(dp4aU32V4(dp.x, MQ4.d[m4+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m4+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m4+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m4+xo+3u])), d4);
+        }
+    }
+    float dt0 = subgroupAdd(d0);
+    float dt1 = (cnt >= 2u) ? subgroupAdd(d1) : 0.0;
+    float dt2 = (cnt >= 3u) ? subgroupAdd(d2) : 0.0;
+    float dt3 = (cnt >= 4u) ? subgroupAdd(d3) : 0.0;
+    float dt4 = (cnt >= 5u) ? subgroupAdd(d4) : 0.0;
+    if (has_eora && active_row) {
+        dt0 += eora16Dot32(bd_row, ZBuf, p0, lane);
+        if (cnt >= 2u) dt1 += eora16Dot32(bd_row, ZBuf, p1, lane);
+        if (cnt >= 3u) dt2 += eora16Dot32(bd_row, ZBuf, p2, lane);
+        if (cnt >= 4u) dt3 += eora16Dot32(bd_row, ZBuf, p3, lane);
+        if (cnt >= 5u) dt4 += eora16Dot32(bd_row, ZBuf, p4, lane);
+    }
+    if (active_row && lane == 0u) {
+        Out.d[p0 * pc.K + k] = w0 * dt0;
+        if (cnt >= 2u) Out.d[p1 * pc.K + k] = w1 * dt1;
+        if (cnt >= 3u) Out.d[p2 * pc.K + k] = w2 * dt2;
+        if (cnt >= 4u) Out.d[p3 * pc.K + k] = w3 * dt3;
+        if (cnt >= 5u) Out.d[p4 * pc.K + k] = w4 * dt4;
+    }
+}

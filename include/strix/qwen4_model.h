@@ -109,11 +109,13 @@ struct RuntimeOptions {
     int32_t     device_ordinal       = 0;
     int32_t     max_seq_len          = 8192;
     int32_t     max_batch            = 512;
+    bool        max_batch_explicit   = false; // true when --batch / -b explicitly passed
     std::string shader_dir;          // defaults to STRIX_DEFAULT_SHADER_DIR
     bool        use_int8_kv          = false; // --kv int8: per-64 INT8 QSA+MTP KV cache (-48.4% KV RAM/BW)
 
     // Tier 1 Strictly-Lossless Controls
     bool        use_mtp              = true;
+    bool        mtp_explicit         = false; // true when --mtp explicitly passed
     int32_t     mtp_depth            = 2;     // 2..4 for chain; 3 for 5-node tree (1->2->2)
     bool        use_tree_mtp         = false; // Width-2 Depth-3 branching tree + TreeWY
     bool        use_shortlist_lmhead = true;  // 16K Q4_K shadow lm_head for MTP draft steps
@@ -167,13 +169,19 @@ struct Qwen4LayerWeights {
     bool    has_ple      = false;
     bool    routed_moe_on_cpu       = false; // true for tail moe_cpu_layers (ffn_*_exps host-only, bda == 0)
     bool    routed_moe_dynamic_slab = false; // true for Strata per-expert dynamic VRAM slab cache (ffn_*_exps host-mmap, GPU-hits in Tier 0 slabs)
-    bool    strixe2_flatquant_absorbed = false; // true iff this layer's STRIXE2 cold experts were encoded with kStrixeFlagFlatQuantAbsorbed
+    bool     strixe2_flatquant_absorbed = false; // true iff this layer's STRIXE2 cold experts were encoded with kStrixeFlagFlatQuantAbsorbed
+    bool     strixe2_inline_eora16      = false; // true iff this layer's STRIXE2 cold experts carry inline FP16 EoRA-Eig r=16 B matrices
     uint32_t strixe2_cold_count        = 0;     // number of STRIXE2 cold experts registered for this layer
     size_t   strixe2_expert_stride     = 0;     // byte stride per STRIXE2 cold expert
     uint32_t flatquant_kron_m          = 0;     // FlatQuant P_L dimension (kron_m * kron_n == d_model)
     uint32_t flatquant_kron_n          = 0;     // FlatQuant P_R dimension
     uint64_t flatquant_pl_bda          = 0;     // GPU BDA of [kron_m, kron_m] F32 row-major P_L
     uint64_t flatquant_pr_bda          = 0;     // GPU BDA of [kron_n, kron_n] F32 row-major P_R
+    uint64_t eora_a_in_bda             = 0;     // GPU BDA of [16, d_model] F32 Shared-A for gate/up
+    uint64_t eora_a_down_bda           = 0;     // GPU BDA of [16, moe_ffn] F32 Shared-A for down
+    uint64_t dual_prec_bda_table       = 0;     // GPU BDA of uint64_t[n_experts] (base_bda | is_htq2) for 0-CPU-sync dispatch
+    uint32_t slab_up_off               = 0;     // byte offset of native up_exps inside Tier 0 slab (gate_off == 0)
+    uint32_t slab_down_off             = 0;     // byte offset of native down_exps inside Tier 0 slab
     int32_t gdn_slot     = -1; // 0..29 for DeltaNet layers
     int32_t qsa_slot     = -1; // 0..9 for trunk QSA, 10 for MTP blk.40
 
@@ -408,6 +416,7 @@ struct Qwen4Scratch {
 
     // Dynamic per-expert VRAM slab dispatch descriptors (allocated only when --expert-vram-mb > 0)
     VkBufferRef      moe_slab_descs{};      // host-visible MoeSlabHitDesc[max_batch * top_k]
+    VkBufferRef      moe_slab_groups{};     // host-visible StrixExpertGroup[max_batch * top_k] for grouped B>=2 native hits
     VkBufferRef      moe_slab_tok_ranges{}; // host-visible uint32_t[max_batch * 2] (start, count)
     VkBufferRef      moe_slab_cpu_out{};    // host-visible float[max_batch * d_model] (CPU-miss partial sum)
 
@@ -417,6 +426,7 @@ struct Qwen4Scratch {
     VkBufferRef      htq2_x_q8{};           // packed Q8_64 buffer for HTQ2-LUT256-DP4A (q8 + aligned sc)
     VkBufferRef      htq2_partial{};        // [max_batch * top_k, d_model] F32 (weighted Down partials)
     VkBufferRef      htq2_groups{};         // host-visible StrixExpertGroup[max_batch * top_k]
+    VkBufferRef      htq2_eora_z{};         // [max_batch * top_k, 16] F32 (Shared-A projection Z_in / Z_mid)
 };
 
 // Per-active GPU-hit expert descriptor matching shaders/moe_slab_dispatch.comp std430 layout.
@@ -608,9 +618,18 @@ public:
     // their dynamic Tier 0 slab BDAs + shared expert + optional CPU-miss partial sum -> proj_out.
     void cmd_moe_slab_dispatch(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
                                const Qwen4Config& cfg, uint32_t batch, uint32_t n_hits,
-                               bool has_cpu_miss, bool router_already_q8);
+                               bool has_cpu_miss, bool router_already_q8,
+                               uint32_t n_native_groups = 0u,
+                               uint32_t slab_gate_off = 0u,
+                               uint32_t slab_up_off = 0u,
+                               uint32_t slab_down_off = 0u);
     void cmd_moe_slab_add_cpu_miss(VkCommandBuffer cb, uint64_t proj_out_bda,
                                    uint64_t cpu_miss_bda, uint32_t batch, uint32_t d_model);
+    // Zero-CPU-Sync GPU-Direct Dual-Precision MoE dispatch using 80 KiB BDA table (Tier 0 VRAM + Tier 1 PCIe BDA).
+    bool supports_dual_prec_direct(const Qwen4Config& cfg, const std::vector<Qwen4LayerWeights>& layers,
+                                   bool require_eora16) const;
+    void cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
+                                  const Qwen4Config& cfg, uint32_t batch, bool router_already_q8);
 
     // Phase B: FlatQuant Kronecker online activation rotation (mode 0 = forward P_L X P_R^T, 1 = inverse).
     void cmd_flatquant_kronecker(VkCommandBuffer cb, uint64_t x_bda, uint64_t pl_bda, uint64_t pr_bda,

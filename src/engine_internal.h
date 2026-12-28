@@ -473,6 +473,7 @@ private:
     size_t               host_ram_budget_bytes_ = 0;
     size_t               host_ram_used_bytes_   = 0;
     int32_t              prefix_max_slots_      = 4;
+    bool                 prefix_host_pinned_    = false;
     int32_t              high_water_pos_        = 0;
     uint32_t             ple_conv_floats_       = 0;
     uint32_t             gdn_conv_floats_       = 0;
@@ -498,6 +499,12 @@ private:
     uint32_t               strixe2_cold_layers_  = 0u;
     FlatQuantFactorSet     flatquant_factors_{};
     VkBufferRef            flatquant_factors_buf_{};
+    EoraSharedAFactors     eora_shared_a_{};
+    VkBufferRef            eora_shared_a_buf_{};
+    VkBufferRef            expert_bda_table_buf_{};
+    bool                   gpu_direct_dual_prec_ = false;
+    std::string            dump_moe_states_path_;
+    std::vector<std::vector<uint16_t>> dump_moe_states_;
     std::vector<uint8_t>   htq2_cpu_slice_scratch_;
     std::vector<float>     htq2_cpu_x_rot_;
     std::vector<float>     htq2_cpu_mid_;

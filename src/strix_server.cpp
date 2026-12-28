@@ -4943,12 +4943,12 @@ int main(int argc, char** argv) {
         else if (a == "--host")                   host = next_val();
         else if (a == "--port")                   port = std::atoi(next_val().c_str());
         else if (a == "--ctx" || a == "-c")       opts.max_seq_len = std::atoi(next_val().c_str());
-        else if (a == "--batch" || a == "-b")     opts.max_batch = std::atoi(next_val().c_str());
-        else if (a == "--mtp")                    opts.use_mtp = (std::atoi(next_val().c_str()) != 0);
+        else if (a == "--batch" || a == "-b")     { opts.max_batch = std::atoi(next_val().c_str()); opts.max_batch_explicit = true; }
+        else if (a == "--mtp")                    { opts.use_mtp = (std::atoi(next_val().c_str()) != 0); opts.mtp_explicit = true; }
         else if (a == "--mtp-depth")              { opts.mtp_depth = std::atoi(next_val().c_str()); mtp_depth_explicit = true; }
         else if (a == "--mtp-shortlist-rows")     mtp_shortlist_rows = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--mtp-full-lmhead")        mtp_shortlist_rows = 0;
-        else if (a == "--mtp-adaptive")           { opts.use_mtp = true; mtp_adaptive = true; }
+        else if (a == "--mtp-adaptive")           { opts.use_mtp = true; opts.mtp_explicit = true; mtp_adaptive = true; }
         else if (a == "--prompt-lookup")          prompt_lookup_flag = 1;
         else if (a == "--no-prompt-lookup")       prompt_lookup_flag = 0;
         else if (a == "--lookup-max")             lookup_max = std::atoi(next_val().c_str());

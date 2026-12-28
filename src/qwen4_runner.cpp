@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <tuple>
 
@@ -1453,11 +1454,13 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
         prefix_qsa_bytes_ = align256(qoff);
 
         // Memory-aware hot VRAM slot count:
-        // On discrete <=16 GiB GPUs (e.g. RTX 3060 12 GB), cap to 1 hot VRAM prefix slot (reclaiming
-        // ~1.6-2.1 GiB of lazy QSA/DFlash2 backup buffers for Tier-0 lossless Q4_K experts!) while
-        // preserving generous Host-RAM prefix spillover.
-        if (!rt_.caps().is_unified_memory && rt_.caps().device_local_bytes > 0ULL &&
-            rt_.caps().device_local_bytes <= (16ULL << 30)) {
+        // On discrete <=16 GiB GPUs (e.g. RTX 3060 12 GB), back the single prefix cache slot in
+        // host-pinned DMA RAM (prefix_host_pinned_=true), reclaiming ~553 MiB of DEVICE_LOCAL VRAM
+        // for lossless Tier-0 experts while keeping full multi-turn prefix caching (~2 ms PCIe DMA).
+        prefix_host_pinned_ = (!rt_.caps().is_unified_memory &&
+                               rt_.caps().device_local_bytes > 0ULL &&
+                               rt_.caps().device_local_bytes <= (16ULL << 30));
+        if (prefix_host_pinned_) {
             prefix_max_slots_ = 1;
         } else if (rt_.caps().device_local_bytes >= (48ULL << 30) && prefix_qsa_bytes_ <= (1ULL << 30)) {
             prefix_max_slots_ = 6;
@@ -1498,7 +1501,8 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
 
         if (prefix_slot_bytes_ > 0) {
             prefix_state_pool_ = rt_.alloc_buffer(prefix_slot_bytes_ * static_cast<size_t>(prefix_max_slots_),
-                                                  /*host_cached=*/false, /*device_only=*/true);
+                                                  /*host_cached=*/prefix_host_pinned_,
+                                                  /*device_only=*/!prefix_host_pinned_);
             if (prefix_state_pool_.valid()) {
                 for (int32_t s = 0; s < prefix_max_slots_; ++s) {
                     vram_slots_[s].ckpt_idx     = -1;
@@ -1535,7 +1539,8 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
         std::memset(steer_buf_.host_ptr, 0, static_cast<size_t>(kMaxSteerLayers * 2) * kSteerSlotBytes);
     }
 
-    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0 && !expert_mgr_.is_initialized()) {
+    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0 &&
+        (!expert_mgr_.is_initialized() || gpu_direct_dual_prec_)) {
         record_prerecorded_single_cb();
     }
 
@@ -1611,6 +1616,10 @@ void Qwen4Runner::destroy() {
         rt_.free_buffer(scratch_.moe_slab_descs);
         scratch_.moe_slab_descs = {};
     }
+    if (scratch_.moe_slab_groups.valid()) {
+        rt_.free_buffer(scratch_.moe_slab_groups);
+        scratch_.moe_slab_groups = {};
+    }
     if (scratch_.moe_slab_tok_ranges.valid()) {
         rt_.free_buffer(scratch_.moe_slab_tok_ranges);
         scratch_.moe_slab_tok_ranges = {};
@@ -1639,13 +1648,53 @@ void Qwen4Runner::destroy() {
         rt_.free_buffer(scratch_.htq2_groups);
         scratch_.htq2_groups = {};
     }
+    if (scratch_.htq2_eora_z.valid()) {
+        rt_.free_buffer(scratch_.htq2_eora_z);
+        scratch_.htq2_eora_z = {};
+    }
     if (flatquant_factors_buf_.valid()) {
         rt_.free_buffer(flatquant_factors_buf_);
         flatquant_factors_buf_ = {};
     }
+    if (eora_shared_a_buf_.valid()) {
+        rt_.free_buffer(eora_shared_a_buf_);
+        eora_shared_a_buf_ = {};
+    }
+    if (expert_bda_table_buf_.valid()) {
+        rt_.free_buffer(expert_bda_table_buf_);
+        expert_bda_table_buf_ = {};
+    }
+    gpu_direct_dual_prec_ = false;
+    if (!dump_moe_states_path_.empty() && !dump_moe_states_.empty() && weights_.cfg.d_model > 0) {
+        std::ofstream ofs(dump_moe_states_path_, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            const uint32_t nl = static_cast<uint32_t>(dump_moe_states_.size());
+            const uint32_t dim = static_cast<uint32_t>(weights_.cfg.d_model);
+            const uint32_t ver = 1u;
+            ofs.write("Q4HS", 4);
+            ofs.write(reinterpret_cast<const char*>(&ver), 4);
+            ofs.write(reinterpret_cast<const char*>(&nl), 4);
+            ofs.write(reinterpret_cast<const char*>(&dim), 4);
+            for (uint32_t l = 0; l < nl; ++l) {
+                const uint32_t ntok = static_cast<uint32_t>(dump_moe_states_[l].size() / dim);
+                ofs.write(reinterpret_cast<const char*>(&ntok), 4);
+            }
+            for (uint32_t l = 0; l < nl; ++l) {
+                if (!dump_moe_states_[l].empty()) {
+                    ofs.write(reinterpret_cast<const char*>(dump_moe_states_[l].data()),
+                              static_cast<std::streamsize>(dump_moe_states_[l].size() * sizeof(uint16_t)));
+                }
+            }
+            std::fprintf(stderr, "[strix-cal] Dumped real MoE hidden states (%u layers, L0=%zu toks) -> %s\n",
+                         nl, dump_moe_states_[0].size() / dim, dump_moe_states_path_.c_str());
+        }
+    }
+    dump_moe_states_path_.clear();
+    dump_moe_states_.clear();
     has_strixe2_cold_    = false;
     strixe2_cold_layers_ = 0u;
     flatquant_factors_   = {};
+    eora_shared_a_       = {};
     htq2_cpu_slice_scratch_.clear();
     htq2_cpu_x_rot_.clear();
     htq2_cpu_mid_.clear();
@@ -2598,12 +2647,13 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
 
     auto& vs  = vram_slots_[vram_slot];
     auto& dst = prefix_ckpts_[cidx];
-    // Lazily allocate this VRAM slot's independent GPU QSA + MTP KV & Indexer backup buffer on first use
+    // Lazily allocate this prefix slot's independent QSA + MTP KV & Indexer backup buffer on first use
+    // (host-pinned DMA RAM on discrete <=16 GiB GPUs so prefix cache uses 0 MiB of DEVICE_LOCAL VRAM).
     if (!vs.qsa_buf.valid() && prefix_qsa_bytes_ > 0) {
-        vs.qsa_buf = rt_.alloc_buffer(prefix_qsa_bytes_, /*host_cached=*/false, /*device_only=*/true);
+        vs.qsa_buf = rt_.alloc_buffer(prefix_qsa_bytes_, /*host_cached=*/prefix_host_pinned_, /*device_only=*/!prefix_host_pinned_);
     }
     if (dflash2_.valid() && !vs.dflash2_kv_buf.valid() && dflash2_.kv_backup_bytes() > 0) {
-        vs.dflash2_kv_buf = rt_.alloc_buffer(dflash2_.kv_backup_bytes(), /*host_cached=*/false, /*device_only=*/true);
+        vs.dflash2_kv_buf = rt_.alloc_buffer(dflash2_.kv_backup_bytes(), /*host_cached=*/prefix_host_pinned_, /*device_only=*/!prefix_host_pinned_);
     }
     if (has_end_state && !end_state_read_buf_.valid()) {
         end_state_read_buf_ = rt_.alloc_buffer(static_cast<size_t>(cfg.hc_dim()) * sizeof(float),
@@ -3453,16 +3503,21 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                        opts_.adaptive_k_threshold,
                        opts_.adaptive_k_min,
                        is_tree_verify ? opts_.moe_spec_budget : 0);
-    const bool use_dynamic_slab = (!is_mtp && dynamic_slab_mode_ && lw.routed_moe_dynamic_slab &&
+    const bool use_gpu_direct_dp = (!is_mtp && gpu_direct_dual_prec_ && lw.dual_prec_bda_table != 0ul);
+    const bool use_dynamic_slab = (!use_gpu_direct_dp && !is_mtp && dynamic_slab_mode_ && lw.routed_moe_dynamic_slab &&
                                    expert_mgr_.is_initialized() && sc.moe_cpu_xfer.valid() &&
                                    sc.moe_slab_descs.valid() && sc.moe_slab_tok_ranges.valid() &&
                                    lw.layer_idx >= 0 && lw.layer_idx < static_cast<int32_t>(cpu_moe_views_.size()));
-    const bool use_expert_mgr = (!is_mtp && !use_dynamic_slab && expert_mgr_.is_initialized() && sc.moe_cpu_xfer.valid() &&
+    const bool use_expert_mgr = (!use_gpu_direct_dp && !is_mtp && !use_dynamic_slab && expert_mgr_.is_initialized() && sc.moe_cpu_xfer.valid() &&
                                  lw.layer_idx >= 0 && lw.layer_idx < static_cast<int32_t>(cpu_moe_views_.size()));
-    const bool forced_cpu_moe = lw.routed_moe_on_cpu ||
-                                (use_expert_mgr && expert_mgr_.is_layer_forced_cpu(static_cast<uint32_t>(lw.layer_idx)));
+    const bool forced_cpu_moe = !use_gpu_direct_dp && (lw.routed_moe_on_cpu ||
+                                (use_expert_mgr && expert_mgr_.is_layer_forced_cpu(static_cast<uint32_t>(lw.layer_idx))));
 
-    if (use_dynamic_slab) {
+    if (use_gpu_direct_dp) {
+        const bool router_q8_ready = !((ffn_batch >= 32u) && rt_.caps().has_coop_matrix_f16);
+        vk_.cmd_moe_dual_prec_direct(cb, lw, sc, cfg, ffn_batch, router_q8_ready);
+        rt_.cmd_barrier_compute(cb);
+    } else if (use_dynamic_slab) {
         // Strata-style Per-Expert Dynamic LFU/LRU VRAM Slab Cache:
         //   1. Copy router outputs + mixed input to host-cached transfer buffer & sync GPU.
         //   2. Resolve active routed experts against Tier 0 VRAM slabs (promote cold-fill or 2-hit misses).
@@ -3507,6 +3562,8 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         // Submit cb (Layer L-1 MoE + Layer L Attn + Layer L Router) asynchronously, then while the GPU
         // executes (~0.9 ms), project saved h_{L-1} through Layer L's router gate on CPU (~25 us) and
         // prefetch predicted Layer L experts into unpinned Tier 0 slots before waiting on slab_fence_!
+        const bool prof_slab = (std::getenv("STRIX_PROFILE_SLAB") != nullptr);
+        const auto t_sync0 = prof_slab ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (opts_.enable_async_prefetch && slab_fence_ != VK_NULL_HANDLE &&
             fate_pending_layer_ == u_layer && fate_pending_toks_ > 0u &&
             view.router_gate_host != nullptr && u_n_exp > 0u && u_n_exp <= 256u &&
@@ -3555,12 +3612,50 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         }
         // Safe to release previous layer's GPU slab pins now that the GPU finished reading them!
         release_pending_slab_pins();
+        const auto t_sync1 = prof_slab ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         uint8_t* xbase = static_cast<uint8_t*>(sc.moe_cpu_xfer.host_ptr);
         const auto* topk_ids_ptr = reinterpret_cast<const uint32_t*>(xbase + lay.topk_ids_off);
         const auto* topk_wts_ptr = reinterpret_cast<const float*>(xbase + lay.topk_weights_off);
         const auto* topk_ak_ptr  = reinterpret_cast<const uint32_t*>(xbase + lay.topk_act_k_off);
         const auto* mixed_ptr    = reinterpret_cast<const float*>(xbase + lay.mixed_off);
+        if (!dump_moe_states_path_.empty() && u_layer < dump_moe_states_.size()) {
+            const size_t D = static_cast<size_t>(cfg.d_model);
+            constexpr size_t kMaxCalToks = 2048u;
+            auto& dst = dump_moe_states_[u_layer];
+            for (uint32_t b = 0; b < ffn_batch && (dst.size() / D) < kMaxCalToks; ++b) {
+                const float* row = mixed_ptr + static_cast<size_t>(b) * D;
+                const size_t base_i = dst.size();
+                dst.resize(base_i + D);
+                for (size_t j = 0; j < D; ++j) dst[base_i + j] = f32_to_fp16(row[j]);
+            }
+            if (u_layer + 1u == dump_moe_states_.size() && (dst.size() / D) >= kMaxCalToks) {
+                std::ofstream ofs(dump_moe_states_path_, std::ios::binary | std::ios::trunc);
+                if (ofs) {
+                    const uint32_t nl = static_cast<uint32_t>(dump_moe_states_.size());
+                    const uint32_t dim_u = static_cast<uint32_t>(D);
+                    const uint32_t ver = 1u;
+                    ofs.write("Q4HS", 4);
+                    ofs.write(reinterpret_cast<const char*>(&ver), 4);
+                    ofs.write(reinterpret_cast<const char*>(&nl), 4);
+                    ofs.write(reinterpret_cast<const char*>(&dim_u), 4);
+                    for (uint32_t l = 0; l < nl; ++l) {
+                        const uint32_t ntok = static_cast<uint32_t>(dump_moe_states_[l].size() / D);
+                        ofs.write(reinterpret_cast<const char*>(&ntok), 4);
+                    }
+                    for (uint32_t l = 0; l < nl; ++l) {
+                        if (!dump_moe_states_[l].empty()) {
+                            ofs.write(reinterpret_cast<const char*>(dump_moe_states_[l].data()),
+                                      static_cast<std::streamsize>(dump_moe_states_[l].size() * sizeof(uint16_t)));
+                        }
+                    }
+                    std::fprintf(stderr, "[strix-cal] Auto-flushed real MoE hidden states (%u layers x %zu toks) -> %s\n",
+                                 nl, kMaxCalToks, dump_moe_states_path_.c_str());
+                }
+                dump_moe_states_path_.clear();
+                dump_moe_states_.clear();
+            }
+        }
 
         // Deduplicate active expert IDs and track per-chunk frequency (prevents prefill thrashing)
         uint32_t unique_exps[256];
@@ -3625,13 +3720,24 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
             }
         }
 
+        const auto t_res1 = prof_slab ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Promote cold-fill or Strata-admitted misses into Tier 0 VRAM slabs (pinned for this layer's GPU dispatch!)
-        // For large prefill chunks (batch > 16) when pool is already full, only promote experts used >=2 times
-        // in the chunk so one-off prefill tokens do not thrash hot decode experts.
+        // In Dual-Precision STRIXE2 mode, cold HTQ2 misses execute directly over zero-copy Tier-1 GPU BDA
+        // at PCIe Gen3 x16 speed (~70 us), so skip synchronous promotion during prefill (ffn_batch > 8) and
+        // cap synchronous decode promotions to <= 1/layer to eliminate WDDM vkQueueSubmit/Wait stalls!
         const bool pool_full = (expert_mgr_.tier0_resident_count() >= expert_mgr_.tier0_capacity());
+        const uint64_t kHtq2Tag = static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2);
+        uint32_t sync_promos_this_layer = 0u;
+        uint64_t tier1_bdas[256]{};
         for (uint32_t mi = 0; mi < miss_count; ++mi) {
             const uint32_t u_idx = miss_indices[mi];
             const uint32_t eid   = unique_exps[u_idx];
+            const bool is_htq2_cold = has_strixe2_cold_ &&
+                (expert_mgr_.get_expert_aux_tag(ExpertKey::make(u_layer, eid)) == kHtq2Tag);
+            if (is_htq2_cold && (ffn_batch > 8u || sync_promos_this_layer >= 1u)) {
+                tier1_bdas[u_idx] = expert_mgr_.acquire_tier1_gpu_bda(ExpertKey::make(u_layer, eid));
+                continue;
+            }
             if (ffn_batch > 16u && pool_full && unique_counts[u_idx] < 2u) {
                 continue;
             }
@@ -3642,6 +3748,33 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                 resolved_slots[u_idx] = sidx;
                 slot_bdas[u_idx]      = promo_bda;
                 pending_slab_pins_.push_back(eid);
+                ++sync_promos_this_layer;
+            } else if (is_htq2_cold) {
+                tier1_bdas[u_idx] = expert_mgr_.acquire_tier1_gpu_bda(ExpertKey::make(u_layer, eid));
+            }
+        }
+        if (prof_slab) {
+            const auto t_pro1 = std::chrono::steady_clock::now();
+            static uint64_t s_calls = 0, s_t1_hits = 0, s_promos = 0, s_misses = 0;
+            static double s_sync_ms = 0, s_res_ms = 0, s_pro_ms = 0;
+            ++s_calls;
+            s_promos += sync_promos_this_layer;
+            s_misses += miss_count;
+            for (uint32_t i = 0; i < uk; ++i) if (tier1_bdas[i] != 0ULL) ++s_t1_hits;
+            s_sync_ms += std::chrono::duration<double, std::milli>(t_sync1 - t_sync0).count();
+            s_res_ms  += std::chrono::duration<double, std::milli>(t_res1 - t_sync1).count();
+            s_pro_ms  += std::chrono::duration<double, std::milli>(t_pro1 - t_res1).count();
+            if ((s_calls % 400u) == 0u) {
+                std::fprintf(stderr,
+                             "[slab-prof] 400L(10 passes): sync=%.1fms (%.2fms/L) res=%.1fms pro+t1=%.1fms "
+                             "misses=%llu t1_bda=%llu promos=%llu batch=%u\n",
+                             s_sync_ms, s_sync_ms / 400.0, s_res_ms, s_pro_ms,
+                             static_cast<unsigned long long>(s_misses),
+                             static_cast<unsigned long long>(s_t1_hits),
+                             static_cast<unsigned long long>(s_promos),
+                             ffn_batch);
+                s_sync_ms = s_res_ms = s_pro_ms = 0.0;
+                s_misses = s_t1_hits = s_promos = 0;
             }
         }
 
@@ -3649,6 +3782,9 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         // + CPU-miss lists (Native GGUF vs STRIXE2 HTQ2).
         auto* descs       = static_cast<MoeSlabHitDesc*>(sc.moe_slab_descs.host_ptr);
         auto* tok_ranges  = static_cast<uint32_t*>(sc.moe_slab_tok_ranges.host_ptr);
+        auto* native_groups = (ffn_batch > 1u && sc.moe_slab_groups.valid())
+            ? static_cast<StrixExpertGroup*>(sc.moe_slab_groups.host_ptr)
+            : nullptr;
         auto* htq2_groups = (has_strixe2_cold_ && sc.htq2_groups.valid())
             ? static_cast<StrixExpertGroup*>(sc.htq2_groups.host_ptr)
             : nullptr;
@@ -3663,10 +3799,10 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         };
         std::vector<Htq2CpuMissItem> htq2_cpu_misses;
         uint32_t n_gpu_hits        = 0u;
+        uint32_t n_native_groups   = 0u;
         uint32_t n_htq2_gpu_hits   = 0u;
         uint32_t n_htq2_groups     = 0u;
         uint32_t n_native_cpu_miss = 0u;
-        const uint64_t kHtq2Tag = static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2);
 
         for (uint32_t b = 0; b < ffn_batch; ++b) {
             const uint32_t start_h = n_gpu_hits;
@@ -3709,18 +3845,66 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                         dst.weight[slot]   = w;
                         ++n_htq2_gpu_hits;
                     } else {
-                        MoeSlabHitDesc& d = descs[n_gpu_hits++];
+                        const uint32_t hit_idx = n_gpu_hits++;
+                        MoeSlabHitDesc& d = descs[hit_idx];
                         d.gate_bda = bda + view.slab_gate_off;
                         d.up_bda   = bda + view.slab_up_off;
                         d.down_bda = bda + view.slab_down_off;
                         d.tok_idx  = b;
                         d.weight   = w;
+                        if (native_groups != nullptr) {
+                            uint32_t g_found = n_native_groups;
+                            for (uint32_t g = 0u; g < n_native_groups; ++g) {
+                                if (native_groups[g].expert_id == eid && native_groups[g].count < 5u) {
+                                    g_found = g;
+                                    break;
+                                }
+                            }
+                            if (g_found == n_native_groups) {
+                                StrixExpertGroup& grp = native_groups[n_native_groups++];
+                                std::memset(&grp, 0, sizeof(grp));
+                                grp.expert_id = eid;
+                                grp.count     = 0u;
+                                grp._pad0     = static_cast<uint32_t>(bda & 0xFFFFFFFFull);
+                                grp._pad1     = static_cast<uint32_t>(bda >> 32);
+                            }
+                            StrixExpertGroup& dst = native_groups[g_found];
+                            const uint32_t slot = dst.count++;
+                            dst.pair_idx[slot] = hit_idx;
+                            dst.tok_idx[slot]  = b;
+                            dst.weight[slot]   = w;
+                        }
                     }
                 } else {
                     const bool is_htq2_miss = has_strixe2_cold_ &&
                         (expert_mgr_.get_expert_aux_tag(ExpertKey::make(u_layer, eid)) == kHtq2Tag);
                     if (is_htq2_miss) {
-                        htq2_cpu_misses.push_back(Htq2CpuMissItem{b, eid, w});
+                        const uint64_t t1_bda = (htq2_groups != nullptr && ui >= 0) ? tier1_bdas[ui] : 0ULL;
+                        if (t1_bda != 0ULL) {
+                            uint32_t g_found = n_htq2_groups;
+                            for (uint32_t g = 0u; g < n_htq2_groups; ++g) {
+                                if (htq2_groups[g].expert_id == eid && htq2_groups[g].count < 5u) {
+                                    g_found = g;
+                                    break;
+                                }
+                            }
+                            if (g_found == n_htq2_groups) {
+                                StrixExpertGroup& grp = htq2_groups[n_htq2_groups++];
+                                std::memset(&grp, 0, sizeof(grp));
+                                grp.expert_id = eid;
+                                grp.count     = 0u;
+                                grp._pad0     = static_cast<uint32_t>(t1_bda & 0xFFFFFFFFull);
+                                grp._pad1     = static_cast<uint32_t>(t1_bda >> 32);
+                            }
+                            StrixExpertGroup& dst = htq2_groups[g_found];
+                            const uint32_t slot = dst.count++;
+                            dst.pair_idx[slot] = static_cast<uint32_t>(p);
+                            dst.tok_idx[slot]  = b;
+                            dst.weight[slot]   = w;
+                            ++n_htq2_gpu_hits;
+                        } else {
+                            htq2_cpu_misses.push_back(Htq2CpuMissItem{b, eid, w});
+                        }
                     } else {
                         slab_miss_wts_[p] = w;
                         ++n_native_cpu_miss;
@@ -3747,7 +3931,11 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
             rt_.begin_cmd(cb, true);
             rt_.cmd_barrier_transfer_to_compute(cb);
             vk_.cmd_moe_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_gpu_hits,
-                                      /*has_cpu_miss=*/false, router_q8_ready);
+                                      /*has_cpu_miss=*/false, router_q8_ready,
+                                      n_native_groups,
+                                      static_cast<uint32_t>(view.slab_gate_off),
+                                      static_cast<uint32_t>(view.slab_up_off),
+                                      static_cast<uint32_t>(view.slab_down_off));
             if (n_htq2_groups > 0u) {
                 rt_.cmd_barrier_compute(cb);
                 vk_.cmd_htq2_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_htq2_groups, n_htq2_gpu_hits,
@@ -3791,14 +3979,29 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                     const uint8_t* exp_blob = expert_mgr_.acquire_host_slice(
                         ExpertKey::make(u_layer, item.expert_id), htq2_cpu_slice_scratch_);
                     if (exp_blob) {
-                        htq2_soa_expert_forward_cpu(exp_blob,
-                                                    static_cast<uint32_t>(cfg.d_model),
-                                                    static_cast<uint32_t>(cfg.moe_ffn),
-                                                    x_rot_b,
-                                                    item.weight,
-                                                    /*swiglu_limit=*/1e30f,
-                                                    cpu_out + static_cast<size_t>(tb) * D,
-                                                    htq2_cpu_mid_);
+                        if (lw.strixe2_inline_eora16 && eora_shared_a_.valid()) {
+                            htq2_soa_eora16_expert_forward_cpu(
+                                exp_blob,
+                                static_cast<uint32_t>(cfg.d_model),
+                                static_cast<uint32_t>(cfg.moe_ffn),
+                                mixed_ptr + static_cast<size_t>(tb) * D,
+                                x_rot_b,
+                                eora_shared_a_.layer_a_in(u_layer),
+                                eora_shared_a_.layer_a_down(u_layer),
+                                item.weight,
+                                /*swiglu_limit=*/1e30f,
+                                cpu_out + static_cast<size_t>(tb) * D,
+                                htq2_cpu_mid_);
+                        } else {
+                            htq2_soa_expert_forward_cpu(exp_blob,
+                                                        static_cast<uint32_t>(cfg.d_model),
+                                                        static_cast<uint32_t>(cfg.moe_ffn),
+                                                        x_rot_b,
+                                                        item.weight,
+                                                        /*swiglu_limit=*/1e30f,
+                                                        cpu_out + static_cast<size_t>(tb) * D,
+                                                        htq2_cpu_mid_);
+                        }
                     }
                 }
             }
@@ -3841,7 +4044,11 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
             rt_.begin_cmd(cb, true);
             rt_.cmd_barrier_transfer_to_compute(cb);
             vk_.cmd_moe_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_gpu_hits,
-                                      has_any_cpu_miss, router_q8_ready);
+                                      has_any_cpu_miss, router_q8_ready,
+                                      n_native_groups,
+                                      static_cast<uint32_t>(view.slab_gate_off),
+                                      static_cast<uint32_t>(view.slab_up_off),
+                                      static_cast<uint32_t>(view.slab_down_off));
             if (n_htq2_groups > 0u) {
                 rt_.cmd_barrier_compute(cb);
                 vk_.cmd_htq2_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_htq2_groups, n_htq2_gpu_hits,
@@ -4475,7 +4682,7 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
 
     if (opts_.use_prerecorded_cb && single_cb_valid_) {
         rt_.submit_and_wait(run_full_lm ? single_cb_ : single_nolm_cb_);
-        if (dflash2_.valid() || active_drafter_) {
+        if (dflash2_.valid() || (active_drafter_ && active_drafter_ != &lookup_drafter_)) {
             rt_.begin_cmd(work_cb_, true);
             rt_.cmd_barrier_transfer_to_compute(work_cb_);
             if (active_drafter_) {
@@ -4586,7 +4793,7 @@ int32_t Qwen4Runner::forward_single_latent(const float* soft_embed,
 
     if (opts_.use_prerecorded_cb && single_cb_valid_) {
         rt_.submit_and_wait(compute_full_lmhead ? single_cb_ : single_nolm_cb_);
-        if (dflash2_.valid() || active_drafter_) {
+        if (dflash2_.valid() || (active_drafter_ && active_drafter_ != &lookup_drafter_)) {
             rt_.begin_cmd(work_cb_, true);
             rt_.cmd_barrier_transfer_to_compute(work_cb_);
             if (active_drafter_) {
@@ -5725,7 +5932,8 @@ void Qwen4Runner::clear_steering() {
     clear_prefix_cache();
     compute_compat_hash();
     reload_disk_index();
-    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0 && !expert_mgr_.is_initialized()) {
+    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0 &&
+        (!expert_mgr_.is_initialized() || gpu_direct_dual_prec_)) {
         record_prerecorded_single_cb();
     }
 }
@@ -5764,7 +5972,8 @@ int Qwen4Runner::load_steering_file(const std::string& path) {
     clear_prefix_cache();
     compute_compat_hash();
     reload_disk_index();
-    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0 && !expert_mgr_.is_initialized()) {
+    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0 &&
+        (!expert_mgr_.is_initialized() || gpu_direct_dual_prec_)) {
         record_prerecorded_single_cb();
     }
     std::fprintf(stderr, "[strix-steer] loaded %d active steering slot(s) from %s\n", count, path.c_str());
@@ -5863,17 +6072,24 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         }
     }
 
-    // Phase B: Pre-scan STRIXE2 cold-expert sidecar directory so slot_size_bytes and FlatQuant factors
+    // Phase B: Pre-scan STRIXE2 cold-expert sidecar directory so slot_size_bytes and FlatQuant/EoRA factors
     // are validated BEFORE ExpertMemoryManager allocates Tier-0 VRAM slabs.
+    if (const char* dump_env = std::getenv("STRIX_DUMP_MOE_STATES"); dump_env && dump_env[0] != '\0') {
+        dump_moe_states_path_ = dump_env;
+        dump_moe_states_.assign(static_cast<size_t>(std::max(0, n_layers)), {});
+    }
     struct Strixe2LayerPlan {
-        int32_t     layer_idx          = -1;
-        std::string path;
-        uint32_t    n_cold             = 0u;
-        size_t      stride_bytes       = 0u;
-        bool        flatquant_absorbed = false;
+        int32_t               layer_idx          = -1;
+        std::string           path;
+        uint32_t              n_cold             = 0u;
+        size_t                stride_bytes       = 0u;
+        bool                  flatquant_absorbed = false;
+        bool                  inline_eora16      = false;
+        std::vector<uint32_t> cold_expert_ids;
     };
     std::vector<Strixe2LayerPlan> strixe2_plans;
     bool any_flatquant_absorbed = false;
+    bool any_inline_eora16 = false;
     if (want_strixe2) {
         if ((weights_.cfg.d_model % 64) != 0 || (weights_.cfg.moe_ffn % 64) != 0) {
             if (err) *err = "STRIXE2 HTQ2 requires d_model and moe_ffn to be multiples of 64";
@@ -5924,9 +6140,11 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             }
             max_exp_bytes = std::max<size_t>(max_exp_bytes, static_cast<size_t>(probe.header.expert_stride_bytes));
             any_flatquant_absorbed = any_flatquant_absorbed || probe.flatquant_absorbed;
+            any_inline_eora16 = any_inline_eora16 || probe.inline_eora16;
             strixe2_plans.push_back(Strixe2LayerPlan{
                 il, found.string(), probe.header.n_cold_experts,
-                static_cast<size_t>(probe.header.expert_stride_bytes), probe.flatquant_absorbed
+                static_cast<size_t>(probe.header.expert_stride_bytes), probe.flatquant_absorbed, probe.inline_eora16,
+                std::move(probe.cold_expert_ids)
             });
         }
         if (strixe2_plans.empty()) {
@@ -5952,6 +6170,19 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             (void)load_flatquant_factors_from_gguf(weights_.archive, static_cast<uint32_t>(n_layers),
                                                    static_cast<uint32_t>(weights_.cfg.d_model),
                                                    flatquant_factors_, nullptr);
+        }
+
+        // Fail fast if any STRIXE2 layer has kStrixeFlagInlineEora16 set without valid eora_shared_a.bin!
+        eora_shared_a_ = {};
+        if (any_inline_eora16) {
+            const auto eora_a_path = dir / "eora_shared_a.bin";
+            if (!load_eora_shared_a(eora_a_path.string(),
+                                    static_cast<uint32_t>(n_layers),
+                                    static_cast<uint32_t>(weights_.cfg.d_model),
+                                    static_cast<uint32_t>(weights_.cfg.moe_ffn),
+                                    eora_shared_a_, err)) {
+                return false;
+            }
         }
 
         // Fail fast if any STRIXE2 layer has kStrixeFlagFlatQuantAbsorbed set without valid P_L/P_R factors!
@@ -6001,9 +6232,11 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         const size_t D    = static_cast<size_t>(std::max(1, weights_.cfg.d_model));
         const size_t topk = static_cast<size_t>(std::max(1, weights_.cfg.top_k));
         scratch_.moe_slab_descs      = rt_.alloc_buffer(B * topk * sizeof(MoeSlabHitDesc), /*host_cached=*/true, /*device_only=*/false);
+        scratch_.moe_slab_groups     = rt_.alloc_buffer(B * topk * sizeof(StrixExpertGroup), /*host_cached=*/true, /*device_only=*/false);
         scratch_.moe_slab_tok_ranges = rt_.alloc_buffer(B * 2ULL * sizeof(uint32_t), /*host_cached=*/true, /*device_only=*/false);
         scratch_.moe_slab_cpu_out    = rt_.alloc_buffer(B * D * sizeof(float), /*host_cached=*/true, /*device_only=*/false);
         if (!scratch_.moe_slab_descs.valid() || !scratch_.moe_slab_descs.host_ptr ||
+            !scratch_.moe_slab_groups.valid() || !scratch_.moe_slab_groups.host_ptr ||
             !scratch_.moe_slab_tok_ranges.valid() || !scratch_.moe_slab_tok_ranges.host_ptr ||
             !scratch_.moe_slab_cpu_out.valid() || !scratch_.moe_slab_cpu_out.host_ptr) {
             if (err) *err = "Failed to allocate dynamic expert slab dispatch buffers";
@@ -6031,13 +6264,14 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         // Auto-size lossless Tier-0 expert budget on discrete GPUs using real VK_EXT_memory_budget
         // while preserving 1,536 MiB WDDM safety floor (512 MiB POSIX) + lazy prefix slot headroom.
         const VkMemoryBudgetInfo vbi = rt_.query_device_local_memory_budget();
-        const uint64_t lazy_prefix_bytes = (prefix_max_slots_ > 0)
+        const uint64_t lazy_prefix_bytes = (!prefix_host_pinned_ && prefix_max_slots_ > 0)
             ? static_cast<uint64_t>(prefix_max_slots_) *
               (prefix_qsa_bytes_ + (dflash2_.valid() ? dflash2_.kv_backup_bytes() : 0ULL))
             : 0ULL;
+        const uint64_t htq2_pad_bytes = want_strixe2 ? (32ULL << 20) : 0ULL;
 #ifdef _WIN32
-        const uint64_t os_reserve = kDefaultWindowsWddmReserveBytes;
-        const uint64_t budget_guard = 1280ULL << 20; // keep total process + WDDM driver overhead strictly below paging cliff
+        const uint64_t os_reserve = vbi.from_ext ? (1024ULL << 20) : kDefaultWindowsWddmReserveBytes;
+        const uint64_t budget_guard = 640ULL << 20; // VK_EXT_memory_budget already accounts for WDDM OS/DWM overhead
 #else
         const uint64_t os_reserve = kDefaultDiscreteReserveBytes;
         const uint64_t budget_guard = 512ULL << 20;
@@ -6047,14 +6281,14 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         const uint64_t ext_ceiling = (vbi.from_ext && vbi.budget_bytes > budget_guard)
             ? (vbi.budget_bytes - budget_guard) : heap_ceiling;
         const uint64_t safe_ceiling = std::min(heap_ceiling, ext_ceiling);
-        const uint64_t used_plus_lazy = vbi.usage_bytes + lazy_prefix_bytes;
+        const uint64_t used_plus_lazy = vbi.usage_bytes + lazy_prefix_bytes + htq2_pad_bytes;
         const uint64_t safe_bytes = (safe_ceiling > used_plus_lazy) ? (safe_ceiling - used_plus_lazy) : 0ULL;
         const uint64_t auto_mb_raw = (safe_bytes >> 20) & ~63ULL;
         emc.vram_expert_budget_mb = static_cast<uint32_t>(std::clamp<uint64_t>(auto_mb_raw, 256ULL, all_mb));
         std::fprintf(stderr,
                      "[strix-vram] Discrete auto-budget (%s): heap=%llu MiB budget=%llu MiB ceiling=%llu MiB "
-                     "used=%llu MiB tracked=%llu MiB (weights=%llu MiB scratch=%llu MiB prefix_slots=%d "
-                     "lazy_prefix=%llu MiB reserve=%llu MiB) -> expert_slab=%u MiB\n",
+                     "used=%llu MiB tracked=%llu MiB (weights=%llu MiB scratch=%llu MiB batch=%d mtp=%d "
+                     "prefix_slots=%d(%s) lazy_prefix=%llu MiB reserve=%llu MiB) -> expert_slab=%u MiB\n",
                      vbi.from_ext ? "VK_EXT_memory_budget" : "tracked",
                      static_cast<unsigned long long>(vbi.heap_size_bytes >> 20),
                      static_cast<unsigned long long>(vbi.budget_bytes >> 20),
@@ -6063,7 +6297,10 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
                      static_cast<unsigned long long>(vbi.tracked_alloc_bytes >> 20),
                      static_cast<unsigned long long>(weights_.weight_arena.total_allocated_bytes() >> 20),
                      static_cast<unsigned long long>(scratch_.state_arena.total_allocated_bytes() >> 20),
+                     weights_.cfg.max_batch,
+                     weights_.has_mtp_layer ? 1 : 0,
                      prefix_max_slots_,
+                     prefix_host_pinned_ ? "host-dma" : "vram",
                      static_cast<unsigned long long>(lazy_prefix_bytes >> 20),
                      static_cast<unsigned long long>(os_reserve >> 20),
                      emc.vram_expert_budget_mb);
@@ -6092,6 +6329,80 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
     emc.total_layers                 = n_layers;
     emc.experts_per_layer            = dynamic_slab_mode_ ? n_exp : (n_exp * 3);
     emc.slot_size_bytes              = align256(max_exp_bytes);
+    // Build tight Multi-Size-Class Tier-0 VRAM pools in dynamic slab mode:
+    //  - 100% lossless UD-Q4_K_XL: eliminates ~9.3% cross-layer padding waste across Q4_K/Q5_K/Q6_K classes.
+    //  - Dual-Precision STRIXE2 HTQ2: packs cold ~0.85 MiB HTQ2 experts at 2.6x density without wasting 2.20 MiB slots!
+    std::vector<std::vector<uint8_t>> is_strixe2_cold_mask;
+    std::vector<size_t> layer_strixe2_stride(static_cast<size_t>(std::max(0, n_layers)), 0u);
+    if (dynamic_slab_mode_ && n_layers > 0 && n_exp > 0) {
+        if (!strixe2_plans.empty()) {
+            is_strixe2_cold_mask.assign(static_cast<size_t>(n_layers),
+                                        std::vector<uint8_t>(static_cast<size_t>(n_exp), 0u));
+            for (const auto& plan : strixe2_plans) {
+                if (plan.layer_idx < 0 || plan.layer_idx >= n_layers) continue;
+                layer_strixe2_stride[static_cast<size_t>(plan.layer_idx)] = align256(plan.stride_bytes);
+                for (uint32_t eid : plan.cold_expert_ids) {
+                    if (eid < static_cast<uint32_t>(n_exp)) {
+                        is_strixe2_cold_mask[static_cast<size_t>(plan.layer_idx)][eid] = 1u;
+                    }
+                }
+            }
+        }
+        std::vector<size_t> layer_native_bytes(static_cast<size_t>(n_layers), 0u);
+        std::map<size_t, uint32_t> native_class_counts;
+        std::map<size_t, uint32_t> cold_class_counts;
+        uint64_t total_hot_native_bytes = 0ULL;
+        for (int32_t il = 0; il < n_layers; ++il) {
+            const size_t nsz = align256(cpu_moe_views_[static_cast<size_t>(il)].slab_total_bytes);
+            layer_native_bytes[static_cast<size_t>(il)] = nsz;
+            uint32_t n_cold_il = 0u;
+            if (!is_strixe2_cold_mask.empty()) {
+                for (uint8_t m : is_strixe2_cold_mask[static_cast<size_t>(il)]) {
+                    if (m) ++n_cold_il;
+                }
+            }
+            const uint32_t n_hot_il = (static_cast<uint32_t>(n_exp) > n_cold_il)
+                ? (static_cast<uint32_t>(n_exp) - n_cold_il) : 0u;
+            if (nsz > 0u && n_hot_il > 0u) {
+                native_class_counts[nsz] += n_hot_il;
+                total_hot_native_bytes += static_cast<uint64_t>(n_hot_il) * nsz;
+            }
+            if (n_cold_il > 0u && layer_strixe2_stride[static_cast<size_t>(il)] > 0u) {
+                cold_class_counts[layer_strixe2_stride[static_cast<size_t>(il)]] += n_cold_il;
+            }
+        }
+        const uint64_t est_tier0_bytes = static_cast<uint64_t>(emc.vram_expert_budget_mb) << 20;
+        // When Dual-Precision STRIXE2 cold layers are present and the hot lossless subset fits comfortably
+        // within <= 80% of Tier 0 VRAM, guarantee 100% residency for every hot lossless expert and give
+        // all remaining VRAM to the dense ~0.85 MiB STRIXE2 HTQ2 class!
+        const bool pin_all_hot_native = (!cold_class_counts.empty() &&
+                                         est_tier0_bytes > 0ULL &&
+                                         total_hot_native_bytes > 0ULL &&
+                                         total_hot_native_bytes <= (est_tier0_bytes * 4ULL) / 5ULL);
+        for (const auto& [csz, cnt] : cold_class_counts) {
+            emc.size_classes.push_back(ExpertSizeClassSpec{csz, cnt, 0ULL});
+        }
+        for (const auto& [nsz, cnt] : native_class_counts) {
+            const uint64_t explicit_b = pin_all_hot_native ? (static_cast<uint64_t>(cnt) * nsz) : 0ULL;
+            emc.size_classes.push_back(ExpertSizeClassSpec{nsz, cnt, explicit_b});
+        }
+        if (!emc.size_classes.empty()) {
+            emc.expert_size_lookup = [layer_native_bytes, is_strixe2_cold_mask, layer_strixe2_stride](
+                                         uint32_t layer, uint32_t expert) -> size_t {
+                if (!is_strixe2_cold_mask.empty() &&
+                    layer < is_strixe2_cold_mask.size() &&
+                    expert < is_strixe2_cold_mask[layer].size() &&
+                    is_strixe2_cold_mask[layer][expert] != 0u &&
+                    layer_strixe2_stride[layer] > 0u) {
+                    return layer_strixe2_stride[layer];
+                }
+                if (layer < layer_native_bytes.size() && layer_native_bytes[layer] > 0u) {
+                    return layer_native_bytes[layer];
+                }
+                return 0u;
+            };
+        }
+    }
     emc.is_unified_memory            = rt_.caps().is_unified_memory;
     emc.uma_shared_alias             = rt_.caps().has_large_rebar_uma;
     emc.allow_host_tier0_fallback    = true;
@@ -6116,6 +6427,13 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         const uint32_t u_layer = static_cast<uint32_t>(il);
         for (uint32_t e = 0; e < u_n_exp; ++e) {
             if (dynamic_slab_mode_) {
+                // Skip redundant native upload for cold experts that will be registered as STRIXE2 HTQ2 right below
+                if (!is_strixe2_cold_mask.empty() &&
+                    static_cast<size_t>(il) < is_strixe2_cold_mask.size() &&
+                    e < is_strixe2_cold_mask[static_cast<size_t>(il)].size() &&
+                    is_strixe2_cold_mask[static_cast<size_t>(il)][e] != 0u) {
+                    continue;
+                }
                 if (view.gate_exps && view.up_exps && view.down_exps &&
                     view.gate_exp_stride > 0 && view.up_exp_stride > 0 && view.down_exp_stride > 0) {
                     ExpertSliceSource packed{};
@@ -6205,8 +6523,30 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             }
         }
 
+        // Upload Shared-A EoRA-Eig r=16 factors (6.25 MiB across all 40 layers) to DEVICE_LOCAL VRAM
+        size_t eora_a_in_layer_bytes = 0u;
+        size_t eora_a_down_base_off = 0u;
+        size_t eora_a_down_layer_bytes = 0u;
+        if (any_inline_eora16 && eora_shared_a_.valid()) {
+            eora_a_in_layer_bytes   = static_cast<size_t>(eora_shared_a_.rank) * eora_shared_a_.dim * sizeof(float);
+            eora_a_down_layer_bytes = static_cast<size_t>(eora_shared_a_.rank) * eora_shared_a_.inter_dim * sizeof(float);
+            const size_t total_in_b = align256(static_cast<size_t>(n_layers) * eora_a_in_layer_bytes);
+            eora_a_down_base_off    = total_in_b;
+            const size_t total_dn_b = align256(static_cast<size_t>(n_layers) * eora_a_down_layer_bytes);
+            eora_shared_a_buf_ = rt_.alloc_buffer(total_in_b + total_dn_b, /*host_cached=*/false, /*device_only=*/false);
+            if (!eora_shared_a_buf_.valid() || !eora_shared_a_buf_.host_ptr) {
+                if (err) *err = "Failed to allocate GPU buffer for EoRA-Eig Shared-A factors";
+                return false;
+            }
+            auto* dst_a = static_cast<uint8_t*>(eora_shared_a_buf_.host_ptr);
+            std::memset(dst_a, 0, total_in_b + total_dn_b);
+            std::memcpy(dst_a, eora_shared_a_.a_in.data(), eora_shared_a_.a_in.size() * sizeof(float));
+            std::memcpy(dst_a + eora_a_down_base_off, eora_shared_a_.a_down.data(), eora_shared_a_.a_down.size() * sizeof(float));
+        }
+
         uint32_t total_cold_registered = 0u;
         uint32_t fq_absorbed_layers = 0u;
+        uint32_t eora16_layers = 0u;
         uint32_t sample_m = 0u, sample_n = 0u;
         for (const auto& plan : strixe2_plans) {
             uint32_t reg_cnt = 0u;
@@ -6220,6 +6560,13 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             lw.strixe2_cold_count         = reg_cnt;
             lw.strixe2_expert_stride      = plan.stride_bytes;
             lw.strixe2_flatquant_absorbed = fq_abs;
+            lw.strixe2_inline_eora16      = plan.inline_eora16;
+            if (plan.inline_eora16 && eora_shared_a_buf_.valid()) {
+                const size_t ul = static_cast<size_t>(plan.layer_idx);
+                lw.eora_a_in_bda   = eora_shared_a_buf_.bda + ul * eora_a_in_layer_bytes;
+                lw.eora_a_down_bda = eora_shared_a_buf_.bda + eora_a_down_base_off + ul * eora_a_down_layer_bytes;
+                ++eora16_layers;
+            }
             if (fq_abs) {
                 const uint32_t ul = static_cast<uint32_t>(plan.layer_idx);
                 const FlatQuantLayerFactors* lf = flatquant_factors_.for_layer(ul);
@@ -6255,9 +6602,10 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         scratch_.htq2_x_q8    = rt_.alloc_buffer(q8_sc_off + q8_sc_bytes, /*host_cached=*/false, /*device_only=*/true);
         scratch_.htq2_partial = rt_.alloc_buffer(B * topk * D * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
         scratch_.htq2_groups  = rt_.alloc_buffer(B * topk * sizeof(StrixExpertGroup), /*host_cached=*/true, /*device_only=*/false);
+        scratch_.htq2_eora_z  = rt_.alloc_buffer(B * topk * 16u * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
         if (!scratch_.htq2_x_rot.valid() || !scratch_.htq2_mid.valid() || !scratch_.htq2_x_q8.valid() ||
             !scratch_.htq2_partial.valid() || !scratch_.htq2_groups.valid() ||
-            !scratch_.htq2_groups.host_ptr) {
+            !scratch_.htq2_groups.host_ptr || !scratch_.htq2_eora_z.valid()) {
             if (err) *err = "Failed to allocate Vulkan HTQ2/FlatQuant scratch buffers";
             return false;
         }
@@ -6266,8 +6614,9 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         strixe2_cold_layers_ = static_cast<uint32_t>(strixe2_plans.size());
         std::fprintf(stderr,
                      "[strix-strixe2] Mixed-bit cold-expert HTQ2 active: layers=%u/%d, cold_experts=%u, "
-                     "flatquant_absorbed=%u (kron=%ux%u, factors_buf=%.1f KiB)\n",
+                     "inline_eora16=%u (shared_a=%.2f MiB), flatquant_absorbed=%u (kron=%ux%u, factors_buf=%.1f KiB)\n",
                      strixe2_cold_layers_, n_layers, total_cold_registered,
+                     eora16_layers, static_cast<double>(eora_shared_a_buf_.size) / (1024.0 * 1024.0),
                      fq_absorbed_layers, sample_m, sample_n,
                      static_cast<double>(fq_buf_bytes) / 1024.0);
     }
@@ -6277,11 +6626,22 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         const double pct = 100.0 * static_cast<double>(expert_mgr_.tier0_capacity()) / static_cast<double>(total_exps);
         const char* rtype_name = (!cpu_moe_views_.empty() && cpu_moe_views_[0].router_gate_host != nullptr)
             ? ggml_type_name(cpu_moe_views_[0].router_gate_type) : "NONE";
+        std::string cls_summary;
+        const uint16_t n_cls = expert_mgr_.size_class_count();
+        for (uint16_t ci = 0; ci < n_cls; ++ci) {
+            const auto ci_info = expert_mgr_.size_class_info(ci);
+            char cbuf[64];
+            std::snprintf(cbuf, sizeof(cbuf), "%s%.2fMiB:%u",
+                          (ci > 0 ? "," : ""),
+                          static_cast<double>(ci_info.slot_size_bytes) / (1024.0 * 1024.0),
+                          ci_info.capacity());
+            cls_summary += cbuf;
+        }
         std::fprintf(stderr,
-                     "[strix-slab] Dynamic VRAM expert slab cache active: budget=%u MiB, slot=%.2f MiB, "
+                     "[strix-slab] Dynamic VRAM expert slab cache active: budget=%u MiB, classes=[%s], "
                      "capacity=%u/%llu experts (%.1f%%), admission=%u-hit, tau=%.0f, shallow_bias=%.2f, fate_prefetch=%s(router=%s), MADV_DONTNEED=ON\n",
                      emc.vram_expert_budget_mb,
-                     static_cast<double>(expert_mgr_.slot_size_bytes()) / (1024.0 * 1024.0),
+                     cls_summary.c_str(),
                      expert_mgr_.tier0_capacity(),
                      static_cast<unsigned long long>(total_exps),
                      pct,
@@ -6290,6 +6650,55 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
                      emc.shallow_retention_bias,
                      emc.enable_async_prefetch ? "ON" : "OFF",
                      rtype_name);
+
+        // Zero-CPU-Sync GPU-Direct Dual-Precision mode (0 per-layer WDDM submit_and_wait!):
+        // Enabled automatically when STRIXE2 cold layers cover all layers, FlatQuant is not absorbed,
+        // and 100% of experts fit across Tier-0 VRAM + Tier-1 pinned host GPU-BDA slabs.
+        gpu_direct_dual_prec_ = false;
+        const bool disable_gpu_direct = (std::getenv("STRIX_NO_GPU_DIRECT_DP") != nullptr);
+        const bool all_q456k = [&]() {
+            for (int32_t il = 0; il < n_layers; ++il) {
+                const auto& lw = weights_.layers[static_cast<size_t>(il)];
+                auto ok_qt = [](GgmlType t) { return t == GgmlType::Q4_K || t == GgmlType::Q5_K || t == GgmlType::Q6_K; };
+                if (!ok_qt(lw.ffn_gate_exps.type) || !ok_qt(lw.ffn_up_exps.type) || !ok_qt(lw.ffn_down_exps.type)) return false;
+            }
+            return true;
+        }();
+        const bool any_inline_eora16 = [&]() {
+            for (int32_t il = 0; il < n_layers; ++il) {
+                if (weights_.layers[static_cast<size_t>(il)].strixe2_inline_eora16) return true;
+            }
+            return false;
+        }();
+        if (!disable_gpu_direct && has_strixe2_cold_ && !any_flatquant_absorbed &&
+            !weights_.cfg.strix_hadamard_moe_down && dump_moe_states_path_.empty() &&
+            all_q456k && n_layers > 0 && n_exp > 0 &&
+            vk_.supports_dual_prec_direct(weights_.cfg, weights_.layers, any_inline_eora16)) {
+            std::vector<uint64_t> bda_table;
+            uint32_t t0_cnt = 0u, t1_cnt = 0u;
+            if (expert_mgr_.build_gpu_direct_bda_table(static_cast<uint32_t>(n_layers),
+                                                       static_cast<uint32_t>(n_exp),
+                                                       bda_table, &t0_cnt, &t1_cnt)) {
+                const size_t tbytes = bda_table.size() * sizeof(uint64_t);
+                expert_bda_table_buf_ = rt_.alloc_buffer(tbytes, /*host_cached=*/false, /*device_only=*/false);
+                if (expert_bda_table_buf_.valid() && expert_bda_table_buf_.host_ptr) {
+                    std::memcpy(expert_bda_table_buf_.host_ptr, bda_table.data(), tbytes);
+                    for (int32_t il = 0; il < n_layers; ++il) {
+                        auto& lw = weights_.layers[static_cast<size_t>(il)];
+                        const auto& view = cpu_moe_views_[static_cast<size_t>(il)];
+                        lw.dual_prec_bda_table = expert_bda_table_buf_.bda +
+                            static_cast<uint64_t>(il) * static_cast<uint64_t>(n_exp) * sizeof(uint64_t);
+                        lw.slab_up_off   = static_cast<uint32_t>(view.slab_up_off);
+                        lw.slab_down_off = static_cast<uint32_t>(view.slab_down_off);
+                    }
+                    gpu_direct_dual_prec_ = true;
+                    std::fprintf(stderr,
+                                 "[strix-direct] Zero-CPU-Sync GPU-Direct Dual-Precision ACTIVE: "
+                                 "table=%.1f KiB (Tier0-VRAM=%u, Tier1-PCIe-BDA=%u, 0 per-layer WDDM syncs!)\n",
+                                 static_cast<double>(tbytes) / 1024.0, t0_cnt, t1_cnt);
+                }
+            }
+        }
     }
     return true;
 }

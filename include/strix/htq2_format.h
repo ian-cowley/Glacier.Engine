@@ -783,8 +783,18 @@ inline constexpr char     kStrixeMagicV2[8]             = {'S', 'T', 'R', 'I', '
 inline constexpr size_t   kStrixeHeaderPageBytes        = 4096u;
 inline constexpr uint64_t kStrixeFlagHasExpertIdMap     = 1ULL << 0; // uint32_t expert_ids[n_cold] at byte offset 64
 inline constexpr uint64_t kStrixeFlagFlatQuantAbsorbed  = 1ULL << 1; // gate/up rows pre-rotated by (P_L (x) P_R)
+inline constexpr uint64_t kStrixeFlagInlineEora16       = 1ULL << 2; // inline FP16 B_gate/B_up/B_down (r=16) at tail of slab
 inline constexpr uint32_t kStrixeMaxInlineExpertIds     =
     static_cast<uint32_t>((kStrixeHeaderPageBytes - sizeof(StrixExpertFileHeader)) / sizeof(uint32_t)); // 1008
+
+inline constexpr size_t htq2_inline_eora_b_bytes(uint32_t dim, uint32_t inter_dim, uint32_t rank = 16u) noexcept {
+    // [B_gate: inter_dim x rank FP16][B_up: inter_dim x rank FP16][B_down: dim x rank FP16]
+    return (2u * static_cast<size_t>(inter_dim) + static_cast<size_t>(dim)) * static_cast<size_t>(rank) * sizeof(uint16_t);
+}
+
+inline constexpr size_t htq2_soa_eora_expert_stride_bytes(uint32_t dim, uint32_t inter_dim, uint32_t rank = 16u) noexcept {
+    return htq2_soa_expert_stride_bytes(dim, inter_dim) + htq2_inline_eora_b_bytes(dim, inter_dim, rank);
+}
 
 struct Strixe2HeaderInfo {
     StrixExpertFileHeader header{};
@@ -792,6 +802,7 @@ struct Strixe2HeaderInfo {
     bool                  is_v2_soa           = false;
     bool                  has_expert_id_map   = false;
     bool                  flatquant_absorbed  = false;
+    bool                  inline_eora16       = false;
     std::vector<uint32_t> cold_expert_ids; // length == header.n_cold_experts
 };
 
@@ -817,11 +828,13 @@ inline bool parse_strixe2_header(const void* page_bytes,
         if (err) *err = "STRIXE dim/inter_dim must be positive multiples of 64";
         return false;
     }
+    const bool want_eora16 = is_v2 && ((out.header.reserved & kStrixeFlagInlineEora16) != 0ULL);
     const size_t min_stride = is_v2
-        ? htq2_soa_expert_stride_bytes(out.header.dim, out.header.inter_dim)
+        ? (want_eora16 ? htq2_soa_eora_expert_stride_bytes(out.header.dim, out.header.inter_dim, 16u)
+                       : htq2_soa_expert_stride_bytes(out.header.dim, out.header.inter_dim))
         : htq2_expert_stride_bytes(out.header.dim, out.header.inter_dim);
     if (out.header.expert_stride_bytes < min_stride) {
-        if (err) *err = "STRIXE expert_stride_bytes smaller than packed HTQ2 payload";
+        if (err) *err = "STRIXE expert_stride_bytes smaller than packed HTQ2(+EoRA16) payload";
         return false;
     }
 
@@ -831,6 +844,7 @@ inline bool parse_strixe2_header(const void* page_bytes,
     out.is_v2_soa           = is_v2;
     out.has_expert_id_map   = (out.header.reserved & kStrixeFlagHasExpertIdMap) != 0ULL;
     out.flatquant_absorbed  = (out.header.reserved & kStrixeFlagFlatQuantAbsorbed) != 0ULL;
+    out.inline_eora16       = want_eora16;
 
     const uint32_t n_cold = out.header.n_cold_experts;
     out.cold_expert_ids.resize(n_cold);
@@ -1083,6 +1097,260 @@ struct PcHtq2Combine {
     uint32_t flags; // bit 0: accumulate (+=) into out_addr instead of overwrite
 };
 static_assert(sizeof(PcHtq2Combine) == 32, "PcHtq2Combine must match GLSL std430 layout (32 B)");
+
+// Push-constant layout matching shaders/htq2_eora_moe.comp exactly (72 B).
+struct PcHtq2EoraMoe {
+    uint64_t a_or_w_addr;
+    uint64_t x_addr;
+    uint64_t groups_addr;
+    uint64_t out_addr;
+    uint64_t eora_z_addr;
+    uint64_t expert_stride;
+    uint32_t K;
+    uint32_t N;
+    uint32_t num_groups;
+    uint32_t q8_sc_offset_bytes;
+    float    swiglu_limit;
+    uint32_t eora_b_offset;
+};
+static_assert(sizeof(PcHtq2EoraMoe) == 72, "PcHtq2EoraMoe must match GLSL std430 layout (72 B)");
+
+// Shared-A EoRA-Eig sidecar binary ("SEOA" v1):
+//   Header (32 B): magic[4]="SEOA", version=1, n_layers, dim, inter_dim, rank(16), reserved[2]
+//   Payload: float a_in[n_layers * rank * dim] followed by float a_down[n_layers * rank * inter_dim].
+inline constexpr char kEoraSharedAMagic[4] = {'S', 'E', 'O', 'A'};
+
+#pragma pack(push, 1)
+struct EoraSharedAHeader {
+    char     magic[4];
+    uint32_t version;
+    uint32_t n_layers;
+    uint32_t dim;
+    uint32_t inter_dim;
+    uint32_t rank;
+    uint64_t reserved;
+};
+#pragma pack(pop)
+static_assert(sizeof(EoraSharedAHeader) == 32, "EoraSharedAHeader must be 32 bytes");
+
+struct EoraSharedAFactors {
+    uint32_t           n_layers  = 0u;
+    uint32_t           dim       = 0u;
+    uint32_t           inter_dim = 0u;
+    uint32_t           rank      = 0u;
+    std::vector<float> a_in;   // [n_layers, rank, dim]
+    std::vector<float> a_down; // [n_layers, rank, inter_dim]
+
+    bool valid() const noexcept {
+        return n_layers > 0u && dim > 0u && inter_dim > 0u && rank == 16u &&
+               a_in.size() == static_cast<size_t>(n_layers) * rank * dim &&
+               a_down.size() == static_cast<size_t>(n_layers) * rank * inter_dim;
+    }
+
+    const float* layer_a_in(uint32_t l) const noexcept {
+        return (l < n_layers) ? (a_in.data() + static_cast<size_t>(l) * rank * dim) : nullptr;
+    }
+    const float* layer_a_down(uint32_t l) const noexcept {
+        return (l < n_layers) ? (a_down.data() + static_cast<size_t>(l) * rank * inter_dim) : nullptr;
+    }
+};
+
+inline bool save_eora_shared_a(const std::string& path,
+                               const EoraSharedAFactors& fac,
+                               std::string* err = nullptr) {
+    if (!fac.valid()) {
+        if (err) *err = "Invalid EoraSharedAFactors";
+        return false;
+    }
+    EoraSharedAHeader h{};
+    std::memcpy(h.magic, kEoraSharedAMagic, 4);
+    h.version = 1u;
+    h.n_layers = fac.n_layers;
+    h.dim = fac.dim;
+    h.inter_dim = fac.inter_dim;
+    h.rank = fac.rank;
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err) *err = "Failed to open EoRA Shared-A output: " + path;
+        return false;
+    }
+    ofs.write(reinterpret_cast<const char*>(&h), sizeof(h));
+    ofs.write(reinterpret_cast<const char*>(fac.a_in.data()), static_cast<std::streamsize>(fac.a_in.size() * sizeof(float)));
+    ofs.write(reinterpret_cast<const char*>(fac.a_down.data()), static_cast<std::streamsize>(fac.a_down.size() * sizeof(float)));
+    if (!ofs) {
+        if (err) *err = "Write failed for EoRA Shared-A: " + path;
+        return false;
+    }
+    return true;
+}
+
+inline bool load_eora_shared_a(const std::string& path,
+                               uint32_t expected_layers,
+                               uint32_t expected_dim,
+                               uint32_t expected_inter_dim,
+                               EoraSharedAFactors& out,
+                               std::string* err = nullptr) {
+    out = {};
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (err) *err = "Failed to open EoRA Shared-A file: " + path;
+        return false;
+    }
+    const std::streamoff file_sz_off = ifs.tellg();
+    if (file_sz_off < static_cast<std::streamoff>(sizeof(EoraSharedAHeader))) {
+        if (err) *err = "Truncated EoRA Shared-A header in: " + path;
+        return false;
+    }
+    const uint64_t file_sz = static_cast<uint64_t>(file_sz_off);
+    ifs.seekg(0, std::ios::beg);
+    EoraSharedAHeader h{};
+    ifs.read(reinterpret_cast<char*>(&h), sizeof(h));
+    if (!ifs || std::memcmp(h.magic, kEoraSharedAMagic, 4) != 0 || h.version != 1u || h.rank != 16u) {
+        if (err) *err = "Invalid EoRA Shared-A header/version/rank in: " + path;
+        return false;
+    }
+    if (h.n_layers < 1u || h.n_layers > 1024u ||
+        h.dim < 64u || h.dim > 65536u || (h.dim % 64u) != 0u ||
+        h.inter_dim < 64u || h.inter_dim > 65536u || (h.inter_dim % 64u) != 0u) {
+        if (err) *err = "Out-of-bounds or unaligned EoRA Shared-A dimensions in: " + path;
+        return false;
+    }
+    if ((expected_layers > 0u && h.n_layers != expected_layers) ||
+        (expected_dim > 0u && h.dim != expected_dim) ||
+        (expected_inter_dim > 0u && h.inter_dim != expected_inter_dim)) {
+        if (err) *err = "EoRA Shared-A dimensions mismatch model in: " + path;
+        return false;
+    }
+    const uint64_t n_in_u64   = static_cast<uint64_t>(h.n_layers) * static_cast<uint64_t>(h.rank) * static_cast<uint64_t>(h.dim);
+    const uint64_t n_down_u64 = static_cast<uint64_t>(h.n_layers) * static_cast<uint64_t>(h.rank) * static_cast<uint64_t>(h.inter_dim);
+    const uint64_t expected_file_sz = static_cast<uint64_t>(sizeof(EoraSharedAHeader)) + (n_in_u64 + n_down_u64) * sizeof(float);
+    if (file_sz != expected_file_sz) {
+        if (err) *err = "EoRA Shared-A exact file size mismatch in: " + path;
+        return false;
+    }
+    const size_t n_in   = static_cast<size_t>(n_in_u64);
+    const size_t n_down = static_cast<size_t>(n_down_u64);
+    out.n_layers  = h.n_layers;
+    out.dim       = h.dim;
+    out.inter_dim = h.inter_dim;
+    out.rank      = h.rank;
+    out.a_in.resize(n_in);
+    out.a_down.resize(n_down);
+    ifs.read(reinterpret_cast<char*>(out.a_in.data()), static_cast<std::streamsize>(n_in * sizeof(float)));
+    ifs.read(reinterpret_cast<char*>(out.a_down.data()), static_cast<std::streamsize>(n_down * sizeof(float)));
+    if (!ifs) {
+        out = {};
+        if (err) *err = "Truncated EoRA Shared-A payload in: " + path;
+        return false;
+    }
+    for (float v : out.a_in)   { if (!std::isfinite(v)) { out = {}; if (err) *err = "Non-finite A_in"; return false; } }
+    for (float v : out.a_down) { if (!std::isfinite(v)) { out = {}; if (err) *err = "Non-finite A_down"; return false; } }
+    return true;
+}
+
+// CPU reference forward for STRIXE2 SoA HTQ2 + optional Inline EoRA-Eig Shared-A r=16.
+// x_orig [dim] is the unrotated input (for A_in @ x_orig); x_wht_rot [dim] is WHT64(x_orig).
+inline void htq2_soa_eora16_expert_forward_cpu(const uint8_t* expert_blob,
+                                               uint32_t dim,
+                                               uint32_t inter_dim,
+                                               const float* x_orig,
+                                               const float* x_wht_rot,
+                                               const float* a_in,
+                                               const float* a_down,
+                                               float weight,
+                                               float swiglu_limit,
+                                               float* y_accum,
+                                               std::vector<float>& mid_scratch) {
+    if (!expert_blob || !x_wht_rot || !y_accum || dim == 0u || inter_dim == 0u ||
+        (dim % 64u) != 0u || (inter_dim % 64u) != 0u || weight == 0.0f) {
+        return;
+    }
+    const size_t gate_q2_bytes = htq2_soa_q2_bytes(inter_dim, dim);
+    const size_t gate_sc_bytes = htq2_soa_scale_bytes(inter_dim, dim);
+    const size_t gate_mat_bytes = gate_q2_bytes + gate_sc_bytes;
+    const size_t down_off = 2u * gate_mat_bytes;
+    const size_t down_q2_bytes = htq2_soa_q2_bytes(dim, inter_dim);
+    const size_t eora_b_off = htq2_soa_expert_stride_bytes(dim, inter_dim);
+
+    const uint8_t*  wg_q2 = expert_blob;
+    const uint16_t* wg_sc = reinterpret_cast<const uint16_t*>(expert_blob + gate_q2_bytes);
+    const uint8_t*  wu_q2 = expert_blob + gate_mat_bytes;
+    const uint16_t* wu_sc = reinterpret_cast<const uint16_t*>(expert_blob + gate_mat_bytes + gate_q2_bytes);
+    const uint8_t*  wd_q2 = expert_blob + down_off;
+    const uint16_t* wd_sc = reinterpret_cast<const uint16_t*>(expert_blob + down_off + down_q2_bytes);
+
+    const bool has_eora = (x_orig != nullptr && a_in != nullptr && a_down != nullptr);
+    float z_in[16]{};
+    if (has_eora) {
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            const float* ar = a_in + static_cast<size_t>(r) * dim;
+            float acc = 0.0f;
+            for (uint32_t j = 0u; j < dim; ++j) acc = std::fma(ar[j], x_orig[j], acc);
+            z_in[r] = acc;
+        }
+    }
+    const uint16_t* bg_fp16 = reinterpret_cast<const uint16_t*>(expert_blob + eora_b_off);
+    const uint16_t* bu_fp16 = bg_fp16 + static_cast<size_t>(inter_dim) * 16u;
+    const uint16_t* bd_fp16 = bu_fp16 + static_cast<size_t>(inter_dim) * 16u;
+
+    const size_t k_q2_stride = static_cast<size_t>(dim) / 4u;
+    const size_t k_sc_stride = static_cast<size_t>(dim) / 64u;
+    const size_t n_q2_stride = static_cast<size_t>(inter_dim) / 4u;
+    const size_t n_sc_stride = static_cast<size_t>(inter_dim) / 64u;
+
+    mid_scratch.resize(static_cast<size_t>(inter_dim) * 2u);
+    float* mid = mid_scratch.data();
+    float* mid_rot = mid + inter_dim;
+
+    for (uint32_t r = 0u; r < inter_dim; ++r) {
+        float g = decode_htq2_soa_dot_f32(
+            wg_q2 + static_cast<size_t>(r) * k_q2_stride,
+            wg_sc + static_cast<size_t>(r) * k_sc_stride,
+            x_wht_rot, dim);
+        float u = decode_htq2_soa_dot_f32(
+            wu_q2 + static_cast<size_t>(r) * k_q2_stride,
+            wu_sc + static_cast<size_t>(r) * k_sc_stride,
+            x_wht_rot, dim);
+        if (has_eora) {
+            const uint16_t* bgr = bg_fp16 + static_cast<size_t>(r) * 16u;
+            const uint16_t* bur = bu_fp16 + static_cast<size_t>(r) * 16u;
+            float dg = 0.0f, du = 0.0f;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                dg = std::fma(fp16_to_f32(bgr[j]), z_in[j], dg);
+                du = std::fma(fp16_to_f32(bur[j]), z_in[j], du);
+            }
+            g += dg;
+            u += du;
+        }
+        mid[r] = ds41_clamped_swiglu(g, u, swiglu_limit);
+    }
+
+    float z_mid[16]{};
+    if (has_eora) {
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            const float* ar = a_down + static_cast<size_t>(r) * inter_dim;
+            float acc = 0.0f;
+            for (uint32_t j = 0u; j < inter_dim; ++j) acc = std::fma(ar[j], mid[j], acc);
+            z_mid[r] = acc;
+        }
+    }
+
+    wht64_vector(mid, mid_rot, inter_dim);
+
+    for (uint32_t k = 0u; k < dim; ++k) {
+        float d = decode_htq2_soa_dot_f32(
+            wd_q2 + static_cast<size_t>(k) * n_q2_stride,
+            wd_sc + static_cast<size_t>(k) * n_sc_stride,
+            mid_rot, inter_dim);
+        if (has_eora) {
+            const uint16_t* bdr = bd_fp16 + static_cast<size_t>(k) * 16u;
+            float dd = 0.0f;
+            for (uint32_t j = 0u; j < 16u; ++j) dd = std::fma(fp16_to_f32(bdr[j]), z_mid[j], dd);
+            d += dd;
+        }
+        y_accum[k] += weight * d;
+    }
+}
 
 // CPU Reference / Fallback Single-Expert STRIXE2 SoA HTQ2 Forward:
 //   x_wht_rot [dim] MUST already be rotated by WHT-64 (and FlatQuant Kronecker BEFORE WHT-64
