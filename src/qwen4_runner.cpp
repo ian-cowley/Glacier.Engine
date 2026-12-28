@@ -3311,8 +3311,10 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
 
         vk_.cmd_qsa_qkv_rope_and_index(cb, lw, sc, cfg, start_pos, batch, use_ctrl_block, is_mtp);
         rt_.cmd_barrier_compute(cb);
-        vk_.cmd_qsa_indexer_topk(cb, lw, sc, cfg, start_pos, batch, use_ctrl_block, is_mtp);
-        rt_.cmd_barrier_compute(cb);
+        if (!should_skip_qsa_indexer_tidal(opts_.tidal_qsa_stride, is_mtp, lw.qsa_slot)) {
+            vk_.cmd_qsa_indexer_topk(cb, lw, sc, cfg, start_pos, batch, use_ctrl_block, is_mtp);
+            rt_.cmd_barrier_compute(cb);
+        }
         vk_.cmd_qsa_attention(cb, lw, sc, cfg, start_pos, batch, use_ctrl_block, is_mtp, is_tree_verify);
         rt_.cmd_barrier_compute(cb);
 

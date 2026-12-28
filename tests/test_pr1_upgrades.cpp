@@ -1,5 +1,6 @@
 #include "strix/exact_bithead.h"
 #include "strix/nemochonk_moe.h"
+#include "strix/qwen4_model.h"
 #include "strix/vk_runtime.h"
 
 #include <algorithm>
@@ -234,10 +235,39 @@ void test_exact_bithead_cpu_and_vk() {
 
 } // namespace
 
+void test_tidal_qsa_policy() {
+    // stride 0/1 = disabled (exact): never skip any trunk or MTP slot
+    for (int32_t s : {0, 1}) {
+        for (int32_t slot = 0; slot < 11; ++slot) {
+            check(!strix::should_skip_qsa_indexer_tidal(s, false, slot), "tidal stride<=1 never skips trunk slot");
+        }
+        check(!strix::should_skip_qsa_indexer_tidal(s, true, 10), "tidal stride<=1 never skips MTP");
+    }
+    // stride 2 (Skip1): keep {0,2,4,6,8}, skip {1,3,5,7,9}, never skip MTP or negative slots
+    bool ok2 = true;
+    for (int32_t slot = 0; slot < 10; ++slot) {
+        const bool expected = (slot % 2) != 0;
+        if (strix::should_skip_qsa_indexer_tidal(2, false, slot) != expected) ok2 = false;
+    }
+    check(ok2, "tidal stride=2 keeps even trunk QSA slots and skips odd slots");
+    check(!strix::should_skip_qsa_indexer_tidal(2, true, 1), "tidal stride=2 never skips MTP even on odd slot");
+    check(!strix::should_skip_qsa_indexer_tidal(2, true, 10), "tidal stride=2 never skips MTP slot 10");
+    check(!strix::should_skip_qsa_indexer_tidal(2, false, -1), "tidal stride=2 never skips invalid negative slot");
+
+    // stride 4: keep {0,4,8}, skip {1,2,3,5,6,7,9}
+    bool ok4 = true;
+    for (int32_t slot = 0; slot < 10; ++slot) {
+        const bool expected = (slot % 4) != 0;
+        if (strix::should_skip_qsa_indexer_tidal(4, false, slot) != expected) ok4 = false;
+    }
+    check(ok4, "tidal stride=4 keeps {0,4,8} and skips {1,2,3,5,6,7,9}");
+}
+
 int main() {
     test_nemochonk_2bucket_slot_pool();
     test_tq3_key_centering();
     test_exact_bithead_cpu_and_vk();
+    test_tidal_qsa_policy();
     if (g_failures > 0) {
         std::fprintf(stderr, "test_pr1_upgrades FAILED (%d failures)\n", g_failures);
         return 1;

@@ -4794,6 +4794,8 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-shortlist")          opts.use_cpu_shortlist = true;
         else if (a == "--use-csv-svd")            opts.use_csv_svd = true;
         else if (a == "--exact-bithead")          opts.use_exact_bithead = true;
+        else if (a == "--tidal-qsa")              opts.tidal_qsa_stride = 2;
+        else if (a == "--tidal-qsa-stride")       opts.tidal_qsa_stride = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--adaptive-k")             opts.adaptive_k_threshold = std::strtof(next_val().c_str(), nullptr);
         else if (a == "--adaptive-k-min")         opts.adaptive_k_min = std::atoi(next_val().c_str());
         else if (a == "--moe-spec" || a == "--moe-spec-budget") opts.moe_spec_budget = std::max(0, std::atoi(next_val().c_str()));
