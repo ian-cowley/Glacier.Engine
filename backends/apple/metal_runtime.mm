@@ -182,6 +182,48 @@ bool MetalRuntime::init(int device_ordinal, std::string* err) {
                              nsstring_to_std([probe_err localizedDescription]).c_str());
             }
         }
+        caps_.supports_metal41_packed_ops = false;
+        if (caps_.supports_tensor_ops) {
+            // Runtime-verify Metal 4.1 (MTLLanguageVersion4_1) sub-byte int4b_format + int2b_format matmul2d
+            static NSString* const kPackedProbeSrc =
+                @"#include <metal_stdlib>\n"
+                 "#include <metal_tensor>\n"
+                 "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                 "using namespace metal;\n"
+                 "using namespace mpp::tensor_ops;\n"
+                 "kernel void strix_packed_probe(\n"
+                 "    const device uchar* W4 [[buffer(0)]],\n"
+                 "    const device uchar* W2 [[buffer(1)]],\n"
+                 "    const device half*  X  [[buffer(2)]],\n"
+                 "    device float*       Y  [[buffer(3)]]) {\n"
+                 "    auto mX  = tensor((device half*)X, dextents<int32_t, 2>(32, 16), array<int, 2>({1, 32}));\n"
+                 "    auto mW4 = tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline>(\n"
+                 "        (device uchar*)W4, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));\n"
+                 "    auto mW2 = tensor<device int2b_format, dextents<int32_t, 2>, tensor_inline>(\n"
+                 "        (device uchar*)W2, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));\n"
+                 "    matmul2d<matmul2d_descriptor(16, 64, static_cast<int>(dynamic_extent), false, true, false,\n"
+                 "             matmul2d_descriptor::mode::multiply), execution_simdgroups<4>> mm;\n"
+                 "    auto c4 = mm.get_destination_cooperative_tensor<decltype(mX), decltype(mW4), float>();\n"
+                 "    auto c2 = mm.get_destination_cooperative_tensor<decltype(mX), decltype(mW2), float>();\n"
+                 "    mm.run(mX, mW4, c4);\n"
+                 "    mm.run(mX, mW2, c2);\n"
+                 "    auto mY = tensor(Y, dextents<int32_t, 2>(64, 16), array<int, 2>({1, 64}));\n"
+                 "    c4.store(mY);\n"
+                 "    c2.store(mY);\n"
+                 "}\n";
+            MTLCompileOptions* pk_opts = [[MTLCompileOptions alloc] init];
+            pk_opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 1u);
+            NSError* pk_err = nil;
+            id<MTLLibrary> pk_lib = [chosen newLibraryWithSource:kPackedProbeSrc options:pk_opts error:&pk_err];
+            if (pk_lib) {
+                id<MTLFunction> pk_fn = [pk_lib newFunctionWithName:@"strix_packed_probe"];
+                if (pk_fn) {
+                    NSError* pk_pso_err = nil;
+                    id<MTLComputePipelineState> pk_pso = [chosen newComputePipelineStateWithFunction:pk_fn error:&pk_pso_err];
+                    caps_.supports_metal41_packed_ops = (pk_pso != nil);
+                }
+            }
+        }
         caps_.thread_execution_width = kMetalSimdWidth;
         caps_.max_threads_per_threadgroup = static_cast<uint32_t>([chosen maxThreadsPerThreadgroup].width);
         caps_.max_threadgroup_memory_length = static_cast<uint32_t>([chosen maxThreadgroupMemoryLength]);
@@ -344,7 +386,13 @@ bool MetalRuntime::load_library_from_source(const std::string& msl_source,
         }
 
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        if (caps_.supports_tensor_ops) {
+        if (caps_.supports_metal41_packed_ops) {
+            opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 1u);
+            opts.preprocessorMacros = @{
+                @"STRIX_METAL_HAS_TENSOR": @"1",
+                @"STRIX_METAL_HAS_PACKED_TENSOR": @"1"
+            };
+        } else if (caps_.supports_tensor_ops) {
             opts.languageVersion = static_cast<MTLLanguageVersion>(4u << 16);
             opts.preprocessorMacros = @{ @"STRIX_METAL_HAS_TENSOR": @"1" };
         }

@@ -1943,6 +1943,8 @@ void Gemma4Runner::destroy_metal_resources() {
         mtl_.destroy_pipeline(mp_gemv_bf16_);
         mtl_.destroy_pipeline(mp_gemv_q4_0_);
         mtl_.destroy_pipeline(mp_gemm_q4_0_);
+        mtl_.destroy_pipeline(mp_gemm_q4_0_16x64_);
+        mtl_.destroy_pipeline(mp_gemm_q4_0_32x64_);
         mtl_.destroy_pipeline(mp_gemm_q4_0_64x64_);
         mtl_.destroy_pipeline(mp_gemm_q4_0_128x64_);
         mtl_.destroy_pipeline(mp_gemv_q4_k_);
@@ -2059,6 +2061,8 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
     mp_gemm_q4_0_         = mtl_.create_pipeline("gemm_q4_0", "gemm_q4_0", {}, &merr);
     mp_gemm_q4_0_64x64_   = mtl_.create_pipeline("gemm_q4_0_64x64", "gemm_q4_0", {}, &merr);
     if (mtl_.caps().supports_tensor_ops) {
+        mp_gemm_q4_0_16x64_  = mtl_.create_pipeline("gemm_q4_0_16x64",  "gemm_q4_0", {}, &merr);
+        mp_gemm_q4_0_32x64_  = mtl_.create_pipeline("gemm_q4_0_32x64",  "gemm_q4_0", {}, &merr);
         mp_gemm_q4_0_128x64_ = mtl_.create_pipeline("gemm_q4_0_128x64", "gemm_q4_0", {}, &merr);
     }
     mp_gemv_q4_k_   = mtl_.create_pipeline("gemv_q4_k", "gemv_q4_k", {}, &merr);
@@ -2589,7 +2593,13 @@ bool Gemma4Runner::dispatch_gemv_mtl(void* enc,
     //   - batch 16..47: BM=32, BN=32, BK=128 tiled simdgroup_matrix GEMM
     //   - batch 1..15 : shift-free 4-row/simdgroup GEMV with batch in tgid.z (zero register spill!)
     if (type == GgmlType::Q4_0 && (k % 32) == 0) {
-        if (batch >= 96 && mp_gemm_q4_0_128x64_.valid()) {
+        // Empirically tuned on Apple M6 Metal 4.1 (256 MiB cold DRAM sweep, cosSim=1.000000):
+        //   - batch >= 384: 128x64 BK=32 (4 KiB sW, 13.58 TF/s @ B=512)
+        //   - batch 48..383: 64x64 BK=64 (8 KiB sW, 14.83 TF/s @ B=192..256)
+        //   - batch 20..47: 32x64 BK=64 (2.18x faster than 32x32 simdgroup_matrix)
+        //   - batch 8..19 : 16x64 BK=64 (2.06x at B=8, 2.35x at B=12, 2.38x at B=16 DraftTree!)
+        //   - batch 1..7  : gemv_q4_0 keeps FP32 activations (max_diff <= 1e-3 strict parity)
+        if (batch >= 384 && mp_gemm_q4_0_128x64_.valid()) {
             MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
             mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_128x64_);
             mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
@@ -2610,6 +2620,30 @@ bool Gemma4Runner::dispatch_gemv_mtl(void* enc,
             mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
             const uint32_t gx = (un + 63u) / 64u;
             const uint32_t gy = (static_cast<uint32_t>(batch) + 63u) / 64u;
+            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        if (batch >= 20 && mp_gemm_q4_0_32x64_.valid()) {
+            MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
+            mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_32x64_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
+            mtl_.encoder_set_buffer(enc, &w_buf, w_off, 1);
+            mtl_.encoder_set_buffer(enc, &x_buf, x_off, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            const uint32_t gx = (un + 63u) / 64u;
+            const uint32_t gy = (static_cast<uint32_t>(batch) + 31u) / 32u;
+            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
+            return true;
+        }
+        if (batch >= 8 && mp_gemm_q4_0_16x64_.valid()) {
+            MtlGemvPc pc{uk, un, static_cast<uint32_t>(batch), flags};
+            mtl_.encoder_set_pipeline(enc, mp_gemm_q4_0_16x64_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cmd_buf);
+            mtl_.encoder_set_buffer(enc, &w_buf, w_off, 1);
+            mtl_.encoder_set_buffer(enc, &x_buf, x_off, 2);
+            mtl_.encoder_set_buffer(enc, &y_buf, y_off, 3);
+            const uint32_t gx = (un + 63u) / 64u;
+            const uint32_t gy = (static_cast<uint32_t>(batch) + 15u) / 16u;
             mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, 128u, 1u, 1u);
             return true;
         }

@@ -1145,6 +1145,8 @@ private:
     MetalComputePipeline mp_gemv_bf16_{};
     MetalComputePipeline mp_gemv_q4_0_{};
     MetalComputePipeline mp_gemm_q4_0_{};
+    MetalComputePipeline mp_gemm_q4_0_16x64_{};
+    MetalComputePipeline mp_gemm_q4_0_32x64_{};
     MetalComputePipeline mp_gemm_q4_0_64x64_{};
     MetalComputePipeline mp_gemm_q4_0_128x64_{};
     MetalComputePipeline mp_gemv_q4_k_{};
