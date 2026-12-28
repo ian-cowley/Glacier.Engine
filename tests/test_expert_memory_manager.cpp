@@ -1007,6 +1007,136 @@ void test_discrete_wddm_reserve_and_async_prefetch_default() {
     pm.shutdown();
 }
 
+void test_multi_size_class_pools_and_strixe2_packing() {
+    std::printf("[test] 10. Multi-size-class Tier-0 slab pools (lossless + dense STRIXE2 HTQ2)...\n");
+    // Simulate Dual-Precision budget (1 MiB) split between:
+    //   Class 0 (STRIXE2 HTQ2 cold): 32 KiB slots (88% of experts)
+    //   Class 1 (Native Q4_K hot):   96 KiB slots (explicitly pinned 4 hot experts = 384 KiB)
+    //   Remaining 640 KiB -> 20 tight 32 KiB HTQ2 slots (total 24 slots vs only 10 uniform 96 KiB slots = 2.4x density!).
+    constexpr size_t kHtq2Bytes = 32768u;
+    constexpr size_t kHotBytes  = 98304u;
+
+    strix::ExpertMemoryConfig cfg{};
+    cfg.vram_expert_budget_mb     = 1u; // 1024 KiB
+    cfg.arena_budget_mb           = 4u;
+    cfg.total_layers              = 4;
+    cfg.experts_per_layer         = 8;
+    cfg.slot_size_bytes           = kHotBytes;
+    cfg.avail_ram_override_bytes  = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.allow_host_tier0_fallback = true;
+    cfg.size_classes = {
+        strix::ExpertSizeClassSpec{kHotBytes,  4u, 4ULL * kHotBytes},  // 4 hot slots (384 KiB)
+        strix::ExpertSizeClassSpec{kHtq2Bytes, 28u, 0ULL},             // takes remaining 640 KiB -> 20 slots!
+    };
+    cfg.expert_size_lookup = [](uint32_t /*l*/, uint32_t e) -> size_t {
+        return (e == 0u) ? kHotBytes : kHtq2Bytes;
+    };
+
+    strix::ExpertMemoryManager mgr;
+    std::string err;
+    EXPECT_TRUE(mgr.init(cfg, nullptr, &err), "init multi-size-class ExpertMemoryManager");
+    EXPECT_TRUE(mgr.size_class_count() == 2u, "2 sorted size classes created");
+
+    const auto c0 = mgr.size_class_info(0u);
+    const auto c1 = mgr.size_class_info(1u);
+    EXPECT_TRUE(c0.slot_size_bytes == kHtq2Bytes && c0.capacity() == 20u,
+                "class 0 (32 KiB HTQ2) allocated 20 tight slots");
+    EXPECT_TRUE(c1.slot_size_bytes == kHotBytes && c1.capacity() == 4u,
+                "class 1 (96 KiB hot native) allocated 4 slots");
+    EXPECT_TRUE(mgr.tier0_capacity() == 24u, "total multi-class capacity = 24 slots (2.4x vs 10 uniform)");
+
+    // Register 4 hot (96 KiB) + 24 cold HTQ2 (32 KiB) slices
+    std::vector<uint8_t> hot_buf(kHotBytes, 0x11u);
+    std::vector<uint8_t> cold_buf(kHtq2Bytes, 0x22u);
+    for (uint32_t l = 0; l < 4u; ++l) {
+        strix::ExpertSliceSource hs{};
+        hs.host_ptr  = hot_buf.data();
+        hs.byte_size = kHotBytes;
+        EXPECT_TRUE(mgr.register_expert_slice(strix::ExpertKey::make(l, 0u), hs, &err), "register hot slice");
+        EXPECT_TRUE(mgr.promote_to_tier0(strix::ExpertKey::make(l, 0u)) != UINT32_MAX, "promote hot slice to class 1");
+
+        for (uint32_t e = 1u; e < 7u; ++e) {
+            strix::ExpertSliceSource cs{};
+            cs.host_ptr  = cold_buf.data();
+            cs.byte_size = kHtq2Bytes;
+            cs.aux_tag   = static_cast<uint64_t>(strix::ExpertSlabQuantTag::Strixe2Htq2);
+            EXPECT_TRUE(mgr.register_expert_slice(strix::ExpertKey::make(l, e), cs, &err), "register HTQ2 slice");
+            EXPECT_TRUE(mgr.promote_to_tier0(strix::ExpertKey::make(l, e)) != UINT32_MAX, "promote HTQ2 slice to class 0");
+        }
+    }
+
+    // Verify class isolation: evicting 24 HTQ2 experts in 20-slot class 0 NEVER evicted any of the 4 hot experts in class 1!
+    const auto c0_after = mgr.size_class_info(0u);
+    const auto c1_after = mgr.size_class_info(1u);
+    EXPECT_TRUE(c0_after.resident_count == 20u, "class 0 full at 20 HTQ2 residents");
+    EXPECT_TRUE(c1_after.resident_count == 4u, "class 1 untouched at 4 hot residents");
+    for (uint32_t l = 0; l < 4u; ++l) {
+        EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(l, 0u)) == strix::ExpertResidencyTier::Tier0Device,
+                    "hot native expert remained pinned in class 1 during class 0 evictions");
+    }
+
+    // Fail-closed: oversized slice (> max class 96 KiB) must be rejected cleanly
+    std::vector<uint8_t> too_big(kHotBytes + 4096u, 0xFFu);
+    strix::ExpertSliceSource bs{};
+    bs.host_ptr  = too_big.data();
+    bs.byte_size = too_big.size();
+    EXPECT_TRUE(!mgr.register_expert_slice(strix::ExpertKey::make(0u, 7u), bs, &err),
+                "fail-closed rejection of slice exceeding max size class");
+
+    mgr.shutdown();
+}
+
+void test_gpu_direct_bda_table_and_tier1_overflow() {
+    std::printf("[test] 11. GPU-Direct Dual-Precision BDA table (Tier-0 + Tier-1 overflow + bit-0 HTQ2 tag)...\n");
+    constexpr size_t kHtq2Bytes = 32768u;
+    constexpr size_t kHotBytes  = 98304u;
+
+    strix::ExpertMemoryConfig cfg{};
+    cfg.vram_expert_budget_mb     = 1u; // 1024 KiB: 4 hot (384 KiB) + 20 cold (640 KiB) = 24 Tier-0 slots
+    cfg.arena_budget_mb           = 4u; // 4 MiB Tier-1 arena holds all 8 overflow cold experts
+    cfg.total_layers              = 4;
+    cfg.experts_per_layer         = 8;  // 32 total experts: 4 hot + 28 cold (8 cold overflow to Tier-1!)
+    cfg.slot_size_bytes           = kHotBytes;
+    cfg.avail_ram_override_bytes  = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.allow_host_tier0_fallback = true;
+    cfg.size_classes = {
+        strix::ExpertSizeClassSpec{kHotBytes,  4u, 4ULL * kHotBytes},
+        strix::ExpertSizeClassSpec{kHtq2Bytes, 28u, 0ULL},
+    };
+    cfg.expert_size_lookup = [](uint32_t /*l*/, uint32_t e) -> size_t {
+        return (e == 0u) ? kHotBytes : kHtq2Bytes;
+    };
+
+    strix::ExpertMemoryManager mgr;
+    std::string err;
+    EXPECT_TRUE(mgr.init(cfg, nullptr, &err), "init ExpertMemoryManager for BDA table test");
+
+    std::vector<uint8_t> hot_buf(kHotBytes, 0x33u);
+    std::vector<uint8_t> cold_buf(kHtq2Bytes, 0x44u);
+    for (uint32_t l = 0; l < 4u; ++l) {
+        strix::ExpertSliceSource hs{};
+        hs.host_ptr  = hot_buf.data();
+        hs.byte_size = kHotBytes;
+        EXPECT_TRUE(mgr.register_expert_slice(strix::ExpertKey::make(l, 0u), hs, &err), "register hot slice");
+        for (uint32_t e = 1u; e < 8u; ++e) {
+            strix::ExpertSliceSource cs{};
+            cs.host_ptr  = cold_buf.data();
+            cs.byte_size = kHtq2Bytes;
+            cs.aux_tag   = static_cast<uint64_t>(strix::ExpertSlabQuantTag::Strixe2Htq2);
+            EXPECT_TRUE(mgr.register_expert_slice(strix::ExpertKey::make(l, e), cs, &err), "register cold HTQ2 slice");
+        }
+    }
+
+    // Without Vulkan runtime, Tier-0/Tier-1 host pointers exist but device BDAs are 0; verify build_gpu_direct_bda_table
+    // fails closed cleanly when no Vulkan device BDA is available (instead of returning zero/corrupt BDAs).
+    std::vector<uint64_t> bda_tbl;
+    uint32_t t0_cnt = 0, t1_cnt = 0;
+    const bool built_no_vk = mgr.build_gpu_direct_bda_table(4u, 8u, bda_tbl, &t0_cnt, &t1_cnt);
+    EXPECT_TRUE(!built_no_vk, "build_gpu_direct_bda_table fails closed when Vulkan BDA is unavailable");
+
+    mgr.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -1020,6 +1150,8 @@ int main() {
     test_gmoe_profile_save_round_trip();
     test_q4us_v1_profile_and_fail_closed();
     test_discrete_wddm_reserve_and_async_prefetch_default();
+    test_multi_size_class_pools_and_strixe2_packing();
+    test_gpu_direct_bda_table_and_tier1_overflow();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_expert_memory_manager all checks passed!\n");

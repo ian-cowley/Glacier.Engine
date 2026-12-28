@@ -1425,6 +1425,11 @@ bool load_qwen4_weights(VkRuntime& rt,
     const bool compact_vram = (!rt.caps().is_unified_memory &&
                                rt.caps().device_local_bytes > 0ULL &&
                                rt.caps().device_local_bytes <= (16ULL << 30));
+    // On discrete <=16 GiB GPUs, cap default prefill batch to 64 unless caller passed --batch,
+    // reclaiming ~250 MiB of state_arena activation scratch while keeping SM86/SM89 WMMA saturated.
+    if (compact_vram && !opts.max_batch_explicit && c.max_batch > 64) {
+        c.max_batch = 64;
+    }
     const size_t weight_slab_bytes = compact_vram ? (128ULL * 1024ULL * 1024ULL) : (1024ULL * 1024ULL * 1024ULL);
     out_weights.weight_arena.init(&rt, weight_slab_bytes, /*host_cached=*/false, /*device_only=*/true);
 
@@ -1488,9 +1493,12 @@ bool load_qwen4_weights(VkRuntime& rt,
     out_weights.n_gdn_layers = gdn_slot;
     out_weights.n_qsa_layers = qsa_slot;
 
-    // Upload embedded MTP blk.40 if present
+    // Upload embedded MTP blk.40 if present and enabled.
+    // Skip uploading blk.40 (566 MiB of static Q5_K experts + 42 MiB 11th QSA KV) when --mtp 0,
+    // OR on discrete <=16 GiB GPUs when --dflash2 is active (unless caller explicitly forced --mtp 1).
+    const bool want_embedded_mtp = opts.use_mtp && !(compact_vram && !opts.dflash2_gguf_path.empty() && !opts.mtp_explicit);
     const std::string mtp_pfx = "blk." + std::to_string(c.n_layers) + ".";
-    if (a.find_tensor(mtp_pfx + "nextn.eh_proj.weight") != nullptr) {
+    if (want_embedded_mtp && a.find_tensor(mtp_pfx + "nextn.eh_proj.weight") != nullptr) {
         if (!load_layer_weights(out_weights.weight_arena, a, c, c.n_layers,
                                 -1, qsa_slot, /*is_mtp=*/true,
                                 /*cpu_routed_moe=*/false,
@@ -1537,7 +1545,7 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     const size_t HC   = static_cast<size_t>(cfg.hc_count);
     const size_t HCD  = static_cast<size_t>(cfg.hc_dim());
     const size_t nGDN = 30;
-    const size_t nQSA = 11; // 10 trunk + 1 MTP blk.40
+    const size_t nQSA = cfg.has_mtp ? 11 : 10; // 10 trunk (+ 1 MTP blk.40 only when loaded)
 
     sc.step_ctrl = alloc_hz(sizeof(StepControlBlock));
     sc.tok_ids   = alloc_hz(B * sizeof(int32_t));

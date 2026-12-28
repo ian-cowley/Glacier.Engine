@@ -671,14 +671,25 @@ ExpertMemoryManager::~ExpertMemoryManager() {
 bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std::string* err) {
     shutdown();
 
-    if (cfg.slot_size_bytes == 0) {
+    if (cfg.slot_size_bytes == 0 && cfg.size_classes.empty()) {
         if (err) *err = "ExpertMemoryConfig::slot_size_bytes must be > 0";
         return false;
     }
 
     cfg_ = cfg;
     vk_ = vk;
-    slot_size_bytes_ = align_up_size(cfg.slot_size_bytes, kSlotAlignmentBytes);
+    size_t max_cls_bytes = align_up_size(cfg.slot_size_bytes, kSlotAlignmentBytes);
+    for (const auto& sc : cfg.size_classes) {
+        if (sc.slot_size_bytes > 0) {
+            max_cls_bytes = std::max(max_cls_bytes, align_up_size(sc.slot_size_bytes, kSlotAlignmentBytes));
+        }
+    }
+    if (max_cls_bytes == 0) {
+        if (err) *err = "ExpertMemoryConfig requires at least one size class > 0 bytes";
+        return false;
+    }
+    slot_size_bytes_ = max_cls_bytes;
+    cfg_.slot_size_bytes = slot_size_bytes_;
 
     telemetry_.tier0_hits.store(0, std::memory_order_relaxed);
     telemetry_.tier0_misses.store(0, std::memory_order_relaxed);
@@ -704,7 +715,7 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
 
     budgets_ = compute_expert_memory_budgets(cfg_, has_rebar, dev_local);
 
-    // 1. Allocate Tier 0 device / host-fallback slots.
+    // 1. Allocate Tier 0 device / host-fallback slots (single uniform class OR tight multi-size-class pools).
     const bool use_vk = (
 #if STRIX_HAS_VULKAN
         vk_ != nullptr && vk_->device() != VK_NULL_HANDLE
@@ -713,104 +724,261 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
 #endif
     );
 
-    if (budgets_.tier0_slots > 0) {
-        if (use_vk) {
-            const uint64_t max_buf_raw = vk_->max_buffer_alloc_bytes();
-            const size_t max_slab = (max_buf_raw >= slot_size_bytes_)
-                ? static_cast<size_t>((max_buf_raw / slot_size_bytes_) * slot_size_bytes_)
-                : slot_size_bytes_;
-            const size_t preferred_slab = std::min<size_t>(max_slab, align_up_size(256ULL * 1024ULL * 1024ULL, slot_size_bytes_));
-            const size_t slab_cap = std::max(slot_size_bytes_, preferred_slab);
-
-            uint32_t allocated_slots = 0;
-            uint32_t remaining = budgets_.tier0_slots;
-            while (remaining > 0) {
-                const uint32_t slots_in_slab = std::min<uint32_t>(
-                    remaining,
-                    static_cast<uint32_t>(std::max<size_t>(1, slab_cap / slot_size_bytes_)));
-                const size_t bytes = static_cast<size_t>(slots_in_slab) * slot_size_bytes_;
-                VkBufferRef slab = (budgets_.uma_alias_active)
-                    ? vk_->alloc_buffer(bytes, /*host_cached=*/false, /*device_only=*/false)
-                    : vk_->create_device_buffer(bytes);
-                if (!slab.valid()) {
+    // Build sorted, deduplicated size-class allocation plan.
+    struct ClassPlan {
+        size_t   slot_bytes   = 0;
+        uint32_t max_experts  = 0;
+        uint64_t req_budget   = 0;
+        uint32_t target_slots = 0;
+    };
+    std::vector<ClassPlan> plans;
+    if (!cfg_.size_classes.empty()) {
+        for (const auto& sc : cfg_.size_classes) {
+            if (sc.slot_size_bytes == 0) continue;
+            const size_t aligned = align_up_size(sc.slot_size_bytes, kSlotAlignmentBytes);
+            bool merged = false;
+            for (auto& p : plans) {
+                if (p.slot_bytes == aligned) {
+                    p.max_experts += sc.max_experts;
+                    p.req_budget  += sc.budget_bytes;
+                    merged = true;
                     break;
                 }
-                const uint32_t slab_idx = static_cast<uint32_t>(tier0_slabs_.size());
-                tier0_slabs_.push_back(slab);
-                for (uint32_t i = 0; i < slots_in_slab; ++i) {
-                    Tier0Slot s{};
-                    s.slab_idx = slab_idx;
-                    s.offset_in_slab = static_cast<size_t>(i) * slot_size_bytes_;
-                    s.bda = slab.bda + s.offset_in_slab;
-                    s.host_ptr = slab.host_ptr ? (static_cast<uint8_t*>(slab.host_ptr) + s.offset_in_slab) : nullptr;
-                    tier0_slots_.push_back(s);
-                }
-                allocated_slots += slots_in_slab;
-                remaining -= slots_in_slab;
             }
-            budgets_.tier0_slots = allocated_slots;
-        } else if (cfg_.allow_host_tier0_fallback) {
-            // Host-backed Tier 0 pool for CPU-only / STRIX_HAS_VULKAN=0 / unit-test execution.
-            const uint32_t cap = std::min<uint32_t>(budgets_.tier0_slots, 65536u);
-            const size_t bytes = static_cast<size_t>(cap) * slot_size_bytes_;
-            std::unique_ptr<uint8_t, AlignedDeleter> slab(alloc_aligned_bytes(bytes, kSectorAlignBytes));
-            if (slab) {
-                std::memset(slab.get(), 0, bytes);
-                uint8_t* base = slab.get();
-                tier0_host_slabs_.push_back(std::move(slab));
-                tier0_slots_.resize(cap);
-                for (uint32_t i = 0; i < cap; ++i) {
-                    tier0_slots_[i].slab_idx = 0;
-                    tier0_slots_[i].offset_in_slab = static_cast<size_t>(i) * slot_size_bytes_;
-                    tier0_slots_[i].bda = 0;
-                    tier0_slots_[i].host_ptr = base + tier0_slots_[i].offset_in_slab;
+            if (!merged) {
+                plans.push_back(ClassPlan{aligned, sc.max_experts, sc.budget_bytes, 0u});
+            }
+        }
+        std::sort(plans.begin(), plans.end(), [](const ClassPlan& a, const ClassPlan& b) {
+            return a.slot_bytes < b.slot_bytes;
+        });
+    }
+    if (plans.empty()) {
+        plans.push_back(ClassPlan{slot_size_bytes_, budgets_.tier0_slots, 0ULL, budgets_.tier0_slots});
+    } else if (budgets_.tier0_budget_bytes > 0ULL) {
+        uint64_t rem_budget = budgets_.tier0_budget_bytes;
+        // Pass A: satisfy classes with explicit budget_bytes first.
+        for (auto& p : plans) {
+            if (p.req_budget == 0ULL) continue;
+            uint64_t cap_b = std::min(p.req_budget, rem_budget);
+            if (p.max_experts > 0u) {
+                cap_b = std::min(cap_b, static_cast<uint64_t>(p.max_experts) * p.slot_bytes);
+            }
+            const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(cap_b / p.slot_bytes, UINT32_MAX));
+            p.target_slots = slots;
+            const uint64_t used_b = static_cast<uint64_t>(slots) * p.slot_bytes;
+            rem_budget = (rem_budget > used_b) ? (rem_budget - used_b) : 0ULL;
+        }
+        // Pass B: distribute remaining Tier 0 budget proportionally by class byte demand (iterative cap-redistribution).
+        for (int iter = 0; iter < 4 && rem_budget > 0ULL; ++iter) {
+            uint64_t total_demand = 0ULL;
+            for (const auto& p : plans) {
+                if (p.req_budget > 0ULL) continue;
+                const uint32_t rem_exps = (p.max_experts > 0u)
+                    ? ((p.max_experts > p.target_slots) ? (p.max_experts - p.target_slots) : 0u)
+                    : 1u;
+                if (rem_exps > 0u) {
+                    total_demand += static_cast<uint64_t>(rem_exps) * p.slot_bytes;
                 }
-                budgets_.tier0_slots = cap;
+            }
+            if (total_demand == 0ULL) break;
+            uint64_t spent_this_round = 0ULL;
+            for (auto& p : plans) {
+                if (p.req_budget > 0ULL) continue;
+                const uint32_t rem_exps = (p.max_experts > 0u)
+                    ? ((p.max_experts > p.target_slots) ? (p.max_experts - p.target_slots) : 0u)
+                    : UINT32_MAX;
+                if (rem_exps == 0u) continue;
+                const uint64_t weight = (p.max_experts > 0u)
+                    ? (static_cast<uint64_t>(rem_exps) * p.slot_bytes)
+                    : p.slot_bytes;
+                const uint64_t share_b = static_cast<uint64_t>(
+                    (static_cast<double>(rem_budget) * static_cast<double>(weight)) / static_cast<double>(total_demand));
+                const uint32_t add = static_cast<uint32_t>(std::min<uint64_t>(share_b / p.slot_bytes, rem_exps));
+                if (add > 0u) {
+                    p.target_slots += add;
+                    spent_this_round += static_cast<uint64_t>(add) * p.slot_bytes;
+                }
+            }
+            if (spent_this_round == 0ULL) {
+                // Greedy leftover fill: assign remaining budget to smallest unsaturated class that fits.
+                bool any_added = false;
+                for (auto& p : plans) {
+                    if (p.req_budget > 0ULL) continue;
+                    if (p.max_experts > 0u && p.target_slots >= p.max_experts) continue;
+                    if (rem_budget >= p.slot_bytes) {
+                        ++p.target_slots;
+                        rem_budget -= p.slot_bytes;
+                        any_added = true;
+                    }
+                }
+                if (!any_added) break;
             } else {
-                budgets_.tier0_slots = 0;
+                rem_budget = (rem_budget > spent_this_round) ? (rem_budget - spent_this_round) : 0ULL;
             }
-        } else {
-            budgets_.tier0_slots = 0;
         }
     }
 
-    // 2. Allocate Tier 1 pinned host arena (lazy-safe cap when auto-sized).
-    if (!budgets_.uma_alias_active && budgets_.tier1_slots > 0 && budgets_.tier1_budget_bytes >= slot_size_bytes_) {
-        // Bound upfront single-arena reservation when total_layers/experts_per_layer is unspecified
-        // so auto-sizing on 64 GiB boxes does not eagerly commit tens of GiB before slices arrive.
-        uint32_t alloc_slots = budgets_.tier1_slots;
-        if (cfg_.total_layers <= 0 || cfg_.experts_per_layer <= 0) {
-            const uint64_t cap_bytes = (budgets_.effective_arena_mb > 0)
-                ? budgets_.tier1_budget_bytes
-                : std::min<uint64_t>(budgets_.tier1_budget_bytes, 512ULL * 1024ULL * 1024ULL);
-            alloc_slots = static_cast<uint32_t>(std::min<uint64_t>(alloc_slots, cap_bytes / slot_size_bytes_));
-        }
-        if (alloc_slots > 0) {
-            const size_t t1_bytes = static_cast<size_t>(alloc_slots) * slot_size_bytes_;
-            if (use_vk) {
-                tier1_vk_arena_ = vk_->create_pinned_host_buffer(t1_bytes, /*host_cached=*/true);
-                if (tier1_vk_arena_.valid() && tier1_vk_arena_.host_ptr != nullptr) {
-                    tier1_base_ptr_ = static_cast<uint8_t*>(tier1_vk_arena_.host_ptr);
-                } else if (tier1_vk_arena_.valid()) {
-                    vk_->free_buffer(tier1_vk_arena_);
+    tier0_classes_.clear();
+    tier0_slots_.clear();
+    uint32_t total_allocated_slots = 0u;
+    if (budgets_.tier0_budget_bytes > 0ULL) {
+        const uint64_t max_buf_raw = use_vk ? vk_->max_buffer_alloc_bytes() : 0ULL;
+        for (size_t ci = 0; ci < plans.size(); ++ci) {
+            const size_t cls_bytes = plans[ci].slot_bytes;
+            const uint32_t want_slots = plans[ci].target_slots;
+            Tier0SizeClass tcls{};
+            tcls.slot_size_bytes = cls_bytes;
+            tcls.slot_begin = static_cast<uint32_t>(tier0_slots_.size());
+            tcls.slot_end   = tcls.slot_begin;
+            tcls.resident_count = 0u;
+
+            if (want_slots > 0u) {
+                if (use_vk) {
+                    const size_t max_slab = (max_buf_raw >= cls_bytes)
+                        ? static_cast<size_t>((max_buf_raw / cls_bytes) * cls_bytes)
+                        : cls_bytes;
+                    const size_t preferred_slab = std::min<size_t>(max_slab, align_up_size(256ULL * 1024ULL * 1024ULL, cls_bytes));
+                    const size_t slab_cap = std::max(cls_bytes, preferred_slab);
+
+                    uint32_t remaining = want_slots;
+                    while (remaining > 0u) {
+                        const uint32_t slots_in_slab = std::min<uint32_t>(
+                            remaining,
+                            static_cast<uint32_t>(std::max<size_t>(1, slab_cap / cls_bytes)));
+                        const size_t bytes = static_cast<size_t>(slots_in_slab) * cls_bytes;
+                        VkBufferRef slab = (budgets_.uma_alias_active)
+                            ? vk_->alloc_buffer(bytes, /*host_cached=*/false, /*device_only=*/false)
+                            : vk_->create_device_buffer(bytes);
+                        if (!slab.valid()) {
+                            break;
+                        }
+                        const uint32_t slab_idx = static_cast<uint32_t>(tier0_slabs_.size());
+                        tier0_slabs_.push_back(slab);
+                        for (uint32_t i = 0; i < slots_in_slab; ++i) {
+                            Tier0Slot s{};
+                            s.slab_idx = slab_idx;
+                            s.offset_in_slab = static_cast<size_t>(i) * cls_bytes;
+                            s.slot_capacity_bytes = cls_bytes;
+                            s.size_class = static_cast<uint16_t>(ci);
+                            s.bda = slab.bda + s.offset_in_slab;
+                            s.host_ptr = slab.host_ptr ? (static_cast<uint8_t*>(slab.host_ptr) + s.offset_in_slab) : nullptr;
+                            tier0_slots_.push_back(s);
+                        }
+                        total_allocated_slots += slots_in_slab;
+                        remaining -= slots_in_slab;
+                    }
+                } else if (cfg_.allow_host_tier0_fallback) {
+                    const uint32_t cap = std::min<uint32_t>(want_slots, 65536u);
+                    const size_t bytes = static_cast<size_t>(cap) * cls_bytes;
+                    std::unique_ptr<uint8_t, AlignedDeleter> slab(alloc_aligned_bytes(bytes, kSectorAlignBytes));
+                    if (slab) {
+                        std::memset(slab.get(), 0, bytes);
+                        uint8_t* base = slab.get();
+                        const uint32_t host_slab_idx = static_cast<uint32_t>(tier0_host_slabs_.size());
+                        tier0_host_slabs_.push_back(std::move(slab));
+                        for (uint32_t i = 0; i < cap; ++i) {
+                            Tier0Slot s{};
+                            s.slab_idx = host_slab_idx;
+                            s.offset_in_slab = static_cast<size_t>(i) * cls_bytes;
+                            s.slot_capacity_bytes = cls_bytes;
+                            s.size_class = static_cast<uint16_t>(ci);
+                            s.bda = 0;
+                            s.host_ptr = base + s.offset_in_slab;
+                            tier0_slots_.push_back(s);
+                        }
+                        total_allocated_slots += cap;
+                    }
                 }
             }
-            if (!tier1_base_ptr_) {
+            tcls.slot_end = static_cast<uint32_t>(tier0_slots_.size());
+            tier0_classes_.push_back(tcls);
+        }
+    }
+    budgets_.tier0_slots = total_allocated_slots;
+
+    // 2. Allocate Tier 1 pinned host arena (multi-slab Vulkan pinned BDA for zero-copy PCIe cold misses).
+    // When multi-size-class Dual-Precision cold slabs are active (smallest class <= 0.5x max class,
+    // e.g. 0.84 MiB STRIXE2 HTQ2 vs 2.20 MiB native Q6_K), size Tier 1 slots to the compact cold class
+    // and allocate up to 6 GiB across <=1 GiB Vulkan pinned buffers so 100% of non-Tier-0 cold experts
+    // stay permanently resident in GPU-BDA-addressable host RAM (zero ReadFile / zero Tier-1 eviction!).
+    tier1_vk_slabs_.clear();
+    tier1_slots_.clear();
+    tier1_base_ptr_ = nullptr;
+    tier1_free_cursor_ = 0;
+    tier1_evict_cursor_ = 0;
+    const bool compact_cold_tier1 = (use_vk && tier0_classes_.size() >= 2u &&
+                                     tier0_classes_.front().slot_size_bytes > 0u &&
+                                     tier0_classes_.front().slot_size_bytes * 2u <= slot_size_bytes_);
+    tier1_slot_size_bytes_ = compact_cold_tier1 ? tier0_classes_.front().slot_size_bytes : slot_size_bytes_;
+    if (!budgets_.uma_alias_active && budgets_.tier1_budget_bytes >= tier1_slot_size_bytes_) {
+        const uint64_t default_vk_cap = compact_cold_tier1
+            ? (6144ULL * 1024ULL * 1024ULL)
+            : (2048ULL * 1024ULL * 1024ULL);
+        uint64_t cap_bytes = budgets_.tier1_budget_bytes;
+        if (use_vk) {
+            cap_bytes = (budgets_.effective_arena_mb > 0)
+                ? std::min<uint64_t>(budgets_.tier1_budget_bytes, compact_cold_tier1 ? (8192ULL << 20) : budgets_.tier1_budget_bytes)
+                : std::min<uint64_t>(budgets_.tier1_budget_bytes, default_vk_cap);
+        } else if (cfg_.total_layers <= 0 || cfg_.experts_per_layer <= 0) {
+            cap_bytes = (budgets_.effective_arena_mb > 0)
+                ? budgets_.tier1_budget_bytes
+                : std::min<uint64_t>(budgets_.tier1_budget_bytes, 512ULL * 1024ULL * 1024ULL);
+        }
+        uint32_t max_possible_exps = UINT32_MAX;
+        if (cfg_.total_layers > 0 && cfg_.experts_per_layer > 0) {
+            const uint64_t tot = static_cast<uint64_t>(cfg_.total_layers) * static_cast<uint64_t>(cfg_.experts_per_layer);
+            const uint64_t non_t0 = (tot > budgets_.tier0_slots) ? (tot - budgets_.tier0_slots + 256ULL) : 256ULL;
+            max_possible_exps = static_cast<uint32_t>(std::min<uint64_t>(non_t0, UINT32_MAX));
+        }
+        uint32_t alloc_slots = static_cast<uint32_t>(std::min<uint64_t>(
+            cap_bytes / tier1_slot_size_bytes_,
+            compact_cold_tier1 ? static_cast<uint64_t>(max_possible_exps) : static_cast<uint64_t>(budgets_.tier1_slots)));
+        if (alloc_slots > 0) {
+            if (use_vk) {
+                const uint64_t max_vk_buf = vk_->max_buffer_alloc_bytes();
+                const uint64_t slab_limit = (max_vk_buf >= tier1_slot_size_bytes_)
+                    ? std::min<uint64_t>(max_vk_buf, 1024ULL * 1024ULL * 1024ULL)
+                    : (512ULL * 1024ULL * 1024ULL);
+                const uint32_t slots_per_slab = static_cast<uint32_t>(std::max<uint64_t>(1ULL, slab_limit / tier1_slot_size_bytes_));
+                uint32_t rem = alloc_slots;
+                tier1_slots_.reserve(alloc_slots);
+                while (rem > 0u) {
+                    const uint32_t take = std::min(rem, slots_per_slab);
+                    const size_t sbytes = static_cast<size_t>(take) * tier1_slot_size_bytes_;
+                    VkBufferRef sb = vk_->create_pinned_host_buffer(sbytes, /*host_cached=*/true);
+                    if (!sb.valid() || sb.host_ptr == nullptr) {
+                        if (sb.valid()) vk_->free_buffer(sb);
+                        break;
+                    }
+                    auto* sptr = static_cast<uint8_t*>(sb.host_ptr);
+                    if (!tier1_base_ptr_) tier1_base_ptr_ = sptr;
+                    tier1_vk_slabs_.push_back(sb);
+                    for (uint32_t i = 0; i < take; ++i) {
+                        Tier1Entry e{};
+                        e.offset_bytes = static_cast<size_t>(i) * tier1_slot_size_bytes_;
+                        e.host_ptr     = sptr + e.offset_bytes;
+                        e.bda          = sb.bda + e.offset_bytes;
+                        tier1_slots_.push_back(e);
+                    }
+                    rem -= take;
+                }
+            }
+            if (tier1_slots_.empty()) {
+                const size_t t1_bytes = static_cast<size_t>(alloc_slots) * tier1_slot_size_bytes_;
                 tier1_host_arena_.reset(alloc_aligned_bytes(t1_bytes, kSectorAlignBytes));
                 if (tier1_host_arena_) {
                     std::memset(tier1_host_arena_.get(), 0, t1_bytes);
                     tier1_base_ptr_ = tier1_host_arena_.get();
+                    tier1_slots_.resize(alloc_slots);
+                    for (uint32_t i = 0; i < alloc_slots; ++i) {
+                        tier1_slots_[i].offset_bytes = static_cast<size_t>(i) * tier1_slot_size_bytes_;
+                        tier1_slots_[i].host_ptr     = tier1_base_ptr_ + tier1_slots_[i].offset_bytes;
+                        tier1_slots_[i].bda          = 0ULL;
+                    }
                 }
             }
-            if (tier1_base_ptr_) {
-                tier1_slots_.resize(alloc_slots);
-                for (uint32_t i = 0; i < alloc_slots; ++i) {
-                    tier1_slots_[i].offset_bytes = static_cast<size_t>(i) * slot_size_bytes_;
-                }
-                budgets_.tier1_slots = alloc_slots;
-            } else {
-                budgets_.tier1_slots = 0;
-            }
+            budgets_.tier1_slots = static_cast<uint32_t>(tier1_slots_.size());
         } else {
             budgets_.tier1_slots = 0;
         }
@@ -902,14 +1070,30 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
                 profile_scores_      = prof.scores;
                 profile_activations_ = prof.total_activations;
             }
-            if (budgets_.tier0_slots > 0) {
-                const uint32_t seed_cap = static_cast<uint32_t>(
-                    std::floor(static_cast<double>(budgets_.tier0_slots) * kProfileSeedCapFraction));
+            if (budgets_.tier0_slots > 0 && !tier0_classes_.empty()) {
+                std::vector<uint32_t> class_caps(tier0_classes_.size(), 0u);
+                std::vector<uint32_t> class_seeded(tier0_classes_.size(), 0u);
+                uint32_t total_seed_cap = 0u;
+                for (size_t ci = 0; ci < tier0_classes_.size(); ++ci) {
+                    const uint32_t cap_ci = tier0_classes_[ci].capacity();
+                    // If an explicit multi-size-class pool's budget covers 100% of its experts (e.g. pinned
+                    // hot native class), pre-seed 100% at startup to eliminate runtime cold-fill stalls!
+                    const bool full_dedicated = (!cfg_.size_classes.empty() &&
+                                                 ci < plans.size() &&
+                                                 plans[ci].req_budget > 0ULL &&
+                                                 plans[ci].max_experts > 0u &&
+                                                 cap_ci >= plans[ci].max_experts);
+                    const double frac = full_dedicated ? 1.0 : (compact_cold_tier1 ? 0.95 : kProfileSeedCapFraction);
+                    class_caps[ci] = full_dedicated
+                        ? cap_ci
+                        : static_cast<uint32_t>(std::floor(static_cast<double>(cap_ci) * frac));
+                    total_seed_cap += class_caps[ci];
+                }
                 const auto hot = prof.top_pairs(static_cast<size_t>(prof.num_layers) * prof.num_experts, false);
                 const double max_seed_score = (!hot.empty() && hot.front().score > 0.0) ? hot.front().score : 1.0;
                 uint32_t seeded = 0;
                 for (const auto& entry : hot) {
-                    if (seeded >= seed_cap) break;
+                    if (seeded >= total_seed_cap) break;
                     if (cfg_.total_layers > 0 && entry.layer_idx >= static_cast<uint32_t>(cfg_.total_layers)) continue;
                     if (cfg_.experts_per_layer > 0 && entry.expert_idx >= static_cast<uint32_t>(cfg_.experts_per_layer)) continue;
                     if (is_layer_forced_cpu(entry.layer_idx)) continue;
@@ -917,14 +1101,18 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
                     const ExpertKey key = ExpertKey::make(entry.layer_idx, entry.expert_idx);
                     if (key_to_tier0_.find(key) != key_to_tier0_.end()) continue;
 
+                    const uint16_t cls = size_class_for_key_locked(key);
+                    if (cls >= tier0_classes_.size() || class_seeded[cls] >= class_caps[cls]) continue;
+
                     // Normalize initial LFU into [1.0, 4.0] so raw-count profiles (e.g. Strata Q4US
                     // scores up to 10,000+) warm-start the cache without permanently freezing eviction
                     // against live prompt-local hot experts.
                     const double init_lfu = 1.0 + 3.0 * std::clamp(entry.score / max_seed_score, 0.0, 1.0);
-                    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_lfu);
-                    if (slot_idx == UINT32_MAX) break;
+                    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_lfu, cls);
+                    if (slot_idx == UINT32_MAX) continue;
                     tier0_slots_[slot_idx].seeded_pending_load = true;
                     tier0_slots_[slot_idx].tier = ExpertResidencyTier::Tier0Device;
+                    ++class_seeded[cls];
                     ++seeded;
                 }
                 telemetry_.profile_seeded.store(seeded, std::memory_order_relaxed);
@@ -958,8 +1146,10 @@ void ExpertMemoryManager::shutdown() {
                     vk_->destroy_transfer_staging_buffer(rs.xfer);
                 }
             }
-            if (tier1_vk_arena_.valid()) {
-                vk_->free_buffer(tier1_vk_arena_);
+            for (auto& t1s : tier1_vk_slabs_) {
+                if (t1s.valid()) {
+                    vk_->free_buffer(t1s);
+                }
             }
             for (auto& slab : tier0_slabs_) {
                 if (slab.valid()) {
@@ -971,13 +1161,17 @@ void ExpertMemoryManager::shutdown() {
         staging_ring_.clear();
         tier0_slabs_.clear();
         tier0_host_slabs_.clear();
+        tier0_classes_.clear();
         tier0_slots_.clear();
         key_to_tier0_.clear();
         miss_tracker_.clear();
 
-        tier1_vk_arena_ = {};
+        tier1_vk_slabs_.clear();
         tier1_host_arena_.reset();
         tier1_base_ptr_ = nullptr;
+        tier1_slot_size_bytes_ = 0;
+        tier1_free_cursor_ = 0;
+        tier1_evict_cursor_ = 0;
         tier1_slots_.clear();
         key_to_tier1_.clear();
 
@@ -1052,15 +1246,21 @@ int32_t ExpertMemoryManager::register_shard_file(const std::string& path, std::s
         if (err) *err = "Invalid UTF-8 shard path: " + path;
         return -1;
     }
+    // Use Windows OS page cache for <=512 MiB per-layer shards (e.g. STRIXE2 cold files) so
+    // repeated reads hit host RAM at ~10 GB/s instead of unbuffered physical NVMe I/O. Keep
+    // FILE_FLAG_NO_BUFFERING only for huge >512 MiB NVMe-streaming shards.
+    std::error_code sz_ec;
+    const uint64_t fsz_hint = std::filesystem::file_size(std::filesystem::path(wpath), sz_ec);
+    const bool want_no_buf = (!sz_ec && fsz_hint > (512ULL << 20));
     HANDLE h = ::CreateFileW(
         wpath.c_str(),
         GENERIC_READ,
         FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | (want_no_buf ? FILE_FLAG_NO_BUFFERING : 0u),
         nullptr);
-    bool no_buf = true;
+    bool no_buf = want_no_buf;
     if (h == INVALID_HANDLE_VALUE) {
         // Fallback without FILE_FLAG_NO_BUFFERING only if filesystem driver rejects unbuffered I/O
         h = ::CreateFileW(
@@ -1324,12 +1524,35 @@ bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSlice
     {
         std::lock_guard<std::mutex> lk(mu_);
         sources_[key] = src;
+        const uint16_t want_cls = find_size_class_for_bytes_locked(src.byte_size);
         auto it = key_to_tier0_.find(key);
         if (it != key_to_tier0_.end()) {
-            Tier0Slot& slot = tier0_slots_[it->second];
-            if (slot.seeded_pending_load) {
-                need_seed_upload = true;
-                seed_slot_idx = it->second;
+            const uint32_t old_idx = it->second;
+            Tier0Slot& old_slot = tier0_slots_[old_idx];
+            if (want_cls != UINT16_MAX && old_slot.size_class != want_cls && old_slot.pin_count == 0 &&
+                old_slot.tier != ExpertResidencyTier::InFlightDma) {
+                const bool was_pending = old_slot.seeded_pending_load;
+                const double old_freq = old_slot.freq;
+                release_tier0_slot_locked(old_idx);
+                if (was_pending) {
+                    const uint32_t moved = allocate_or_evict_tier0_locked(key, old_freq, want_cls);
+                    if (moved != UINT32_MAX) {
+                        tier0_slots_[moved].seeded_pending_load = true;
+                        tier0_slots_[moved].tier = ExpertResidencyTier::Tier0Device;
+                        need_seed_upload = true;
+                        seed_slot_idx = moved;
+                    }
+                }
+            } else if (old_slot.seeded_pending_load) {
+                if (src.byte_size <= old_slot.slot_capacity_bytes) {
+                    need_seed_upload = true;
+                    seed_slot_idx = old_idx;
+                } else {
+                    release_tier0_slot_locked(old_idx);
+                }
+            } else if (src.byte_size > old_slot.slot_capacity_bytes && old_slot.pin_count == 0 &&
+                       old_slot.tier != ExpertResidencyTier::InFlightDma) {
+                release_tier0_slot_locked(old_idx);
             }
         }
     }
@@ -1480,15 +1703,17 @@ bool ExpertMemoryManager::prewarm_expert(ExpertKey key, const void* host_ptr, si
     if (tier0_slots_.empty()) {
         return false;
     }
-    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 2.0);
+    const uint16_t cls = find_size_class_for_bytes_locked(byte_size);
+    if (cls == UINT16_MAX) {
+        return false;
+    }
+    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 2.0, cls);
     if (slot_idx == UINT32_MAX) {
         return false;
     }
     Tier0Slot& slot = tier0_slots_[slot_idx];
     if (!upload_tier0_slot_sync(slot, host_ptr, byte_size)) {
-        key_to_tier0_.erase(key);
-        slot.occupied = false;
-        slot.key = {};
+        release_tier0_slot_locked(slot_idx);
         return false;
     }
     slot.tier = ExpertResidencyTier::Tier0Device;
@@ -1515,8 +1740,69 @@ double ExpertMemoryManager::compute_eviction_score(const Tier0Slot& slot) const 
     return score;
 }
 
-uint32_t ExpertMemoryManager::select_tier0_victim_locked() const noexcept {
-    for (uint32_t i = 0; i < static_cast<uint32_t>(tier0_slots_.size()); ++i) {
+uint16_t ExpertMemoryManager::find_size_class_for_bytes_locked(size_t byte_size) const noexcept {
+    if (byte_size == 0 || tier0_classes_.empty()) return UINT16_MAX;
+    for (size_t ci = 0; ci < tier0_classes_.size(); ++ci) {
+        if (tier0_classes_[ci].slot_size_bytes >= byte_size && tier0_classes_[ci].capacity() > 0u) {
+            return static_cast<uint16_t>(ci);
+        }
+    }
+    return UINT16_MAX;
+}
+
+uint16_t ExpertMemoryManager::size_class_for_key_locked(ExpertKey key, size_t hint_bytes) const noexcept {
+    size_t need = hint_bytes;
+    if (need == 0) {
+        auto sit = sources_.find(key);
+        if (sit != sources_.end() && sit->second.byte_size > 0) {
+            need = sit->second.byte_size;
+        }
+    }
+    if (need == 0 && cfg_.expert_size_lookup) {
+        need = cfg_.expert_size_lookup(key.layer(), key.expert());
+    }
+    if (need == 0) {
+        need = slot_size_bytes_;
+    }
+    return find_size_class_for_bytes_locked(need);
+}
+
+uint32_t ExpertMemoryManager::class_resident_count_locked(uint16_t size_class) const noexcept {
+    if (size_class >= tier0_classes_.size()) return 0u;
+    return tier0_classes_[size_class].resident_count;
+}
+
+bool ExpertMemoryManager::is_class_full_locked(uint16_t size_class) const noexcept {
+    if (size_class >= tier0_classes_.size()) return true;
+    const auto& sc = tier0_classes_[size_class];
+    return sc.resident_count >= sc.capacity();
+}
+
+void ExpertMemoryManager::release_tier0_slot_locked(uint32_t slot_idx) noexcept {
+    if (slot_idx >= tier0_slots_.size()) return;
+    Tier0Slot& s = tier0_slots_[slot_idx];
+    if (s.occupied) {
+        key_to_tier0_.erase(s.key);
+        if (s.size_class < tier0_classes_.size() && tier0_classes_[s.size_class].resident_count > 0u) {
+            --tier0_classes_[s.size_class].resident_count;
+        }
+    }
+    s.occupied = false;
+    s.key = {};
+    s.pin_count = 0;
+    s.inflight_ring_idx = UINT32_MAX;
+    s.inflight_seq = 0;
+    s.aux_tag = 0ULL;
+    s.seeded_pending_load = false;
+    s.tier = ExpertResidencyTier::Tier2Disk;
+}
+
+uint32_t ExpertMemoryManager::select_tier0_victim_locked(uint16_t size_class) const noexcept {
+    if (size_class >= tier0_classes_.size()) {
+        return UINT32_MAX;
+    }
+    const auto& sc = tier0_classes_[size_class];
+    for (uint32_t i = sc.slot_begin; i < sc.slot_end; ++i) {
         if (!tier0_slots_[i].occupied) {
             return i;
         }
@@ -1526,15 +1812,15 @@ uint32_t ExpertMemoryManager::select_tier0_victim_locked() const noexcept {
     double best_score = std::numeric_limits<double>::infinity();
     uint64_t best_step = UINT64_MAX;
 
-    for (uint32_t i = 0; i < static_cast<uint32_t>(tier0_slots_.size()); ++i) {
+    for (uint32_t i = sc.slot_begin; i < sc.slot_end; ++i) {
         const Tier0Slot& s = tier0_slots_[i];
         if (s.pin_count > 0 || s.tier == ExpertResidencyTier::InFlightDma) {
             continue;
         }
-        const double sc = compute_eviction_score(s);
-        if (sc < best_score - 1e-12 ||
-            (std::fabs(sc - best_score) <= 1e-12 && s.last_step < best_step)) {
-            best_score = sc;
+        const double ev_sc = compute_eviction_score(s);
+        if (ev_sc < best_score - 1e-12 ||
+            (std::fabs(ev_sc - best_score) <= 1e-12 && s.last_step < best_step)) {
+            best_score = ev_sc;
             best_step = s.last_step;
             best_idx = i;
         }
@@ -1542,14 +1828,24 @@ uint32_t ExpertMemoryManager::select_tier0_victim_locked() const noexcept {
     return best_idx;
 }
 
-uint32_t ExpertMemoryManager::allocate_or_evict_tier0_locked(ExpertKey key, double init_freq, bool* out_was_eviction) {
+uint32_t ExpertMemoryManager::allocate_or_evict_tier0_locked(ExpertKey key, double init_freq, uint16_t size_class, bool* out_was_eviction) {
     if (out_was_eviction) *out_was_eviction = false;
+    if (size_class >= tier0_classes_.size() || tier0_classes_[size_class].capacity() == 0u) {
+        return UINT32_MAX;
+    }
     auto existing = key_to_tier0_.find(key);
     if (existing != key_to_tier0_.end()) {
-        return existing->second;
+        const uint32_t eidx = existing->second;
+        if (tier0_slots_[eidx].size_class == size_class) {
+            return eidx;
+        }
+        if (tier0_slots_[eidx].pin_count > 0 || tier0_slots_[eidx].tier == ExpertResidencyTier::InFlightDma) {
+            return UINT32_MAX;
+        }
+        release_tier0_slot_locked(eidx);
     }
 
-    const uint32_t victim = select_tier0_victim_locked();
+    const uint32_t victim = select_tier0_victim_locked(size_class);
     if (victim == UINT32_MAX) {
         return UINT32_MAX;
     }
@@ -1559,6 +1855,8 @@ uint32_t ExpertMemoryManager::allocate_or_evict_tier0_locked(ExpertKey key, doub
         key_to_tier0_.erase(slot.key);
         telemetry_.evictions.fetch_add(1, std::memory_order_relaxed);
         if (out_was_eviction) *out_was_eviction = true;
+    } else {
+        ++tier0_classes_[size_class].resident_count;
     }
 
     slot.key = key;
@@ -1602,7 +1900,8 @@ bool ExpertMemoryManager::load_source_bytes_unlocked(const ExpertSliceSource& sr
 }
 
 bool ExpertMemoryManager::upload_tier0_slot_sync(Tier0Slot& slot, const void* src_bytes, size_t bytes) {
-    if (!src_bytes || bytes == 0 || bytes > slot_size_bytes_) return false;
+    const size_t cap = (slot.slot_capacity_bytes > 0) ? slot.slot_capacity_bytes : slot_size_bytes_;
+    if (!src_bytes || bytes == 0 || bytes > cap) return false;
 #if STRIX_HAS_VULKAN
     if (vk_ && vk_->device() != VK_NULL_HANDLE && slot.slab_idx < tier0_slabs_.size()) {
         std::lock_guard<std::mutex> xlk(vk_transfer_mu_);
@@ -1620,8 +1919,9 @@ bool ExpertMemoryManager::upload_tier0_source_sync(Tier0Slot& slot,
                                                    const ExpertSliceSource& src,
                                                    const void* materialized_bytes,
                                                    size_t bytes) {
+    const size_t cap = (slot.slot_capacity_bytes > 0) ? slot.slot_capacity_bytes : slot_size_bytes_;
     if (src.part_count > 0u) {
-        if (src.byte_size == 0 || src.byte_size > slot_size_bytes_) return false;
+        if (src.byte_size == 0 || src.byte_size > cap) return false;
         // Fast path: copy each packed sub-tensor directly into slab offset (zero intermediate copy!)
         if (slot.host_ptr != nullptr) {
             auto* dst = static_cast<uint8_t*>(slot.host_ptr);
@@ -1770,10 +2070,7 @@ bool ExpertMemoryManager::wait_staging_slot_locked(uint32_t ring_idx, std::uniqu
                             s.seeded_pending_load = false;
                             telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
                         } else {
-                            key_to_tier0_.erase(s.key);
-                            s.occupied = false;
-                            s.key = {};
-                            s.tier = ExpertResidencyTier::Tier2Disk;
+                            release_tier0_slot_locked(slot_idx);
                         }
                     }
                 }
@@ -1802,7 +2099,7 @@ uint8_t* ExpertMemoryManager::ensure_tier1_cached_locked(ExpertKey key, const Ex
         }
         return nullptr;
     }
-    if (!tier1_base_ptr_ || tier1_slots_.empty()) {
+    if (tier1_slots_.empty()) {
         return nullptr;
     }
     auto it1 = key_to_tier1_.find(key);
@@ -1811,7 +2108,7 @@ uint8_t* ExpertMemoryManager::ensure_tier1_cached_locked(ExpertKey key, const Ex
         e.last_step = current_step_;
         e.freq += 1.0;
         if (out_bytes) *out_bytes = e.byte_size;
-        return tier1_base_ptr_ + e.offset_bytes;
+        return e.host_ptr;
     }
     return nullptr;
 }
@@ -1889,8 +2186,10 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
         }
         if (duplicate) continue;
 
-        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0);
-        if (slot_idx == UINT32_MAX) break;
+        const uint16_t cls = find_size_class_for_bytes_locked(sit->second.byte_size);
+        if (cls == UINT16_MAX) continue;
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0, cls);
+        if (slot_idx == UINT32_MAX) continue;
 
         tier0_slots_[slot_idx].tier = ExpertResidencyTier::InFlightDma;
         to_copy.push_back({key, slot_idx, sit->second});
@@ -1932,12 +2231,7 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
                 for (size_t j = count; j < to_copy.size(); ++j) {
                     Tier0Slot& s = tier0_slots_[to_copy[j].slot_idx];
                     if (s.tier == ExpertResidencyTier::InFlightDma) {
-                        key_to_tier0_.erase(s.key);
-                        s.occupied = false;
-                        s.key = {};
-                        s.inflight_ring_idx = UINT32_MAX;
-                        s.inflight_seq = 0;
-                        s.tier = ExpertResidencyTier::Tier2Disk;
+                        release_tier0_slot_locked(to_copy[j].slot_idx);
                     }
                 }
 
@@ -2027,12 +2321,7 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
                         if (s.tier == ExpertResidencyTier::InFlightDma &&
                             s.inflight_ring_idx == ring_idx &&
                             s.inflight_seq == my_seq) {
-                            key_to_tier0_.erase(s.key);
-                            s.occupied = false;
-                            s.key = {};
-                            s.inflight_ring_idx = UINT32_MAX;
-                            s.inflight_seq = 0;
-                            s.tier = ExpertResidencyTier::Tier2Disk;
+                            release_tier0_slot_locked(pc.slot_idx);
                         }
                     }
                 }
@@ -2064,11 +2353,7 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
                     telemetry_.dma_promotions.fetch_add(1, std::memory_order_relaxed);
                     uploaded = true;
                 } else {
-                    key_to_tier0_.erase(pc.key);
-                    s.occupied = false;
-                    s.key = {};
-                    s.aux_tag = 0ULL;
-                    s.tier = ExpertResidencyTier::Tier2Disk;
+                    release_tier0_slot_locked(pc.slot_idx);
                     refresh_mixed_bit_slab_gauge_locked();
                 }
             }
@@ -2114,12 +2399,15 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
         }
         if (duplicate) continue;
 
+        const uint16_t cls = find_size_class_for_bytes_locked(sit->second.byte_size);
+        if (cls == UINT16_MAX) continue;
+
         double init_freq = 1.0;
-        const bool pool_full = (key_to_tier0_.size() >= tier0_slots_.size());
+        const bool pool_full = is_class_full_locked(cls);
         if (pool_full && respect_admission) {
-            // Thrash-proof Fate admission: once Tier 0 is full, only allow speculative eviction
+            // Thrash-proof Fate admission: once this Tier 0 size class is full, only allow speculative eviction
             // for decisively hotter experts (decayed heat >= admission_min_hits and shallow-weighted
-            // score >= 2.0x the coldest unpinned victim), capped at 2 speculative evictions per call.
+            // score >= 2.0x the coldest unpinned victim in the same size class), capped at 2 evictions per call.
             if (to_copy.size() >= 2u) {
                 break;
             }
@@ -2138,7 +2426,7 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
                 }
                 cand_score = decayed + 1.0;
             }
-            const uint32_t candidate_victim = select_tier0_victim_locked();
+            const uint32_t candidate_victim = select_tier0_victim_locked(cls);
             if (candidate_victim == UINT32_MAX) continue;
             if (tier0_slots_[candidate_victim].occupied) {
                 const double victim_score = compute_eviction_score(tier0_slots_[candidate_victim]);
@@ -2157,8 +2445,8 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
             miss_tracker_.erase(key);
         }
 
-        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_freq);
-        if (slot_idx == UINT32_MAX) break;
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_freq, cls);
+        if (slot_idx == UINT32_MAX) continue;
 
         tier0_slots_[slot_idx].tier = ExpertResidencyTier::InFlightDma;
         to_copy.push_back({key, slot_idx, sit->second});
@@ -2198,12 +2486,7 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
                 for (size_t j = count; j < to_copy.size(); ++j) {
                     Tier0Slot& s = tier0_slots_[to_copy[j].slot_idx];
                     if (s.tier == ExpertResidencyTier::InFlightDma) {
-                        key_to_tier0_.erase(s.key);
-                        s.occupied = false;
-                        s.key = {};
-                        s.inflight_ring_idx = UINT32_MAX;
-                        s.inflight_seq = 0;
-                        s.tier = ExpertResidencyTier::Tier2Disk;
+                        release_tier0_slot_locked(to_copy[j].slot_idx);
                     }
                 }
 
@@ -2343,11 +2626,7 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
                     ++scheduled;
                     uploaded = true;
                 } else {
-                    key_to_tier0_.erase(pc.key);
-                    s.occupied = false;
-                    s.key = {};
-                    s.aux_tag = 0ULL;
-                    s.tier = ExpertResidencyTier::Tier2Disk;
+                    release_tier0_slot_locked(pc.slot_idx);
                     refresh_mixed_bit_slab_gauge_locked();
                 }
             }
@@ -2472,11 +2751,25 @@ uint32_t ExpertMemoryManager::promote_to_tier0(ExpertKey key, uint64_t* out_bda)
     const uint8_t* ptr = (src.part_count == 0u) ? src.host_ptr : nullptr;
     size_t sz = src.byte_size;
     if (!ptr && src.part_count == 0u) {
-        tmp.resize(sz);
-        if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
-            return UINT32_MAX;
+        // Check Tier 1 pinned host cache first (avoids redundant disk/shard read!)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it1 = key_to_tier1_.find(key);
+            if (it1 != key_to_tier1_.end() && tier1_slots_[it1->second].host_ptr != nullptr &&
+                tier1_slots_[it1->second].byte_size == sz) {
+                tmp.resize(sz);
+                std::memcpy(tmp.data(), tier1_slots_[it1->second].host_ptr, sz);
+                ptr = tmp.data();
+                telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
+            }
         }
-        ptr = tmp.data();
+        if (!ptr) {
+            tmp.resize(sz);
+            if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+                return UINT32_MAX;
+            }
+            ptr = tmp.data();
+        }
     }
 
     uint32_t final_slot = UINT32_MAX;
@@ -2500,15 +2793,17 @@ uint32_t ExpertMemoryManager::promote_to_tier0(ExpertKey key, uint64_t* out_bda)
                 }
             }
         }
-        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0);
+        const uint16_t cls = find_size_class_for_bytes_locked(src.byte_size);
+        if (cls == UINT16_MAX) {
+            return UINT32_MAX;
+        }
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, 1.0, cls);
         if (slot_idx == UINT32_MAX) {
             return UINT32_MAX;
         }
         Tier0Slot& s = tier0_slots_[slot_idx];
         if (!upload_tier0_source_sync(s, src, ptr, sz)) {
-            key_to_tier0_.erase(key);
-            s.occupied = false;
-            s.key = {};
+            release_tier0_slot_locked(slot_idx);
             return UINT32_MAX;
         }
         s.tier = ExpertResidencyTier::Tier0Device;
@@ -2562,9 +2857,11 @@ uint32_t ExpertMemoryManager::admit_and_promote_to_tier0(ExpertKey key, uint64_t
         auto sit = sources_.find(key);
         if (sit == sources_.end()) return UINT32_MAX;
 
-        // Strata N-hit admission filter: during cold fill (pool not yet full), admit immediately.
-        // Once Tier 0 is full, require `admission_min_hits` decayed misses before evicting a hot slab.
-        const bool pool_full = (key_to_tier0_.size() >= tier0_slots_.size());
+        // Strata N-hit admission filter: during cold fill (size class not yet full), admit immediately.
+        // Once this Tier 0 size class is full, require `admission_min_hits` decayed misses before evicting a hot slab.
+        const uint16_t cls = find_size_class_for_bytes_locked(sit->second.byte_size);
+        if (cls == UINT16_MAX) return UINT32_MAX;
+        const bool pool_full = is_class_full_locked(cls);
         if (pool_full && cfg_.admission_min_hits > 1u) {
             if (miss_tracker_.size() >= 65536u && miss_tracker_.find(key) == miss_tracker_.end()) {
                 const double tau = std::max(1.0, cfg_.lfu_decay_tau);
@@ -2593,7 +2890,7 @@ uint32_t ExpertMemoryManager::admit_and_promote_to_tier0(ExpertKey key, uint64_t
             }
             // W-TinyLFU / Strata frequency-gated eviction: never evict a resident slab whose
             // recency-decayed score is strictly higher than the candidate's decayed miss frequency!
-            const uint32_t candidate_victim = select_tier0_victim_locked();
+            const uint32_t candidate_victim = select_tier0_victim_locked(cls);
             if (candidate_victim == UINT32_MAX) {
                 return UINT32_MAX;
             }
@@ -2613,11 +2910,25 @@ uint32_t ExpertMemoryManager::admit_and_promote_to_tier0(ExpertKey key, uint64_t
     const uint8_t* ptr = (src.part_count == 0u) ? src.host_ptr : nullptr;
     size_t sz = src.byte_size;
     if (!ptr && src.part_count == 0u) {
-        tmp.resize(sz);
-        if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
-            return UINT32_MAX;
+        // Check Tier 1 pinned host cache first (avoids redundant disk/shard read!)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it1 = key_to_tier1_.find(key);
+            if (it1 != key_to_tier1_.end() && tier1_slots_[it1->second].host_ptr != nullptr &&
+                tier1_slots_[it1->second].byte_size == sz) {
+                tmp.resize(sz);
+                std::memcpy(tmp.data(), tier1_slots_[it1->second].host_ptr, sz);
+                ptr = tmp.data();
+                telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
+            }
         }
-        ptr = tmp.data();
+        if (!ptr) {
+            tmp.resize(sz);
+            if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+                return UINT32_MAX;
+            }
+            ptr = tmp.data();
+        }
     }
 
     uint32_t final_slot = UINT32_MAX;
@@ -2641,15 +2952,17 @@ uint32_t ExpertMemoryManager::admit_and_promote_to_tier0(ExpertKey key, uint64_t
                 }
             }
         }
-        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_freq);
+        const uint16_t cls = find_size_class_for_bytes_locked(src.byte_size);
+        if (cls == UINT16_MAX) {
+            return UINT32_MAX;
+        }
+        const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_freq, cls);
         if (slot_idx == UINT32_MAX) {
             return UINT32_MAX;
         }
         Tier0Slot& s = tier0_slots_[slot_idx];
         if (!upload_tier0_source_sync(s, src, ptr, sz)) {
-            key_to_tier0_.erase(key);
-            s.occupied = false;
-            s.key = {};
+            release_tier0_slot_locked(slot_idx);
             return UINT32_MAX;
         }
         s.tier = ExpertResidencyTier::Tier0Device;
@@ -2711,12 +3024,12 @@ bool ExpertMemoryManager::read_expert_bytes(ExpertKey key, void* out_ptr, size_t
 
         // 2. Tier 1 pinned host arena
         auto it1 = key_to_tier1_.find(key);
-        if (it1 != key_to_tier1_.end() && tier1_base_ptr_ != nullptr) {
+        if (it1 != key_to_tier1_.end() && tier1_slots_[it1->second].host_ptr != nullptr) {
             Tier1Entry& e = tier1_slots_[it1->second];
             if (e.byte_size <= max_bytes) {
                 e.last_step = current_step_;
                 e.freq += 1.0;
-                std::memcpy(out_ptr, tier1_base_ptr_ + e.offset_bytes, e.byte_size);
+                std::memcpy(out_ptr, e.host_ptr, e.byte_size);
                 if (out_bytes) *out_bytes = e.byte_size;
                 telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
@@ -2734,19 +3047,18 @@ bool ExpertMemoryManager::read_expert_bytes(ExpertKey key, void* out_ptr, size_t
     }
 
     // Populate Tier 1 pinned host cache for future hits if Tier 1 capacity permits.
-    if (!budgets_.uma_alias_active && tier1_base_ptr_ != nullptr && !tier1_slots_.empty()) {
+    if (!budgets_.uma_alias_active && !tier1_slots_.empty() && src.byte_size <= tier1_slot_size_bytes_) {
         std::lock_guard<std::mutex> lk(mu_);
         if (key_to_tier1_.find(key) == key_to_tier1_.end()) {
             uint32_t victim = UINT32_MAX;
-            for (uint32_t i = 0; i < static_cast<uint32_t>(tier1_slots_.size()); ++i) {
-                if (!tier1_slots_[i].occupied) {
-                    victim = i;
-                    break;
-                }
-            }
-            if (victim == UINT32_MAX) {
+            if (tier1_free_cursor_ < static_cast<uint32_t>(tier1_slots_.size())) {
+                victim = tier1_free_cursor_++;
+            } else {
+                const uint32_t n = static_cast<uint32_t>(tier1_slots_.size());
+                const uint32_t sample = std::min<uint32_t>(n, 64u);
                 double best_sc = std::numeric_limits<double>::infinity();
-                for (uint32_t i = 0; i < static_cast<uint32_t>(tier1_slots_.size()); ++i) {
+                for (uint32_t k = 0; k < sample; ++k) {
+                    const uint32_t i = (tier1_evict_cursor_ + k) % n;
                     const uint64_t dt = (current_step_ >= tier1_slots_[i].last_step)
                         ? (current_step_ - tier1_slots_[i].last_step) : 0ULL;
                     const double sc = tier1_slots_[i].freq * std::exp2(-static_cast<double>(dt) / std::max(1.0, cfg_.lfu_decay_tau));
@@ -2755,8 +3067,9 @@ bool ExpertMemoryManager::read_expert_bytes(ExpertKey key, void* out_ptr, size_t
                         victim = i;
                     }
                 }
+                tier1_evict_cursor_ = (tier1_evict_cursor_ + sample) % n;
             }
-            if (victim != UINT32_MAX) {
+            if (victim != UINT32_MAX && tier1_slots_[victim].host_ptr != nullptr) {
                 Tier1Entry& e = tier1_slots_[victim];
                 if (e.occupied) {
                     key_to_tier1_.erase(e.key);
@@ -2766,7 +3079,7 @@ bool ExpertMemoryManager::read_expert_bytes(ExpertKey key, void* out_ptr, size_t
                 e.last_step = current_step_;
                 e.freq = 1.0;
                 e.occupied = true;
-                std::memcpy(tier1_base_ptr_ + e.offset_bytes, out_ptr, src.byte_size);
+                std::memcpy(e.host_ptr, out_ptr, src.byte_size);
                 key_to_tier1_[key] = victim;
             }
         }
@@ -2782,13 +3095,13 @@ const uint8_t* ExpertMemoryManager::acquire_host_slice(ExpertKey key,
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it1 = key_to_tier1_.find(key);
-        if (it1 != key_to_tier1_.end() && tier1_base_ptr_ != nullptr) {
+        if (it1 != key_to_tier1_.end() && tier1_slots_[it1->second].host_ptr != nullptr) {
             Tier1Entry& e = tier1_slots_[it1->second];
             e.last_step = current_step_;
             e.freq += 1.0;
             if (out_bytes) *out_bytes = e.byte_size;
             telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
-            return tier1_base_ptr_ + e.offset_bytes;
+            return e.host_ptr;
         }
         auto sit = sources_.find(key);
         if (sit == sources_.end()) return nullptr;
@@ -2806,6 +3119,202 @@ const uint8_t* ExpertMemoryManager::acquire_host_slice(ExpertKey key,
     }
     if (out_bytes) *out_bytes = got;
     return scratch.data();
+}
+
+uint64_t ExpertMemoryManager::acquire_tier1_gpu_bda(ExpertKey key) {
+    // Require >= 256 Tier-1 slots so a single layer's unique cold misses (<=256 experts)
+    // can never evict an in-flight Tier-1 slot before the layer's command buffer completes.
+    if (!initialized_ || tier1_vk_slabs_.empty() || tier1_slots_.size() < 256u) {
+        return 0ULL;
+    }
+
+    ExpertSliceSource src{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it1 = key_to_tier1_.find(key);
+        if (it1 != key_to_tier1_.end()) {
+            Tier1Entry& e = tier1_slots_[it1->second];
+            e.last_step = current_step_;
+            e.freq += 1.0;
+            telemetry_.tier1_hits.fetch_add(1, std::memory_order_relaxed);
+            return e.bda;
+        }
+        auto sit = sources_.find(key);
+        if (sit == sources_.end() || sit->second.byte_size == 0 || sit->second.byte_size > tier1_slot_size_bytes_) {
+            return 0ULL;
+        }
+        src = sit->second;
+    }
+
+    // Reserve a destination Tier-1 slot in O(1) (free cursor or bounded 64-sample LRU) and read
+    // directly into its pinned host buffer outside mu_ (zero heap allocation / zero extra memcpy!).
+    uint32_t t1_idx = UINT32_MAX;
+    uint8_t* dst_ptr = nullptr;
+    uint64_t dst_bda = 0ULL;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it_re = key_to_tier1_.find(key);
+        if (it_re != key_to_tier1_.end()) {
+            Tier1Entry& e = tier1_slots_[it_re->second];
+            e.last_step = current_step_;
+            e.freq += 1.0;
+            return e.bda;
+        }
+        if (tier1_free_cursor_ < static_cast<uint32_t>(tier1_slots_.size())) {
+            t1_idx = tier1_free_cursor_++;
+        } else {
+            const uint32_t n = static_cast<uint32_t>(tier1_slots_.size());
+            const uint32_t sample = std::min<uint32_t>(n, 64u);
+            uint64_t oldest = UINT64_MAX;
+            for (uint32_t k = 0; k < sample; ++k) {
+                const uint32_t i = (tier1_evict_cursor_ + k) % n;
+                if (tier1_slots_[i].last_step < oldest) {
+                    oldest = tier1_slots_[i].last_step;
+                    t1_idx = i;
+                }
+            }
+            tier1_evict_cursor_ = (tier1_evict_cursor_ + sample) % n;
+        }
+        if (t1_idx == UINT32_MAX || tier1_slots_[t1_idx].host_ptr == nullptr || tier1_slots_[t1_idx].bda == 0ULL) {
+            return 0ULL;
+        }
+        Tier1Entry& dst_e = tier1_slots_[t1_idx];
+        if (dst_e.occupied) {
+            key_to_tier1_.erase(dst_e.key);
+            dst_e.occupied = false;
+        }
+        dst_ptr = dst_e.host_ptr;
+        dst_bda = dst_e.bda;
+    }
+
+    size_t got = 0;
+    if (!load_source_bytes_unlocked(src, dst_ptr, tier1_slot_size_bytes_, &got) || got == 0 || got > tier1_slot_size_bytes_) {
+        return 0ULL;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    Tier1Entry& dst_e = tier1_slots_[t1_idx];
+    dst_e.key       = key;
+    dst_e.byte_size = got;
+    dst_e.last_step = current_step_;
+    dst_e.freq      = 1.0;
+    dst_e.occupied  = true;
+    key_to_tier1_[key] = t1_idx;
+    return dst_bda;
+}
+
+bool ExpertMemoryManager::build_gpu_direct_bda_table(uint32_t n_layers, uint32_t n_experts,
+                                                     std::vector<uint64_t>& out_table,
+                                                     uint32_t* out_tier0_count,
+                                                     uint32_t* out_tier1_count) {
+    out_table.clear();
+    if (out_tier0_count) *out_tier0_count = 0u;
+    if (out_tier1_count) *out_tier1_count = 0u;
+    if (!initialized_ || !vk_ || n_layers == 0u || n_experts == 0u) return false;
+
+    const size_t total = static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts);
+    const uint64_t kHtq2Tag = static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2);
+
+    // 1. Fill any remaining unseeded Tier-0 VRAM slots using highest-scored remaining experts
+    //    (brings Tier-0 residency from 95% -> 100.0% of VRAM slab capacity!).
+    std::vector<ExpertKey> fill_order;
+    fill_order.reserve(total);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (profile_scores_.size() == total) {
+            std::vector<size_t> idx(total);
+            for (size_t i = 0; i < total; ++i) idx[i] = i;
+            std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+                return profile_scores_[a] > profile_scores_[b];
+            });
+            for (size_t i : idx) {
+                const uint32_t l = static_cast<uint32_t>(i / n_experts);
+                const uint32_t e = static_cast<uint32_t>(i % n_experts);
+                const ExpertKey key = ExpertKey::make(l, e);
+                if (key_to_tier0_.find(key) == key_to_tier0_.end() && sources_.find(key) != sources_.end()) {
+                    fill_order.push_back(key);
+                }
+            }
+        } else {
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                for (uint32_t e = 0; e < n_experts; ++e) {
+                    const ExpertKey key = ExpertKey::make(l, e);
+                    if (key_to_tier0_.find(key) == key_to_tier0_.end() && sources_.find(key) != sources_.end()) {
+                        fill_order.push_back(key);
+                    }
+                }
+            }
+        }
+    }
+    for (const ExpertKey key : fill_order) {
+        bool class_has_room = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto sit = sources_.find(key);
+            if (sit != sources_.end()) {
+                const uint16_t cls = find_size_class_for_bytes_locked(sit->second.byte_size);
+                if (cls != UINT16_MAX && !is_class_full_locked(cls)) {
+                    class_has_room = true;
+                }
+            }
+        }
+        if (class_has_room) {
+            uint64_t bda = 0ULL;
+            (void)promote_to_tier0(key, &bda);
+        }
+    }
+
+    // 2. Verify all non-Tier-0 experts fit inside our pinned Tier-1 Vulkan BDA slabs
+    std::vector<ExpertKey> t1_needed;
+    out_table.assign(total, 0ULL);
+    uint32_t t0_cnt = 0u;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            for (uint32_t e = 0; e < n_experts; ++e) {
+                const ExpertKey key = ExpertKey::make(l, e);
+                const size_t flat = static_cast<size_t>(l) * n_experts + e;
+                auto it0 = key_to_tier0_.find(key);
+                if (it0 != key_to_tier0_.end()) {
+                    const Tier0Slot& s = tier0_slots_[it0->second];
+                    if (s.tier == ExpertResidencyTier::Tier0Device && !s.seeded_pending_load && s.bda != 0ULL) {
+                        out_table[flat] = s.bda | ((s.aux_tag == kHtq2Tag) ? 1ULL : 0ULL);
+                        ++t0_cnt;
+                        continue;
+                    }
+                }
+                auto sit = sources_.find(key);
+                if (sit == sources_.end() || sit->second.byte_size == 0 ||
+                    sit->second.byte_size > tier1_slot_size_bytes_) {
+                    out_table.clear();
+                    return false;
+                }
+                t1_needed.push_back(key);
+            }
+        }
+        if (t1_needed.size() > tier1_slots_.size() || tier1_vk_slabs_.empty()) {
+            out_table.clear();
+            return false;
+        }
+    }
+
+    // 3. Preload every non-Tier-0 tail expert into pinned Tier-1 Vulkan BDA slabs once at startup
+    uint32_t t1_cnt = 0u;
+    for (const ExpertKey key : t1_needed) {
+        const uint64_t bda = acquire_tier1_gpu_bda(key);
+        if (bda == 0ULL) {
+            out_table.clear();
+            return false;
+        }
+        const uint64_t tag = get_expert_aux_tag(key);
+        const size_t flat = static_cast<size_t>(key.layer()) * n_experts + key.expert();
+        out_table[flat] = bda | ((tag == kHtq2Tag) ? 1ULL : 0ULL);
+        ++t1_cnt;
+    }
+
+    if (out_tier0_count) *out_tier0_count = t0_cnt;
+    if (out_tier1_count) *out_tier1_count = t1_cnt;
+    return (t0_cnt + t1_cnt) == total;
 }
 
 bool ExpertMemoryManager::is_layer_forced_cpu(uint32_t layer) const noexcept {
@@ -2863,6 +3372,22 @@ uint64_t ExpertMemoryManager::slot_bda(uint32_t slot_idx) const noexcept {
 void* ExpertMemoryManager::slot_host_ptr(uint32_t slot_idx) const noexcept {
     if (slot_idx >= tier0_slots_.size()) return nullptr;
     return tier0_slots_[slot_idx].host_ptr;
+}
+
+uint16_t ExpertMemoryManager::size_class_count() const noexcept {
+    return static_cast<uint16_t>(tier0_classes_.size());
+}
+
+ExpertSizeClassInfo ExpertMemoryManager::size_class_info(uint16_t class_idx) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    ExpertSizeClassInfo out{};
+    if (class_idx < tier0_classes_.size()) {
+        out.slot_size_bytes = tier0_classes_[class_idx].slot_size_bytes;
+        out.slot_begin      = tier0_classes_[class_idx].slot_begin;
+        out.slot_end        = tier0_classes_[class_idx].slot_end;
+        out.resident_count  = tier0_classes_[class_idx].resident_count;
+    }
+    return out;
 }
 
 ExpertMemoryTelemetry ExpertMemoryManager::telemetry() const noexcept {
