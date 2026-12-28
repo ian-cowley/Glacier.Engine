@@ -1,0 +1,187 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Zero-Stall On-GPU XAttention Preparation Shader (Radeon 890M RADV, Wave32 BDA):
+//   MODE == 0: Vectorized F32 -> FP16 cast for Q buffer (4 elements/thread, 1024 elems/WG).
+//              Eliminates 16.8 MB uncached WC CPU read + host fp32_to_fp16_rn loop!
+//   MODE == 1: Deterministic on-GPU Top-K block selector matching select_xattention_keep_blocks()
+//              (always keeps sink block 0 + local causal diagonal qb, fills remaining k_keep-2
+//              with highest-scoring blocks, tie-break by smaller kb, sorted ascending!).
+//              Supports up to MAX_NBLK = 2048 blocks (131,072 context tokens) in 16 KiB LDS.
+//              Eliminates CPU readback + submit_and_wait() stalls completely!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4ROBuf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2WOBuf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16WOBuf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;   // MODE 0: F32 Q [count] | MODE 1: F32 scores [n_qh, n_blk_chunk, n_blk]
+    uint64_t dst_addr;   // MODE 0: FP16 Q [count] | MODE 1: U32 keep [n_qh, n_blk_chunk, k_keep]
+    uint     count;      // MODE 0: total float elems | MODE 1: n_blk
+    uint     n_blk_chunk;
+    uint     qb_off;
+    uint     k_keep;
+    uint     _pad0;
+    uint     _pad1;
+} pc; // 40 bytes
+
+#define MAX_NBLK 2048u
+shared float sSc[MAX_NBLK];
+shared uint  sKeep[MAX_NBLK];
+shared float sWarpMax[4];
+shared uint  sWarpIdx[4];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+
+    // ------------------------------------------------------------------------
+    // MODE 0: Vectorized F32 -> FP16 cast (4 floats -> 2x packed half2 / thread)
+    // Dispatch: gx = ceil(count / 512), gy = 1, gz = 1
+    // ------------------------------------------------------------------------
+    if (MODE == 0u) {
+        uint idx4 = gl_WorkGroupID.x * 128u + t;
+        uint base = idx4 * 4u;
+        if (base + 3u < pc.count) {
+            vec4 v = Vec4ROBuf(pc.src_addr).d[idx4];
+            v = clamp(v, vec4(-65504.0), vec4(65504.0));
+            Uvec2WOBuf(pc.dst_addr).d[idx4] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+        } else if (base < pc.count) {
+            F32ROBuf src = F32ROBuf(pc.src_addr);
+            U16WOBuf dst = U16WOBuf(pc.dst_addr);
+            for (uint i = base; i < pc.count; ++i) {
+                float x = clamp(src.d[i], -65504.0, 65504.0);
+                dst.d[i] = uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xFFFFu);
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // MODE 1: On-GPU deterministic Top-K block selection per (qb_local, qh)
+    // Dispatch: gx = n_blk_chunk, gy = n_qh, gz = 1, local_size_x = 128
+    // ------------------------------------------------------------------------
+    uint qb_local = gl_WorkGroupID.x;
+    uint qh       = gl_WorkGroupID.y;
+    uint n_blk    = pc.count;
+    uint k_keep   = pc.k_keep;
+    uint qb       = pc.qb_off + qb_local;
+    if (qb_local >= pc.n_blk_chunk || qb >= n_blk || k_keep == 0u) return;
+
+    U32Buf KEEP = U32Buf(pc.dst_addr);
+    uint keep_base = (qh * pc.n_blk_chunk + qb_local) * k_keep;
+
+    uint n_avail = qb + 1u;
+    if (n_avail <= k_keep) {
+        for (uint i = t; i < k_keep; i += 128u) {
+            KEEP.d[keep_base + i] = (i < n_avail) ? i : (qb + 1u);
+        }
+        return;
+    }
+
+    if (n_blk > MAX_NBLK) {
+        // Safe fallback (caller guards n_blk <= MAX_NBLK): keep sink + most recent blocks
+        for (uint i = t; i < k_keep; i += 128u) {
+            KEEP.d[keep_base + i] = (i == 0u) ? 0u : (qb - (k_keep - 1u - i));
+        }
+        return;
+    }
+
+    F32ROBuf SC = F32ROBuf(pc.src_addr);
+    uint sc_base = (qh * pc.n_blk_chunk + qb_local) * n_blk;
+
+    // Load candidate scores [1 .. qb-1] into LDS; exclude 0 and qb (always kept!) and > qb
+    for (uint kb = t; kb < n_blk; kb += 128u) {
+        float v = uintBitsToFloat(0xFF800000u); // -inf excluded
+        if (kb >= 1u && kb < qb) {
+            float raw = SC.d[sc_base + kb];
+            v = isnan(raw) ? -1e38 : raw;
+        }
+        sSc[kb] = v;
+    }
+    if (t == 0u) {
+        sKeep[0] = 0u;
+        if (qb != 0u && k_keep > 1u) {
+            sKeep[1] = qb;
+        }
+    }
+    barrier();
+
+    uint filled = (qb != 0u && k_keep > 1u) ? 2u : 1u;
+    uint warp   = t >> 5u;
+    uint lane   = t & 31u;
+    const float kNegInf = uintBitsToFloat(0xFF800000u);
+
+    for (uint step = filled; step < k_keep; ++step) {
+        float bestV = kNegInf;
+        uint  bestI = 0xFFFFFFFFu;
+        for (uint kb = t; kb < qb; kb += 128u) {
+            float v = sSc[kb];
+            if (v > bestV || (v == bestV && kb < bestI && v > kNegInf)) {
+                bestV = v;
+                bestI = kb;
+            }
+        }
+        // Subgroup reduction with deterministic smaller-index tie-break
+        [[unroll]] for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = subgroupShuffleXor(bestV, off);
+            uint  oi = subgroupShuffleXor(bestI, off);
+            if (ov > bestV || (ov == bestV && oi < bestI && ov > kNegInf)) {
+                bestV = ov;
+                bestI = oi;
+            }
+        }
+        if (lane == 0u) {
+            sWarpMax[warp] = bestV;
+            sWarpIdx[warp] = bestI;
+        }
+        barrier();
+        if (t == 0u) {
+            float gV = sWarpMax[0];
+            uint  gI = sWarpIdx[0];
+            [[unroll]] for (uint w = 1u; w < 4u; ++w) {
+                float ov = sWarpMax[w];
+                uint  oi = sWarpIdx[w];
+                if (ov > gV || (ov == gV && oi < gI && ov > kNegInf)) {
+                    gV = ov;
+                    gI = oi;
+                }
+            }
+            if (gI < qb) {
+                sKeep[step] = gI;
+                sSc[gI] = kNegInf;
+            } else {
+                sKeep[step] = qb + 1u;
+            }
+        }
+        barrier();
+    }
+
+    // Deterministic ascending sort on sKeep[0..k_keep-1] for coalesced sequential KV block reads
+    if (t == 0u) {
+        for (uint i = 1u; i < k_keep; ++i) {
+            uint key = sKeep[i];
+            int j = int(i) - 1;
+            while (j >= 0 && sKeep[j] > key) {
+                sKeep[j + 1] = sKeep[j];
+                --j;
+            }
+            sKeep[j + 1] = key;
+        }
+    }
+    barrier();
+
+    for (uint i = t; i < k_keep; i += 128u) {
+        KEEP.d[keep_base + i] = sKeep[i];
+    }
+}

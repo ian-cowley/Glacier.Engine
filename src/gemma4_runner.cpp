@@ -1095,7 +1095,10 @@ void Gemma4Runner::destroy_vulkan_resources() {
         rt_.destroy_pipeline(p_gemma4_attn_flash_512_);
         rt_.destroy_pipeline(p_gemma4_attn_flash_wmma_256_);
         rt_.destroy_pipeline(p_gemma4_attn_flash_wmma_512_);
+        rt_.destroy_pipeline(p_xattn_cast_);
         rt_.destroy_pipeline(p_xattn_score_);
+        rt_.destroy_pipeline(p_xattn_topk_);
+        rt_.destroy_pipeline(p_xattn_wmma_);
         rt_.destroy_pipeline(p_xattn_sparse_);
         rt_.destroy_pipeline(p_gemma4_tq3_pack_);
         rt_.destroy_pipeline(p_gemma4_ops_);
@@ -1397,9 +1400,15 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
             } else if (global_hd == 0u) {
                 std::fprintf(stderr, "[strix] XAttention: requested (keep=%.2f), but global head_dim not in {128, 512} — using dense attention\n", vk_xattn_keep_);
             } else {
+                p_xattn_cast_   = rt_.create_pipeline_from_file(sdir + "/xattn_prep.spv", sizeof(PcXAttnPrep), 32, {{0, 0u}}, &perr);
+                p_xattn_topk_   = rt_.create_pipeline_from_file(sdir + "/xattn_prep.spv", sizeof(PcXAttnPrep), 32, {{0, 1u}}, &perr);
                 p_xattn_score_  = rt_.create_pipeline_from_file(sdir + "/flash_xattn_tiled.spv", sizeof(PcXAttentionTiled), 32, {{0, 1u}, {1, global_hd}, {2, vk_xattn_stride_}}, &perr);
+                if (rt_.caps().has_coop_matrix_f16 && (global_hd == 256u || global_hd == 512u)) {
+                    p_xattn_wmma_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_xattn_wmma.spv", sizeof(PcGemma4AttnXAttnWmma), 32, {{0, global_hd == 256u ? 1u : 0u}}, &perr);
+                }
                 p_xattn_sparse_ = rt_.create_pipeline_from_file(sdir + "/flash_xattn_tiled.spv", sizeof(PcXAttentionTiled), 32, {{0, 2u}, {1, global_hd}, {2, vk_xattn_stride_}}, &perr);
-                if (p_xattn_score_.valid() && p_xattn_sparse_.valid()) {
+                if (p_xattn_cast_.valid() && p_xattn_topk_.valid() && p_xattn_score_.valid() &&
+                    (p_xattn_wmma_.valid() || p_xattn_sparse_.valid())) {
                     vk_xattn_hd_ = global_hd;
                 } else {
                     std::fprintf(stderr, "[strix] XAttention: shader load failed (%s) — using dense attention\n", perr.c_str());
@@ -1910,22 +1919,23 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
             vk_lean_ml_ = vk_scratch_arena_.alloc_zeroed(kMaxLeanTasks * 2ULL * sizeof(float), 256);
             vk_lean_attn_active_ = vk_lean_o_.valid() && vk_lean_ml_.valid();
         }
-        if (vk_xattn_hd_ > 0u && p_xattn_score_.valid() && p_xattn_sparse_.valid() && cfg.kv_fp16 && !cfg.kv_turboquant) {
+        if (vk_xattn_hd_ > 0u && p_xattn_cast_.valid() && p_xattn_topk_.valid() && p_xattn_score_.valid() &&
+            (p_xattn_wmma_.valid() || p_xattn_sparse_.valid()) && cfg.kv_fp16 && !cfg.kv_turboquant) {
             const uint32_t max_blk_chunk = static_cast<uint32_t>((max_b + 63ULL) / 64ULL);
-            vk_xattn_max_n_blk_ = static_cast<uint32_t>((std::max(cfg.max_seq_len, 4096) + 63) / 64);
+            vk_xattn_max_n_blk_ = std::min<uint32_t>(2048u, static_cast<uint32_t>((std::max(cfg.max_seq_len, 4096) + 63) / 64));
             const size_t q16_bytes   = max_b * static_cast<size_t>(cfg.n_heads) * static_cast<size_t>(vk_xattn_hd_) * sizeof(uint16_t);
             const size_t score_bytes = static_cast<size_t>(cfg.n_heads) * max_blk_chunk * vk_xattn_max_n_blk_ * sizeof(float);
             const size_t keep_bytes  = static_cast<size_t>(cfg.n_heads) * max_blk_chunk * vk_xattn_max_n_blk_ * sizeof(uint32_t);
-            vk_q_fp16_host_       = vk_host_arena_.alloc_zeroed(q16_bytes, 256);
-            vk_xattn_scores_host_ = vk_host_arena_.alloc_zeroed(score_bytes, 256);
-            vk_xattn_keep_host_   = vk_host_arena_.alloc_zeroed(keep_bytes, 256);
-            vk_xattn_ready_ = vk_q_fp16_host_.valid() && vk_xattn_scores_host_.valid() && vk_xattn_keep_host_.valid() &&
-                              (vk_q_.host_ptr != nullptr);
+            vk_q_fp16_           = vk_scratch_arena_.alloc_zeroed(q16_bytes, 256);
+            vk_xattn_scores_buf_ = vk_scratch_arena_.alloc_zeroed(score_bytes, 256);
+            vk_xattn_keep_buf_   = vk_scratch_arena_.alloc_zeroed(keep_bytes, 256);
+            vk_xattn_ready_      = vk_q_fp16_.valid() && vk_xattn_scores_buf_.valid() && vk_xattn_keep_buf_.valid();
             if (vk_xattn_ready_) {
-                std::printf("[strix] XAttention active: keep=%.2f stride=%u HD=%u max_blk=%u (global FP16 KV prefill, T>=4096)\n",
+                std::printf("[strix] XAttention active (100%% on-GPU, %s): keep=%.2f stride=%u HD=%u max_blk=%u (global FP16 KV prefill, T>=4096)\n",
+                            p_xattn_wmma_.valid() ? "KHR_coopmat WMMA" : "scalar fallback",
                             vk_xattn_keep_, vk_xattn_stride_, vk_xattn_hd_, vk_xattn_max_n_blk_);
             } else {
-                std::fprintf(stderr, "[strix] XAttention: scratch unavailable or non-UMA Q buffer — using dense attention\n");
+                std::fprintf(stderr, "[strix] XAttention: scratch allocation failed — using dense attention\n");
             }
         }
 
@@ -6096,43 +6106,42 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             const uint32_t qb_off      = static_cast<uint32_t>(cur_base_pos) / 64u;
             const uint32_t n_blk_chunk = n_blk_xattn - qb_off;
             const uint32_t k_keep      = compute_xattention_k_keep(n_blk_xattn, vk_xattn_keep_);
-            // Flush Q + K/V cache writes so host can pack Q->FP16 and read compact score tile
-            rt_.cmd_barrier_host_read(vk_cb_);
-            rt_.end_cmd(vk_cb_);
-            rt_.submit_and_wait(vk_cb_);
+            const uint32_t q_elems     = cur_u_batch * n_heads * vk_xattn_hd_;
 
-            const size_t q_elems = static_cast<size_t>(cur_u_batch) * n_heads * vk_xattn_hd_;
-            const auto* q_src = static_cast<const float*>(vk_q_.host_ptr);
-            auto* q_dst = static_cast<uint16_t*>(vk_q_fp16_host_.host_ptr);
-            for (size_t qi = 0; qi < q_elems; ++qi) q_dst[qi] = fp32_to_fp16_rn(q_src[qi]);
+            // 100% on-GPU zero-stall XAttention pipeline inside the current command buffer:
+            //   1. F32 -> FP16 Q cast (eliminates 16.8 MB uncached WC CPU read!)
+            //   2. Tiled antidiagonal block scorer (MODE=1)
+            //   3. Deterministic on-GPU Top-K block selection (eliminates 2x submit_and_wait()!)
+            //   4. KHR_coopmat WMMA sparse block-list FlashAttention-2 (scalar fallback if no coopmat)
+            PcXAttnPrep pc_cast{vk_q_.bda, vk_q_fp16_.bda, q_elems, 0u, 0u, 0u, 0u, 0u};
+            rt_.cmd_dispatch(vk_cb_, p_xattn_cast_, &pc_cast, sizeof(pc_cast), (q_elems + 511u) / 512u, 1u, 1u);
+            rt_.cmd_barrier_compute(vk_cb_);
 
             PcXAttentionTiled pcx{
-                vk_q_fp16_host_.bda, kv_src.vk_k_cache.bda, kv_src.vk_v_cache.bda,
-                vk_attn_out_.bda, vk_xattn_scores_host_.bda, vk_xattn_keep_host_.bda,
+                vk_q_fp16_.bda, kv_src.vk_k_cache.bda, kv_src.vk_v_cache.bda,
+                vk_attn_out_.bda, vk_xattn_scores_buf_.bda, vk_xattn_keep_buf_.bda,
                 total_t_xattn, n_heads, static_cast<uint32_t>(kv_src.n_kv_heads),
                 n_blk_xattn, k_keep, 1.0f, static_cast<uint32_t>(cur_base_pos), qb_off
             };
-            rt_.begin_cmd(vk_cb_, true);
-            rt_.cmd_barrier_transfer_to_compute(vk_cb_);
             rt_.cmd_dispatch(vk_cb_, p_xattn_score_, &pcx, sizeof(pcx), (n_blk_xattn + 15u) / 16u, n_blk_chunk, n_heads);
-            rt_.cmd_barrier_host_read(vk_cb_);
-            rt_.end_cmd(vk_cb_);
-            rt_.submit_and_wait(vk_cb_);
+            rt_.cmd_barrier_compute(vk_cb_);
 
-            const auto* sc_ptr = static_cast<const float*>(vk_xattn_scores_host_.host_ptr);
-            auto* kp_ptr = static_cast<uint32_t*>(vk_xattn_keep_host_.host_ptr);
-            for (uint32_t qh = 0; qh < n_heads; ++qh) {
-                for (uint32_t qbl = 0; qbl < n_blk_chunk; ++qbl) {
-                    select_xattention_keep_blocks(
-                        sc_ptr + (static_cast<size_t>(qh) * n_blk_chunk + qbl) * n_blk_xattn,
-                        qb_off + qbl, k_keep,
-                        kp_ptr + (static_cast<size_t>(qh) * n_blk_chunk + qbl) * k_keep);
-                }
+            PcXAttnPrep pc_topk{vk_xattn_scores_buf_.bda, vk_xattn_keep_buf_.bda, n_blk_xattn, n_blk_chunk, qb_off, k_keep, 0u, 0u};
+            rt_.cmd_dispatch(vk_cb_, p_xattn_topk_, &pc_topk, sizeof(pc_topk), n_blk_chunk, n_heads, 1u);
+            rt_.cmd_barrier_compute(vk_cb_);
+
+            if (p_xattn_wmma_.valid()) {
+                PcGemma4AttnXAttnWmma pcw{
+                    vk_q_.bda, kv_src.vk_k_cache.bda, kv_src.vk_v_cache.bda,
+                    vk_attn_out_.bda, vk_xattn_keep_buf_.bda,
+                    n_heads, static_cast<uint32_t>(kv_src.n_kv_heads),
+                    static_cast<uint32_t>(cur_base_pos), cur_u_batch,
+                    n_blk_xattn, qb_off, k_keep, 1.0f, cfg.attn_logit_softcapping, 0u
+                };
+                rt_.cmd_dispatch(vk_cb_, p_xattn_wmma_, &pcw, sizeof(pcw), (cur_u_batch + 31u) / 32u, n_heads, 1u);
+            } else {
+                rt_.cmd_dispatch(vk_cb_, p_xattn_sparse_, &pcx, sizeof(pcx), (cur_u_batch + 3u) / 4u, 1u, n_heads);
             }
-
-            rt_.begin_cmd(vk_cb_, true);
-            rt_.cmd_barrier_transfer_to_compute(vk_cb_);
-            rt_.cmd_dispatch(vk_cb_, p_xattn_sparse_, &pcx, sizeof(pcx), (cur_u_batch + 3u) / 4u, 1u, n_heads);
             ++vk_xattn_dispatches_;
         } else {
             dispatch_gemma4_attn_vk(

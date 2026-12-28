@@ -39,6 +39,37 @@ struct PcXAttentionTiled {
 };
 static_assert(sizeof(PcXAttentionTiled) == 80, "PcXAttentionTiled must match flash_xattn_tiled.comp");
 
+struct PcXAttnPrep {
+    uint64_t src_addr;    // MODE 0: F32 Q | MODE 1: F32 scores [n_qh, n_blk_chunk, n_blk]
+    uint64_t dst_addr;    // MODE 0: FP16 Q | MODE 1: U32 keep [n_qh, n_blk_chunk, k_keep]
+    uint32_t count;       // MODE 0: float element count | MODE 1: n_blk
+    uint32_t n_blk_chunk;
+    uint32_t qb_off;
+    uint32_t k_keep;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+static_assert(sizeof(PcXAttnPrep) == 40, "PcXAttnPrep must match xattn_prep.comp");
+
+struct PcGemma4AttnXAttnWmma {
+    uint64_t q_addr;       // [batch, n_heads, head_dim] F32
+    uint64_t k_cache_addr; // [T, n_kv_heads, head_dim] FP16
+    uint64_t v_cache_addr; // [T, n_kv_heads, head_dim] FP16
+    uint64_t out_addr;     // [batch, n_heads, head_dim] F32
+    uint64_t keep_addr;    // [n_heads, n_blk_chunk, k_keep] uint32
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t base_pos;     // multiple of 64
+    uint32_t batch;
+    uint32_t n_blk;
+    uint32_t qb_off;
+    uint32_t k_keep;
+    float    attn_scale;
+    float    softcap;
+    uint32_t _pad0;
+};
+static_assert(sizeof(PcGemma4AttnXAttnWmma) == 80, "PcGemma4AttnXAttnWmma must match gemma4_attn_xattn_wmma.comp");
+
 inline uint32_t compute_xattention_k_keep(uint32_t n_blk, float keep_ratio) noexcept {
     if (n_blk == 0u) return 0u;
     const float r = std::clamp(keep_ratio, 0.05f, 1.0f);
