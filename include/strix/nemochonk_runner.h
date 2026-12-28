@@ -351,6 +351,12 @@ public:
     // Workstream A & B: Tiered ExpertMemoryManager & ISpeculativeDrafter / DraftTree hooks
     ExpertMemoryManager& expert_memory_manager() { return expert_mgr_; }
     const ExpertMemoryManager& expert_memory_manager() const { return expert_mgr_; }
+    ExpertMemoryManager& expert_memory_manager_lo() { return expert_mgr_lo_; }
+    const ExpertMemoryManager& expert_memory_manager_lo() const { return expert_mgr_lo_; }
+    using SlotPoolPlan = strix::nemochonk::NemochonkSlotPoolPlan;
+    static SlotPoolPlan compute_slot_pool_plan(const std::vector<uint32_t>& layer_strides,
+                                               uint32_t experts_per_layer);
+    const SlotPoolPlan& slot_pool_plan() const { return slot_pool_plan_; }
     SpeculativeTargetView target_view(bool use_shortlist = false) const;
     ISpeculativeDrafter* active_drafter() const { return active_drafter_; }
     void set_active_drafter(ISpeculativeDrafter* drafter) { active_drafter_ = drafter; }
@@ -396,6 +402,7 @@ private:
     bool record_single_cb(std::string* err);
     void run_cpu_moe_fallback(int32_t layer_idx, int32_t batch);
     bool resolve_or_cpu_split_moe(int32_t layer_idx, int32_t batch);
+    ExpertMemoryManager& expert_mgr_for_layer(uint32_t layer_idx);
     void sync_mirror_scratch(Qwen4Scratch& mirror_scratch);
 
     // Inline Nemochonk shader dispatch helpers
@@ -503,7 +510,9 @@ private:
     GgufArchive          gguf_;
     std::string          core_gguf_path_;
 
-    ExpertMemoryManager  expert_mgr_{};
+    ExpertMemoryManager  expert_mgr_{};    // Bucket 0 (hi stride, e.g. 2.75 bpw = 2,162,688 B)
+    ExpertMemoryManager  expert_mgr_lo_{}; // Bucket 1 (lo stride, e.g. 2.25 bpw = 1,769,472 B)
+    SlotPoolPlan         slot_pool_plan_{};
     ISpeculativeDrafter* active_drafter_ = nullptr;
     PromptLookupDrafter  lookup_drafter_{};
 };

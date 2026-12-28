@@ -50,10 +50,11 @@ namespace strix {
 // eliminating descriptor set updates and binding overhead on the hot path.
 struct VkBufferRef {
     VkBuffer       buffer       = VK_NULL_HANDLE;
-    VkDeviceMemory memory       = VK_NULL_HANDLE;
-    uint64_t       bda          = 0;        // 64-bit GPU virtual address (base + offset)
-    void*          host_ptr     = nullptr;  // Persistently mapped CPU pointer (UMA zero-copy)
-    size_t         size         = 0;
+    VkDeviceMemory memory            = VK_NULL_HANDLE;
+    uint64_t       bda               = 0;        // 64-bit GPU virtual address (base + offset)
+    void*          host_ptr          = nullptr;  // Persistently mapped CPU pointer (UMA zero-copy)
+    void*          imported_host_ptr = nullptr;  // Non-null when backed by VK_EXT_external_memory_host
+    size_t         size              = 0;
     size_t         offset       = 0;        // Offset within slab when is_suballoc == true
     uint32_t       mem_type_idx = 0;
     bool           is_suballoc  = false;
@@ -206,9 +207,14 @@ struct VkCapabilities {
     bool        has_coop_matrix           = false;
     bool        has_coop_matrix_f16       = false;
     bool        has_coop_matrix_i8        = false;
-    bool        has_timeline_semaphore    = false;
+    bool        has_timeline_semaphore       = false;
     bool        has_dedicated_transfer_queue = false;
-    uint32_t    driver_id                 = 0;
+    bool        has_host_cached_mem_type     = false;
+    bool        has_ext_external_memory_host = false;
+    bool        ext_host_coherent_verified   = false;
+    uint64_t    min_imported_host_ptr_align  = 4096;
+    uint32_t    ext_host_mem_type_idx        = UINT32_MAX;
+    uint32_t    driver_id                    = 0;
     std::string driver_name;
     bool        is_layered_dozen          = false;
 };
@@ -382,6 +388,8 @@ public:
 
 private:
     bool ensure_transfer_resources(size_t min_staging_bytes);
+    bool verify_ext_host_coherency();
+    VkBufferRef alloc_imported_host_buffer(size_t alloc_sz);
 
     VkInstance                       instance_   = VK_NULL_HANDLE;
     VkPhysicalDevice                 phys_dev_   = VK_NULL_HANDLE;

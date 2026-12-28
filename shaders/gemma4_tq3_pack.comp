@@ -37,8 +37,7 @@ layout(push_constant) uniform PC {
     uint     swa_cap;         // 0 = linear, >0 = ring capacity
     uint     base_pos;        // starting sequence position
     uint     sub_op;          // 0 = scatter, 1 = commit
-    uint     _pad0;
-    uint     _pad1;
+    uint64_t k_mean_addr;     // optional [n_kv_heads, head_dim] F32 per-head Key mean for centering (0 = disabled)
 } pc;
 
 shared float sBuf[512];
@@ -138,14 +137,19 @@ void main() {
     U32Buf   VD = U32Buf(pc.v_dst_addr);
 
     // ========================================================================
-    // 1. Pack Key K: Pi_1(k) -> 2-bit Lloyd-Max + Pi_2(r) -> 1-bit QJL sign
+    // 1. Pack Key K: optional per-head mean centering -> Pi_1(k) -> 2-bit Lloyd-Max + Pi_2(r) -> 1-bit QJL sign
     // ========================================================================
     uint seedK1 = 0x9E3779B9u ^ (kvh * 0x85EBCA6Bu);
     uint seedK2 = 0x517CC1B7u ^ (kvh * 0xC2B2AE35u);
+    bool useKMean = (pc.k_mean_addr != 0ul);
+    uint kMeanOff = kvh * hd;
 
     float ssK = 0.0;
     for (uint d = t; d < hd; d += 128u) {
         float x = KS.d[srcOff + d];
+        if (useKMean) {
+            x -= F32ROBuf(pc.k_mean_addr).d[kMeanOff + d];
+        }
         ssK += x * x;
         sBuf[d] = x * rademacherSign(seedK1, d);
     }

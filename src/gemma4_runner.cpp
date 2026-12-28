@@ -201,8 +201,7 @@ struct PcGemma4Tq3Pack {
     uint32_t swa_cap;
     uint32_t base_pos;
     uint32_t sub_op;
-    uint32_t _pad0;
-    uint32_t _pad1;
+    uint64_t k_mean_addr; // optional [n_kv_heads, head_dim] F32 per-head Key mean for centering (0 = disabled)
 };
 struct PcGemma4AttnLean {
     uint64_t q_addr;
@@ -5597,7 +5596,7 @@ bool Gemma4Runner::commit_verify_path_vulkan(const int32_t* accept_nodes,
                 static_cast<uint32_t>(n_accept),
                 swa_cap,
                 static_cast<uint32_t>(start_pos),
-                1u, 0u, 0u
+                1u, 0ULL
             };
             rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
                              static_cast<uint32_t>(n_accept) * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
@@ -5746,7 +5745,7 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 PcGemma4Tq3Pack pcq{
                     kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
                     static_cast<uint32_t>(kv.n_kv_heads), static_cast<uint32_t>(kv.head_dim),
-                    u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0u, 0u, 0u
+                    u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0u, 0ULL
                 };
                 rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
                                  u_batch * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
@@ -5898,7 +5897,7 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                     PcGemma4Tq3Pack pcq{
                         vk_k_.bda, vk_v_.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
                         n_kv_heads, head_dim, cur_u_batch, swa_cap, static_cast<uint32_t>(cur_base_pos),
-                        0u, 0u, 0u
+                        0u, 0ULL
                     };
                     rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq), cur_u_batch * n_kv_heads, 1u, 1u);
                 } else {
