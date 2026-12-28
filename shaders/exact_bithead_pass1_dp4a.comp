@@ -1,0 +1,129 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// ExactBitHead Pass 1 — Wave32 DP4A (M=32 Outlier-Channel Split, b_hi=4 MSB, Certified CS_1):
+//   Packed row layout (2,342 B/row for K=4096 vs 4,352 B/row Q8_0 = 0.5381x DRAM):
+//     - w_hi[V, K/2]:   2,048 B (4-bit unsigned MSB nibbles in [0..15]; q_hi = msb*16 - 120.5)
+//     - scales[V, 128]:   256 B (exact original Q8_0 fp16 scales)
+//     - w_out[V, 32]:      32 B (exact original Q8_0 int8 weights for the 32 fixed sink channels)
+//     - r_i[V]:             2 B (fp16 ceil-rounded ||w_exact - w_hi||_2 on tame channels)
+//     - r_whi[V]:           2 B (fp16 ceil-rounded ||w_hi||_2 on tame channels, certifies Q8_1 x err)
+//
+//   Per-token pre-quantized activation (computed once on host/GPU, ~3 KB, 100% L1-resident):
+//     - xq_even[nb32 * 4]: int8x4 packed [x0,x2,x4,x6] per 8-elem group (matches pk & 0x0F0F0F0F)
+//     - xq_odd[nb32 * 4]:  int8x4 packed [x1,x3,x5,x7] per 8-elem group (matches (pk>>4) & 0x0F0F0F0F)
+//     - xds[nb32]:         vec2(xd * 16.0, xd * (-120.5) * sum(xq))
+//     - x_out[32]:         exact float32 h[out_idx[0..31]]
+//     - out_blk[32]:       uint32 block index (out_idx[m] >> 5)
+//
+//   Algebraic identity (exact inside int32, msb in [0..15] non-negative signed int8):
+//     dot(q_hi, x_hat) = xd * (16 * dot(msb, xq) - 120.5 * sum(xq))
+//   Certified error bound (triangle inequality + Cauchy-Schwarz, 0 violations):
+//     eb = r_i * ||x_tame||_2 + r_whi * ||x_tame - x_hat||_2 + eps
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer UVec4Buf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer IVec4Buf { ivec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32WOBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t whi_addr;     // [V, nb32] uvec4 (4 uint32 = 16B per 32 weights)
+    uint64_t sc_addr;      // [V, nb32] uint16 fp16 scales
+    uint64_t wout_addr;    // [V, 32] int8 (8 uint32 per row)
+    uint64_t ri_addr;      // [V] uint16 fp16 ceil ||D_tame||_2
+    uint64_t rwhi_addr;    // [V] uint16 fp16 ceil ||W_hi_tame||_2
+    uint64_t xqe_addr;     // [nb32] ivec4 even-indexed int8x4
+    uint64_t xqo_addr;     // [nb32] ivec4 odd-indexed int8x4
+    uint64_t xds_addr;     // [nb32] vec2(xd * 16.0, xd * -120.5 * sum_xq)
+    uint64_t xout_addr;    // [32] float32
+    uint64_t oblk_addr;    // [32] uint32 block indices of outliers
+    uint64_t u_addr;       // [V] float32 certified upper bound (write-only; z_hi skipped!)
+    uint64_t wg_val_addr;  // [n_wg] float32 best z_hi per WG (Pass 2 seed)
+    uint64_t wg_id_addr;   // [n_wg] uint32 best row per WG
+    float    h_tame_norm;  // ||x_tame||_2
+    float    h_err_norm;   // ||x_tame - x_hat||_2
+    uint     K;
+    uint     N;
+} pc;
+
+shared float sV[4];
+shared uint  sI[4];
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    uint wgId = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint row  = wgId * 4u + warp;
+
+    float my_zhi = -3.402823466e+38;
+    uint  my_id  = 0xFFFFFFFFu;
+
+    if (row < pc.N) {
+        uint nb32 = pc.K >> 5;
+        UVec4Buf WHI  = UVec4Buf(pc.whi_addr + uint64_t(row) * uint64_t(nb32) * 16ul);
+        U16Buf   SC   = U16Buf(pc.sc_addr + uint64_t(row) * uint64_t(nb32) * 2ul);
+        U32Buf   WOUT = U32Buf(pc.wout_addr + uint64_t(row) * 32ul);
+        IVec4Buf XQE  = IVec4Buf(pc.xqe_addr);
+        IVec4Buf XQO  = IVec4Buf(pc.xqo_addr);
+        Vec2Buf  XDS  = Vec2Buf(pc.xds_addr);
+        F32ROBuf XO   = F32ROBuf(pc.xout_addr);
+        U32Buf   OBLK = U32Buf(pc.oblk_addr);
+
+        float acc = 0.0;
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uvec4 pk = WHI.d[blk];
+            ivec4 xe = XQE.d[blk];
+            ivec4 xo = XQO.d[blk];
+            int isum = 0;
+            isum = dotPacked4x8EXT(int(pk.x & 0x0F0F0F0Fu), xe.x);
+            isum += dotPacked4x8EXT(int((pk.x >> 4) & 0x0F0F0F0Fu), xo.x);
+            isum += dotPacked4x8EXT(int(pk.y & 0x0F0F0F0Fu), xe.y);
+            isum += dotPacked4x8EXT(int((pk.y >> 4) & 0x0F0F0F0Fu), xo.y);
+            isum += dotPacked4x8EXT(int(pk.z & 0x0F0F0F0Fu), xe.z);
+            isum += dotPacked4x8EXT(int((pk.z >> 4) & 0x0F0F0F0Fu), xo.z);
+            isum += dotPacked4x8EXT(int(pk.w & 0x0F0F0F0Fu), xe.w);
+            isum += dotPacked4x8EXT(int((pk.w >> 4) & 0x0F0F0F0Fu), xo.w);
+            float wd = unpackHalf2x16(uint(SC.d[blk])).x;
+            vec2 ds = XDS.d[blk];
+            acc = fma(wd, fma(float(isum), ds.x, ds.y), acc);
+        }
+
+        // Exact 32 outlier channels (1 channel per lane)
+        uint ow = WOUT.d[lane >> 2];
+        int  ov = bitfieldExtract(int(ow), int((lane & 3u) * 8u), 8);
+        float od = unpackHalf2x16(uint(SC.d[OBLK.d[lane]])).x;
+        acc = fma(od * float(ov), XO.d[lane], acc);
+
+        float zhi = subgroupAdd(acc);
+        if (lane == 0u) {
+            float ri   = unpackHalf2x16(uint(U16Buf(pc.ri_addr).d[row])).x;
+            float rwhi = unpackHalf2x16(uint(U16Buf(pc.rwhi_addr).d[row])).x;
+            float eb = (ri * pc.h_tame_norm + rwhi * pc.h_err_norm) * 1.00002 + 0.0002;
+            F32Buf(pc.u_addr).d[row] = zhi + eb;
+            my_zhi = zhi;
+            my_id  = row;
+        }
+    }
+
+    if (lane == 0u) { sV[warp] = my_zhi; sI[warp] = my_id; }
+    barrier();
+    if (tid == 0u && wgId < ((pc.N + 3u) >> 2)) {
+        float bv = sV[0]; uint bi = sI[0];
+        for (uint w = 1u; w < 4u; ++w) {
+            if (sV[w] > bv) { bv = sV[w]; bi = sI[w]; }
+        }
+        F32Buf(pc.wg_val_addr).d[wgId] = bv;
+        U32WOBuf(pc.wg_id_addr).d[wgId] = bi;
+    }
+}

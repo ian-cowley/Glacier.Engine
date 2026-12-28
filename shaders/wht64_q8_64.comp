@@ -1,0 +1,87 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Zero-barrier Wave32 register-only orthonormal WHT-64 + fused Q8_64 activation packer
+// for STRIXE2 HTQ2-LUT256-DP4A ({-127, -38, +38, +127} * (1.5104176 / 127.0)).
+//
+// Packed output layout inside `dst_addr`:
+//   - Offset 0:                int8_t q8[total_blocks * 64]   (16-byte aligned for uvec4 LDG!)
+//   - Offset sc_offset_bytes:  float  sc[total_blocks]        (pre-multiplied by kInvLutScale = 1.5104176 / 127.0)
+//
+// Dispatch: gx = ceil(total_blocks / 4), gy = 1, gz = 1, local_size_x = 128 (Wave32 = 4 blocks/WG).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32WOBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WOBuf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;         // float [total_blocks * 64]
+    uint64_t dst_addr;         // packed Q8_64 buffer (q8 plane at 0, sc plane at sc_offset_bytes)
+    uint     total_blocks;     // total 64-element blocks across all rows
+    uint     sc_offset_bytes;  // byte offset of float sc[total_blocks] from dst_addr (multiple of 16)
+} pc;
+
+const float HTQ2_INV_LUT_SCALE = 1.5104176 / 127.0;
+
+void main() {
+    uint t    = gl_LocalInvocationID.x;
+    uint warp = t >> 5;
+    uint lane = t & 31u;
+    uint blk  = gl_WorkGroupID.x * 4u + warp;
+    if (blk >= pc.total_blocks) return;
+
+    uint base = blk * 64u;
+    F32ROBuf X = F32ROBuf(pc.src_addr);
+
+    float a = X.d[base + lane];
+    float b = X.d[base + lane + 32u];
+
+    // Stride 32 (in-lane)
+    float t0 = a + b;
+    float t1 = a - b;
+    a = t0;
+    b = t1;
+
+    // Strides 1, 2, 4, 8, 16 (pure Wave32 shuffles, zero LDS, zero barriers)
+    [[unroll]] for (uint s = 1u; s < 32u; s <<= 1u) {
+        float oa = subgroupShuffleXor(a, s);
+        float ob = subgroupShuffleXor(b, s);
+        bool lo = (lane & s) == 0u;
+        a = lo ? (a + oa) : (oa - a);
+        b = lo ? (b + ob) : (ob - b);
+    }
+
+    a *= 0.125;
+    b *= 0.125;
+
+    // Single Q8_64 group absmax across all 64 rotated elements
+    float m = subgroupMax(max(abs(a), abs(b)));
+    float inv_m = (m > 0.0) ? (127.0 / m) : 0.0;
+
+    uint qa0 = uint(clamp(int(roundEven(a * inv_m)), -127, 127)) & 0xFFu;
+    uint qa1 = subgroupShuffleXor(qa0, 1u);
+    uint qa2 = subgroupShuffleXor(qa0, 2u);
+    uint qa3 = subgroupShuffleXor(qa1, 2u);
+
+    uint qb0 = uint(clamp(int(roundEven(b * inv_m)), -127, 127)) & 0xFFu;
+    uint qb1 = subgroupShuffleXor(qb0, 1u);
+    uint qb2 = subgroupShuffleXor(qb0, 2u);
+    uint qb3 = subgroupShuffleXor(qb1, 2u);
+
+    U32WOBuf Q8 = U32WOBuf(pc.dst_addr);
+    if ((lane & 3u) == 0u) {
+        uint wbase = blk * 16u + (lane >> 2u);
+        Q8.d[wbase]      = qa0 | (qa1 << 8u) | (qa2 << 16u) | (qa3 << 24u);
+        Q8.d[wbase + 8u] = qb0 | (qb1 << 8u) | (qb2 << 16u) | (qb3 << 24u);
+    }
+    if (lane == 0u) {
+        F32WOBuf SC = F32WOBuf(pc.dst_addr + uint64_t(pc.sc_offset_bytes));
+        SC.d[blk] = (m * (1.0 / 127.0)) * HTQ2_INV_LUT_SCALE;
+    }
+}

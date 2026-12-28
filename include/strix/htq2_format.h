@@ -1055,7 +1055,7 @@ struct PcHtq2Swiglu {
     uint32_t K;
     uint32_t N;
     uint32_t num_groups;
-    uint32_t _pad0;
+    uint32_t q8_sc_offset_bytes;
     float    swiglu_limit;
     uint32_t _pad1;
 };
@@ -1070,7 +1070,7 @@ struct PcHtq2Down {
     uint32_t K;
     uint32_t N;
     uint32_t num_groups;
-    uint32_t _pad;
+    uint32_t q8_sc_offset_bytes;
 };
 static_assert(sizeof(PcHtq2Down) == 56, "PcHtq2Down must match GLSL std430 layout (56 B)");
 

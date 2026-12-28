@@ -486,9 +486,12 @@ struct VkKernelDispatch::Impl {
     VkComputePipeline lm_head_extrema_s2;
     VkComputePipeline argmax;
     VkComputePipeline fwht;
+    VkComputePipeline wht64_q8_64;
     VkComputePipeline flatquant_kronecker;
     VkComputePipeline htq2_moe_swiglu;
+    VkComputePipeline htq2_moe_swiglu_dp4a;
     VkComputePipeline htq2_moe_down;
+    VkComputePipeline htq2_moe_down_dp4a;
     VkComputePipeline htq2_moe_combine;
     uint32_t          htq2_rows_per_wg = 4u;
 
@@ -601,8 +604,9 @@ struct VkKernelDispatch::Impl {
         moe_down_single.clear();
         for (auto& kv : moe_slab_pipes) d(kv.second);
         moe_slab_pipes.clear();
-        d(lm_head_shortlist); d(argmax); d(fwht);
-        d(flatquant_kronecker); d(htq2_moe_swiglu); d(htq2_moe_down); d(htq2_moe_combine);
+        d(lm_head_shortlist); d(argmax); d(fwht); d(wht64_q8_64);
+        d(flatquant_kronecker); d(htq2_moe_swiglu); d(htq2_moe_swiglu_dp4a);
+        d(htq2_moe_down); d(htq2_moe_down_dp4a); d(htq2_moe_combine);
     }
 };
 
@@ -766,9 +770,17 @@ bool VkKernelDispatch::init(VkRuntime* rt, const std::string& shader_dir, std::s
     const uint32_t htq2_eff_sg = (htq2_req_sg == 32u) ? 32u : std::max(1u, caps.subgroup_size);
     I.htq2_rows_per_wg = std::max(1u, 128u / htq2_eff_sg);
     if (!I.load_pipe(I.flatquant_kronecker, "flatquant_kronecker", sizeof(PcFlatQuantKronecker), sg, {}, err)) return false;
-    if (!I.load_pipe(I.htq2_moe_swiglu,     "htq2_moe_swiglu",     sizeof(PcHtq2Swiglu),         htq2_req_sg, {}, err)) return false;
-    if (!I.load_pipe(I.htq2_moe_down,       "htq2_moe_down",       sizeof(PcHtq2Down),           htq2_req_sg, {}, err)) return false;
+    if (!I.load_pipe(I.htq2_moe_swiglu,     "htq2_moe_swiglu",     sizeof(PcHtq2Swiglu),         htq2_req_sg, {{0, 0u}}, err)) return false;
+    if (!I.load_pipe(I.htq2_moe_down,       "htq2_moe_down",       sizeof(PcHtq2Down),           htq2_req_sg, {{0, 0u}}, err)) return false;
     if (!I.load_pipe(I.htq2_moe_combine,    "htq2_moe_combine",    sizeof(PcHtq2Combine),        0u, {}, err)) return false;
+    // Optional HTQ2-LUT256-DP4A fast path (1 KiB LDS {-127,-38,+38,+127} + uvec4 16B + dotPacked4x8EXT).
+    if (caps.has_dp4a && htq2_req_sg == 32u) {
+        std::string dp4a_err;
+        struct PcWht64Q8 { uint64_t src_addr; uint64_t dst_addr; uint32_t total_blocks; uint32_t sc_offset_bytes; };
+        (void)I.load_pipe(I.wht64_q8_64,          "wht64_q8_64",     sizeof(PcWht64Q8),    32u, {},        &dp4a_err);
+        (void)I.load_pipe(I.htq2_moe_swiglu_dp4a, "htq2_moe_swiglu", sizeof(PcHtq2Swiglu), 32u, {{0, 1u}}, &dp4a_err);
+        (void)I.load_pipe(I.htq2_moe_down_dp4a,   "htq2_moe_down",   sizeof(PcHtq2Down),   32u, {{0, 1u}}, &dp4a_err);
+    }
 
     return true;
 }
@@ -2187,8 +2199,22 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     }
     rt->cmd_barrier_compute(cb);
 
-    // 2. In-place WHT-64 on sc.htq2_x_rot [batch, D]
-    cmd_fwht(cb, sc.htq2_x_rot.bda, 64u, batch * D);
+    const bool use_htq2_dp4a = impl_->wht64_q8_64.valid() &&
+                               impl_->htq2_moe_swiglu_dp4a.valid() &&
+                               impl_->htq2_moe_down_dp4a.valid() &&
+                               sc.htq2_x_q8.valid() &&
+                               ((D & 63u) == 0u) && ((F & 63u) == 0u);
+    struct PcWht64Q8 { uint64_t src_addr; uint64_t dst_addr; uint32_t total_blocks; uint32_t sc_offset_bytes; };
+
+    // 2. WHT-64 (+ fused Q8_64 when HTQ2-DP4A is active) on sc.htq2_x_rot [batch, D]
+    const uint32_t x_sc_off = (batch * D + 255u) & ~255u;
+    if (use_htq2_dp4a) {
+        const uint32_t x_blks = (batch * D) / 64u;
+        PcWht64Q8 pw{sc.htq2_x_rot.bda, sc.htq2_x_q8.bda, x_blks, x_sc_off};
+        rt->cmd_dispatch(cb, impl_->wht64_q8_64, &pw, sizeof(pw), (x_blks + 3u) / 4u, 1u, 1u);
+    } else {
+        cmd_fwht(cb, sc.htq2_x_rot.bda, 64u, batch * D);
+    }
     rt->cmd_barrier_compute(cb);
 
     // 3. Fused STRIXE2 SoA HTQ2 Gate + Up + SwiGLU -> sc.htq2_mid [total_pairs, F]
@@ -2196,21 +2222,30 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     const uint32_t rpw = std::max(1u, impl_->htq2_rows_per_wg);
     {
         PcHtq2Swiglu ps{};
-        ps.w_experts_addr = 0ul;
-        ps.x_rot_addr     = sc.htq2_x_rot.bda;
-        ps.groups_addr    = sc.htq2_groups.bda;
-        ps.out_addr       = sc.htq2_mid.bda;
-        ps.expert_stride  = static_cast<uint64_t>(lw.strixe2_expert_stride);
-        ps.K              = D;
-        ps.N              = F;
-        ps.num_groups     = num_groups;
-        ps.swiglu_limit   = swiglu_limit;
-        rt->cmd_dispatch(cb, impl_->htq2_moe_swiglu, &ps, sizeof(ps), (F + rpw - 1u) / rpw, num_groups, 1u);
+        ps.w_experts_addr     = 0ul;
+        ps.x_rot_addr         = use_htq2_dp4a ? sc.htq2_x_q8.bda : sc.htq2_x_rot.bda;
+        ps.groups_addr        = sc.htq2_groups.bda;
+        ps.out_addr           = sc.htq2_mid.bda;
+        ps.expert_stride      = static_cast<uint64_t>(lw.strixe2_expert_stride);
+        ps.K                  = D;
+        ps.N                  = F;
+        ps.num_groups         = num_groups;
+        ps.q8_sc_offset_bytes = use_htq2_dp4a ? x_sc_off : 0u;
+        ps.swiglu_limit       = swiglu_limit;
+        rt->cmd_dispatch(cb, use_htq2_dp4a ? impl_->htq2_moe_swiglu_dp4a : impl_->htq2_moe_swiglu,
+                         &ps, sizeof(ps), (F + rpw - 1u) / rpw, num_groups, 1u);
     }
     rt->cmd_barrier_compute(cb);
 
-    // 4. In-place WHT-64 on sc.htq2_mid [total_pairs, F]
-    cmd_fwht(cb, sc.htq2_mid.bda, 64u, total_pairs * F);
+    // 4. WHT-64 (+ fused Q8_64 when HTQ2-DP4A is active) on sc.htq2_mid [total_pairs, F]
+    const uint32_t m_sc_off = (total_pairs * F + 255u) & ~255u;
+    if (use_htq2_dp4a) {
+        const uint32_t m_blks = (total_pairs * F) / 64u;
+        PcWht64Q8 pw{sc.htq2_mid.bda, sc.htq2_x_q8.bda, m_blks, m_sc_off};
+        rt->cmd_dispatch(cb, impl_->wht64_q8_64, &pw, sizeof(pw), (m_blks + 3u) / 4u, 1u, 1u);
+    } else {
+        cmd_fwht(cb, sc.htq2_mid.bda, 64u, total_pairs * F);
+    }
     if (need_zero_partial) {
         rt->cmd_barrier_transfer_to_compute(cb);
     }
@@ -2219,15 +2254,17 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     // 5. Grouped STRIXE2 SoA HTQ2 Down Projection (weighted) -> sc.htq2_partial [total_pairs, D]
     {
         PcHtq2Down pd{};
-        pd.w_experts_addr   = 0ul;
-        pd.mid_rot_addr     = sc.htq2_mid.bda;
-        pd.groups_addr      = sc.htq2_groups.bda;
-        pd.out_partial_addr = sc.htq2_partial.bda;
-        pd.expert_stride    = static_cast<uint64_t>(lw.strixe2_expert_stride);
-        pd.K                = D;
-        pd.N                = F;
-        pd.num_groups       = num_groups;
-        rt->cmd_dispatch(cb, impl_->htq2_moe_down, &pd, sizeof(pd), (D + rpw - 1u) / rpw, num_groups, 1u);
+        pd.w_experts_addr     = 0ul;
+        pd.mid_rot_addr       = use_htq2_dp4a ? sc.htq2_x_q8.bda : sc.htq2_mid.bda;
+        pd.groups_addr        = sc.htq2_groups.bda;
+        pd.out_partial_addr   = sc.htq2_partial.bda;
+        pd.expert_stride      = static_cast<uint64_t>(lw.strixe2_expert_stride);
+        pd.K                  = D;
+        pd.N                  = F;
+        pd.num_groups         = num_groups;
+        pd.q8_sc_offset_bytes = use_htq2_dp4a ? m_sc_off : 0u;
+        rt->cmd_dispatch(cb, use_htq2_dp4a ? impl_->htq2_moe_down_dp4a : impl_->htq2_moe_down,
+                         &pd, sizeof(pd), (D + rpw - 1u) / rpw, num_groups, 1u);
     }
     rt->cmd_barrier_compute(cb);
 

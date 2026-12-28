@@ -4849,6 +4849,8 @@ int main(int argc, char** argv) {
     bool        kv_force_f32         = false;
     bool        kv_turboquant        = false;
     float       modes_top_p          = 0.0f;  // Opt-in MoDES (arXiv:2511.15690) top-p expert skipping
+    float       xattention_keep      = 0.0f;  // Opt-in tiled XAttention global prefill keep ratio (0=off, rec 0.20..0.30)
+    uint32_t    xattention_stride    = 16u;   // XAttention antidiagonal stride (8 or 16)
     bool        force_cpu       = false;
 
     strix::RuntimeOptions opts{};
@@ -4959,6 +4961,12 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-shortlist")          opts.use_cpu_shortlist = true;
         else if (a == "--use-csv-svd")            opts.use_csv_svd = true;
         else if (a == "--exact-bithead")          opts.use_exact_bithead = true;
+        else if (a == "--xattention")             xattention_keep = 0.20f;
+        else if (a == "--xattention-keep")        xattention_keep = std::clamp(std::strtof(next_val().c_str(), nullptr), 0.0f, 1.0f);
+        else if (a == "--xattention-stride") {
+            const int sv = std::atoi(next_val().c_str());
+            xattention_stride = (sv == 8) ? 8u : 16u;
+        }
         else if (a == "--tidal-qsa")              opts.tidal_qsa_stride = 2;
         else if (a == "--tidal-qsa-stride")       opts.tidal_qsa_stride = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--adaptive-k")             opts.adaptive_k_threshold = std::strtof(next_val().c_str(), nullptr);
@@ -5100,6 +5108,8 @@ int main(int argc, char** argv) {
         gopts.modes_top_p           = modes_top_p;
         gopts.use_fp16_kv           = !kv_force_f32;
         gopts.use_turboquant_kv     = kv_turboquant;
+        gopts.xattention_keep       = xattention_keep;
+        gopts.xattention_stride     = xattention_stride;
         gopts.force_cpu             = force_cpu;
 
         std::string err;
@@ -5129,6 +5139,10 @@ int main(int argc, char** argv) {
                         kvs.savings_pct(),
                         kvs.swa_layers, kvs.sliding_window, kvs.global_layers, kvs.shared_kv_layers,
                         kvs.host_kv_released ? "yes" : "no");
+        }
+        if (gopts.xattention_keep > 0.0f) {
+            std::printf("[strix-serve] XAttention (opt-in): keep=%.2f stride=%u min_T=4096 (global FP16 KV prefill)\n",
+                        gopts.xattention_keep, gopts.xattention_stride);
         }
         if (!mmproj_path.empty()) {
             strix::GgufArchive mm_ar;

@@ -410,6 +410,7 @@ struct Qwen4Scratch {
     // Phase B: Mixed-Bit STRIXE2 HTQ2 + FlatQuant Kronecker scratch (allocated only when --strixe2-dir active)
     VkBufferRef      htq2_x_rot{};          // [max_batch, d_model] F32 (post-FlatQuant + WHT-64 activations)
     VkBufferRef      htq2_mid{};            // [max_batch * top_k, moe_ffn] F32 (SwiGLU + WHT-64 activations)
+    VkBufferRef      htq2_x_q8{};           // packed Q8_64 buffer for HTQ2-LUT256-DP4A (q8 + aligned sc)
     VkBufferRef      htq2_partial{};        // [max_batch * top_k, d_model] F32 (weighted Down partials)
     VkBufferRef      htq2_groups{};         // host-visible StrixExpertGroup[max_batch * top_k]
 };

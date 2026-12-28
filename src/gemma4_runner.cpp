@@ -1095,6 +1095,8 @@ void Gemma4Runner::destroy_vulkan_resources() {
         rt_.destroy_pipeline(p_gemma4_attn_flash_512_);
         rt_.destroy_pipeline(p_gemma4_attn_flash_wmma_256_);
         rt_.destroy_pipeline(p_gemma4_attn_flash_wmma_512_);
+        rt_.destroy_pipeline(p_xattn_score_);
+        rt_.destroy_pipeline(p_xattn_sparse_);
         rt_.destroy_pipeline(p_gemma4_tq3_pack_);
         rt_.destroy_pipeline(p_gemma4_ops_);
         rt_.destroy_pipeline(p_quantize_q8_1_);
@@ -1374,6 +1376,35 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         if (rt_.caps().has_coop_matrix_f16) {
             p_gemma4_attn_flash_wmma_256_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_flash_wmma.spv", sizeof(PcGemma4AttnLean), 32, {{0, kv_mode}, {1, 1u}}, &perr);
             p_gemma4_attn_flash_wmma_512_ = rt_.create_pipeline_from_file(sdir + "/gemma4_attn_flash_wmma.spv", sizeof(PcGemma4AttnLean), 32, {{0, kv_mode}, {1, 0u}}, &perr);
+        }
+        vk_xattn_keep_   = opts.xattention_keep;
+        vk_xattn_stride_ = (opts.xattention_stride == 8u) ? 8u : 16u;
+        vk_xattn_hd_     = 0u;
+        vk_xattn_ready_  = false;
+        if (vk_xattn_keep_ > 0.0f) {
+            uint32_t global_hd = 0u;
+            for (int32_t l = 0; l < cfg.n_layers; ++l) {
+                const auto& lw = weights_.layers[static_cast<size_t>(l)];
+                if (!lw.is_swa && (lw.head_dim == 128 || lw.head_dim == 512)) {
+                    global_hd = static_cast<uint32_t>(lw.head_dim);
+                    break;
+                }
+            }
+            if (use_tq3_vk) {
+                std::fprintf(stderr, "[strix] XAttention: requested (keep=%.2f), but TQ3 KV is active (requires FP16 KV) — using dense attention\n", vk_xattn_keep_);
+            } else if (!cfg.kv_fp16) {
+                std::fprintf(stderr, "[strix] XAttention: requested (keep=%.2f), but FP16 KV is disabled — using dense attention\n", vk_xattn_keep_);
+            } else if (global_hd == 0u) {
+                std::fprintf(stderr, "[strix] XAttention: requested (keep=%.2f), but global head_dim not in {128, 512} — using dense attention\n", vk_xattn_keep_);
+            } else {
+                p_xattn_score_  = rt_.create_pipeline_from_file(sdir + "/flash_xattn_tiled.spv", sizeof(PcXAttentionTiled), 32, {{0, 1u}, {1, global_hd}, {2, vk_xattn_stride_}}, &perr);
+                p_xattn_sparse_ = rt_.create_pipeline_from_file(sdir + "/flash_xattn_tiled.spv", sizeof(PcXAttentionTiled), 32, {{0, 2u}, {1, global_hd}, {2, vk_xattn_stride_}}, &perr);
+                if (p_xattn_score_.valid() && p_xattn_sparse_.valid()) {
+                    vk_xattn_hd_ = global_hd;
+                } else {
+                    std::fprintf(stderr, "[strix] XAttention: shader load failed (%s) — using dense attention\n", perr.c_str());
+                }
+            }
         }
         cfg.kv_turboquant     = (kv_mode == 2u) && p_gemma4_attn_lean_.valid();
         if (cfg.kv_turboquant) {
@@ -1878,6 +1909,24 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
             vk_lean_o_  = vk_scratch_arena_.alloc_zeroed(kMaxLeanTasks * static_cast<size_t>(max_head_dim) * sizeof(float), 256);
             vk_lean_ml_ = vk_scratch_arena_.alloc_zeroed(kMaxLeanTasks * 2ULL * sizeof(float), 256);
             vk_lean_attn_active_ = vk_lean_o_.valid() && vk_lean_ml_.valid();
+        }
+        if (vk_xattn_hd_ > 0u && p_xattn_score_.valid() && p_xattn_sparse_.valid() && cfg.kv_fp16 && !cfg.kv_turboquant) {
+            const uint32_t max_blk_chunk = static_cast<uint32_t>((max_b + 63ULL) / 64ULL);
+            vk_xattn_max_n_blk_ = static_cast<uint32_t>((std::max(cfg.max_seq_len, 4096) + 63) / 64);
+            const size_t q16_bytes   = max_b * static_cast<size_t>(cfg.n_heads) * static_cast<size_t>(vk_xattn_hd_) * sizeof(uint16_t);
+            const size_t score_bytes = static_cast<size_t>(cfg.n_heads) * max_blk_chunk * vk_xattn_max_n_blk_ * sizeof(float);
+            const size_t keep_bytes  = static_cast<size_t>(cfg.n_heads) * max_blk_chunk * vk_xattn_max_n_blk_ * sizeof(uint32_t);
+            vk_q_fp16_host_       = vk_host_arena_.alloc_zeroed(q16_bytes, 256);
+            vk_xattn_scores_host_ = vk_host_arena_.alloc_zeroed(score_bytes, 256);
+            vk_xattn_keep_host_   = vk_host_arena_.alloc_zeroed(keep_bytes, 256);
+            vk_xattn_ready_ = vk_q_fp16_host_.valid() && vk_xattn_scores_host_.valid() && vk_xattn_keep_host_.valid() &&
+                              (vk_q_.host_ptr != nullptr);
+            if (vk_xattn_ready_) {
+                std::printf("[strix] XAttention active: keep=%.2f stride=%u HD=%u max_blk=%u (global FP16 KV prefill, T>=4096)\n",
+                            vk_xattn_keep_, vk_xattn_stride_, vk_xattn_hd_, vk_xattn_max_n_blk_);
+            } else {
+                std::fprintf(stderr, "[strix] XAttention: scratch unavailable or non-UMA Q buffer — using dense attention\n");
+            }
         }
 
         vk_cb_ = rt_.alloc_command_buffer();
@@ -5948,28 +5997,80 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             rt_.cmd_barrier_compute(vk_cb_);
         }
 
-        // 3. Parallel Batched Attention (SWA / Global + WMMA FlashAttention-2 / LeanAttention Stream-K + optional 3-bit TurboQuant)
+        // 3. Parallel Batched Attention (opt-in XAttention for long global FP16 prefill, else WMMA FA-2 / LeanAttention / TQ3)
         const Gemma4LayerKvState& kv_src = kv_states_[static_cast<size_t>(kv_src_layer)];
         const uint32_t attn_flags = is_tree_verify ? 1u : (use_swa_staging ? 8u : 0u);
-        dispatch_gemma4_attn_vk(
-            vk_q_.bda,
-            kv_src.vk_k_cache.bda,
-            kv_src.vk_v_cache.bda,
-            attn_use_tree ? kv_src.vk_k_verify.bda : 0ULL,
-            attn_use_tree ? kv_src.vk_v_verify.bda : 0ULL,
-            vk_attn_out_.bda,
-            is_tree_verify ? vk_tree_mask_host_.bda : 0ULL,
-            is_tree_verify ? vk_node_pos_host_.bda : 0ULL,
-            n_heads,
-            static_cast<uint32_t>(kv_src.n_kv_heads),
-            static_cast<uint32_t>(kv_src.head_dim),
-            static_cast<uint32_t>(cur_base_pos),
-            cur_u_batch,
-            (lw.is_swa && cfg.sliding_window > 0) ? static_cast<uint32_t>(cfg.sliding_window) : 0u,
-            attn_flags,
-            1.0f,
-            cfg.attn_logit_softcapping,
-            0u);
+        const uint32_t total_t_xattn = static_cast<uint32_t>(cur_base_pos) + cur_u_batch;
+        const uint32_t n_blk_xattn   = (total_t_xattn + 63u) / 64u;
+        const bool use_xattn = vk_xattn_ready_ && !is_tree_verify && !lw.is_swa &&
+                               cfg.kv_fp16 && !cfg.kv_turboquant &&
+                               cfg.attn_logit_softcapping == 0.0f &&
+                               kv_src.head_dim == static_cast<int32_t>(vk_xattn_hd_) &&
+                               cur_u_batch >= 64u && (static_cast<uint32_t>(cur_base_pos) & 63u) == 0u &&
+                               total_t_xattn >= 4096u && n_blk_xattn <= vk_xattn_max_n_blk_;
+        if (use_xattn) {
+            const uint32_t qb_off      = static_cast<uint32_t>(cur_base_pos) / 64u;
+            const uint32_t n_blk_chunk = n_blk_xattn - qb_off;
+            const uint32_t k_keep      = compute_xattention_k_keep(n_blk_xattn, vk_xattn_keep_);
+            // Flush Q + K/V cache writes so host can pack Q->FP16 and read compact score tile
+            rt_.cmd_barrier_host_read(vk_cb_);
+            rt_.end_cmd(vk_cb_);
+            rt_.submit_and_wait(vk_cb_);
+
+            const size_t q_elems = static_cast<size_t>(cur_u_batch) * n_heads * vk_xattn_hd_;
+            const auto* q_src = static_cast<const float*>(vk_q_.host_ptr);
+            auto* q_dst = static_cast<uint16_t*>(vk_q_fp16_host_.host_ptr);
+            for (size_t qi = 0; qi < q_elems; ++qi) q_dst[qi] = fp32_to_fp16_rn(q_src[qi]);
+
+            PcXAttentionTiled pcx{
+                vk_q_fp16_host_.bda, kv_src.vk_k_cache.bda, kv_src.vk_v_cache.bda,
+                vk_attn_out_.bda, vk_xattn_scores_host_.bda, vk_xattn_keep_host_.bda,
+                total_t_xattn, n_heads, static_cast<uint32_t>(kv_src.n_kv_heads),
+                n_blk_xattn, k_keep, 1.0f, static_cast<uint32_t>(cur_base_pos), qb_off
+            };
+            rt_.begin_cmd(vk_cb_, true);
+            rt_.cmd_barrier_transfer_to_compute(vk_cb_);
+            rt_.cmd_dispatch(vk_cb_, p_xattn_score_, &pcx, sizeof(pcx), (n_blk_xattn + 15u) / 16u, n_blk_chunk, n_heads);
+            rt_.cmd_barrier_host_read(vk_cb_);
+            rt_.end_cmd(vk_cb_);
+            rt_.submit_and_wait(vk_cb_);
+
+            const auto* sc_ptr = static_cast<const float*>(vk_xattn_scores_host_.host_ptr);
+            auto* kp_ptr = static_cast<uint32_t*>(vk_xattn_keep_host_.host_ptr);
+            for (uint32_t qh = 0; qh < n_heads; ++qh) {
+                for (uint32_t qbl = 0; qbl < n_blk_chunk; ++qbl) {
+                    select_xattention_keep_blocks(
+                        sc_ptr + (static_cast<size_t>(qh) * n_blk_chunk + qbl) * n_blk_xattn,
+                        qb_off + qbl, k_keep,
+                        kp_ptr + (static_cast<size_t>(qh) * n_blk_chunk + qbl) * k_keep);
+                }
+            }
+
+            rt_.begin_cmd(vk_cb_, true);
+            rt_.cmd_barrier_transfer_to_compute(vk_cb_);
+            rt_.cmd_dispatch(vk_cb_, p_xattn_sparse_, &pcx, sizeof(pcx), (cur_u_batch + 3u) / 4u, 1u, n_heads);
+            ++vk_xattn_dispatches_;
+        } else {
+            dispatch_gemma4_attn_vk(
+                vk_q_.bda,
+                kv_src.vk_k_cache.bda,
+                kv_src.vk_v_cache.bda,
+                attn_use_tree ? kv_src.vk_k_verify.bda : 0ULL,
+                attn_use_tree ? kv_src.vk_v_verify.bda : 0ULL,
+                vk_attn_out_.bda,
+                is_tree_verify ? vk_tree_mask_host_.bda : 0ULL,
+                is_tree_verify ? vk_node_pos_host_.bda : 0ULL,
+                n_heads,
+                static_cast<uint32_t>(kv_src.n_kv_heads),
+                static_cast<uint32_t>(kv_src.head_dim),
+                static_cast<uint32_t>(cur_base_pos),
+                cur_u_batch,
+                (lw.is_swa && cfg.sliding_window > 0) ? static_cast<uint32_t>(cfg.sliding_window) : 0u,
+                attn_flags,
+                1.0f,
+                cfg.attn_logit_softcapping,
+                0u);
+        }
         rt_.cmd_barrier_compute(vk_cb_);
 
         // 4. Batched output proj + optional post_attention_norm + residual add

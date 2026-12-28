@@ -2,6 +2,7 @@
 
 #include "strix/avx512_kernels.h"
 #include "strix/dflash2.h"
+#include "strix/exact_bithead.h"
 #include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
 #include "strix/htq2_format.h"
@@ -328,6 +329,7 @@ public:
     bool steering_enabled() const { return steer_enabled_; }
     void set_steering_paused(bool paused);
     void set_steering_clamp(float clamp_frac);
+    void set_suppress_exact_bithead(bool suppress) noexcept { suppress_exact_bithead_ = suppress; }
 
 private:
     std::unique_ptr<NemochonkRunner> nemochonk_;
@@ -340,6 +342,12 @@ private:
     Qwen4Tokenizer   tokenizer_{};
     ShortlistLmHead  shortlist_{};
     CsvSvdLmHead     csv_svd_{};
+    ExactBitHeadIndex   exact_bithead_idx_{};
+    ExactBitHeadDp4aVk  exact_bithead_dp4a_{};
+    ExactBitHeadVk      exact_bithead_fp32_{};
+    bool                exact_bithead_ready_    = false;
+    bool                exact_bithead_use_dp4a_ = false;
+    bool                suppress_exact_bithead_ = false;
     DFlash2Drafter      dflash2_{};
     MtpDrafterAdapter   mtp_drafter_{this};
     PromptLookupDrafter lookup_drafter_{};

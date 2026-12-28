@@ -1,0 +1,303 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Wave 2 Shader Forge: Tiled XAttention (Radeon 890M RADV, gfx1150, Wave32 BDA)
+//   MODE == 0: Dense causal FlashAttention (coalesced uvec4 16B FP16x8 loads!)
+//   MODE == 1: TILED Residue-Class Antidiagonal Block Scorer (EXACT same (i+j)%STRIDE==0 samples!)
+//              - Each warp handles KB_TILE=4 consecutive key blocks sharing the SAME qb!
+//              - Each residue class c in [0..STRIDE-1] loads N_Q_TILE=4 Q vectors ONCE into
+//                packed half2 registers (q_pk[4][NP]) — reused across ALL 4*n_diag = 16..32 K vectors!
+//              - Each K vector is loaded ONCE with coalesced uvec4 16B loads and dotted against
+//                all 4 Q vectors in registers (4x K reuse + 16x-32x Q reuse vs Wave 1 scalar loop)!
+//   MODE == 2: Sparse XAttention block-list FlashAttention (coalesced uvec4 16B FP16x8 loads!)
+//
+// Specialization constants: MODE (0/1/2), HD (128 or 512), STRIDE (8 or 16)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE   = 0u;
+layout(constant_id = 1) const uint HD     = 128u;
+layout(constant_id = 2) const uint STRIDE = 8u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer UVec4Buf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;     // [T, n_qh, HD] float16
+    uint64_t k_addr;     // [T, n_kvh, HD] float16
+    uint64_t v_addr;     // [T, n_kvh, HD] float16
+    uint64_t out_addr;   // [T, n_qh, HD] float32 (MODE 0/2)
+    uint64_t score_addr; // [n_qh, n_blk, n_blk] float32 (MODE 1)
+    uint64_t keep_addr;  // [n_qh, n_blk, k_keep] uint32 (MODE 2)
+    uint T;
+    uint n_qh;
+    uint n_kvh;
+    uint n_blk;
+    uint k_keep;
+    float scale;
+    uint tq_off;
+    uint qb_off;
+} pc;
+
+// Helper: dot two uvec4 (8 packed fp16 each) accumulated into float
+float dot_h8_u4(uvec4 a, uvec4 b) {
+    vec2 a0 = unpackHalf2x16(a.x), b0 = unpackHalf2x16(b.x);
+    vec2 a1 = unpackHalf2x16(a.y), b1 = unpackHalf2x16(b.y);
+    vec2 a2 = unpackHalf2x16(a.z), b2 = unpackHalf2x16(b.z);
+    vec2 a3 = unpackHalf2x16(a.w), b3 = unpackHalf2x16(b.w);
+    return fma(a0.x, b0.x, fma(a0.y, b0.y,
+           fma(a1.x, b1.x, fma(a1.y, b1.y,
+           fma(a2.x, b2.x, fma(a2.y, b2.y,
+           fma(a3.x, b3.x, a3.y * b3.y)))))));
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    const uint NV4 = HD / 256u; // for HD=512: 2 uvec4/lane (16 fp16/lane). For HD=128: handled via lane < 16!
+
+    if (MODE == 1u) {
+        // Dispatch: gx = ceil(n_blk / 16), gy = n_blk_chunk, gz = n_qh
+        // Each workgroup has 4 warps; each warp owns KB_TILE=4 consecutive key blocks -> 16 kb/WG!
+        uint qb = gl_WorkGroupID.y + pc.qb_off;
+        uint kb_base = (gl_WorkGroupID.x * 4u + warp) * 4u;
+        uint qh = gl_WorkGroupID.z;
+        if (qb >= pc.n_blk || kb_base > qb || qh >= pc.n_qh) return;
+
+        uint gqa = pc.n_qh / pc.n_kvh;
+        uint kh  = qh / gqa;
+        uint n_diag = 64u / STRIDE; // 4 for stride=16, 8 for stride=8
+        uint q_stride_bytes = uint(pc.n_qh) * HD * 2u;
+        uint k_stride_bytes = uint(pc.n_kvh) * HD * 2u;
+        uint64_t q_head_off = uint64_t(qh) * uint64_t(HD) * 2ul;
+        uint64_t k_head_off = uint64_t(kh) * uint64_t(HD) * 2ul;
+
+        // Per-kb online log-sum-exp accumulators (4 kb blocks per warp!)
+        float mx[4];
+        float acc_sum[4];
+        bool  kb_ok[4];
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            mx[t] = -1e30;
+            acc_sum[t] = 0.0;
+            kb_ok[t] = (kb_base + t <= qb) && (kb_base + t < pc.n_blk);
+        }
+
+        // Exact decomposition of (i + j) % STRIDE == 0:
+        //   Let c = i % STRIDE in [0..STRIDE-1].
+        //   Then j % STRIDE == (STRIDE - c) % STRIDE!
+        //   Every Q in {c + r*STRIDE : r=0..n_diag-1} pairs with every K in {j0 + s*STRIDE : s=0..n_diag-1}!
+        // Process Q in groups of 4 rows (1 group for stride=16, 2 groups for stride=8) -> ZERO VGPR spill!
+        uint n_u4 = HD >> 3; // 16 for HD=128, 64 for HD=512
+        for (uint c = 0u; c < STRIDE; ++c) {
+            uint j0 = (STRIDE - c) % STRIDE;
+            for (uint r0 = 0u; r0 < n_diag; r0 += 4u) {
+                // Load 4 Q vectors into packed uvec4 registers ONCE (reused across 4 kb * n_diag K rows!)
+                uvec4 q0_0, q1_0, q2_0, q3_0;
+                uvec4 q0_1, q1_1, q2_1, q3_1;
+                uint tq0 = qb * 64u + c + (r0 + 0u) * STRIDE;
+                uint tq1 = qb * 64u + c + (r0 + 1u) * STRIDE;
+                uint tq2 = qb * 64u + c + (r0 + 2u) * STRIDE;
+                uint tq3 = qb * 64u + c + (r0 + 3u) * STRIDE;
+                uint i_off0 = lane;
+                uint i_off1 = lane + 32u;
+                bool v0 = (lane < n_u4);
+                bool v1 = (i_off1 < n_u4);
+                bool o0_ok = v0 && (tq0 >= pc.tq_off) && (tq0 < pc.T);
+                bool o1_ok = v0 && (tq1 >= pc.tq_off) && (tq1 < pc.T);
+                bool o2_ok = v0 && (tq2 >= pc.tq_off) && (tq2 < pc.T);
+                bool o3_ok = v0 && (tq3 >= pc.tq_off) && (tq3 < pc.T);
+                q0_0 = o0_ok ? UVec4Buf(pc.q_addr + uint64_t(tq0 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off0] : uvec4(0u);
+                q1_0 = o1_ok ? UVec4Buf(pc.q_addr + uint64_t(tq1 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off0] : uvec4(0u);
+                q2_0 = o2_ok ? UVec4Buf(pc.q_addr + uint64_t(tq2 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off0] : uvec4(0u);
+                q3_0 = o3_ok ? UVec4Buf(pc.q_addr + uint64_t(tq3 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off0] : uvec4(0u);
+                if (HD == 512u) {
+                    bool o0_1 = v1 && (tq0 >= pc.tq_off) && (tq0 < pc.T);
+                    bool o1_1 = v1 && (tq1 >= pc.tq_off) && (tq1 < pc.T);
+                    bool o2_1 = v1 && (tq2 >= pc.tq_off) && (tq2 < pc.T);
+                    bool o3_1 = v1 && (tq3 >= pc.tq_off) && (tq3 < pc.T);
+                    q0_1 = o0_1 ? UVec4Buf(pc.q_addr + uint64_t(tq0 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off1] : uvec4(0u);
+                    q1_1 = o1_1 ? UVec4Buf(pc.q_addr + uint64_t(tq1 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off1] : uvec4(0u);
+                    q2_1 = o2_1 ? UVec4Buf(pc.q_addr + uint64_t(tq2 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off1] : uvec4(0u);
+                    q3_1 = o3_1 ? UVec4Buf(pc.q_addr + uint64_t(tq3 - pc.tq_off) * uint64_t(q_stride_bytes) + q_head_off).d[i_off1] : uvec4(0u);
+                }
+
+                // Sweep up to 4 key blocks x n_diag sampled K vectors!
+                for (uint t = 0u; t < 4u; ++t) {
+                    if (!kb_ok[t]) continue;
+                    uint kb = kb_base + t;
+                    bool is_diag = (kb == qb);
+                    for (uint s = 0u; s < n_diag; ++s) {
+                        uint tk = kb * 64u + j0 + s * STRIDE;
+                        if (tk >= pc.T || (is_diag && tk > tq3)) continue;
+                        uint64_t krow = pc.k_addr + uint64_t(tk) * uint64_t(k_stride_bytes) + k_head_off;
+                        uvec4 k0 = v0 ? UVec4Buf(krow).d[i_off0] : uvec4(0u);
+                        float d0 = dot_h8_u4(q0_0, k0);
+                        float d1 = dot_h8_u4(q1_0, k0);
+                        float d2 = dot_h8_u4(q2_0, k0);
+                        float d3 = dot_h8_u4(q3_0, k0);
+                        if (HD == 512u) {
+                            uvec4 k1 = v1 ? UVec4Buf(krow).d[i_off1] : uvec4(0u);
+                            d0 += dot_h8_u4(q0_1, k1);
+                            d1 += dot_h8_u4(q1_1, k1);
+                            d2 += dot_h8_u4(q2_1, k1);
+                            d3 += dot_h8_u4(q3_1, k1);
+                        }
+                        d0 = subgroupAdd(d0) * pc.scale;
+                        d1 = subgroupAdd(d1) * pc.scale;
+                        d2 = subgroupAdd(d2) * pc.scale;
+                        d3 = subgroupAdd(d3) * pc.scale;
+                        if (lane == 0u) {
+                            float mt = mx[t];
+                            float at = acc_sum[t];
+                            if ((tq0 >= pc.tq_off) && (tq0 < pc.T) && (!is_diag || tk <= tq0)) {
+                                float nm = max(mt, d0); at = at * exp(mt - nm) + exp(d0 - nm); mt = nm;
+                            }
+                            if ((tq1 >= pc.tq_off) && (tq1 < pc.T) && (!is_diag || tk <= tq1)) {
+                                float nm = max(mt, d1); at = at * exp(mt - nm) + exp(d1 - nm); mt = nm;
+                            }
+                            if ((tq2 >= pc.tq_off) && (tq2 < pc.T) && (!is_diag || tk <= tq2)) {
+                                float nm = max(mt, d2); at = at * exp(mt - nm) + exp(d2 - nm); mt = nm;
+                            }
+                            if ((tq3 >= pc.tq_off) && (tq3 < pc.T) && (!is_diag || tk <= tq3)) {
+                                float nm = max(mt, d3); at = at * exp(mt - nm) + exp(d3 - nm); mt = nm;
+                            }
+                            mx[t] = mt;
+                            acc_sum[t] = at;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            F32Buf SC = F32Buf(pc.score_addr);
+            uint n_blk_chunk = pc.n_blk - pc.qb_off;
+            uint base = (qh * n_blk_chunk + (qb - pc.qb_off)) * pc.n_blk;
+            [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                if (kb_ok[t]) {
+                    SC.d[base + kb_base + t] = (acc_sum[t] > 0.0) ? (mx[t] + log(acc_sum[t])) : -1e30;
+                }
+            }
+        }
+        return;
+    }
+
+    // MODE 0 (dense causal) and MODE 2 (sparse block-list):
+    //   - HD==128: uvec2 (4 fp16 = 8B/lane) across ALL 32 lanes (100% warp occupancy, 256B coalesced burst!)
+    //   - HD==512: 2x uvec4 (16 fp16 = 32B/lane) across ALL 32 lanes (100% warp occupancy, 2x 512B bursts!)
+    uint wgId = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint tq   = pc.tq_off + wgId * 4u + warp;
+    uint qh   = gl_WorkGroupID.z;
+    if (tq >= pc.T || qh >= pc.n_qh) return;
+    uint gqa = pc.n_qh / pc.n_kvh;
+    uint kh  = qh / gqa;
+    uint qb  = tq >> 6;
+    uint n_iter = (MODE == 0u) ? (qb + 1u) : pc.k_keep;
+    uint n_blk_chunk = pc.n_blk - pc.qb_off;
+    uint keep_base = (qh * n_blk_chunk + (qb - pc.qb_off)) * pc.k_keep;
+    U32Buf KEEP = U32Buf(pc.keep_addr);
+    float m_run = -1e30;
+    float l_run = 0.0;
+
+    if (HD == 128u) {
+        uint64_t qrow = pc.q_addr + (uint64_t(tq - pc.tq_off) * uint64_t(pc.n_qh) + uint64_t(qh)) * 256ul;
+        U32Buf Qb = U32Buf(qrow);
+        uvec2 q2 = uvec2(Qb.d[lane * 2u], Qb.d[lane * 2u + 1u]);
+        vec2 qa = unpackHalf2x16(q2.x), qb2 = unpackHalf2x16(q2.y);
+        float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+        for (uint bi = 0u; bi < n_iter; ++bi) {
+            uint kb = (MODE == 0u) ? bi : KEEP.d[keep_base + bi];
+            if (kb > qb) continue;
+            uint tk_start = kb * 64u;
+            uint tk_end = min(tk_start + 64u, tq + 1u);
+            for (uint tk = tk_start; tk < tk_end; ++tk) {
+                uint64_t kvbytes = (uint64_t(tk) * uint64_t(pc.n_kvh) + uint64_t(kh)) * 256ul;
+                U32Buf Kb = U32Buf(pc.k_addr + kvbytes);
+                vec2 ka = unpackHalf2x16(Kb.d[lane * 2u]), kb2 = unpackHalf2x16(Kb.d[lane * 2u + 1u]);
+                float d = fma(qa.x, ka.x, fma(qa.y, ka.y, fma(qb2.x, kb2.x, qb2.y * kb2.y)));
+                float sc = subgroupAdd(d) * pc.scale;
+                float m_new = max(m_run, sc);
+                float alpha = exp(m_run - m_new);
+                float p     = exp(sc - m_new);
+                l_run = l_run * alpha + p;
+                m_run = m_new;
+                U32Buf Vb = U32Buf(pc.v_addr + kvbytes);
+                vec2 va = unpackHalf2x16(Vb.d[lane * 2u]), vb2 = unpackHalf2x16(Vb.d[lane * 2u + 1u]);
+                o0 = fma(p, va.x, o0 * alpha); o1 = fma(p, va.y, o1 * alpha);
+                o2 = fma(p, vb2.x, o2 * alpha); o3 = fma(p, vb2.y, o3 * alpha);
+            }
+        }
+        float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        F32Buf Oi = F32Buf(pc.out_addr + (uint64_t(tq - pc.tq_off) * uint64_t(pc.n_qh) + uint64_t(qh)) * 512ul);
+        uint base = lane * 4u;
+        Oi.d[base + 0u] = o0 * inv_l; Oi.d[base + 1u] = o1 * inv_l;
+        Oi.d[base + 2u] = o2 * inv_l; Oi.d[base + 3u] = o3 * inv_l;
+        return;
+    }
+
+    uint n_u4 = HD >> 3;
+    bool v0 = (lane < n_u4);
+    bool v1 = (lane + 32u < n_u4);
+
+    uint64_t qrow = pc.q_addr + (uint64_t(tq - pc.tq_off) * uint64_t(pc.n_qh) + uint64_t(qh)) * uint64_t(HD) * 2ul;
+    uvec4 q0 = v0 ? UVec4Buf(qrow).d[lane] : uvec4(0u);
+    uvec4 q1 = (HD == 512u && v1) ? UVec4Buf(qrow).d[lane + 32u] : uvec4(0u);
+
+    float o0[8]; float o1[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) { o0[i] = 0.0; o1[i] = 0.0; }
+
+    for (uint bi = 0u; bi < n_iter; ++bi) {
+        uint kb = (MODE == 0u) ? bi : KEEP.d[keep_base + bi];
+        if (kb > qb) continue;
+        uint tk_start = kb * 64u;
+        uint tk_end = min(tk_start + 64u, tq + 1u);
+        for (uint tk = tk_start; tk < tk_end; ++tk) {
+            uint64_t kvbytes = (uint64_t(tk) * uint64_t(pc.n_kvh) + uint64_t(kh)) * uint64_t(HD) * 2ul;
+            uvec4 k0 = v0 ? UVec4Buf(pc.k_addr + kvbytes).d[lane] : uvec4(0u);
+            float dot = dot_h8_u4(q0, k0);
+            if (HD == 512u) {
+                uvec4 k1 = v1 ? UVec4Buf(pc.k_addr + kvbytes).d[lane + 32u] : uvec4(0u);
+                dot += dot_h8_u4(q1, k1);
+            }
+            float sc = subgroupAdd(dot) * pc.scale;
+            float m_new = max(m_run, sc);
+            float alpha = exp(m_run - m_new);
+            float p     = exp(sc - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+
+            if (v0) {
+                uvec4 vv = UVec4Buf(pc.v_addr + kvbytes).d[lane];
+                vec2 a0 = unpackHalf2x16(vv.x), a1 = unpackHalf2x16(vv.y), a2 = unpackHalf2x16(vv.z), a3 = unpackHalf2x16(vv.w);
+                o0[0] = fma(p, a0.x, o0[0] * alpha); o0[1] = fma(p, a0.y, o0[1] * alpha);
+                o0[2] = fma(p, a1.x, o0[2] * alpha); o0[3] = fma(p, a1.y, o0[3] * alpha);
+                o0[4] = fma(p, a2.x, o0[4] * alpha); o0[5] = fma(p, a2.y, o0[5] * alpha);
+                o0[6] = fma(p, a3.x, o0[6] * alpha); o0[7] = fma(p, a3.y, o0[7] * alpha);
+            }
+            if (HD == 512u && v1) {
+                uvec4 vv = UVec4Buf(pc.v_addr + kvbytes).d[lane + 32u];
+                vec2 a0 = unpackHalf2x16(vv.x), a1 = unpackHalf2x16(vv.y), a2 = unpackHalf2x16(vv.z), a3 = unpackHalf2x16(vv.w);
+                o1[0] = fma(p, a0.x, o1[0] * alpha); o1[1] = fma(p, a0.y, o1[1] * alpha);
+                o1[2] = fma(p, a1.x, o1[2] * alpha); o1[3] = fma(p, a1.y, o1[3] * alpha);
+                o1[4] = fma(p, a2.x, o1[4] * alpha); o1[5] = fma(p, a2.y, o1[5] * alpha);
+                o1[6] = fma(p, a3.x, o1[6] * alpha); o1[7] = fma(p, a3.y, o1[7] * alpha);
+            }
+        }
+    }
+
+    float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+    F32Buf Oi = F32Buf(pc.out_addr + (uint64_t(tq - pc.tq_off) * uint64_t(pc.n_qh) + uint64_t(qh)) * uint64_t(HD) * 4ul);
+    if (v0) {
+        uint base = lane * 8u;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) Oi.d[base + i] = o0[i] * inv_l;
+    }
+    if (HD == 512u && v1) {
+        uint base = (lane + 32u) * 8u;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) Oi.d[base + i] = o1[i] * inv_l;
+    }
+}

@@ -1348,6 +1348,59 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
         }
     }
 
+    // Initialize optional ExactBitHead (DP4A primary, FP32 fallback) for greedy Q8_0 lm_head
+    if (opts_.use_exact_bithead) {
+#if STRIX_HAS_VULKAN
+        if (weights_.output.type != GgmlType::Q8_0 || !weights_.output.host_ptr) {
+            std::fprintf(stderr, "[strix] WARN: --exact-bithead requested, but output.weight is type=%d (requires host-mapped Q8_0) — using full lm_head\n",
+                         static_cast<int>(weights_.output.type));
+        } else {
+            const uint32_t dim   = static_cast<uint32_t>(weights_.cfg.d_model);
+            const uint32_t vocab = static_cast<uint32_t>(weights_.cfg.vocab_size);
+            const uint32_t n_cal = std::min<uint32_t>(64u, vocab);
+            const uint32_t nb32  = dim / ExactBitHeadConfig::kBlockSize;
+            const uint8_t* w8    = static_cast<const uint8_t*>(weights_.output.host_ptr);
+            std::vector<float> cal_buf(static_cast<size_t>(n_cal) * dim, 0.0f);
+            for (uint32_t r = 0; r < n_cal; ++r) {
+                const uint8_t* row = w8 + static_cast<size_t>(r) * nb32 * 34ULL;
+                float* dst = cal_buf.data() + static_cast<size_t>(r) * dim;
+                for (uint32_t b = 0; b < nb32; ++b) {
+                    uint16_t dh = 0;
+                    std::memcpy(&dh, row + static_cast<size_t>(b) * 34ULL, 2);
+                    const uint32_t e = (dh >> 10) & 0x1Fu, m = dh & 0x3FFu, s = (dh >> 15) & 1u;
+                    uint32_t f = (e == 0u) ? 0u : ((e == 31u) ? (0x7F800000u | (m << 13)) : (((e + 112u) << 23) | (m << 13)));
+                    f |= (s << 31);
+                    float d = 0.0f;
+                    std::memcpy(&d, &f, 4);
+                    const auto* qs = reinterpret_cast<const int8_t*>(row + static_cast<size_t>(b) * 34ULL + 2ULL);
+                    for (uint32_t j = 0; j < 32u; ++j) dst[b * 32u + j] = d * static_cast<float>(qs[j]);
+                }
+            }
+            const auto out_idx = ExactBitHeadIndex::calibrate_sink_channels(
+                cal_buf.data(), n_cal, dim, ExactBitHeadConfig::kNumOutliers);
+            std::string eb_err;
+            const std::string sdir = opts_.shader_dir.empty() ? std::string(STRIX_DEFAULT_SHADER_DIR) : opts_.shader_dir;
+            if (exact_bithead_idx_.pack_q8_0(w8, vocab, dim, out_idx, &eb_err)) {
+                if (rt_.caps().has_dp4a && exact_bithead_dp4a_.init(&rt_, exact_bithead_idx_, sdir, 2048u, &eb_err)) {
+                    exact_bithead_ready_ = true;
+                    exact_bithead_use_dp4a_ = true;
+                    std::printf("[strix] ExactBitHeadDp4aVk enabled for greedy Q8_0 lm_head (V=%u, K=%u)\n", vocab, dim);
+                } else if (exact_bithead_fp32_.init(&rt_, exact_bithead_idx_, sdir, 2048u, &eb_err)) {
+                    exact_bithead_ready_ = true;
+                    exact_bithead_use_dp4a_ = false;
+                    std::printf("[strix] ExactBitHeadVk (FP32 fallback) enabled for greedy Q8_0 lm_head (V=%u, K=%u)\n", vocab, dim);
+                } else {
+                    std::fprintf(stderr, "[strix] WARN: ExactBitHead init failed (%s) — using full lm_head\n", eb_err.c_str());
+                }
+            } else {
+                std::fprintf(stderr, "[strix] WARN: ExactBitHead pack_q8_0 failed (%s) — using full lm_head\n", eb_err.c_str());
+            }
+        }
+#else
+        std::fprintf(stderr, "[strix] WARN: --exact-bithead requires Vulkan build — using full lm_head\n");
+#endif
+    }
+
     work_cb_        = rt_.alloc_command_buffer();
     single_cb_      = rt_.alloc_command_buffer();
     single_nolm_cb_ = rt_.alloc_command_buffer();
@@ -1507,6 +1560,10 @@ void Qwen4Runner::destroy() {
         nemochonk_.reset();
     }
     dflash2_.destroy();
+    exact_bithead_dp4a_.destroy();
+    exact_bithead_fp32_.destroy();
+    exact_bithead_ready_ = false;
+    exact_bithead_use_dp4a_ = false;
     shortlist_.destroy(rt_);
     for (auto& vs : vram_slots_) {
         if (vs.qsa_buf.valid()) {
@@ -1551,6 +1608,10 @@ void Qwen4Runner::destroy() {
     if (scratch_.htq2_mid.valid()) {
         rt_.free_buffer(scratch_.htq2_mid);
         scratch_.htq2_mid = {};
+    }
+    if (scratch_.htq2_x_q8.valid()) {
+        rt_.free_buffer(scratch_.htq2_x_q8);
+        scratch_.htq2_x_q8 = {};
     }
     if (scratch_.htq2_partial.valid()) {
         rt_.free_buffer(scratch_.htq2_partial);
@@ -4357,8 +4418,12 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
     auto* ctrl = static_cast<StepControlBlock*>(sc.step_ctrl.host_ptr);
     fill_step_ctrl(ctrl, static_cast<uint32_t>(pos), static_cast<uint32_t>(mtp_kv_pos_), 1);
 
+    const bool use_eb_greedy = compute_full_lmhead && !out_logits && opts_.use_exact_bithead &&
+                               exact_bithead_ready_ && !suppress_exact_bithead_;
+    const bool run_full_lm   = compute_full_lmhead && !use_eb_greedy;
+
     if (opts_.use_prerecorded_cb && single_cb_valid_) {
-        rt_.submit_and_wait(compute_full_lmhead ? single_cb_ : single_nolm_cb_);
+        rt_.submit_and_wait(run_full_lm ? single_cb_ : single_nolm_cb_);
         if (dflash2_.valid() || active_drafter_) {
             rt_.begin_cmd(work_cb_, true);
             rt_.cmd_barrier_transfer_to_compute(work_cb_);
@@ -4402,7 +4467,7 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
                        static_cast<uint32_t>(cfg.d_model), static_cast<uint32_t>(cfg.hc_count),
                        static_cast<uint32_t>(cfg.hc_low_rank), cfg.rms_eps, 1, false);
         rt_.cmd_barrier_compute(work_cb_);
-        if (compute_full_lmhead) {
+        if (run_full_lm) {
             vk_.cmd_lm_head_and_argmax(work_cb_, weights_.output, sc, cfg, 1);
         }
         rt_.cmd_barrier_host_read(work_cb_);
@@ -4418,6 +4483,20 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
         active_kv_tokens_.resize(static_cast<size_t>(pos));
     }
     active_kv_tokens_.push_back(token_id);
+
+    if (use_eb_greedy && sc.final_hidden.host_ptr) {
+        const auto* h_ptr = static_cast<const float*>(sc.final_hidden.host_ptr);
+        const ExactBitHeadResult eb_res = exact_bithead_use_dp4a_
+            ? exact_bithead_dp4a_.argmax_q8_0(weights_.output.bda, h_ptr)
+            : exact_bithead_fp32_.argmax_q8_0(weights_.output.bda, h_ptr);
+        if (eb_res.valid) {
+            return static_cast<int32_t>(eb_res.argmax_id);
+        }
+        if (eval_lm_head_from_final_hidden(nullptr)) {
+            return static_cast<int32_t>(*static_cast<const uint32_t*>(sc.argmax_out.host_ptr));
+        }
+        return -1;
+    }
 
     if (!compute_full_lmhead && opts_.use_csv_svd && csv_svd_.valid()) {
         auto r = csv_svd_.eval_exact_greedy(rt_, vk_, work_cb_, weights_.output, sc, cfg,
@@ -6056,9 +6135,13 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         const size_t topk = static_cast<size_t>(std::max(1, weights_.cfg.top_k));
         scratch_.htq2_x_rot   = rt_.alloc_buffer(B * D * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
         scratch_.htq2_mid     = rt_.alloc_buffer(B * topk * F * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
+        const size_t max_q8_elems = std::max(B * D, B * topk * F);
+        const size_t q8_sc_off    = (max_q8_elems + 255u) & ~size_t(255u);
+        const size_t q8_sc_bytes  = ((max_q8_elems / 64u) * sizeof(float) + 255u) & ~size_t(255u);
+        scratch_.htq2_x_q8    = rt_.alloc_buffer(q8_sc_off + q8_sc_bytes, /*host_cached=*/false, /*device_only=*/true);
         scratch_.htq2_partial = rt_.alloc_buffer(B * topk * D * sizeof(float), /*host_cached=*/false, /*device_only=*/true);
         scratch_.htq2_groups  = rt_.alloc_buffer(B * topk * sizeof(StrixExpertGroup), /*host_cached=*/true, /*device_only=*/false);
-        if (!scratch_.htq2_x_rot.valid() || !scratch_.htq2_mid.valid() ||
+        if (!scratch_.htq2_x_rot.valid() || !scratch_.htq2_mid.valid() || !scratch_.htq2_x_q8.valid() ||
             !scratch_.htq2_partial.valid() || !scratch_.htq2_groups.valid() ||
             !scratch_.htq2_groups.host_ptr) {
             if (err) *err = "Failed to allocate Vulkan HTQ2/FlatQuant scratch buffers";

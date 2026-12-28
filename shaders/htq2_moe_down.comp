@@ -1,33 +1,50 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_ARB_gpu_shader_int64 : require
 
 // Wave-agnostic (Wave32 & Wave64) BDA STRIXE2 SoA HTQ2 (2.25 bpw) Grouped Down-Projection.
 // Zero local arrays: workgroup-uniform specialization for cnt == 1, cnt == 2, cnt == 3..5 in pure VGPRs.
+//   - USE_DP4A == 0: Exact FP32 LUT reference / non-DP4A fallback.
+//   - USE_DP4A == 1: 1 KiB LDS 256-entry packed int8x4 LUT {-127,-38,+38,+127} + uvec4 16B loads
+//                    + dotPacked4x8EXT (reads Q8_64 q8 at mid_rot_addr, float sc at +q8_sc_offset_bytes).
 // Dispatch: gx = ceil(K / gl_NumSubgroups), gy = num_groups, gz = 1 (local_size_x = 128).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint USE_DP4A = 0u;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf { float d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t w_experts_addr;
-    uint64_t mid_rot_addr;      // float [B * topk, N] rotated by WHT-64
+    uint64_t mid_rot_addr;      // USE_DP4A==0: float [B*topk, N]; USE_DP4A==1: Q8_64 q8 plane [B*topk, N] bytes
     uint64_t groups_addr;       // StrixExpertGroup [num_groups]
     uint64_t out_partial_addr;  // float [B * topk, K]
     uint64_t expert_stride;
     uint K;                     // 5120
     uint N;                     // 2304 (multiple of 64)
     uint num_groups;
-    uint _pad;
+    uint q8_sc_offset_bytes;    // USE_DP4A==1: byte offset of float sc[B*topk, N/64] from mid_rot_addr (was _pad)
 } pc;
 
-const float HTQ2_LUT[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+const float HTQ2_LUT[4]    = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+const uint  HTQ2_I8CODE[4] = uint[4](0x81u, 0xDAu, 0x26u, 0x7Fu); // {-127, -38, +38, +127}
+shared uint sLut[256];
+
+int dp4aU32V4(uint w32, uvec4 xv) {
+    return dotPacked4x8EXT(int(sLut[w32 & 0xFFu]),          int(xv.x))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 8u) & 0xFFu]),  int(xv.y))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 16u) & 0xFFu]), int(xv.z))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 24u) & 0xFFu]), int(xv.w));
+}
 
 vec4 lut4(uint bval) {
     return vec4(
@@ -39,6 +56,17 @@ vec4 lut4(uint bval) {
 }
 
 void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (USE_DP4A != 0u) {
+        for (uint idx = t; idx < 256u; idx += 128u) {
+            sLut[idx] = HTQ2_I8CODE[idx & 3u]
+                      | (HTQ2_I8CODE[(idx >> 2u) & 3u] << 8u)
+                      | (HTQ2_I8CODE[(idx >> 4u) & 3u] << 16u)
+                      | (HTQ2_I8CODE[(idx >> 6u) & 3u] << 24u);
+        }
+        barrier();
+    }
+
     uint grp_idx = gl_WorkGroupID.y;
     if (grp_idx >= pc.num_groups) return;
 
@@ -72,8 +100,11 @@ void main() {
     uint64_t row_sc_off = active_row ? (uint64_t(k) * uint64_t(nb) * 2ul) : 0ul;
 
     Uvec2Buf  WD_q2 = Uvec2Buf(exp_down_base + row_q2_off);
+    Uvec4Buf  WD_q4 = Uvec4Buf(exp_down_base + row_q2_off);
     U16Buf    WD_sc = U16Buf(exp_down_base + down_q2_bytes + row_sc_off);
     Vec4Buf   Mid   = Vec4Buf(pc.mid_rot_addr);
+    Uvec4Buf  MQ4   = Uvec4Buf(pc.mid_rot_addr);
+    F32ROBuf  MSC   = F32ROBuf(pc.mid_rot_addr + uint64_t(pc.q8_sc_offset_bytes));
     F32OutBuf Out   = F32OutBuf(pc.out_partial_addr);
 
     if (cnt == 1u) {
@@ -82,14 +113,27 @@ void main() {
         float w0 = uintBitsToFloat(Grp.d[gbase + 20u]);
         float d0 = 0.0;
         if (active_row) {
-            for (uint u = lane; u < n_uvec2; u += sg_size) {
-                uvec2 dp = WD_q2.d[u];
-                float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
-                uint x_off = mv0 + u * 8u;
-                float ds = 0.0;
-                for (uint j = 0u; j < 4u; ++j) ds += dot(lut4((dp.x >> (j * 8u)) & 0xFFu), Mid.d[x_off + j]);
-                for (uint j = 0u; j < 4u; ++j) ds += dot(lut4((dp.y >> (j * 8u)) & 0xFFu), Mid.d[x_off + 4u + j]);
-                d0 += d_sc * ds;
+            if (USE_DP4A != 0u) {
+                uint mv4 = p0 * (pc.N >> 4u);
+                uint ms0 = p0 * nb;
+                for (uint b = lane; b < nb; b += sg_size) {
+                    uvec4 dp = WD_q4.d[b];
+                    float d_sc = unpackHalf2x16(uint(WD_sc.d[b])).x * MSC.d[ms0 + b];
+                    uint xo = mv4 + b * 4u;
+                    int dd = dp4aU32V4(dp.x, MQ4.d[xo + 0u]) + dp4aU32V4(dp.y, MQ4.d[xo + 1u])
+                           + dp4aU32V4(dp.z, MQ4.d[xo + 2u]) + dp4aU32V4(dp.w, MQ4.d[xo + 3u]);
+                    d0 = fma(d_sc, float(dd), d0);
+                }
+            } else {
+                for (uint u = lane; u < n_uvec2; u += sg_size) {
+                    uvec2 dp = WD_q2.d[u];
+                    float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
+                    uint x_off = mv0 + u * 8u;
+                    float ds = 0.0;
+                    for (uint j = 0u; j < 4u; ++j) ds += dot(lut4((dp.x >> (j * 8u)) & 0xFFu), Mid.d[x_off + j]);
+                    for (uint j = 0u; j < 4u; ++j) ds += dot(lut4((dp.y >> (j * 8u)) & 0xFFu), Mid.d[x_off + 4u + j]);
+                    d0 += d_sc * ds;
+                }
             }
         }
         float dt0 = subgroupAdd(d0);
@@ -106,23 +150,40 @@ void main() {
         float w1 = uintBitsToFloat(Grp.d[gbase + 21u]);
         float d0 = 0.0, d1 = 0.0;
         if (active_row) {
-            for (uint u = lane; u < n_uvec2; u += sg_size) {
-                uvec2 dp = WD_q2.d[u];
-                float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
-                uint x_off = u * 8u;
-                float ds0 = 0.0, ds1 = 0.0;
-                for (uint j = 0u; j < 4u; ++j) {
-                    vec4 wd = lut4((dp.x >> (j * 8u)) & 0xFFu);
-                    ds0 += dot(wd, Mid.d[mv0 + x_off + j]);
-                    ds1 += dot(wd, Mid.d[mv1 + x_off + j]);
+            if (USE_DP4A != 0u) {
+                uint n16 = pc.N >> 4u;
+                uint m0 = p0 * n16, m1 = p1 * n16;
+                uint s0i = p0 * nb, s1i = p1 * nb;
+                for (uint b = lane; b < nb; b += sg_size) {
+                    uvec4 dp = WD_q4.d[b];
+                    float d_sc = unpackHalf2x16(uint(WD_sc.d[b])).x;
+                    uint xo = b * 4u;
+                    int dd0 = dp4aU32V4(dp.x, MQ4.d[m0+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m0+xo+1u])
+                            + dp4aU32V4(dp.z, MQ4.d[m0+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m0+xo+3u]);
+                    int dd1 = dp4aU32V4(dp.x, MQ4.d[m1+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m1+xo+1u])
+                            + dp4aU32V4(dp.z, MQ4.d[m1+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m1+xo+3u]);
+                    d0 = fma(d_sc * MSC.d[s0i + b], float(dd0), d0);
+                    d1 = fma(d_sc * MSC.d[s1i + b], float(dd1), d1);
                 }
-                for (uint j = 0u; j < 4u; ++j) {
-                    vec4 wd = lut4((dp.y >> (j * 8u)) & 0xFFu);
-                    ds0 += dot(wd, Mid.d[mv0 + x_off + 4u + j]);
-                    ds1 += dot(wd, Mid.d[mv1 + x_off + 4u + j]);
+            } else {
+                for (uint u = lane; u < n_uvec2; u += sg_size) {
+                    uvec2 dp = WD_q2.d[u];
+                    float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
+                    uint x_off = u * 8u;
+                    float ds0 = 0.0, ds1 = 0.0;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        vec4 wd = lut4((dp.x >> (j * 8u)) & 0xFFu);
+                        ds0 += dot(wd, Mid.d[mv0 + x_off + j]);
+                        ds1 += dot(wd, Mid.d[mv1 + x_off + j]);
+                    }
+                    for (uint j = 0u; j < 4u; ++j) {
+                        vec4 wd = lut4((dp.y >> (j * 8u)) & 0xFFu);
+                        ds0 += dot(wd, Mid.d[mv0 + x_off + 4u + j]);
+                        ds1 += dot(wd, Mid.d[mv1 + x_off + 4u + j]);
+                    }
+                    d0 += d_sc * ds0;
+                    d1 += d_sc * ds1;
                 }
-                d0 += d_sc * ds0;
-                d1 += d_sc * ds1;
             }
         }
         float dt0 = subgroupAdd(d0), dt1 = subgroupAdd(d1);
@@ -147,30 +208,46 @@ void main() {
 
     float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0;
     if (active_row) {
-        for (uint u = lane; u < n_uvec2; u += sg_size) {
-            uvec2 dp = WD_q2.d[u];
-            float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
-            uint x_off = u * 8u;
-            float ds0 = 0.0, ds1 = 0.0, ds2 = 0.0, ds3 = 0.0, ds4 = 0.0;
-            for (uint j = 0u; j < 4u; ++j) {
-                vec4 wd = lut4((dp.x >> (j * 8u)) & 0xFFu);
-                ds0 += dot(wd, Mid.d[mv0 + x_off + j]);
-                ds1 += dot(wd, Mid.d[mv1 + x_off + j]);
-                ds2 += dot(wd, Mid.d[mv2 + x_off + j]);
-                if (cnt >= 4u) ds3 += dot(wd, Mid.d[mv3 + x_off + j]);
-                if (cnt >= 5u) ds4 += dot(wd, Mid.d[mv4 + x_off + j]);
+        if (USE_DP4A != 0u) {
+            uint n16 = pc.N >> 4u;
+            uint m0 = p0 * n16, m1 = p1 * n16, m2 = p2 * n16, m3 = p3 * n16, m4 = p4 * n16;
+            uint s0i = p0 * nb, s1i = p1 * nb, s2i = p2 * nb, s3i = p3 * nb, s4i = p4 * nb;
+            for (uint b = lane; b < nb; b += sg_size) {
+                uvec4 dp = WD_q4.d[b];
+                float d_sc = unpackHalf2x16(uint(WD_sc.d[b])).x;
+                uint xo = b * 4u;
+                d0 = fma(d_sc * MSC.d[s0i + b], float(dp4aU32V4(dp.x, MQ4.d[m0+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m0+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m0+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m0+xo+3u])), d0);
+                d1 = fma(d_sc * MSC.d[s1i + b], float(dp4aU32V4(dp.x, MQ4.d[m1+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m1+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m1+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m1+xo+3u])), d1);
+                d2 = fma(d_sc * MSC.d[s2i + b], float(dp4aU32V4(dp.x, MQ4.d[m2+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m2+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m2+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m2+xo+3u])), d2);
+                if (cnt >= 4u) d3 = fma(d_sc * MSC.d[s3i + b], float(dp4aU32V4(dp.x, MQ4.d[m3+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m3+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m3+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m3+xo+3u])), d3);
+                if (cnt >= 5u) d4 = fma(d_sc * MSC.d[s4i + b], float(dp4aU32V4(dp.x, MQ4.d[m4+xo+0u]) + dp4aU32V4(dp.y, MQ4.d[m4+xo+1u]) + dp4aU32V4(dp.z, MQ4.d[m4+xo+2u]) + dp4aU32V4(dp.w, MQ4.d[m4+xo+3u])), d4);
             }
-            for (uint j = 0u; j < 4u; ++j) {
-                vec4 wd = lut4((dp.y >> (j * 8u)) & 0xFFu);
-                ds0 += dot(wd, Mid.d[mv0 + x_off + 4u + j]);
-                ds1 += dot(wd, Mid.d[mv1 + x_off + 4u + j]);
-                ds2 += dot(wd, Mid.d[mv2 + x_off + 4u + j]);
-                if (cnt >= 4u) ds3 += dot(wd, Mid.d[mv3 + x_off + 4u + j]);
-                if (cnt >= 5u) ds4 += dot(wd, Mid.d[mv4 + x_off + 4u + j]);
+        } else {
+            for (uint u = lane; u < n_uvec2; u += sg_size) {
+                uvec2 dp = WD_q2.d[u];
+                float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x;
+                uint x_off = u * 8u;
+                float ds0 = 0.0, ds1 = 0.0, ds2 = 0.0, ds3 = 0.0, ds4 = 0.0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wd = lut4((dp.x >> (j * 8u)) & 0xFFu);
+                    ds0 += dot(wd, Mid.d[mv0 + x_off + j]);
+                    ds1 += dot(wd, Mid.d[mv1 + x_off + j]);
+                    ds2 += dot(wd, Mid.d[mv2 + x_off + j]);
+                    if (cnt >= 4u) ds3 += dot(wd, Mid.d[mv3 + x_off + j]);
+                    if (cnt >= 5u) ds4 += dot(wd, Mid.d[mv4 + x_off + j]);
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    vec4 wd = lut4((dp.y >> (j * 8u)) & 0xFFu);
+                    ds0 += dot(wd, Mid.d[mv0 + x_off + 4u + j]);
+                    ds1 += dot(wd, Mid.d[mv1 + x_off + 4u + j]);
+                    ds2 += dot(wd, Mid.d[mv2 + x_off + 4u + j]);
+                    if (cnt >= 4u) ds3 += dot(wd, Mid.d[mv3 + x_off + 4u + j]);
+                    if (cnt >= 5u) ds4 += dot(wd, Mid.d[mv4 + x_off + 4u + j]);
+                }
+                d0 += d_sc * ds0; d1 += d_sc * ds1; d2 += d_sc * ds2;
+                if (cnt >= 4u) d3 += d_sc * ds3;
+                if (cnt >= 5u) d4 += d_sc * ds4;
             }
-            d0 += d_sc * ds0; d1 += d_sc * ds1; d2 += d_sc * ds2;
-            if (cnt >= 4u) d3 += d_sc * ds3;
-            if (cnt >= 5u) d4 += d_sc * ds4;
         }
     }
     float dt0 = subgroupAdd(d0), dt1 = subgroupAdd(d1), dt2 = subgroupAdd(d2);
