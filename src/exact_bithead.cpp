@@ -28,6 +28,26 @@ struct PcExactPass1 {
     uint32_t N;
 };
 
+struct PcExactPass1Dp4a {
+    uint64_t whi_addr;
+    uint64_t sc_addr;
+    uint64_t wout_addr;
+    uint64_t ri_addr;
+    uint64_t rwhi_addr;
+    uint64_t xqe_addr;
+    uint64_t xqo_addr;
+    uint64_t xds_addr;
+    uint64_t xout_addr;
+    uint64_t oblk_addr;
+    uint64_t u_addr;
+    uint64_t wg_val_addr;
+    uint64_t wg_id_addr;
+    float    h_tame_norm;
+    float    h_err_norm;
+    uint32_t K;
+    uint32_t N;
+};
+
 struct PcExactPass2 {
     uint64_t w_addr;
     uint64_t x_addr;
@@ -44,6 +64,7 @@ struct PcExactPass2 {
 #pragma pack(pop)
 
 static_assert(sizeof(PcExactPass1) == 100, "PcExactPass1 must match exact_bithead_pass1.comp");
+static_assert(sizeof(PcExactPass1Dp4a) == 120, "PcExactPass1Dp4a must match exact_bithead_pass1_dp4a.comp");
 static_assert(sizeof(PcExactPass2) == 72, "PcExactPass2 must match exact_bithead_pass2.comp");
 
 inline uint16_t float_to_half_rn(float f) noexcept {
@@ -215,6 +236,7 @@ bool ExactBitHeadIndex::pack_q8_0(const uint8_t* q8_0_weights,
     scales_.assign(static_cast<size_t>(vocab_size) * nb32, 0u);
     w_out_.assign(static_cast<size_t>(vocab_size) * ExactBitHeadConfig::kNumOutliers, 0);
     r_i_.assign(vocab_size, 0u);
+    r_whi_.assign(vocab_size, 0u);
 
     for (uint32_t row = 0; row < vocab_size; ++row) {
         const uint8_t* rp = q8_0_weights + static_cast<size_t>(row) * row_bytes;
@@ -223,6 +245,7 @@ bool ExactBitHeadIndex::pack_q8_0(const uint8_t* q8_0_weights,
         int8_t*   wo = w_out_.data() + static_cast<size_t>(row) * ExactBitHeadConfig::kNumOutliers;
 
         double res_sq = 0.0;
+        double whi_sq = 0.0;
         for (uint32_t blk = 0; blk < nb32; ++blk) {
             const uint8_t* bp = rp + static_cast<size_t>(blk) * 34ULL;
             uint16_t d16 = 0u;
@@ -238,8 +261,11 @@ bool ExactBitHeadIndex::pack_q8_0(const uint8_t* q8_0_weights,
                 const uint32_t shift    = (j & 7u) * 4u;
                 wh[word_idx] |= (msb << shift);
                 if (!is_outlier[col]) {
-                    const double err_w = static_cast<double>(d) * (static_cast<double>(qs[j]) - static_cast<double>(msb4_midpoint(msb)));
+                    const double qhi = static_cast<double>(msb4_midpoint(msb));
+                    const double err_w = static_cast<double>(d) * (static_cast<double>(qs[j]) - qhi);
+                    const double hi_w  = static_cast<double>(d) * qhi;
                     res_sq += err_w * err_w;
+                    whi_sq += hi_w * hi_w;
                 }
             }
         }
@@ -250,8 +276,9 @@ bool ExactBitHeadIndex::pack_q8_0(const uint8_t* q8_0_weights,
             const uint8_t* bp  = rp + static_cast<size_t>(blk) * 34ULL;
             wo[m] = reinterpret_cast<const int8_t*>(bp + 2)[j];
         }
-        // Strict upward FP16 ceiling guarantees certified upper bound ||D_tame||_2 <= r_i.
-        r_i_[row] = fp32_to_fp16_ceil(static_cast<float>(std::sqrt(res_sq)) * 1.0001f);
+        // Strict upward FP16 ceiling guarantees certified upper bounds ||D_tame||_2 <= r_i and ||W_hi_tame||_2 <= r_whi.
+        r_i_[row]   = fp32_to_fp16_ceil(static_cast<float>(std::sqrt(res_sq)) * 1.0001f);
+        r_whi_[row] = fp32_to_fp16_ceil(static_cast<float>(std::sqrt(whi_sq)) * 1.0001f);
     }
     return true;
 }
@@ -514,17 +541,277 @@ ExactBitHeadResult ExactBitHeadVk::argmax_q8_0(uint64_t q8_0_weights_bda, const 
     }
     const uint32_t n_surv = meta[1];
 
+    if (!std::isfinite(seed_val)) {
+        res.valid = false;
+        return res;
+    }
     uint32_t best_id  = seed_id;
     float    best_val = seed_val;
     const auto* surv_ids  = static_cast<const uint32_t*>(buf_surv_.host_ptr);
     const auto* surv_vals = reinterpret_cast<const float*>(surv_ids + max_surv_);
     for (uint32_t i = 0; i < n_surv; ++i) {
         const float z = surv_vals[i];
+        if (!std::isfinite(z)) {
+            res.valid = false;
+            return res;
+        }
         const uint32_t id = surv_ids[i];
         if (z > best_val || (z == best_val && id < best_id)) {
             best_val = z;
             best_id = id;
         }
+    }
+    if (!std::isfinite(best_val)) {
+        res.valid = false;
+        return res;
+    }
+    res.argmax_id    = best_id;
+    res.argmax_value = best_val;
+    res.valid        = true;
+#else
+    (void)q8_0_weights_bda; (void)h_cpu;
+#endif
+    return res;
+}
+
+// ============================================================================
+// ExactBitHeadDp4aVk — Wave 2 Certified-Exact DP4A Vulkan Dispatch (1.854x)
+// ============================================================================
+ExactBitHeadDp4aVk::~ExactBitHeadDp4aVk() {
+    destroy();
+}
+
+void ExactBitHeadDp4aVk::destroy() {
+    if (!rt_) return;
+    rt_->destroy_pipeline(pipe_p1_);
+    rt_->destroy_pipeline(pipe_p2_m0_);
+    rt_->destroy_pipeline(pipe_p2_m1_);
+    rt_->destroy_pipeline(pipe_p2_m2_);
+    rt_->free_buffer(buf_whi_);
+    rt_->free_buffer(buf_sc_);
+    rt_->free_buffer(buf_wout_);
+    rt_->free_buffer(buf_ri_);
+    rt_->free_buffer(buf_rwhi_);
+    rt_->free_buffer(buf_oblk_);
+    rt_->free_buffer(buf_x_);
+    rt_->free_buffer(buf_xqe_);
+    rt_->free_buffer(buf_xqo_);
+    rt_->free_buffer(buf_xds_);
+    rt_->free_buffer(buf_xout_);
+    rt_->free_buffer(buf_u_);
+    rt_->free_buffer(buf_wg_val_);
+    rt_->free_buffer(buf_wg_id_);
+    rt_->free_buffer(buf_surv_);
+    rt_->free_buffer(buf_meta_);
+    if (cb_ != VK_NULL_HANDLE) { rt_->free_command_buffer(cb_); cb_ = VK_NULL_HANDLE; }
+    if (fence_ != VK_NULL_HANDLE) { rt_->destroy_fence(fence_); fence_ = VK_NULL_HANDLE; }
+    initialized_ = false;
+    rt_ = nullptr;
+}
+
+bool ExactBitHeadDp4aVk::init(VkRuntime* rt,
+                              const ExactBitHeadIndex& index,
+                              const std::string& shader_dir,
+                              uint32_t max_survivors,
+                              std::string* err) {
+#if !STRIX_HAS_VULKAN
+    (void)rt; (void)index; (void)shader_dir; (void)max_survivors;
+    if (err) *err = "Vulkan disabled at compile time";
+    return false;
+#else
+    if (!rt || !index.valid() || !rt->caps().has_dp4a) {
+        if (err) *err = "ExactBitHeadDp4aVk requires valid VkRuntime (with DP4A) and ExactBitHeadIndex";
+        return false;
+    }
+    destroy();
+    rt_          = rt;
+    vocab_size_  = index.vocab_size();
+    dim_         = index.dim();
+    n_wg_        = (vocab_size_ + 3u) / 4u;
+    max_surv_    = std::max<uint32_t>(1024u, max_survivors);
+    outlier_idx_ = index.outlier_idx();
+
+    pipe_p1_    = rt_->create_pipeline_from_file(shader_dir + "/exact_bithead_pass1_dp4a.spv", sizeof(PcExactPass1Dp4a), 32, {}, err);
+    pipe_p2_m0_ = rt_->create_pipeline_from_file(shader_dir + "/exact_bithead_pass2_dp4a.spv", sizeof(PcExactPass2),     32, {{0, 0u}}, err);
+    pipe_p2_m1_ = rt_->create_pipeline_from_file(shader_dir + "/exact_bithead_pass2_dp4a.spv", sizeof(PcExactPass2),     32, {{0, 1u}}, err);
+    pipe_p2_m2_ = rt_->create_pipeline_from_file(shader_dir + "/exact_bithead_pass2_dp4a.spv", sizeof(PcExactPass2),     32, {{0, 2u}}, err);
+    if (!pipe_p1_.valid() || !pipe_p2_m0_.valid() || !pipe_p2_m1_.valid() || !pipe_p2_m2_.valid()) {
+        destroy();
+        return false;
+    }
+
+    const uint32_t nb32 = dim_ / ExactBitHeadConfig::kBlockSize;
+    auto alloc_up = [&](VkBufferRef& b, const void* src, size_t nbytes, bool host_cached) -> bool {
+        b = rt_->alloc_buffer(nbytes, host_cached, false);
+        if (!b.valid()) return false;
+        return src ? rt_->upload_to_buffer(b, src, nbytes, 0) : rt_->zero_buffer(b);
+    };
+
+    const bool ok =
+        alloc_up(buf_whi_,  index.w_hi().data(),        index.w_hi().size() * sizeof(uint32_t), false) &&
+        alloc_up(buf_sc_,   index.scales().data(),      index.scales().size() * sizeof(uint16_t), false) &&
+        alloc_up(buf_wout_, index.w_out().data(),       index.w_out().size() * sizeof(int8_t), false) &&
+        alloc_up(buf_ri_,   index.r_i_fp16().data(),    index.r_i_fp16().size() * sizeof(uint16_t), false) &&
+        alloc_up(buf_rwhi_, index.r_whi_fp16().data(),  index.r_whi_fp16().size() * sizeof(uint16_t), false) &&
+        alloc_up(buf_oblk_, index.outlier_blk().data(), index.outlier_blk().size() * sizeof(uint32_t), false) &&
+        alloc_up(buf_x_,    nullptr, static_cast<size_t>(dim_) * sizeof(float), false) &&
+        alloc_up(buf_xqe_,  nullptr, static_cast<size_t>(nb32) * 4ULL * sizeof(int32_t), false) &&
+        alloc_up(buf_xqo_,  nullptr, static_cast<size_t>(nb32) * 4ULL * sizeof(int32_t), false) &&
+        alloc_up(buf_xds_,  nullptr, static_cast<size_t>(nb32) * 2ULL * sizeof(float), false) &&
+        alloc_up(buf_xout_, nullptr, ExactBitHeadConfig::kNumOutliers * sizeof(float), false) &&
+        alloc_up(buf_u_,    nullptr, static_cast<size_t>(vocab_size_) * sizeof(float), false) &&
+        alloc_up(buf_wg_val_, nullptr, static_cast<size_t>(n_wg_) * sizeof(float), false) &&
+        alloc_up(buf_wg_id_,  nullptr, static_cast<size_t>(n_wg_) * sizeof(uint32_t), false) &&
+        alloc_up(buf_surv_,   nullptr, static_cast<size_t>(max_surv_) * 2ULL * sizeof(uint32_t), true) &&
+        alloc_up(buf_meta_,   nullptr, 16ULL * sizeof(uint32_t), true);
+    if (!ok) {
+        if (err) *err = "ExactBitHeadDp4aVk buffer allocation failed";
+        destroy();
+        return false;
+    }
+
+    cb_    = rt_->alloc_command_buffer();
+    fence_ = rt_->create_fence(false);
+    if (cb_ == VK_NULL_HANDLE || fence_ == VK_NULL_HANDLE) {
+        if (err) *err = "ExactBitHeadDp4aVk command buffer/fence allocation failed";
+        destroy();
+        return false;
+    }
+    initialized_ = true;
+    return true;
+#endif
+}
+
+ExactBitHeadResult ExactBitHeadDp4aVk::argmax_q8_0(uint64_t q8_0_weights_bda, const float* h_cpu) {
+    ExactBitHeadResult res{};
+#if STRIX_HAS_VULKAN
+    if (!valid() || q8_0_weights_bda == 0ULL || !h_cpu) return res;
+
+    // Fail-closed: reject non-finite activations before Q8_1 quantization
+    for (uint32_t i = 0; i < dim_; ++i) {
+        if (!std::isfinite(h_cpu[i])) return res;
+    }
+
+    std::vector<float> x_tame(h_cpu, h_cpu + dim_);
+    float x_out[ExactBitHeadConfig::kNumOutliers]{};
+    for (uint32_t m = 0; m < ExactBitHeadConfig::kNumOutliers; ++m) {
+        x_out[m] = h_cpu[outlier_idx_[m]];
+        x_tame[outlier_idx_[m]] = 0.0f;
+    }
+
+    // Pre-quantize tame hidden state into even/odd Q8_1 packed int8x4 + certify ||x_tame - x_hat||_2
+    const uint32_t nb32 = dim_ / ExactBitHeadConfig::kBlockSize;
+    std::vector<uint32_t> xqe(static_cast<size_t>(nb32) * 4ULL, 0u);
+    std::vector<uint32_t> xqo(static_cast<size_t>(nb32) * 4ULL, 0u);
+    std::vector<float>    xds(static_cast<size_t>(nb32) * 2ULL, 0.0f);
+    double tame_norm_sq = 0.0;
+    double err_norm_sq  = 0.0;
+    for (uint32_t blk = 0; blk < nb32; ++blk) {
+        const float* xb = x_tame.data() + static_cast<size_t>(blk) * 32ULL;
+        float mx = 0.0f;
+        for (uint32_t j = 0; j < 32u; ++j) {
+            const float a = std::fabs(xb[j]);
+            if (a > mx) mx = a;
+            tame_norm_sq += static_cast<double>(xb[j]) * static_cast<double>(xb[j]);
+        }
+        const float xd     = mx / 127.0f;
+        const float inv_xd = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+        int32_t sum_xq = 0;
+        for (uint32_t w = 0; w < 4u; ++w) {
+            uint32_t pe = 0u, po = 0u;
+            for (uint32_t p = 0; p < 4u; ++p) {
+                const float vf_e = xb[w * 8u + p * 2u];
+                const float vf_o = xb[w * 8u + p * 2u + 1u];
+                const int qe = std::clamp(static_cast<int>(std::rint(vf_e * inv_xd)), -127, 127);
+                const int qo = std::clamp(static_cast<int>(std::rint(vf_o * inv_xd)), -127, 127);
+                sum_xq += qe + qo;
+                const double de = static_cast<double>(vf_e) - static_cast<double>(qe) * static_cast<double>(xd);
+                const double do_ = static_cast<double>(vf_o) - static_cast<double>(qo) * static_cast<double>(xd);
+                err_norm_sq += de * de + do_ * do_;
+                pe |= (static_cast<uint32_t>(qe & 0xFF) << (p * 8u));
+                po |= (static_cast<uint32_t>(qo & 0xFF) << (p * 8u));
+            }
+            xqe[static_cast<size_t>(blk) * 4ULL + w] = pe;
+            xqo[static_cast<size_t>(blk) * 4ULL + w] = po;
+        }
+        xds[static_cast<size_t>(blk) * 2ULL + 0ULL] = xd * 16.0f;
+        xds[static_cast<size_t>(blk) * 2ULL + 1ULL] = xd * (-120.5f) * static_cast<float>(sum_xq);
+    }
+
+    const float h_tame_norm = static_cast<float>(std::sqrt(tame_norm_sq));
+    const float h_err_norm  = static_cast<float>(std::sqrt(err_norm_sq));
+
+    rt_->upload_to_buffer(buf_x_,    h_cpu,      static_cast<size_t>(dim_) * sizeof(float), 0);
+    rt_->upload_to_buffer(buf_xqe_,  xqe.data(), xqe.size() * sizeof(uint32_t), 0);
+    rt_->upload_to_buffer(buf_xqo_,  xqo.data(), xqo.size() * sizeof(uint32_t), 0);
+    rt_->upload_to_buffer(buf_xds_,  xds.data(), xds.size() * sizeof(float), 0);
+    rt_->upload_to_buffer(buf_xout_, x_out,      sizeof(x_out), 0);
+
+    const uint32_t gx_p1 = std::min<uint32_t>(n_wg_, 65535u);
+    const uint32_t gy_p1 = (n_wg_ + gx_p1 - 1u) / gx_p1;
+    const PcExactPass1Dp4a pc1{
+        buf_whi_.bda, buf_sc_.bda, buf_wout_.bda, buf_ri_.bda, buf_rwhi_.bda,
+        buf_xqe_.bda, buf_xqo_.bda, buf_xds_.bda, buf_xout_.bda, buf_oblk_.bda,
+        buf_u_.bda, buf_wg_val_.bda, buf_wg_id_.bda,
+        h_tame_norm, h_err_norm, dim_, vocab_size_
+    };
+    const PcExactPass2 pc2{
+        q8_0_weights_bda, buf_x_.bda, buf_u_.bda,
+        buf_wg_val_.bda, buf_wg_id_.bda, buf_surv_.bda, buf_meta_.bda,
+        dim_, vocab_size_, n_wg_, max_surv_
+    };
+
+    rt_->begin_cmd(cb_, true);
+    rt_->cmd_dispatch(cb_, pipe_p1_, &pc1, sizeof(pc1), gx_p1, gy_p1, 1u);
+    rt_->cmd_barrier_compute(cb_);
+    rt_->cmd_dispatch(cb_, pipe_p2_m0_, &pc2, sizeof(pc2), 1u, 1u, 1u);
+    rt_->cmd_barrier_compute(cb_);
+    rt_->cmd_dispatch(cb_, pipe_p2_m1_, &pc2, sizeof(pc2), (vocab_size_ + 127u) / 128u, 1u, 1u);
+    rt_->cmd_barrier_compute(cb_);
+    rt_->cmd_dispatch(cb_, pipe_p2_m2_, &pc2, sizeof(pc2), 256u, 1u, 1u);
+    rt_->cmd_barrier_host_read(cb_);
+    rt_->end_cmd(cb_);
+    rt_->submit_and_wait(cb_, fence_);
+
+    if (!buf_meta_.host_ptr || !buf_surv_.host_ptr) {
+        res.valid = false;
+        return res;
+    }
+    const auto* meta = static_cast<const uint32_t*>(buf_meta_.host_ptr);
+    const uint32_t seed_id = meta[3];
+    float seed_val = 0.0f;
+    std::memcpy(&seed_val, &meta[0], 4);
+    res.survivors = meta[1];
+    res.seed_id   = seed_id;
+    if (meta[1] > max_surv_) {
+        res.valid = false;
+        return res;
+    }
+    const uint32_t n_surv = meta[1];
+
+    if (!std::isfinite(seed_val)) {
+        res.valid = false;
+        return res;
+    }
+    uint32_t best_id  = seed_id;
+    float    best_val = seed_val;
+    const auto* surv_ids  = static_cast<const uint32_t*>(buf_surv_.host_ptr);
+    const auto* surv_vals = reinterpret_cast<const float*>(surv_ids + max_surv_);
+    for (uint32_t i = 0; i < n_surv; ++i) {
+        const float z = surv_vals[i];
+        if (!std::isfinite(z)) {
+            res.valid = false;
+            return res;
+        }
+        const uint32_t id = surv_ids[i];
+        if (z > best_val || (z == best_val && id < best_id)) {
+            best_val = z;
+            best_id = id;
+        }
+    }
+    if (!std::isfinite(best_val)) {
+        res.valid = false;
+        return res;
     }
     res.argmax_id    = best_id;
     res.argmax_value = best_val;

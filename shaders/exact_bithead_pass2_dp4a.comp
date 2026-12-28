@@ -1,0 +1,145 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// ExactBitHead Pass 1 — Optional Variant B: Dual-Mode (MODE=0 DP4A Pass-1 | MODE=1 Q8_0 Full DP4A Baseline)
+// Keeping exact_bithead_pass1_dp4a.comp standalone for Glacier.Engine drop-in;
+// this file provides the exact certified Pass-2 (MODE=0 seed, MODE=1 L2 filter, MODE=2 exact Q8_0 survivor eval).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;      // [V, nb32 * 34B] raw GGML Q8_0
+    uint64_t x_addr;      // [K] float32 (exact unquantized hidden state!)
+    uint64_t u_addr;      // [V] float32 upper bound
+    uint64_t wg_val_addr; // [n_wg] float32 Pass-1 WG max z_hi
+    uint64_t wg_id_addr;  // [n_wg] uint32 Pass-1 WG max row
+    uint64_t surv_addr;   // [max_surv] uint32 IDs + [max_surv] float32 vals
+    uint64_t meta_addr;   // [0]=tau_bits, [1]=surv_count, [2]=best_val_bits, [3]=best_id
+    uint K;
+    uint N;
+    uint n_wg;
+    uint max_surv;
+} pc;
+
+shared float sV[4];
+shared uint  sI[4];
+
+vec4 unpackS8x4_u16(uint lo16, uint hi16) {
+    int w = int(lo16 | (hi16 << 16));
+    return vec4(float(bitfieldExtract(w,0,8)), float(bitfieldExtract(w,8,8)),
+                float(bitfieldExtract(w,16,8)), float(bitfieldExtract(w,24,8)));
+}
+
+float exactRowDot(uint row) {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint nb32 = pc.K >> 5;
+    uint64_t rowAddr = pc.w_addr + uint64_t(row) * uint64_t(nb32) * 34ul;
+    U16Buf W = U16Buf(rowAddr);
+    Vec4Buf X4 = Vec4Buf(pc.x_addr);
+    float acc = 0.0;
+    for (uint blk = lane; blk < nb32; blk += 32u) {
+        uint bo = blk * 17u;
+        float wd = unpackHalf2x16(uint(W.d[bo])).x;
+        u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 1u) * 2ul).d[0];
+        u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 5u) * 2ul).d[0];
+        u16vec4 v2 = U16x4Buf(rowAddr + uint64_t(bo + 9u) * 2ul).d[0];
+        u16vec4 v3 = U16x4Buf(rowAddr + uint64_t(bo + 13u) * 2ul).d[0];
+        uint xb = blk * 8u;
+        float s = dot(unpackS8x4_u16(uint(v0.x), uint(v0.y)), X4.d[xb + 0u])
+                + dot(unpackS8x4_u16(uint(v0.z), uint(v0.w)), X4.d[xb + 1u])
+                + dot(unpackS8x4_u16(uint(v1.x), uint(v1.y)), X4.d[xb + 2u])
+                + dot(unpackS8x4_u16(uint(v1.z), uint(v1.w)), X4.d[xb + 3u])
+                + dot(unpackS8x4_u16(uint(v2.x), uint(v2.y)), X4.d[xb + 4u])
+                + dot(unpackS8x4_u16(uint(v2.z), uint(v2.w)), X4.d[xb + 5u])
+                + dot(unpackS8x4_u16(uint(v3.x), uint(v3.y)), X4.d[xb + 6u])
+                + dot(unpackS8x4_u16(uint(v3.z), uint(v3.w)), X4.d[xb + 7u]);
+        acc = fma(wd, s, acc);
+    }
+    return subgroupAdd(acc);
+}
+
+uint floatToOrdered(float f) {
+    uint u = floatBitsToUint(f);
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    U32Buf META = U32Buf(pc.meta_addr);
+
+    if (MODE == 0u) {
+        F32ROBuf WGV = F32ROBuf(pc.wg_val_addr);
+        U32Buf   WGI = U32Buf(pc.wg_id_addr);
+        float bv = -3.402823466e+38; uint bi = 0u;
+        for (uint i = tid; i < pc.n_wg; i += 128u) {
+            float v = WGV.d[i];
+            if (v > bv) { bv = v; bi = WGI.d[i]; }
+        }
+        float sgM = subgroupMax(bv);
+        uint  sgI = subgroupMin((bv == sgM) ? bi : 0xFFFFFFFFu);
+        if (lane == 0u) { sV[warp] = sgM; sI[warp] = sgI; }
+        barrier();
+        float bestZ = -3.402823466e+38; uint bestRow = 0u;
+        for (uint w = 0u; w < 4u; ++w) {
+            uint cand = sI[w];
+            if (cand < pc.N && warp == 0u) {
+                float z = exactRowDot(cand);
+                if (lane == 0u && z > bestZ) { bestZ = z; bestRow = cand; }
+            }
+        }
+        if (tid == 0u) {
+            META.d[0] = floatBitsToUint(bestZ);
+            META.d[1] = 0u;
+            META.d[2] = floatToOrdered(bestZ);
+            META.d[3] = bestRow;
+            META.d[4] = 1u; META.d[5] = 1u; META.d[6] = 1u;
+        }
+        return;
+    }
+
+    if (MODE == 1u) {
+        float tau = uintBitsToFloat(META.d[0]);
+        F32ROBuf UB = F32ROBuf(pc.u_addr);
+        U32Buf SURV = U32Buf(pc.surv_addr);
+        uint gid = gl_WorkGroupID.x * 128u + tid;
+        bool keep = (gid < pc.N) && (UB.d[gid] >= tau);
+        uvec4 bm = subgroupBallot(keep);
+        uint cnt = subgroupBallotBitCount(bm);
+        uint base = 0u;
+        if (cnt > 0u) {
+            if (lane == 0u) base = atomicAdd(META.d[1], cnt);
+            base = subgroupBroadcastFirst(base);
+            uint off = subgroupBallotExclusiveBitCount(bm);
+            if (keep && (base + off < pc.max_surv)) {
+                SURV.d[base + off] = gid;
+            }
+        }
+        return;
+    }
+
+    uint n_surv = min(META.d[1], pc.max_surv);
+    uint stride = gl_NumWorkGroups.x * 4u;
+    U32Buf SURV = U32Buf(pc.surv_addr);
+    F32Buf SVAL = F32Buf(pc.surv_addr + uint64_t(pc.max_surv) * 4ul);
+    for (uint idx = gl_WorkGroupID.x * 4u + warp; idx < n_surv; idx += stride) {
+        uint row = SURV.d[idx];
+        float z = exactRowDot(row);
+        if (lane == 0u) SVAL.d[idx] = z;
+    }
+}

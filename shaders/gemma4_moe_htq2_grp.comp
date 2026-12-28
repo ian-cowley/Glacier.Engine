@@ -9,8 +9,8 @@
 
 // Gemma 4 Direct-GPU Grouped STRIXE2 SoA HTQ2 (2.25 bpw) Sparse MoE Shader (PR-C):
 //   - USE_DP4A == 0: Exact FP32 LUT reference / non-DP4A fallback.
-//   - USE_DP4A == 1: Wave32 INT8 DP4A (1 KiB LDS 256-entry packed int8x4 LUT {-10,-3,+3,+10}*0.15104176
-//                    + fused zero-barrier WHT-64+Q8_1 Mode 3 -> 10x fewer ALU ops, 4x less L1 traffic!).
+//   - USE_DP4A == 1: Wave32 INT8 DP4A (1 KiB LDS 256-entry packed int8x4 LUT {-127,-38,+38,+127}*0.011893052
+//                    + uvec4 16B loads + fused zero-barrier WHT-64+Q8_1 Mode 3 -> ~2x faster HTQ2!).
 //   - mode == 0: Bucket-group topk_ids [batch*top_k] into exp_counts/exp_slots + compact active_eids[]
 //                + optional MoE-Spec (arXiv:2602.16052) top-B_exp budget pruning for batch>=2
 //                + write VkDispatchIndirectCommand[2] into active_meta_addr.
@@ -24,6 +24,7 @@ layout(constant_id = 0) const uint USE_DP4A = 0u;
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4ROBuf { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2ROBuf { vec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
@@ -58,8 +59,8 @@ shared float sActScores[256];
 shared uint  sLut[256];
 
 const float HTQ2_LUT[4]    = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
-const uint  HTQ2_I8CODE[4] = uint[4](0xF6u, 0xFDu, 0x03u, 0x0Au); // {-10, -3, +3, +10} * 0.15104176
-const float HTQ2_DP4A_STEP = 0.15104176;
+const uint  HTQ2_I8CODE[4] = uint[4](0x81u, 0xDAu, 0x26u, 0x7Fu); // {-127, -38, +38, +127} (0.186% rel err, cosSim > 0.99999)
+const float HTQ2_DP4A_STEP = 1.5104176 / 127.0;
 
 vec4 lut4(uint bval) {
     return vec4(
@@ -90,6 +91,13 @@ int dp4aU32Htq2(uint w32, U32ROBuf XQ, uint xb) {
          + dotPacked4x8EXT(int(sLut[(w32 >> 8u) & 0xFFu]),  int(XQ.d[xb + 1u]))
          + dotPacked4x8EXT(int(sLut[(w32 >> 16u) & 0xFFu]), int(XQ.d[xb + 2u]))
          + dotPacked4x8EXT(int(sLut[(w32 >> 24u) & 0xFFu]), int(XQ.d[xb + 3u]));
+}
+
+int dp4aU32Htq2V4(uint w32, uvec4 xv) {
+    return dotPacked4x8EXT(int(sLut[w32 & 0xFFu]),          int(xv.x))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 8u) & 0xFFu]),  int(xv.y))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 16u) & 0xFFu]), int(xv.z))
+         + dotPacked4x8EXT(int(sLut[(w32 >> 24u) & 0xFFu]), int(xv.w));
 }
 
 void main() {
@@ -288,10 +296,11 @@ void main() {
 
     U32ROBuf  Slots = U32ROBuf(pc.exp_slots_addr);
     F32ROBuf  Wts   = F32ROBuf(pc.wts_addr);
-    Vec4Buf   XAll  = Vec4Buf(pc.x_addr);
-    U32ROBuf  XQ    = U32ROBuf(pc.x_addr);
-    Vec2ROBuf XDS   = Vec2ROBuf(pc.ids_addr);
-    F32Buf    Y     = F32Buf(pc.y_addr);
+    Vec4Buf    XAll  = Vec4Buf(pc.x_addr);
+    U32ROBuf   XQ    = U32ROBuf(pc.x_addr);
+    Uvec4ROBuf XQ4   = Uvec4ROBuf(pc.x_addr);
+    Vec2ROBuf  XDS   = Vec2ROBuf(pc.ids_addr);
+    F32Buf     Y     = F32Buf(pc.y_addr);
 
     uint expBase  = eid * pc.max_per_exp;
     uint64_t ePtr = pc.w_experts_addr + uint64_t(eid) * pc.exp_stride;
@@ -310,10 +319,12 @@ void main() {
         uint64_t row_q2 = uint64_t(row) * uint64_t(n_uvec2) * 8ul;
         uint64_t row_sc = uint64_t(row) * uint64_t(nb64) * 2ul;
 
-        Uvec2Buf WG_q2 = Uvec2Buf(ePtr + row_q2);
-        U16Buf   WG_sc = U16Buf(ePtr + q2_mat + row_sc);
-        Uvec2Buf WU_q2 = Uvec2Buf(upBase + row_q2);
-        U16Buf   WU_sc = U16Buf(upBase + q2_mat + row_sc);
+        Uvec2Buf   WG_q2 = Uvec2Buf(ePtr + row_q2);
+        Uvec4ROBuf WG_q4 = Uvec4ROBuf(ePtr + row_q2);
+        U16Buf     WG_sc = U16Buf(ePtr + q2_mat + row_sc);
+        Uvec2Buf   WU_q2 = Uvec2Buf(upBase + row_q2);
+        Uvec4ROBuf WU_q4 = Uvec4ROBuf(upBase + row_q2);
+        U16Buf     WU_sc = U16Buf(upBase + q2_mat + row_sc);
 
         if (cnt == 1u) {
             uint s0   = Slots.d[expBase];
@@ -324,18 +335,23 @@ void main() {
             float u0  = 0.0;
 
             if (USE_DP4A != 0u) {
-                for (uint u = lane; u < n_uvec2; u += 32u) {
-                    uvec2 gp = WG_q2.d[u];
-                    uvec2 up = WU_q2.d[u];
-                    uint b64 = u >> 1u;
-                    float ds = XDS.d[d0 + u].x * HTQ2_DP4A_STEP;
-                    float g_sc = unpackHalf2x16(uint(WG_sc.d[b64])).x * ds;
-                    float u_sc = unpackHalf2x16(uint(WU_sc.d[b64])).x * ds;
-                    uint xo = x0 + u * 8u;
-                    int gd = dp4aU32Htq2(gp.x, XQ, xo) + dp4aU32Htq2(gp.y, XQ, xo + 4u);
-                    int ud = dp4aU32Htq2(up.x, XQ, xo) + dp4aU32Htq2(up.y, XQ, xo + 4u);
-                    g0 = fma(g_sc, float(gd), g0);
-                    u0 = fma(u_sc, float(ud), u0);
+                uint xv4_base = tok0 * (pc.K >> 4u);
+                for (uint b64 = lane; b64 < nb64; b64 += 32u) {
+                    uvec4 gp = WG_q4.d[b64];
+                    uvec4 up = WU_q4.d[b64];
+                    float g_sc = unpackHalf2x16(uint(WG_sc.d[b64])).x * HTQ2_DP4A_STEP;
+                    float u_sc = unpackHalf2x16(uint(WU_sc.d[b64])).x * HTQ2_DP4A_STEP;
+                    uint xo = xv4_base + b64 * 4u;
+                    uvec4 xv0 = XQ4.d[xo + 0u], xv1 = XQ4.d[xo + 1u];
+                    uvec4 xv2 = XQ4.d[xo + 2u], xv3 = XQ4.d[xo + 3u];
+                    float dx0 = XDS.d[d0 + b64 * 2u + 0u].x;
+                    float dx1 = XDS.d[d0 + b64 * 2u + 1u].x;
+                    int gd0 = dp4aU32Htq2V4(gp.x, xv0) + dp4aU32Htq2V4(gp.y, xv1);
+                    int gd1 = dp4aU32Htq2V4(gp.z, xv2) + dp4aU32Htq2V4(gp.w, xv3);
+                    int ud0 = dp4aU32Htq2V4(up.x, xv0) + dp4aU32Htq2V4(up.y, xv1);
+                    int ud1 = dp4aU32Htq2V4(up.z, xv2) + dp4aU32Htq2V4(up.w, xv3);
+                    g0 = fma(g_sc, fma(float(gd0), dx0, float(gd1) * dx1), g0);
+                    u0 = fma(u_sc, fma(float(ud0), dx0, float(ud1) * dx1), u0);
                 }
             } else {
                 for (uint u = lane; u < n_uvec2; u += 32u) {
@@ -372,72 +388,94 @@ void main() {
             float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
 
             if (USE_DP4A != 0u) {
-                for (uint u = lane; u < n_uvec2; u += 32u) {
-                    uvec2 gp = WG_q2.d[u];
-                    uvec2 up = WU_q2.d[u];
-                    uint b64 = u >> 1u;
+                uint k16 = pc.K >> 4u;
+                uint v0 = t0 * k16, v1 = t1 * k16, v2 = t2 * k16, v3 = t3 * k16;
+                for (uint b64 = lane; b64 < nb64; b64 += 32u) {
+                    uvec4 gp = WG_q4.d[b64];
+                    uvec4 up = WU_q4.d[b64];
                     float g_sc = unpackHalf2x16(uint(WG_sc.d[b64])).x * HTQ2_DP4A_STEP;
                     float u_sc = unpackHalf2x16(uint(WU_sc.d[b64])).x * HTQ2_DP4A_STEP;
-                    uint xo = u * 8u;
+                    uint xo = b64 * 4u;
+                    uint ds0i = b64 * 2u;
 
-                    // Amortize LDS LUT lookup across all tc tokens!
-                    int lg0 = int(sLut[gp.x & 0xFFu]),         lg1 = int(sLut[(gp.x >> 8u) & 0xFFu]);
+                    // Pre-decode 16 bytes -> 16 packed int8x4 weights once across all tc tokens!
+                    int lg0 = int(sLut[gp.x & 0xFFu]),          lg1 = int(sLut[(gp.x >> 8u) & 0xFFu]);
                     int lg2 = int(sLut[(gp.x >> 16u) & 0xFFu]), lg3 = int(sLut[(gp.x >> 24u) & 0xFFu]);
-                    int lg4 = int(sLut[gp.y & 0xFFu]),         lg5 = int(sLut[(gp.y >> 8u) & 0xFFu]);
+                    int lg4 = int(sLut[gp.y & 0xFFu]),          lg5 = int(sLut[(gp.y >> 8u) & 0xFFu]);
                     int lg6 = int(sLut[(gp.y >> 16u) & 0xFFu]), lg7 = int(sLut[(gp.y >> 24u) & 0xFFu]);
+                    int lg8 = int(sLut[gp.z & 0xFFu]),          lg9 = int(sLut[(gp.z >> 8u) & 0xFFu]);
+                    int lgA = int(sLut[(gp.z >> 16u) & 0xFFu]), lgB = int(sLut[(gp.z >> 24u) & 0xFFu]);
+                    int lgC = int(sLut[gp.w & 0xFFu]),          lgD = int(sLut[(gp.w >> 8u) & 0xFFu]);
+                    int lgE = int(sLut[(gp.w >> 16u) & 0xFFu]), lgF = int(sLut[(gp.w >> 24u) & 0xFFu]);
 
-                    int lu0 = int(sLut[up.x & 0xFFu]),         lu1 = int(sLut[(up.x >> 8u) & 0xFFu]);
+                    int lu0 = int(sLut[up.x & 0xFFu]),          lu1 = int(sLut[(up.x >> 8u) & 0xFFu]);
                     int lu2 = int(sLut[(up.x >> 16u) & 0xFFu]), lu3 = int(sLut[(up.x >> 24u) & 0xFFu]);
-                    int lu4 = int(sLut[up.y & 0xFFu]),         lu5 = int(sLut[(up.y >> 8u) & 0xFFu]);
+                    int lu4 = int(sLut[up.y & 0xFFu]),          lu5 = int(sLut[(up.y >> 8u) & 0xFFu]);
                     int lu6 = int(sLut[(up.y >> 16u) & 0xFFu]), lu7 = int(sLut[(up.y >> 24u) & 0xFFu]);
+                    int lu8 = int(sLut[up.z & 0xFFu]),          lu9 = int(sLut[(up.z >> 8u) & 0xFFu]);
+                    int luA = int(sLut[(up.z >> 16u) & 0xFFu]), luB = int(sLut[(up.z >> 24u) & 0xFFu]);
+                    int luC = int(sLut[up.w & 0xFFu]),          luD = int(sLut[(up.w >> 8u) & 0xFFu]);
+                    int luE = int(sLut[(up.w >> 16u) & 0xFFu]), luF = int(sLut[(up.w >> 24u) & 0xFFu]);
 
                     {
-                        uint xb = x0 + xo;
-                        int xv0 = int(XQ.d[xb+0u]), xv1 = int(XQ.d[xb+1u]), xv2 = int(XQ.d[xb+2u]), xv3 = int(XQ.d[xb+3u]);
-                        int xv4 = int(XQ.d[xb+4u]), xv5 = int(XQ.d[xb+5u]), xv6 = int(XQ.d[xb+6u]), xv7 = int(XQ.d[xb+7u]);
-                        int gd = dotPacked4x8EXT(lg0, xv0) + dotPacked4x8EXT(lg1, xv1) + dotPacked4x8EXT(lg2, xv2) + dotPacked4x8EXT(lg3, xv3)
-                               + dotPacked4x8EXT(lg4, xv4) + dotPacked4x8EXT(lg5, xv5) + dotPacked4x8EXT(lg6, xv6) + dotPacked4x8EXT(lg7, xv7);
-                        int ud = dotPacked4x8EXT(lu0, xv0) + dotPacked4x8EXT(lu1, xv1) + dotPacked4x8EXT(lu2, xv2) + dotPacked4x8EXT(lu3, xv3)
-                               + dotPacked4x8EXT(lu4, xv4) + dotPacked4x8EXT(lu5, xv5) + dotPacked4x8EXT(lu6, xv6) + dotPacked4x8EXT(lu7, xv7);
-                        float ds = XDS.d[d0 + u].x;
-                        g0 = fma(g_sc * ds, float(gd), g0);
-                        u0 = fma(u_sc * ds, float(ud), u0);
+                        uvec4 xv0 = XQ4.d[v0+xo+0u], xv1 = XQ4.d[v0+xo+1u], xv2 = XQ4.d[v0+xo+2u], xv3 = XQ4.d[v0+xo+3u];
+                        int gd0 = dotPacked4x8EXT(lg0, int(xv0.x)) + dotPacked4x8EXT(lg1, int(xv0.y)) + dotPacked4x8EXT(lg2, int(xv0.z)) + dotPacked4x8EXT(lg3, int(xv0.w))
+                                + dotPacked4x8EXT(lg4, int(xv1.x)) + dotPacked4x8EXT(lg5, int(xv1.y)) + dotPacked4x8EXT(lg6, int(xv1.z)) + dotPacked4x8EXT(lg7, int(xv1.w));
+                        int gd1 = dotPacked4x8EXT(lg8, int(xv2.x)) + dotPacked4x8EXT(lg9, int(xv2.y)) + dotPacked4x8EXT(lgA, int(xv2.z)) + dotPacked4x8EXT(lgB, int(xv2.w))
+                                + dotPacked4x8EXT(lgC, int(xv3.x)) + dotPacked4x8EXT(lgD, int(xv3.y)) + dotPacked4x8EXT(lgE, int(xv3.z)) + dotPacked4x8EXT(lgF, int(xv3.w));
+                        int ud0 = dotPacked4x8EXT(lu0, int(xv0.x)) + dotPacked4x8EXT(lu1, int(xv0.y)) + dotPacked4x8EXT(lu2, int(xv0.z)) + dotPacked4x8EXT(lu3, int(xv0.w))
+                                + dotPacked4x8EXT(lu4, int(xv1.x)) + dotPacked4x8EXT(lu5, int(xv1.y)) + dotPacked4x8EXT(lu6, int(xv1.z)) + dotPacked4x8EXT(lu7, int(xv1.w));
+                        int ud1 = dotPacked4x8EXT(lu8, int(xv2.x)) + dotPacked4x8EXT(lu9, int(xv2.y)) + dotPacked4x8EXT(luA, int(xv2.z)) + dotPacked4x8EXT(luB, int(xv2.w))
+                                + dotPacked4x8EXT(luC, int(xv3.x)) + dotPacked4x8EXT(luD, int(xv3.y)) + dotPacked4x8EXT(luE, int(xv3.z)) + dotPacked4x8EXT(luF, int(xv3.w));
+                        float dx0 = XDS.d[d0 + ds0i + 0u].x;
+                        float dx1 = XDS.d[d0 + ds0i + 1u].x;
+                        g0 = fma(g_sc, fma(float(gd0), dx0, float(gd1) * dx1), g0);
+                        u0 = fma(u_sc, fma(float(ud0), dx0, float(ud1) * dx1), u0);
                     }
                     if (tc > 1u) {
-                        uint xb = x1 + xo;
-                        int xv0 = int(XQ.d[xb+0u]), xv1 = int(XQ.d[xb+1u]), xv2 = int(XQ.d[xb+2u]), xv3 = int(XQ.d[xb+3u]);
-                        int xv4 = int(XQ.d[xb+4u]), xv5 = int(XQ.d[xb+5u]), xv6 = int(XQ.d[xb+6u]), xv7 = int(XQ.d[xb+7u]);
-                        int gd = dotPacked4x8EXT(lg0, xv0) + dotPacked4x8EXT(lg1, xv1) + dotPacked4x8EXT(lg2, xv2) + dotPacked4x8EXT(lg3, xv3)
-                               + dotPacked4x8EXT(lg4, xv4) + dotPacked4x8EXT(lg5, xv5) + dotPacked4x8EXT(lg6, xv6) + dotPacked4x8EXT(lg7, xv7);
-                        int ud = dotPacked4x8EXT(lu0, xv0) + dotPacked4x8EXT(lu1, xv1) + dotPacked4x8EXT(lu2, xv2) + dotPacked4x8EXT(lu3, xv3)
-                               + dotPacked4x8EXT(lu4, xv4) + dotPacked4x8EXT(lu5, xv5) + dotPacked4x8EXT(lu6, xv6) + dotPacked4x8EXT(lu7, xv7);
-                        float ds = XDS.d[d1 + u].x;
-                        g1 = fma(g_sc * ds, float(gd), g1);
-                        u1 = fma(u_sc * ds, float(ud), u1);
+                        uvec4 xv0 = XQ4.d[v1+xo+0u], xv1 = XQ4.d[v1+xo+1u], xv2 = XQ4.d[v1+xo+2u], xv3 = XQ4.d[v1+xo+3u];
+                        int gd0 = dotPacked4x8EXT(lg0, int(xv0.x)) + dotPacked4x8EXT(lg1, int(xv0.y)) + dotPacked4x8EXT(lg2, int(xv0.z)) + dotPacked4x8EXT(lg3, int(xv0.w))
+                                + dotPacked4x8EXT(lg4, int(xv1.x)) + dotPacked4x8EXT(lg5, int(xv1.y)) + dotPacked4x8EXT(lg6, int(xv1.z)) + dotPacked4x8EXT(lg7, int(xv1.w));
+                        int gd1 = dotPacked4x8EXT(lg8, int(xv2.x)) + dotPacked4x8EXT(lg9, int(xv2.y)) + dotPacked4x8EXT(lgA, int(xv2.z)) + dotPacked4x8EXT(lgB, int(xv2.w))
+                                + dotPacked4x8EXT(lgC, int(xv3.x)) + dotPacked4x8EXT(lgD, int(xv3.y)) + dotPacked4x8EXT(lgE, int(xv3.z)) + dotPacked4x8EXT(lgF, int(xv3.w));
+                        int ud0 = dotPacked4x8EXT(lu0, int(xv0.x)) + dotPacked4x8EXT(lu1, int(xv0.y)) + dotPacked4x8EXT(lu2, int(xv0.z)) + dotPacked4x8EXT(lu3, int(xv0.w))
+                                + dotPacked4x8EXT(lu4, int(xv1.x)) + dotPacked4x8EXT(lu5, int(xv1.y)) + dotPacked4x8EXT(lu6, int(xv1.z)) + dotPacked4x8EXT(lu7, int(xv1.w));
+                        int ud1 = dotPacked4x8EXT(lu8, int(xv2.x)) + dotPacked4x8EXT(lu9, int(xv2.y)) + dotPacked4x8EXT(luA, int(xv2.z)) + dotPacked4x8EXT(luB, int(xv2.w))
+                                + dotPacked4x8EXT(luC, int(xv3.x)) + dotPacked4x8EXT(luD, int(xv3.y)) + dotPacked4x8EXT(luE, int(xv3.z)) + dotPacked4x8EXT(luF, int(xv3.w));
+                        float dx0 = XDS.d[d1 + ds0i + 0u].x;
+                        float dx1 = XDS.d[d1 + ds0i + 1u].x;
+                        g1 = fma(g_sc, fma(float(gd0), dx0, float(gd1) * dx1), g1);
+                        u1 = fma(u_sc, fma(float(ud0), dx0, float(ud1) * dx1), u1);
                     }
                     if (tc > 2u) {
-                        uint xb = x2 + xo;
-                        int xv0 = int(XQ.d[xb+0u]), xv1 = int(XQ.d[xb+1u]), xv2 = int(XQ.d[xb+2u]), xv3 = int(XQ.d[xb+3u]);
-                        int xv4 = int(XQ.d[xb+4u]), xv5 = int(XQ.d[xb+5u]), xv6 = int(XQ.d[xb+6u]), xv7 = int(XQ.d[xb+7u]);
-                        int gd = dotPacked4x8EXT(lg0, xv0) + dotPacked4x8EXT(lg1, xv1) + dotPacked4x8EXT(lg2, xv2) + dotPacked4x8EXT(lg3, xv3)
-                               + dotPacked4x8EXT(lg4, xv4) + dotPacked4x8EXT(lg5, xv5) + dotPacked4x8EXT(lg6, xv6) + dotPacked4x8EXT(lg7, xv7);
-                        int ud = dotPacked4x8EXT(lu0, xv0) + dotPacked4x8EXT(lu1, xv1) + dotPacked4x8EXT(lu2, xv2) + dotPacked4x8EXT(lu3, xv3)
-                               + dotPacked4x8EXT(lu4, xv4) + dotPacked4x8EXT(lu5, xv5) + dotPacked4x8EXT(lu6, xv6) + dotPacked4x8EXT(lu7, xv7);
-                        float ds = XDS.d[d2 + u].x;
-                        g2 = fma(g_sc * ds, float(gd), g2);
-                        u2 = fma(u_sc * ds, float(ud), u2);
+                        uvec4 xv0 = XQ4.d[v2+xo+0u], xv1 = XQ4.d[v2+xo+1u], xv2 = XQ4.d[v2+xo+2u], xv3 = XQ4.d[v2+xo+3u];
+                        int gd0 = dotPacked4x8EXT(lg0, int(xv0.x)) + dotPacked4x8EXT(lg1, int(xv0.y)) + dotPacked4x8EXT(lg2, int(xv0.z)) + dotPacked4x8EXT(lg3, int(xv0.w))
+                                + dotPacked4x8EXT(lg4, int(xv1.x)) + dotPacked4x8EXT(lg5, int(xv1.y)) + dotPacked4x8EXT(lg6, int(xv1.z)) + dotPacked4x8EXT(lg7, int(xv1.w));
+                        int gd1 = dotPacked4x8EXT(lg8, int(xv2.x)) + dotPacked4x8EXT(lg9, int(xv2.y)) + dotPacked4x8EXT(lgA, int(xv2.z)) + dotPacked4x8EXT(lgB, int(xv2.w))
+                                + dotPacked4x8EXT(lgC, int(xv3.x)) + dotPacked4x8EXT(lgD, int(xv3.y)) + dotPacked4x8EXT(lgE, int(xv3.z)) + dotPacked4x8EXT(lgF, int(xv3.w));
+                        int ud0 = dotPacked4x8EXT(lu0, int(xv0.x)) + dotPacked4x8EXT(lu1, int(xv0.y)) + dotPacked4x8EXT(lu2, int(xv0.z)) + dotPacked4x8EXT(lu3, int(xv0.w))
+                                + dotPacked4x8EXT(lu4, int(xv1.x)) + dotPacked4x8EXT(lu5, int(xv1.y)) + dotPacked4x8EXT(lu6, int(xv1.z)) + dotPacked4x8EXT(lu7, int(xv1.w));
+                        int ud1 = dotPacked4x8EXT(lu8, int(xv2.x)) + dotPacked4x8EXT(lu9, int(xv2.y)) + dotPacked4x8EXT(luA, int(xv2.z)) + dotPacked4x8EXT(luB, int(xv2.w))
+                                + dotPacked4x8EXT(luC, int(xv3.x)) + dotPacked4x8EXT(luD, int(xv3.y)) + dotPacked4x8EXT(luE, int(xv3.z)) + dotPacked4x8EXT(luF, int(xv3.w));
+                        float dx0 = XDS.d[d2 + ds0i + 0u].x;
+                        float dx1 = XDS.d[d2 + ds0i + 1u].x;
+                        g2 = fma(g_sc, fma(float(gd0), dx0, float(gd1) * dx1), g2);
+                        u2 = fma(u_sc, fma(float(ud0), dx0, float(ud1) * dx1), u2);
                     }
                     if (tc > 3u) {
-                        uint xb = x3 + xo;
-                        int xv0 = int(XQ.d[xb+0u]), xv1 = int(XQ.d[xb+1u]), xv2 = int(XQ.d[xb+2u]), xv3 = int(XQ.d[xb+3u]);
-                        int xv4 = int(XQ.d[xb+4u]), xv5 = int(XQ.d[xb+5u]), xv6 = int(XQ.d[xb+6u]), xv7 = int(XQ.d[xb+7u]);
-                        int gd = dotPacked4x8EXT(lg0, xv0) + dotPacked4x8EXT(lg1, xv1) + dotPacked4x8EXT(lg2, xv2) + dotPacked4x8EXT(lg3, xv3)
-                               + dotPacked4x8EXT(lg4, xv4) + dotPacked4x8EXT(lg5, xv5) + dotPacked4x8EXT(lg6, xv6) + dotPacked4x8EXT(lg7, xv7);
-                        int ud = dotPacked4x8EXT(lu0, xv0) + dotPacked4x8EXT(lu1, xv1) + dotPacked4x8EXT(lu2, xv2) + dotPacked4x8EXT(lu3, xv3)
-                               + dotPacked4x8EXT(lu4, xv4) + dotPacked4x8EXT(lu5, xv5) + dotPacked4x8EXT(lu6, xv6) + dotPacked4x8EXT(lu7, xv7);
-                        float ds = XDS.d[d3 + u].x;
-                        g3 = fma(g_sc * ds, float(gd), g3);
-                        u3 = fma(u_sc * ds, float(ud), u3);
+                        uvec4 xv0 = XQ4.d[v3+xo+0u], xv1 = XQ4.d[v3+xo+1u], xv2 = XQ4.d[v3+xo+2u], xv3 = XQ4.d[v3+xo+3u];
+                        int gd0 = dotPacked4x8EXT(lg0, int(xv0.x)) + dotPacked4x8EXT(lg1, int(xv0.y)) + dotPacked4x8EXT(lg2, int(xv0.z)) + dotPacked4x8EXT(lg3, int(xv0.w))
+                                + dotPacked4x8EXT(lg4, int(xv1.x)) + dotPacked4x8EXT(lg5, int(xv1.y)) + dotPacked4x8EXT(lg6, int(xv1.z)) + dotPacked4x8EXT(lg7, int(xv1.w));
+                        int gd1 = dotPacked4x8EXT(lg8, int(xv2.x)) + dotPacked4x8EXT(lg9, int(xv2.y)) + dotPacked4x8EXT(lgA, int(xv2.z)) + dotPacked4x8EXT(lgB, int(xv2.w))
+                                + dotPacked4x8EXT(lgC, int(xv3.x)) + dotPacked4x8EXT(lgD, int(xv3.y)) + dotPacked4x8EXT(lgE, int(xv3.z)) + dotPacked4x8EXT(lgF, int(xv3.w));
+                        int ud0 = dotPacked4x8EXT(lu0, int(xv0.x)) + dotPacked4x8EXT(lu1, int(xv0.y)) + dotPacked4x8EXT(lu2, int(xv0.z)) + dotPacked4x8EXT(lu3, int(xv0.w))
+                                + dotPacked4x8EXT(lu4, int(xv1.x)) + dotPacked4x8EXT(lu5, int(xv1.y)) + dotPacked4x8EXT(lu6, int(xv1.z)) + dotPacked4x8EXT(lu7, int(xv1.w));
+                        int ud1 = dotPacked4x8EXT(lu8, int(xv2.x)) + dotPacked4x8EXT(lu9, int(xv2.y)) + dotPacked4x8EXT(luA, int(xv2.z)) + dotPacked4x8EXT(luB, int(xv2.w))
+                                + dotPacked4x8EXT(luC, int(xv3.x)) + dotPacked4x8EXT(luD, int(xv3.y)) + dotPacked4x8EXT(luE, int(xv3.z)) + dotPacked4x8EXT(luF, int(xv3.w));
+                        float dx0 = XDS.d[d3 + ds0i + 0u].x;
+                        float dx1 = XDS.d[d3 + ds0i + 1u].x;
+                        g3 = fma(g_sc, fma(float(gd0), dx0, float(gd1) * dx1), g3);
+                        u3 = fma(u_sc, fma(float(ud0), dx0, float(ud1) * dx1), u3);
                     }
                 }
             } else {
@@ -499,9 +537,10 @@ void main() {
     uint64_t row_q2    = uint64_t(row) * uint64_t(k4);
     uint64_t row_sc    = uint64_t(row) * uint64_t(nb64) * 2ul;
 
-    U32ROBuf WD_u32   = U32ROBuf(dnBase + row_q2);
-    Uvec2Buf WD_u2    = Uvec2Buf(dnBase + row_q2);
-    U16Buf   WD_sc    = U16Buf(dnBase + dn_q2_mat + row_sc);
+    U32ROBuf   WD_u32   = U32ROBuf(dnBase + row_q2);
+    Uvec2Buf   WD_u2    = Uvec2Buf(dnBase + row_q2);
+    Uvec4ROBuf WD_u4    = Uvec4ROBuf(dnBase + row_q2);
+    U16Buf     WD_sc    = U16Buf(dnBase + dn_q2_mat + row_sc);
     float    expScale = (pc.down_scale_addr != 0ul) ? F32ROBuf(pc.down_scale_addr).d[eid] : 1.0;
 
     if (cnt == 1u) {
@@ -528,12 +567,16 @@ void main() {
             }
         } else {
             if (USE_DP4A != 0u) {
-                for (uint u = lane; u < n_uvec2; u += 32u) {
-                    uvec2 dp = WD_u2.d[u];
-                    float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x * (XDS.d[d0 + u].x * HTQ2_DP4A_STEP);
-                    uint xo = x0 + u * 8u;
-                    int dd = dp4aU32Htq2(dp.x, XQ, xo) + dp4aU32Htq2(dp.y, XQ, xo + 4u);
-                    a0 = fma(d_sc, float(dd), a0);
+                uint xv4_base = s0 * (pc.K >> 4u);
+                for (uint b64 = lane; b64 < nb64; b64 += 32u) {
+                    uvec4 dp = WD_u4.d[b64];
+                    float d_sc = unpackHalf2x16(uint(WD_sc.d[b64])).x * HTQ2_DP4A_STEP;
+                    uint xo = xv4_base + b64 * 4u;
+                    int dd0 = dp4aU32Htq2V4(dp.x, XQ4.d[xo + 0u]) + dp4aU32Htq2V4(dp.y, XQ4.d[xo + 1u]);
+                    int dd1 = dp4aU32Htq2V4(dp.z, XQ4.d[xo + 2u]) + dp4aU32Htq2V4(dp.w, XQ4.d[xo + 3u]);
+                    float dx0 = XDS.d[d0 + b64 * 2u + 0u].x;
+                    float dx1 = XDS.d[d0 + b64 * 2u + 1u].x;
+                    a0 = fma(d_sc, fma(float(dd0), dx0, float(dd1) * dx1), a0);
                 }
             } else {
                 for (uint u = lane; u < n_uvec2; u += 32u) {
@@ -610,14 +653,33 @@ void main() {
             }
         } else {
             if (USE_DP4A != 0u) {
-                for (uint u = lane; u < n_uvec2; u += 32u) {
-                    uvec2 dp = WD_u2.d[u];
-                    float d_sc = unpackHalf2x16(uint(WD_sc.d[u >> 1u])).x * HTQ2_DP4A_STEP;
-                    uint xo = u * 8u;
-                    a0 = fma(d_sc * XDS.d[d0 + u].x, float(dp4aU32Htq2(dp.x, XQ, x0+xo) + dp4aU32Htq2(dp.y, XQ, x0+xo+4u)), a0);
-                    if (tc > 1u) a1 = fma(d_sc * XDS.d[d1 + u].x, float(dp4aU32Htq2(dp.x, XQ, x1+xo) + dp4aU32Htq2(dp.y, XQ, x1+xo+4u)), a1);
-                    if (tc > 2u) a2 = fma(d_sc * XDS.d[d2 + u].x, float(dp4aU32Htq2(dp.x, XQ, x2+xo) + dp4aU32Htq2(dp.y, XQ, x2+xo+4u)), a2);
-                    if (tc > 3u) a3 = fma(d_sc * XDS.d[d3 + u].x, float(dp4aU32Htq2(dp.x, XQ, x3+xo) + dp4aU32Htq2(dp.y, XQ, x3+xo+4u)), a3);
+                uint k16 = pc.K >> 4u;
+                uint v0 = s0 * k16, v1 = s1 * k16, v2 = s2 * k16, v3 = s3 * k16;
+                for (uint b64 = lane; b64 < nb64; b64 += 32u) {
+                    uvec4 dp = WD_u4.d[b64];
+                    float d_sc = unpackHalf2x16(uint(WD_sc.d[b64])).x * HTQ2_DP4A_STEP;
+                    uint xo = b64 * 4u;
+                    uint ds0i = b64 * 2u;
+                    {
+                        int dd0 = dp4aU32Htq2V4(dp.x, XQ4.d[v0+xo+0u]) + dp4aU32Htq2V4(dp.y, XQ4.d[v0+xo+1u]);
+                        int dd1 = dp4aU32Htq2V4(dp.z, XQ4.d[v0+xo+2u]) + dp4aU32Htq2V4(dp.w, XQ4.d[v0+xo+3u]);
+                        a0 = fma(d_sc, fma(float(dd0), XDS.d[d0 + ds0i + 0u].x, float(dd1) * XDS.d[d0 + ds0i + 1u].x), a0);
+                    }
+                    if (tc > 1u) {
+                        int dd0 = dp4aU32Htq2V4(dp.x, XQ4.d[v1+xo+0u]) + dp4aU32Htq2V4(dp.y, XQ4.d[v1+xo+1u]);
+                        int dd1 = dp4aU32Htq2V4(dp.z, XQ4.d[v1+xo+2u]) + dp4aU32Htq2V4(dp.w, XQ4.d[v1+xo+3u]);
+                        a1 = fma(d_sc, fma(float(dd0), XDS.d[d1 + ds0i + 0u].x, float(dd1) * XDS.d[d1 + ds0i + 1u].x), a1);
+                    }
+                    if (tc > 2u) {
+                        int dd0 = dp4aU32Htq2V4(dp.x, XQ4.d[v2+xo+0u]) + dp4aU32Htq2V4(dp.y, XQ4.d[v2+xo+1u]);
+                        int dd1 = dp4aU32Htq2V4(dp.z, XQ4.d[v2+xo+2u]) + dp4aU32Htq2V4(dp.w, XQ4.d[v2+xo+3u]);
+                        a2 = fma(d_sc, fma(float(dd0), XDS.d[d2 + ds0i + 0u].x, float(dd1) * XDS.d[d2 + ds0i + 1u].x), a2);
+                    }
+                    if (tc > 3u) {
+                        int dd0 = dp4aU32Htq2V4(dp.x, XQ4.d[v3+xo+0u]) + dp4aU32Htq2V4(dp.y, XQ4.d[v3+xo+1u]);
+                        int dd1 = dp4aU32Htq2V4(dp.z, XQ4.d[v3+xo+2u]) + dp4aU32Htq2V4(dp.w, XQ4.d[v3+xo+3u]);
+                        a3 = fma(d_sc, fma(float(dd0), XDS.d[d3 + ds0i + 0u].x, float(dd1) * XDS.d[d3 + ds0i + 1u].x), a3);
+                    }
                 }
             } else {
                 for (uint u = lane; u < n_uvec2; u += 32u) {

@@ -10,6 +10,7 @@
 #include "strix/strix_api.h"
 #include "strix/tokenizer.h"
 #include "strix/vk_runtime.h"
+#include "strix/xattention.h"
 #if STRIX_HAS_METAL
 #include "metal_runtime.h"
 #endif
@@ -212,6 +213,8 @@ struct Gemma4LoadOptions {
     bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan/Metal (2x smaller than F32 on top of SWA ring)
     bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Vulkan/Metal (~5.1-5.2x smaller than FP16)
     bool        use_tq3_key_centering = false; // Opt-in per-head Key mean centering for TQ3 (exact softmax shift invariance when softcap==0)
+    float       xattention_keep       = 0.0f;  // Opt-in tiled XAttention prefill keep ratio (0.0=off, recommended 0.20..0.30)
+    uint32_t    xattention_stride     = 16u;   // Antidiagonal stride for XAttention (8 or 16)
     bool        force_cpu             = false;
 };
 
@@ -874,6 +877,8 @@ private:
     VkComputePipeline p_gemma4_attn_flash_512_{};
     VkComputePipeline p_gemma4_attn_flash_wmma_256_{};
     VkComputePipeline p_gemma4_attn_flash_wmma_512_{};
+    VkComputePipeline p_xattn_score_{};
+    VkComputePipeline p_xattn_sparse_{};
     VkComputePipeline p_gemma4_tq3_pack_{};
     VkComputePipeline p_gemma4_ops_{};
     VkComputePipeline p_quantize_q8_1_{};
@@ -971,6 +976,9 @@ private:
     VkBufferRef       vk_logits_{};
     VkBufferRef       vk_lean_o_{};
     VkBufferRef       vk_lean_ml_{};
+    VkBufferRef       vk_q_fp16_host_{};
+    VkBufferRef       vk_xattn_scores_host_{};
+    VkBufferRef       vk_xattn_keep_host_{};
     uint64_t          vk_output_norm_bda_ = 0;
     uint64_t          vk_rope_freqs_bda_  = 0;
     uint64_t          vk_ple_model_proj_bda_ = 0;
@@ -984,6 +992,12 @@ private:
     bool              vk_ple_gpu_proj_   = false;
     bool              vk_use_q4_dp4a_    = false;
     int32_t           vk_max_batch_      = kVkMaxBatch;
+    float             vk_xattn_keep_     = 0.0f;
+    uint32_t          vk_xattn_stride_   = 16u;
+    uint32_t          vk_xattn_hd_       = 0u;
+    uint32_t          vk_xattn_max_n_blk_ = 0u;
+    bool              vk_xattn_ready_    = false;
+    uint64_t          vk_xattn_dispatches_ = 0u;
 
     void dispatch_gemma4_attn_vk(uint64_t q_bda,
                                  uint64_t k_cache_bda,

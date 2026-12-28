@@ -966,9 +966,17 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     const int32_t lp_top_k   = want_logprobs ? LogprobConfig::clamp_top_k(lp_cfg->top_logprobs) : 0;
     struct ForceFullLmGuard {
         MtpSpeculator& spec;
-        explicit ForceFullLmGuard(MtpSpeculator& s, bool on) : spec(s) { spec.set_force_full_lmhead(on); }
-        ~ForceFullLmGuard() { spec.set_force_full_lmhead(false); }
-    } lm_guard(speculator, want_logprobs);
+        Qwen4Runner&   qrunner;
+        explicit ForceFullLmGuard(MtpSpeculator& s, Qwen4Runner& r, bool force_lm, bool suppress_eb)
+            : spec(s), qrunner(r) {
+            spec.set_force_full_lmhead(force_lm);
+            qrunner.set_suppress_exact_bithead(suppress_eb);
+        }
+        ~ForceFullLmGuard() {
+            spec.set_force_full_lmhead(false);
+            qrunner.set_suppress_exact_bithead(false);
+        }
+    } lm_guard(speculator, runner, want_logprobs, want_logprobs || (gen.temperature > 0.0f));
     TokenLogprobRecord lp_rec{};
 
     speculator.reset_stats();
