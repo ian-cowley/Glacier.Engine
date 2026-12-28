@@ -204,6 +204,7 @@ struct Gemma4LoadOptions {
     uint32_t    arena_budget_mb       = 0;
     uint32_t    vram_expert_budget_mb = 0;
     uint32_t    enable_async_prefetch = 1;
+    int32_t     async_prefetch_override = -1; // -1 = auto (ON on large-ReBAR UMA, OFF on discrete non-UMA); 0=off, 1=on
     int32_t     moe_cpu_layers        = 0;
     std::string gmoe_profile_path;
     std::string strixe2_cold_dir;           // Optional directory of STRIXE2 v2 layer_XX_cold.strixe HTQ2 experts
@@ -987,6 +988,9 @@ private:
     uint64_t          vk_ple_model_proj_bda_ = 0;
     uint64_t          vk_ple_proj_norm_bda_  = 0;
     std::vector<LayerGpuBdAs> vk_layer_bdas_;
+    VkFence           vk_moe_fence_      = VK_NULL_HANDLE;
+    std::string       model_path_;
+    std::string       auto_profile_save_path_;
     bool              vk_active_         = false;
     bool              vk_all_moe_direct_ = false;
     bool              vk_all_moe_htq2_   = false;

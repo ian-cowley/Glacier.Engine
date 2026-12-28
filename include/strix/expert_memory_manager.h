@@ -71,6 +71,27 @@ inline constexpr uint32_t kGmoeProfileMagic      = 0x46525047u; // "GPRF" little
 inline constexpr uint32_t kGmoeProfileVersion    = 1u;
 inline constexpr size_t   kGmoeProfileHeaderSize = 32u;
 
+// Strata Q4US v1 usage profile binary contract (24-byte header + N * float32 scores).
+inline constexpr uint32_t kQ4usProfileMagic      = 0x53553451u; // "Q4US" little-endian
+inline constexpr uint32_t kQ4usProfileVersion    = 1u;
+inline constexpr size_t   kQ4usProfileHeaderSize = 24u;
+
+// Windows discrete WDDM safety floor (matches Strata --vram-reserve 1536).
+inline constexpr uint64_t kDefaultWindowsWddmReserveBytes = 1536ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kDefaultDiscreteReserveBytes    = 512ULL * 1024ULL * 1024ULL;
+inline constexpr double   kProfileSeedCapFraction         = 0.85;
+
+// Resolve effective async prefetch setting:
+//   explicit_pref >= 0 honors explicit CLI/API choice (0 = off, 1 = on);
+//   explicit_pref < 0 defaults to ON on large-ReBAR UMA GPUs and OFF on discrete non-UMA GPUs
+//   (avoids Windows NVIDIA Vulkan async DMA fence stalls).
+inline uint32_t resolve_async_prefetch_default(int32_t explicit_pref, bool has_large_rebar_uma) noexcept {
+    if (explicit_pref >= 0) {
+        return (explicit_pref != 0) ? 1u : 0u;
+    }
+    return has_large_rebar_uma ? 1u : 0u;
+}
+
 struct GmoeProfileEntry {
     uint32_t layer_idx         = 0;
     uint32_t expert_idx        = 0;
@@ -96,9 +117,11 @@ struct GmoeProfile {
     std::vector<GmoeProfileEntry> top_pairs(size_t max_count, bool include_zero_scores = false) const;
 };
 
-// Fail-safe GPRF v1 loader: rejects truncated files, bad magic/version, non-positive dims,
-// or non-finite scores without throwing/crashing.
+// Fail-safe GPRF v1 / Q4US v1 loader: rejects truncated files, bad magic/version, non-positive dims,
+// overflow, or non-finite/negative scores without throwing/crashing.
 bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::string* err = nullptr);
+// Returns true iff the file starts with Strata Q4US magic (so auto-save never overwrites a Q4US file).
+bool is_q4us_profile_file(const std::string& path) noexcept;
 // Atomic GPRF v1 writer (writes path + ".tmp" then renames into place).
 bool save_gmoe_profile(const std::string& path, const GmoeProfile& profile, std::string* err = nullptr);
 
@@ -169,6 +192,7 @@ struct ExpertMemoryConfig {
     bool             uma_shared_alias             = false; // Alias Tier 0 and Tier 1 on large-ReBAR UMA / Metal shared
     uint64_t         trunk_resident_bytes         = 0;     // Trunk non-expert resident DRAM footprint (for UMA cap)
     uint64_t         kv_cache_bytes               = 0;     // KV + state DRAM footprint (for UMA cap)
+    uint64_t         discrete_vram_reserve_bytes  = 0;     // 0 = OS default (1536 MiB on Win32 WDDM, 512 MiB POSIX); >0 = explicit floor
     uint64_t         avail_ram_override_bytes     = 0;     // 0 = query OS; >0 = deterministic override for testing
     uint32_t         staging_ring_size            = 3;     // Double/multi-buffered DMA staging slots (clamped 2..4)
     uint32_t         max_experts_per_staging      = 16;    // Staging slot capacity in expert slots
@@ -303,6 +327,9 @@ public:
 
     void record_fate_prediction_accuracy(uint32_t matched_count, uint32_t actual_count) noexcept;
     void record_fate_prefetch_hit(uint32_t count = 1u) noexcept;
+    // Update live EMA expert activation profile (called on dynamic-slab layers where prefetch_experts is skipped).
+    void record_profile_activations(uint32_t layer, const uint32_t* expert_ids, uint32_t k);
+    int64_t profile_step_count() const noexcept;
 
     // Wait only for InFlightDma experts belonging to `layer`, pin all Tier 0 hits (`pin_count++`),
     // and report hit slot indices (`out_resolved_slots[i]`, or UINT32_MAX on miss) plus `out_miss_indices`.

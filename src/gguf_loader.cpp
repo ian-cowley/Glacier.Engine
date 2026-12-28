@@ -1419,8 +1419,14 @@ bool load_qwen4_weights(VkRuntime& rt,
     out_weights.tok_embd_host_ptr = emb_ti->host_ptr;
     out_weights.tok_embd_type     = emb_ti->type;
 
-    // Initialize 2 MiB-aligned 1 GiB-slab Vulkan UMA mega-arena for static weights
-    out_weights.weight_arena.init(&rt, 1024ULL * 1024ULL * 1024ULL, /*host_cached=*/false, /*device_only=*/true);
+    // Initialize 2 MiB-aligned Vulkan weight arena:
+    // Use 128 MiB slabs on discrete <=16 GiB GPUs (avoids up to ~800 MiB of 1 GiB tail waste),
+    // keeping 1 GiB slabs on large UMA / high-VRAM GPUs.
+    const bool compact_vram = (!rt.caps().is_unified_memory &&
+                               rt.caps().device_local_bytes > 0ULL &&
+                               rt.caps().device_local_bytes <= (16ULL << 30));
+    const size_t weight_slab_bytes = compact_vram ? (128ULL * 1024ULL * 1024ULL) : (1024ULL * 1024ULL * 1024ULL);
+    out_weights.weight_arena.init(&rt, weight_slab_bytes, /*host_cached=*/false, /*device_only=*/true);
 
     // Upload final HC mixer + output head first (hot every token)
     out_weights.output_hc_norm = upload_tensor(out_weights.weight_arena, a, "output_hc_norm.weight", true, err);
@@ -1434,13 +1440,36 @@ bool load_qwen4_weights(VkRuntime& rt,
 
     // Upload all 40 trunk layers:
     // - tail moe_cpu_layers keep routed experts on host CPU
-    // - when --expert-vram-mb / --vram-expert-mb > 0, ALL trunk layers keep routed experts on host mmap
+    // - when --expert-vram-mb / --vram-expert-mb > 0, OR on discrete GPUs whose VRAM cannot fit all
+    //   static experts + trunk + WDDM reserve, ALL trunk layers keep routed experts on host mmap
     //   and stream hot experts into the unified ExpertMemoryManager dynamic VRAM slab pool!
     out_weights.layers.resize(c.n_layers);
     int gdn_slot = 0;
     int qsa_slot = 0;
     const int32_t first_cpu_layer = c.n_layers - c.moe_cpu_layers;
-    const bool dynamic_slab_all = (opts.vram_expert_budget_mb > 0u || !opts.strixe2_cold_dir.empty());
+    bool auto_slab = false;
+    if (opts.vram_expert_budget_mb == 0u && c.moe_cpu_layers == 0 && opts.vram_budget_gb <= 0.0f &&
+        opts.strixe2_cold_dir.empty() && !rt.caps().is_unified_memory && rt.caps().device_local_bytes > 0ULL) {
+        uint64_t est_exps_bytes = 0ULL;
+        for (int il = 0; il < c.n_layers; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            for (const char* suf : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                if (const GgufTensorInfo* ti = a.find_tensor(pfx + suf)) {
+                    est_exps_bytes += ti->byte_size;
+                }
+            }
+        }
+#ifdef _WIN32
+        constexpr uint64_t kAutoReserve = 4ULL << 30; // ~2.5 GiB trunk+KV+scratch + 1.5 GiB WDDM floor
+#else
+        constexpr uint64_t kAutoReserve = 3ULL << 30;
+#endif
+        if (est_exps_bytes > 0ULL && (est_exps_bytes + kAutoReserve) > rt.caps().device_local_bytes) {
+            auto_slab = true;
+        }
+    }
+    out_weights.auto_dynamic_slab = auto_slab;
+    const bool dynamic_slab_all = (opts.vram_expert_budget_mb > 0u || !opts.strixe2_cold_dir.empty() || auto_slab);
     for (int il = 0; il < c.n_layers; ++il) {
         bool is_recr  = c.is_recurrent[il];
         bool cpu_moe  = (c.moe_cpu_layers > 0 && il >= first_cpu_layer);
@@ -1484,7 +1513,11 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
                          const RuntimeOptions& opts,
                          Qwen4Scratch& sc,
                          std::string* err) {
-    sc.state_arena.init(&rt, 256ULL * 1024ULL * 1024ULL, /*host_cached=*/false, /*device_only=*/true);
+    const bool compact_vram = (!rt.caps().is_unified_memory &&
+                               rt.caps().device_local_bytes > 0ULL &&
+                               rt.caps().device_local_bytes <= (16ULL << 30));
+    sc.state_arena.init(&rt, compact_vram ? (64ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL),
+                        /*host_cached=*/false, /*device_only=*/true);
 
     bool alloc_ok = true;
     auto alloc_z = [&](size_t bytes) -> VkBufferRef {

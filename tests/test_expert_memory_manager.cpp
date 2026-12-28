@@ -178,7 +178,7 @@ void test_gmoe_profile_seeding_and_eviction() {
     EXPECT_TRUE(mgr.tier0_capacity() == 8u, "tier0_capacity == 8");
 
     const auto tel0 = mgr.telemetry();
-    EXPECT_TRUE(tel0.profile_seeded == 6u, "profile seeded <= 75% capacity (6 of 8 slots)");
+    EXPECT_TRUE(tel0.profile_seeded == 6u, "profile seeded <= 85% capacity (6 of 8 slots)");
     EXPECT_TRUE(mgr.tier0_resident_count() == 6u, "tier0_resident_count == 6 after seeding");
 
     // Register host-backed slices for all experts
@@ -197,8 +197,8 @@ void test_gmoe_profile_seeding_and_eviction() {
 
     // Verify top-6 seeded experts are Tier0Device and 7th/8th are NOT seeded into Tier 0
     EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(0, 3)) == strix::ExpertResidencyTier::Tier0Device, "top 1 in Tier0");
-    EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(1, 0)) == strix::ExpertResidencyTier::Tier0Device, "top 6 in Tier0");
     EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(2, 4)) != strix::ExpertResidencyTier::Tier0Device, "rank 7 not pre-seeded");
+    EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(3, 6)) != strix::ExpertResidencyTier::Tier0Device, "rank 8 not pre-seeded");
 
     // Pin (0, 3) and (1, 0) via wait_and_resolve so they have pin_count > 0
     const uint32_t pin_l0[1] = {3u};
@@ -234,14 +234,14 @@ void test_gmoe_profile_seeding_and_eviction() {
             }
         }
     }
-    const uint32_t blocked_slot = mgr.promote_to_tier0(strix::ExpertKey::make(2u, 4u));
+    const uint32_t blocked_slot = mgr.promote_to_tier0(strix::ExpertKey::make(3u, 6u));
     EXPECT_TRUE(blocked_slot == UINT32_MAX, "promote_to_tier0 refuses eviction when all Tier0 slots are pinned");
 
     // Release pins and verify promotion now succeeds
     mgr.release_pins(0u, pin_l0, 1u);
     mgr.release_pins(1u, pin_l1, 1u);
     for (auto [pl, pe] : pinned_list) mgr.release_pins(pl, &pe, 1u);
-    const uint32_t unblocked_slot = mgr.promote_to_tier0(strix::ExpertKey::make(2u, 4u));
+    const uint32_t unblocked_slot = mgr.promote_to_tier0(strix::ExpertKey::make(3u, 6u));
     EXPECT_TRUE(unblocked_slot != UINT32_MAX, "promote_to_tier0 succeeds after pins released");
 
     mgr.shutdown();
@@ -842,6 +842,171 @@ void test_gmoe_profile_save_round_trip() {
     fs::remove(prof_path, ec);
 }
 
+bool write_q4us_file(const fs::path& path, uint32_t version, uint32_t declared_entries,
+                     float tokens, const std::vector<float>& scores) {
+    std::vector<uint8_t> raw;
+    raw.reserve(24 + scores.size() * 4);
+    write_u32_le(raw, strix::kQ4usProfileMagic);
+    write_u32_le(raw, version);
+    write_u32_le(raw, declared_entries);
+    write_u32_le(raw, 0x12345678u);
+    write_u32_le(raw, 1u);
+    uint32_t tbits = 0;
+    std::memcpy(&tbits, &tokens, sizeof(float));
+    write_u32_le(raw, tbits);
+    for (float f : scores) {
+        uint32_t fbits = 0;
+        std::memcpy(&fbits, &f, sizeof(float));
+        write_u32_le(raw, fbits);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    return ofs.good();
+}
+
+void test_q4us_v1_profile_and_fail_closed() {
+    std::printf("[test] 8. Strata Q4US v1 loader, reshape, 85%% normalized seeding & fail-closed validation...\n");
+    const fs::path qpath = make_temp_path("strix_q4us_valid");
+    TempFileGuard qg(qpath);
+
+    // 4 layers x 8 experts = 32 flat scores
+    std::vector<float> scores(32, 0.0f);
+    scores[0 * 8 + 2] = 500.0f;
+    scores[1 * 8 + 7] = 400.0f;
+    scores[2 * 8 + 0] = 300.0f;
+    scores[3 * 8 + 4] = 200.0f;
+    scores[0 * 8 + 5] = 150.0f;
+    scores[1 * 8 + 1] = 100.0f;
+    scores[2 * 8 + 6] = 50.0f;
+    scores[3 * 8 + 3] = 25.0f;
+    EXPECT_TRUE(write_q4us_file(qpath, 1u, 32u, 18347.0f, scores), "write valid Q4US v1 file");
+    EXPECT_TRUE(strix::is_q4us_profile_file(qpath.string()), "is_q4us_profile_file detects Q4US magic");
+
+    strix::GmoeProfile prof;
+    std::string err;
+    EXPECT_TRUE(strix::load_gmoe_profile(qpath.string(), prof, &err), "load_gmoe_profile loads valid Q4US v1");
+    EXPECT_TRUE(prof.num_layers == 1 && prof.num_experts == 32 && prof.step_count == 18347,
+                "Q4US v1 flat shape and token count decoded");
+
+    // Seed 20 slots -> floor(20 * 0.95) = 19 cap, 8 non-zero experts all seeded cleanly after reshape
+    strix::ExpertMemoryConfig cfg{};
+    cfg.vram_expert_budget_mb     = 1u;
+    cfg.arena_budget_mb           = 2u;
+    cfg.total_layers              = 4;
+    cfg.experts_per_layer         = 8;
+    cfg.slot_size_bytes           = 51200u; // 1 MiB / 51200 = 20 slots
+    cfg.gmoe_profile_path         = qpath.string();
+    cfg.avail_ram_override_bytes  = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.allow_host_tier0_fallback = true;
+
+    strix::ExpertMemoryManager mgr;
+    EXPECT_TRUE(mgr.init(cfg, nullptr, &err), "init ExpertMemoryManager seeded from Q4US v1");
+    EXPECT_TRUE(mgr.telemetry().profile_seeded == 8u, "all 8 non-zero Q4US experts seeded");
+
+    // Register slices & verify top expert (0,2) and rank-8 (3,3) are resident
+    std::vector<uint8_t> dummy(51200u, 0xABu);
+    for (uint32_t l = 0; l < 4u; ++l) {
+        for (uint32_t e = 0; e < 8u; ++e) {
+            strix::ExpertSliceSource src{};
+            src.host_ptr  = dummy.data();
+            src.byte_size = dummy.size();
+            EXPECT_TRUE(mgr.register_expert_slice(strix::ExpertKey::make(l, e), src, &err), "register slice");
+        }
+    }
+    EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(0u, 2u)) == strix::ExpertResidencyTier::Tier0Device,
+                "Q4US rank-1 (0,2) uploaded to Tier0");
+    EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(3u, 3u)) == strix::ExpertResidencyTier::Tier0Device,
+                "Q4US rank-8 (3,3) uploaded to Tier0");
+    EXPECT_TRUE(mgr.query_tier(strix::ExpertKey::make(0u, 0u)) != strix::ExpertResidencyTier::Tier0Device,
+                "Q4US zero-score (0,0) not pre-seeded");
+    mgr.shutdown();
+
+    // Fail-closed negative tests for Q4US v1
+    {
+        const fs::path bad_ver = make_temp_path("q4us_badver");
+        TempFileGuard g1(bad_ver);
+        write_q4us_file(bad_ver, 2u, 4u, 10.0f, {1.f, 2.f, 3.f, 4.f});
+        EXPECT_TRUE(!strix::load_gmoe_profile(bad_ver.string(), prof, &err), "reject Q4US version != 1");
+    }
+    {
+        const fs::path bad_sz = make_temp_path("q4us_badsz");
+        TempFileGuard g2(bad_sz);
+        write_q4us_file(bad_sz, 1u, 10u, 10.0f, {1.f, 2.f, 3.f, 4.f});
+        EXPECT_TRUE(!strix::load_gmoe_profile(bad_sz.string(), prof, &err), "reject truncated Q4US payload");
+    }
+    {
+        const fs::path bad_nan = make_temp_path("q4us_nan");
+        TempFileGuard g3(bad_nan);
+        write_q4us_file(bad_nan, 1u, 4u, 10.0f, {1.f, std::numeric_limits<float>::quiet_NaN(), 3.f, 4.f});
+        EXPECT_TRUE(!strix::load_gmoe_profile(bad_nan.string(), prof, &err), "reject NaN score in Q4US");
+    }
+    {
+        const fs::path bad_neg = make_temp_path("q4us_neg");
+        TempFileGuard g4(bad_neg);
+        write_q4us_file(bad_neg, 1u, 4u, 10.0f, {1.f, -0.5f, 3.f, 4.f});
+        EXPECT_TRUE(!strix::load_gmoe_profile(bad_neg.string(), prof, &err), "reject negative score in Q4US");
+    }
+    {
+        const fs::path bad_zero = make_temp_path("q4us_zero");
+        TempFileGuard g5(bad_zero);
+        write_q4us_file(bad_zero, 1u, 0u, 10.0f, {});
+        EXPECT_TRUE(!strix::load_gmoe_profile(bad_zero.string(), prof, &err), "reject 0-entry Q4US");
+    }
+}
+
+void test_discrete_wddm_reserve_and_async_prefetch_default() {
+    std::printf("[test] 9. Discrete WDDM VRAM floor, async-prefetch default & record_profile_activations...\n");
+    constexpr uint64_t MiB = 1024ULL * 1024ULL;
+    constexpr uint64_t GiB = 1024ULL * MiB;
+
+    // 12 GiB discrete GPU with 3 GiB trunk + 512 MiB KV + 1536 MiB explicit WDDM floor -> 7168 MiB Tier 0
+    strix::ExpertMemoryConfig cfg{};
+    cfg.is_unified_memory           = false;
+    cfg.vram_expert_budget_mb       = 0u;
+    cfg.trunk_resident_bytes        = 3ULL * GiB;
+    cfg.kv_cache_bytes              = 512ULL * MiB;
+    cfg.discrete_vram_reserve_bytes = strix::kDefaultWindowsWddmReserveBytes; // 1536 MiB
+    cfg.slot_size_bytes             = 2ULL * MiB;
+    cfg.total_layers                = 40;
+    cfg.experts_per_layer           = 256;
+    cfg.avail_ram_override_bytes    = 48ULL * GiB;
+
+    const auto b = strix::compute_expert_memory_budgets(cfg, /*has_large_rebar_uma=*/false, 12ULL * GiB);
+    EXPECT_TRUE(b.tier0_budget_bytes == 7168ULL * MiB, "discrete 12 GiB - 3 GiB trunk - 512 MiB KV - 1536 MiB WDDM == 7168 MiB");
+    EXPECT_TRUE(b.tier0_slots == 3584u, "7168 MiB / 2 MiB == 3584 Tier-0 slots");
+
+    // Auto async-prefetch policy: OFF on discrete non-UMA, ON on large-ReBAR UMA, explicit always wins
+    EXPECT_TRUE(strix::resolve_async_prefetch_default(-1, false) == 0u, "auto async_prefetch OFF on discrete non-UMA");
+    EXPECT_TRUE(strix::resolve_async_prefetch_default(-1, true)  == 1u, "auto async_prefetch ON on large-ReBAR UMA");
+    EXPECT_TRUE(strix::resolve_async_prefetch_default(1,  false) == 1u, "explicit --async-prefetch overrides discrete default");
+    EXPECT_TRUE(strix::resolve_async_prefetch_default(0,  true)  == 0u, "explicit --no-async-prefetch overrides UMA default");
+
+    // Verify record_profile_activations updates profile even when prefetch_experts is NOT called
+    strix::ExpertMemoryConfig pcfg{};
+    pcfg.total_layers             = 2;
+    pcfg.experts_per_layer        = 8;
+    pcfg.slot_size_bytes          = 4096;
+    pcfg.vram_expert_budget_mb    = 1;
+    pcfg.enable_async_prefetch    = 0;
+    pcfg.avail_ram_override_bytes = 16ULL * GiB;
+    strix::ExpertMemoryManager pm;
+    std::string err;
+    EXPECT_TRUE(pm.init(pcfg, nullptr, &err), "init pm for record_profile_activations");
+    const uint32_t ids[2] = {2u, 6u};
+    pm.record_profile_activations(0u, ids, 2u);
+    pm.record_profile_activations(0u, ids, 2u);
+    EXPECT_TRUE(pm.profile_step_count() == 2, "profile_step_count tracks direct activations");
+    const fs::path ppath = make_temp_path("strix_rec_act");
+    TempFileGuard pg(ppath);
+    EXPECT_TRUE(pm.save_profile(ppath.string(), &err), "save_profile succeeds after record_profile_activations");
+    EXPECT_TRUE(!strix::is_q4us_profile_file(ppath.string()), "saved GPRF file is not misidentified as Q4US");
+    strix::GmoeProfile reloaded;
+    EXPECT_TRUE(strix::load_gmoe_profile(ppath.string(), reloaded, &err), "reload saved GPRF profile");
+    EXPECT_TRUE(reloaded.total_activations[2] == 2 && reloaded.total_activations[6] == 2, "reloaded counts exact");
+    pm.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -853,6 +1018,8 @@ int main() {
     test_corrupt_gmoe_profile_fail_safe();
     test_vk_async_dma_concurrent_prefetch_no_corruption();
     test_gmoe_profile_save_round_trip();
+    test_q4us_v1_profile_and_fail_closed();
+    test_discrete_wddm_reserve_and_async_prefetch_default();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_expert_memory_manager all checks passed!\n");

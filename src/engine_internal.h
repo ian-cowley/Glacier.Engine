@@ -513,6 +513,8 @@ private:
     std::vector<Qwen4CpuMoeView> cpu_moe_views_;
     // Fate cross-layer prefetch prediction tracking (layer L -> L+1, overlapped with GPU compute)
     VkFence                slab_fence_         = VK_NULL_HANDLE;
+    std::string            model_path_;
+    std::string            auto_profile_save_path_;
     uint32_t               fate_pred_layer_    = UINT32_MAX;
     std::vector<uint32_t>  fate_pred_exps_;
     uint32_t               fate_pending_layer_ = UINT32_MAX;

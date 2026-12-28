@@ -4981,7 +4981,8 @@ int main(int argc, char** argv) {
         else if (a == "--strixe2-dir")            opts.strixe2_cold_dir = next_val();
         else if (a == "--flatquant-factors")      opts.flatquant_factors_path = next_val();
         else if (a == "--eora")                   opts.eora_path = next_val();
-        else if (a == "--no-async-prefetch")      opts.enable_async_prefetch = false;
+        else if (a == "--no-async-prefetch")      { opts.enable_async_prefetch = false; opts.async_prefetch_override = 0; }
+        else if (a == "--async-prefetch")         { opts.enable_async_prefetch = true;  opts.async_prefetch_override = 1; }
         else if (a == "--bf16-gdn")               opts.use_bf16_deltanet_state = true;
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
         else if (a == "--kv") {
@@ -5099,9 +5100,10 @@ int main(int argc, char** argv) {
             gopts.mtp_shortlist_rows = 16384;
         }
         gopts.arena_budget_mb       = opts.arena_budget_mb;
-        gopts.vram_expert_budget_mb = opts.vram_expert_budget_mb;
-        gopts.enable_async_prefetch = opts.enable_async_prefetch ? 1u : 0u;
-        gopts.moe_cpu_layers        = opts.moe_cpu_layers;
+        gopts.vram_expert_budget_mb   = opts.vram_expert_budget_mb;
+        gopts.enable_async_prefetch   = opts.enable_async_prefetch ? 1u : 0u;
+        gopts.async_prefetch_override = opts.async_prefetch_override;
+        gopts.moe_cpu_layers          = opts.moe_cpu_layers;
         gopts.gmoe_profile_path     = opts.gmoe_profile_path;
         gopts.strixe2_cold_dir      = opts.strixe2_cold_dir;
         gopts.flatquant_factors_path = opts.flatquant_factors_path;
@@ -5384,6 +5386,13 @@ int main(int argc, char** argv) {
     }
 
     if (srv_ctx.is_gemma4 && srv_ctx.gemma4) {
+        const auto& gem_mgr = srv_ctx.gemma4->expert_memory();
+        const uint32_t resolved_vram_exp_mb = gem_mgr.is_initialized()
+            ? gem_mgr.config().vram_expert_budget_mb
+            : opts.vram_expert_budget_mb;
+        const bool resolved_async_pref = gem_mgr.is_initialized()
+            ? (gem_mgr.config().enable_async_prefetch != 0u)
+            : opts.enable_async_prefetch;
         std::printf("[strix-serve] Listening on http://%s:%d (%s, %s, Batch=%d, Ctx=%d, Experts=%d(top_k=%d), ArenaMB=%u, VramExpMB=%u, AsyncPrefetch=%s, PLE=%s, Lookup=%s(max=%d), MTP=%s(depth=%d,sl=%d), Vision=%s, Audio=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                     host.c_str(), port,
                     srv_ctx.gemma4_model_name.c_str(),
@@ -5393,8 +5402,8 @@ int main(int argc, char** argv) {
                     srv_ctx.gemma4->config().n_experts,
                     srv_ctx.gemma4->config().top_k,
                     opts.arena_budget_mb,
-                    opts.vram_expert_budget_mb,
-                    opts.enable_async_prefetch ? "ON" : "OFF",
+                    resolved_vram_exp_mb,
+                    resolved_async_pref ? "ON" : "OFF",
                     srv_ctx.gemma4->ple().is_direct_token_mode() ? "DIRECT" : "OFF",
                     enable_prompt_lookup ? "ON" : "OFF",
                     lookup_max,
@@ -5443,7 +5452,7 @@ int main(int argc, char** argv) {
             : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
         const char* arch_label = engine.runner.is_nemochonk() ? "NemoChonk-95B-A7B" : "Qwen4-35B-A3B";
         const auto& emgr_b = engine.runner.expert_memory_manager();
-        const std::string exp_slab_banner = (emgr_b.is_initialized() && (opts.vram_expert_budget_mb > 0u || !opts.strixe2_cold_dir.empty()))
+        const std::string exp_slab_banner = (emgr_b.is_initialized() && (emgr_b.tier0_capacity() > 0u || !opts.strixe2_cold_dir.empty()))
             ? (", ExpSlab=" + std::to_string(emgr_b.config().vram_expert_budget_mb) + "MB(cap=" + std::to_string(emgr_b.tier0_capacity()) +
                (!opts.strixe2_cold_dir.empty() ? (",HTQ2=" + std::to_string(emgr_b.telemetry().strixe2_cold_registered)) : "") + ")")
             : std::string("");

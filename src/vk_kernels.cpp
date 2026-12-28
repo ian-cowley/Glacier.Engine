@@ -2042,6 +2042,18 @@ void VkKernelDispatch::cmd_moe_slab_dispatch(VkCommandBuffer cb, const Qwen4Laye
     }
 }
 
+void VkKernelDispatch::cmd_moe_slab_add_cpu_miss(VkCommandBuffer cb, uint64_t proj_out_bda,
+                                                 uint64_t cpu_miss_bda, uint32_t batch, uint32_t d_model) {
+    if (proj_out_bda == 0ul || cpu_miss_bda == 0ul || batch == 0u || d_model == 0u) return;
+    auto* rt = impl_->rt;
+    PcMoeSlab pc{};
+    pc.out_addr      = proj_out_bda;
+    pc.cpu_miss_addr = cpu_miss_bda;
+    pc.N             = d_model;
+    pc.B             = batch;
+    rt->cmd_dispatch(cb, impl_->get_moe_slab(0u, 0u, 5u), &pc, sizeof(pc), (batch * d_model + 127u) >> 7, 1u, 1u);
+}
+
 void VkKernelDispatch::cmd_mtp_eh_prep(VkCommandBuffer cb, const Qwen4LayerWeights& mtp_lw,
                                        Qwen4Scratch& sc, const Qwen4Config& cfg, uint32_t batch) {
     impl_->invalidate_q8();
