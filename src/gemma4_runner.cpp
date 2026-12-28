@@ -1,6 +1,7 @@
 #include "strix/gemma4_model.h"
 #include "strix/gemma4_frspec_top32k.h"
 #include "strix/avx512_kernels.h"
+#include "strix/suffix_decoder.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7032,7 +7033,8 @@ int32_t Gemma4Runner::step(int32_t token_id,
                     mtp_.accepted_tokens += std::max<int32_t>(0, res.path_len - 1);
                 }
                 for (int32_t i = 0; i < res.emitted_len; ++i) {
-                    out_tokens[i] = res.emitted_tokens[i];
+                    out_tokens[i]            = res.emitted_tokens[i];
+                    last_step_logit_rows_[i] = res.path_indices[i];
                 }
                 last_step_committed_tree_ = (active_drafter == saved_drafter);
                 return res.emitted_len;
@@ -7044,7 +7046,8 @@ int32_t Gemma4Runner::step(int32_t token_id,
         return -2;
     }
     const float* lptr = out_logits ? out_logits : logits_buf_.data();
-    out_tokens[0] = sample_node(lptr);
+    out_tokens[0]            = sample_node(lptr);
+    last_step_logit_rows_[0] = 0;
     return 1;
 }
 
@@ -7053,8 +7056,11 @@ int32_t Gemma4Runner::generate(const int32_t* prompt_tokens,
                                const strix_gen_params_t& gen_params,
                                strix_token_cb_t callback,
                                void* user_data,
-                               strix_metrics_t* out_metrics) {
-    return generate_internal(prompt_tokens, n_prompt, gen_params, callback, user_data, out_metrics, /*do_reset=*/true);
+                               strix_metrics_t* out_metrics,
+                               const LogprobConfig* lp_cfg,
+                               TokenLogprobCallback lp_cb,
+                               void* lp_ud) {
+    return generate_internal(prompt_tokens, n_prompt, gen_params, callback, user_data, out_metrics, /*do_reset=*/true, lp_cfg, lp_cb, lp_ud);
 }
 
 int32_t Gemma4Runner::generate_continuation(const int32_t* prompt_tokens,
@@ -7062,8 +7068,11 @@ int32_t Gemma4Runner::generate_continuation(const int32_t* prompt_tokens,
                                             const strix_gen_params_t& gen_params,
                                             strix_token_cb_t callback,
                                             void* user_data,
-                                            strix_metrics_t* out_metrics) {
-    return generate_internal(prompt_tokens, n_prompt, gen_params, callback, user_data, out_metrics, /*do_reset=*/false);
+                                            strix_metrics_t* out_metrics,
+                                            const LogprobConfig* lp_cfg,
+                                            TokenLogprobCallback lp_cb,
+                                            void* lp_ud) {
+    return generate_internal(prompt_tokens, n_prompt, gen_params, callback, user_data, out_metrics, /*do_reset=*/false, lp_cfg, lp_cb, lp_ud);
 }
 
 int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
@@ -7072,12 +7081,18 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
                                         strix_token_cb_t callback,
                                         void* user_data,
                                         strix_metrics_t* out_metrics,
-                                        bool do_reset) {
+                                        bool do_reset,
+                                        const LogprobConfig* lp_cfg,
+                                        TokenLogprobCallback lp_cb,
+                                        void* lp_ud) {
     if (!initialized_ || !prompt_tokens || n_prompt <= 0) return -1;
     if (do_reset) {
         reset();
     }
     const int32_t start_pos = do_reset ? 0 : cur_pos_;
+    const bool want_logprobs = (lp_cfg && lp_cfg->enabled && lp_cb != nullptr);
+    const int32_t lp_top_k   = want_logprobs ? LogprobConfig::clamp_top_k(lp_cfg->top_logprobs) : 0;
+    TokenLogprobRecord lp_rec{};
 
     if (gen_params.seed != 0) rng_state_ = gen_params.seed;
     const int32_t max_tokens = gen_params.max_tokens > 0 ? gen_params.max_tokens : 128;
@@ -7112,6 +7127,8 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
 
     if (auto* pld = dynamic_cast<PromptLookupDrafter*>(drafter_)) {
         pld->reset_context(effective_prompt.data(), eff_n);
+    } else if (auto* sfd = dynamic_cast<SuffixDecoderDrafter*>(drafter_)) {
+        sfd->reset_context(effective_prompt.data(), eff_n);
     }
 
     auto resolve_think_budget = [](int32_t req_budget, int32_t max_tok) -> int32_t {
@@ -7200,9 +7217,16 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
     };
 
     const double t_d0 = now_ms();
+    if (want_logprobs && !(tokenizer_.vocab_size() > 0 && tokenizer_.is_stop_token(cur_tok))) {
+        if (compute_token_logprobs(logits_buf_.data(), vocab_size, cur_tok, lp_top_k, &lp_rec)) {
+            lp_cb(lp_rec, lp_ud);
+        }
+    }
     bool keep_going = emit_one(cur_tok);
     if (auto* pld = dynamic_cast<PromptLookupDrafter*>(drafter_)) {
         pld->push_token(cur_tok);
+    } else if (auto* sfd = dynamic_cast<SuffixDecoderDrafter*>(drafter_)) {
+        sfd->push_token(cur_tok);
     }
     int32_t pos = start_pos + eff_n;
 
@@ -7230,6 +7254,8 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
             keep_going = emit_one(ctok);
             if (auto* pld = dynamic_cast<PromptLookupDrafter*>(drafter_)) {
                 pld->push_token(ctok);
+            } else if (auto* sfd = dynamic_cast<SuffixDecoderDrafter*>(drafter_)) {
+                sfd->push_token(ctok);
             }
             if (!keep_going) break;
             const bool is_last_close = (c + 1 == close_ids.size());
@@ -7241,6 +7267,8 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
                 keep_going = emit_one(cur_tok);
                 if (auto* pld = dynamic_cast<PromptLookupDrafter*>(drafter_)) {
                     pld->push_token(cur_tok);
+                } else if (auto* sfd = dynamic_cast<SuffixDecoderDrafter*>(drafter_)) {
+                    sfd->push_token(cur_tok);
                 }
             }
         }
@@ -7260,6 +7288,15 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
 
         for (int32_t i = 0; i < n_got; ++i) {
             cur_tok = emitted_buf[i];
+            if (want_logprobs && !(tokenizer_.vocab_size() > 0 && tokenizer_.is_stop_token(cur_tok))) {
+                const int32_t lrow = std::clamp<int32_t>(last_step_logit_rows_[i], 0, DraftTree::kMaxNodes - 1);
+                const size_t  off  = static_cast<size_t>(lrow) * static_cast<size_t>(vocab_size);
+                if (off + static_cast<size_t>(vocab_size) <= logits_buf_.size()) {
+                    if (compute_token_logprobs(logits_buf_.data() + off, vocab_size, cur_tok, lp_top_k, &lp_rec)) {
+                        lp_cb(lp_rec, lp_ud);
+                    }
+                }
+            }
             keep_going = emit_one(cur_tok);
             if (auto* pld = dynamic_cast<PromptLookupDrafter*>(drafter_)) {
                 // commit_verify_path() already pushed accepted draft tokens [0 .. n_got-2] via
@@ -7268,6 +7305,11 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
                 if ((!last_step_committed_tree_ || i == n_got - 1) &&
                     !(tokenizer_.vocab_size() > 0 && tokenizer_.is_stop_token(cur_tok))) {
                     pld->push_token(cur_tok);
+                }
+            } else if (auto* sfd = dynamic_cast<SuffixDecoderDrafter*>(drafter_)) {
+                if ((!last_step_committed_tree_ || i == n_got - 1) &&
+                    !(tokenizer_.vocab_size() > 0 && tokenizer_.is_stop_token(cur_tok))) {
+                    sfd->push_token(cur_tok);
                 }
             }
             if (!keep_going) break;

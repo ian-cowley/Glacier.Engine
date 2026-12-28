@@ -178,6 +178,7 @@ set(STRIX_CORE_SOURCES
     src/tokenizer.cpp
     src/expert_memory_manager.cpp
     src/exact_bithead.cpp
+    src/suffix_decoder.cpp
 )
 
 add_library(strix_core STATIC ${STRIX_CORE_SOURCES})
@@ -529,6 +530,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pr1_upgrades.cpp")
         add_dependencies(test_pr1_upgrades strix_shaders)
     endif()
     add_test(NAME test_pr1_upgrades COMMAND test_pr1_upgrades)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_beta2_upgrades.cpp")
+    enable_testing()
+    add_executable(test_beta2_upgrades tests/test_beta2_upgrades.cpp)
+    target_include_directories(test_beta2_upgrades PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_beta2_upgrades PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_beta2_upgrades PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_beta2_upgrades PRIVATE strix_core Threads::Threads)
+    add_test(NAME test_beta2_upgrades COMMAND test_beta2_upgrades)
 endif()
 
 if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_draft_tree_speculation.cpp")

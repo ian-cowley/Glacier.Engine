@@ -5,10 +5,12 @@
 #include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
 #include "strix/htq2_format.h"
+#include "strix/logprobs.h"
 #include "strix/ple_engram.h"
 #include "strix/qwen4_model.h"
 #include "strix/speculative_drafter.h"
 #include "strix/strix_api.h"
+#include "strix/suffix_decoder.h"
 #include "strix/tokenizer.h"
 #include "strix/vk_runtime.h"
 
@@ -792,6 +794,9 @@ public:
     int32_t lookup_max() const { return lookup_max_; }
 
     void reset_context(const int32_t* prompt_tokens, int32_t n_prompt) {
+        if (suffix_drafter_) {
+            suffix_drafter_->reset_context(prompt_tokens, n_prompt);
+        }
         if (!prompt_lookup_enabled_) return;
         lookup_idx_.reset(nullptr, 0);
         if (!cross_turn_pool_.empty()) {
@@ -807,6 +812,9 @@ public:
         }
     }
     void push_context_token(int32_t tok) {
+        if (suffix_drafter_) {
+            suffix_drafter_->push_token(tok);
+        }
         if (prompt_lookup_enabled_) {
             lookup_idx_.push_token(tok);
         }
@@ -832,6 +840,14 @@ public:
     void clear_cross_turn_pool() { cross_turn_pool_.clear(); }
     size_t cross_turn_pool_size() const { return cross_turn_pool_.size(); }
     const PromptLookupIndex& lookup_index() const { return lookup_idx_; }
+
+    // Optional SuffixDecoding drafter (strictly MoE-guarded by caller via effective_suffix_max_nodes)
+    void set_suffix_decoder(SuffixDecoderDrafter* drafter) noexcept { suffix_drafter_ = drafter; }
+    SuffixDecoderDrafter* suffix_decoder() const noexcept { return suffix_drafter_; }
+
+    // Logprob support: force full lm_head & expose exact logit row indices for the last step()
+    void set_force_full_lmhead(bool force) noexcept { force_full_lmhead_ = force; }
+    const int32_t* last_step_logit_rows() const noexcept { return last_step_logit_rows_; }
 
     // Execute one speculative round starting from `cur_token` at sequence position `pos`.
     // Emits 1..(depth+1) verified tokens into `out_tokens[0..max_out-1]` (strictly lossless under greedy or stochastic).
@@ -896,9 +912,12 @@ private:
     int32_t             lookup_hit_streak_     = 0;
     int32_t             ar_cooldown_rem_       = 0;
     int32_t             ar_low_streak_         = 0;
-    PromptLookupIndex    lookup_idx_{};
-    std::vector<int32_t> cross_turn_pool_{};
-    HybridDrafterRouter  hybrid_router_{};
+    PromptLookupIndex     lookup_idx_{};
+    SuffixDecoderDrafter* suffix_drafter_ = nullptr;
+    bool                  force_full_lmhead_ = false;
+    int32_t               last_step_logit_rows_[DraftTree::kMaxNodes]{};
+    std::vector<int32_t>  cross_turn_pool_{};
+    HybridDrafterRouter   hybrid_router_{};
 };
 
 // Standalone verification test for multi-turn prefix cache eviction, host-RAM spillover,
@@ -923,7 +942,10 @@ struct StrixEngineImpl {
                      const strix_gen_params_t& gen,
                      strix_token_cb_t callback,
                      void* user_data,
-                     strix_metrics_t* out_metrics);
+                     strix_metrics_t* out_metrics,
+                     const LogprobConfig* lp_cfg = nullptr,
+                     TokenLogprobCallback lp_cb = nullptr,
+                     void* lp_ud = nullptr);
 };
 
 } // namespace strix
