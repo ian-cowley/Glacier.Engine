@@ -222,6 +222,70 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         }
     }
 
+    // 1b. Optional SuffixDecoding probabilistic multi-branch tree (arXiv:2411.04975)
+    //     Caller enforces MoE safety guard via effective_suffix_max_nodes (N<=4 on wide MoE).
+    if (suffix_drafter_ && max_out > 1 && !prompt_lookup_enabled_) {
+        const int32_t seq_cap = std::max<int32_t>(1, cfg.max_seq_len - pos);
+        const int32_t cap = std::min<int32_t>({suffix_drafter_->max_nodes_cap(),
+                                               cfg.max_verify_k,
+                                               max_out,
+                                               seq_cap,
+                                               DraftTree::kMaxNodes});
+        if (cap >= 2) {
+            DraftTree tree{};
+            const SpeculativeTargetView target_view = runner_->target_view(false);
+            const double ts0 = now_ms();
+            const bool drafted = suffix_drafter_->draft_tree(
+                runner_->work_cb(), target_view, cur_token, pos, cap, &tree);
+            const double ts1 = now_ms();
+            if (drafted && tree.num_nodes > 1) {
+                const double tv0 = now_ms();
+                std::vector<int32_t> node_argmax;
+                if (!runner_->verify_draft_tree(tree, pos, &node_argmax, /*compute_full_lmhead=*/true)) {
+                    return -1;
+                }
+                const double tv1 = now_ms();
+                const float* all_logits = static_cast<const float*>(runner_->scratch().logits.host_ptr);
+                if (out_first_logits) {
+                    std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                }
+                int32_t target_toks[DraftTree::kMaxNodes] = {};
+                for (int32_t ni = 0; ni < tree.num_nodes; ++ni) {
+                    if (gen.temperature <= 0.0f) {
+                        target_toks[ni] = node_argmax[static_cast<size_t>(ni)];
+                    } else {
+                        target_toks[ni] = sample_from_logits(
+                            all_logits + static_cast<size_t>(ni) * cfg.vocab_size,
+                            cfg.vocab_size, gen, rng_state);
+                    }
+                }
+                const TreeVerifyPathResult path_res = find_longest_accepted_path(
+                    tree, target_toks, max_out,
+                    [&](int32_t tok) { return runner_->tokenizer().is_stop_token(tok); });
+                if (!runner_->commit_draft_tree_path(tree, path_res, pos)) {
+                    return -1;
+                }
+                const double tv2 = now_ms();
+                runner_->set_mtp_kv_pos(pos + path_res.path_len);
+                for (int32_t i = 0; i < path_res.emitted_len; ++i) {
+                    out_tokens[i]           = path_res.emitted_tokens[i];
+                    last_step_logit_rows_[i] = path_res.path_indices[i];
+                }
+                stats_.rounds          += 1;
+                stats_.drafted_tokens  += (tree.num_nodes - 1);
+                stats_.accepted_tokens += path_res.accepted_draft_count;
+                stats_.emitted_tokens  += path_res.emitted_len;
+                stats_.lookup_rounds   += 1;
+                stats_.lookup_drafted  += (tree.num_nodes - 1);
+                stats_.lookup_accepted += path_res.accepted_draft_count;
+                stats_.draft_ms        += (ts1 - ts0);
+                stats_.verify_ms       += (tv1 - tv0);
+                stats_.commit_ms       += (tv2 - tv1);
+                return path_res.emitted_len;
+            }
+        }
+    }
+
     // 2. Neural drafter AR cooldown bypass when rolling acceptance drops below breakeven (< 25%)
     const bool has_neural_drafter = runner_->dflash2().valid() || (opts.use_mtp && runner_->weights().has_mtp_layer);
     if (ar_cooldown_rem_ > 0 && has_neural_drafter && max_out > 1) {
@@ -231,13 +295,14 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             ema_accept_    = 0.35f;
             ar_low_streak_ = 0;
         }
-        const bool full_lm = !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+        const bool full_lm = force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
         int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
         if (gen.temperature > 0.0f && full_lm) {
             next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                           runner_->config().vocab_size, gen, rng_state);
         }
-        out_tokens[0] = next_tok;
+        out_tokens[0]            = next_tok;
+        last_step_logit_rows_[0] = 0;
         return 1;
     }
 
@@ -329,7 +394,8 @@ int32_t MtpSpeculator::step(int32_t cur_token,
 
                 runner_->set_mtp_kv_pos(pos + path_res.path_len);
                 for (int32_t i = 0; i < path_res.emitted_len; ++i) {
-                    out_tokens[i] = path_res.emitted_tokens[i];
+                    out_tokens[i]            = path_res.emitted_tokens[i];
+                    last_step_logit_rows_[i] = path_res.path_indices[i];
                 }
 
                 const int32_t n_acc_draft = path_res.accepted_draft_count;
@@ -355,13 +421,14 @@ int32_t MtpSpeculator::step(int32_t cur_token,
 
     // 3. Plain single-token fallback when MTP is disabled
     if (!opts.use_mtp || !runner_->weights().has_mtp_layer || max_out <= 1) {
-        const bool full_lm = !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+        const bool full_lm = force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
         int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
         if (gen.temperature > 0.0f && full_lm) {
             next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                           runner_->config().vocab_size, gen, rng_state);
         }
-        out_tokens[0] = next_tok;
+        out_tokens[0]            = next_tok;
+        last_step_logit_rows_[0] = 0;
         return 1;
     }
 
@@ -430,6 +497,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
 
         if (gen.temperature <= 0.0f) {
             const int32_t target_tok = static_cast<int32_t>(gpu_argmax[j]);
+            last_step_logit_rows_[n_emitted] = j;
             out_tokens[n_emitted++] = target_tok;
             if (runner_->tokenizer().is_stop_token(target_tok)) {
                 break;
@@ -444,6 +512,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
             const float q_t = draft_probs ? std::max(draft_probs[j], 1e-6f) : 1.0f;
             const double u  = rand_uniform01(rng_state);
             if (u <= static_cast<double>(p_t / q_t)) {
+                last_step_logit_rows_[n_emitted] = j;
                 out_tokens[n_emitted++] = tree.token_ids[j + 1];
                 if (runner_->tokenizer().is_stop_token(tree.token_ids[j + 1])) {
                     break;
@@ -457,6 +526,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
                         corr = sample_from_logits(row_logits, cfg.vocab_size, gen, rng_state);
                     }
                 }
+                last_step_logit_rows_[n_emitted] = j;
                 out_tokens[n_emitted++] = corr;
                 break;
             }
@@ -470,6 +540,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
         const int32_t bonus_tok = (gen.temperature <= 0.0f)
             ? static_cast<int32_t>(gpu_argmax[clamped_depth])
             : sample_from_logits(last_logits, cfg.vocab_size, gen, rng_state);
+        last_step_logit_rows_[n_emitted] = clamped_depth;
         out_tokens[n_emitted++] = bonus_tok;
     }
 
@@ -631,7 +702,8 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
             next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                           cfg.vocab_size, gen, rng_state);
         }
-        out_tokens[0] = next_tok;
+        out_tokens[0]            = next_tok;
+        last_step_logit_rows_[0] = 0;
         return 1;
     }
 
@@ -666,7 +738,8 @@ int32_t MtpSpeculator::step_nemochonk_gated(int32_t cur_token,
                                           cfg.vocab_size, gen, rng_state);
         }
         const double tv1 = now_ms();
-        out_tokens[0] = next_tok;
+        out_tokens[0]            = next_tok;
+        last_step_logit_rows_[0] = 0;
         stats_.rounds += 1;
         stats_.emitted_tokens += 1;
         stats_.draft_ms += (t1 - t0);
@@ -712,14 +785,17 @@ int32_t MtpSpeculator::step_nemochonk_gated(int32_t cur_token,
         int32_t accept_nodes[2] = {0, 0};
         int32_t n_commit = 1;
         int32_t n_emitted = 0;
+        last_step_logit_rows_[n_emitted] = 0;
         out_tokens[n_emitted++] = t1_tok;
 
         if (!runner_->tokenizer().is_stop_token(t1_tok) && n_emitted < max_out) {
             if (t1_tok == d1a) {
                 accept_nodes[n_commit++] = 1;
+                last_step_logit_rows_[n_emitted] = 1;
                 out_tokens[n_emitted++] = static_cast<int32_t>(gpu_argmax[1]);
             } else if (t1_tok == d1b) {
                 accept_nodes[n_commit++] = 2;
+                last_step_logit_rows_[n_emitted] = 2;
                 out_tokens[n_emitted++] = static_cast<int32_t>(gpu_argmax[2]);
             }
         }
@@ -830,7 +906,8 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
     const int32_t n_commit  = path_res.path_len;
     const int32_t n_emitted = path_res.emitted_len;
     for (int32_t i = 0; i < n_emitted; ++i) {
-        out_tokens[i] = path_res.emitted_tokens[i];
+        out_tokens[i]            = path_res.emitted_tokens[i];
+        last_step_logit_rows_[i] = path_res.path_indices[i];
     }
 
     if (!runner_->commit_verify_path(tree.token_ids, path_res.path_indices, n_commit, pos)) {
@@ -878,9 +955,21 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
                                   const strix_gen_params_t& gen,
                                   strix_token_cb_t callback,
                                   void* user_data,
-                                  strix_metrics_t* out_metrics) {
+                                  strix_metrics_t* out_metrics,
+                                  const LogprobConfig* lp_cfg,
+                                  TokenLogprobCallback lp_cb,
+                                  void* lp_ud) {
     if (!prompt_tokens || n_prompt <= 0) return -1;
     if (runner.is_device_lost()) return -2;
+
+    const bool want_logprobs = (lp_cfg && lp_cfg->enabled && lp_cb != nullptr);
+    const int32_t lp_top_k   = want_logprobs ? LogprobConfig::clamp_top_k(lp_cfg->top_logprobs) : 0;
+    struct ForceFullLmGuard {
+        MtpSpeculator& spec;
+        explicit ForceFullLmGuard(MtpSpeculator& s, bool on) : spec(s) { spec.set_force_full_lmhead(on); }
+        ~ForceFullLmGuard() { spec.set_force_full_lmhead(false); }
+    } lm_guard(speculator, want_logprobs);
+    TokenLogprobRecord lp_rec{};
 
     speculator.reset_stats();
     rng_state = gen.seed != 0 ? gen.seed : 0x9E3779B97F4A7C15ULL;
@@ -898,8 +987,9 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
     const int32_t eval_n = n_prompt - cached_n;
     if (eval_n == 0) {
-        // Exact-length match (L == n_prompt): end-state already restored; only recompute logits if stochastic sampling
-        if (gen.temperature > 0.0f) {
+        // Exact-length match (L == n_prompt): end-state already restored; recompute logits when
+        // stochastic sampling OR logprobs are requested so prefill_logits are never stale.
+        if (gen.temperature > 0.0f || want_logprobs) {
             if (!runner.eval_lm_head_from_final_hidden(nullptr)) {
                 return -1;
             }
@@ -1086,6 +1176,11 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     };
 
     const double t_d0 = now_ms();
+    if (want_logprobs && !runner.tokenizer().is_stop_token(cur_tok)) {
+        if (compute_token_logprobs(prefill_logits, cfg.vocab_size, cur_tok, lp_top_k, &lp_rec)) {
+            lp_cb(lp_rec, lp_ud);
+        }
+    }
     bool keep_going = emit_one(cur_tok);
     speculator.push_context_token(cur_tok);
     if (round_flush_cb) round_flush_cb(round_flush_ud);
@@ -1172,6 +1267,14 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
         for (int32_t i = 0; i < n_got; ++i) {
             cur_tok = emitted_buf[i];
+            if (want_logprobs && !runner.tokenizer().is_stop_token(cur_tok)) {
+                const int32_t lrow = std::clamp<int32_t>(speculator.last_step_logit_rows()[i], 0, DraftTree::kMaxNodes - 1);
+                const float* row_l = static_cast<const float*>(runner.scratch().logits.host_ptr)
+                                   + static_cast<size_t>(lrow) * static_cast<size_t>(cfg.vocab_size);
+                if (compute_token_logprobs(row_l, cfg.vocab_size, cur_tok, lp_top_k, &lp_rec)) {
+                    lp_cb(lp_rec, lp_ud);
+                }
+            }
             keep_going = emit_one(cur_tok);
             speculator.push_context_token(cur_tok);
             if (!keep_going) break;

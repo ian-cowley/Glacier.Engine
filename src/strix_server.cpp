@@ -3,9 +3,11 @@
 #include "nemotron_h_runner.h"
 #include "strix/gemma4_model.h"
 #include "strix/gemma4_multimodal.h"
+#include "strix/logprobs.h"
 #include "strix/neuralese.h"
 #include "strix/strix_api.h"
 #include "strix/strix_link.h"
+#include "strix/suffix_decoder.h"
 #include "strix/team_router.h"
 
 #ifdef _WIN32
@@ -40,6 +42,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -1740,6 +1743,9 @@ struct ServerContext {
     std::unique_ptr<strix::Gemma4VisionTower> gemma4_vision;
     std::unique_ptr<strix::Gemma4AudioTower> gemma4_audio;
     std::unique_ptr<strix::PromptLookupDrafter> gemma4_lookup;
+    std::unique_ptr<strix::SuffixTreeIndex>     suffix_corpus;
+    std::unique_ptr<strix::SuffixDecoderDrafter> gemma4_suffix;
+    std::unique_ptr<strix::SuffixDecoderDrafter> qwen4_suffix;
     bool                    is_gemma4 = false;
     std::string             gemma4_model_name = "gemma4";
     std::unique_ptr<strix::Dory2Runner> dory2;
@@ -2436,12 +2442,81 @@ bool parse_think_budget_from_obj(const std::string& obj, bool& out_found, int32_
     return true;
 }
 
+template <typename EncodeFn>
+int32_t load_suffix_corpus_from_path(strix::SuffixTreeIndex& tree,
+                                     const std::string& path_str,
+                                     EncodeFn&& encode_fn,
+                                     int32_t max_files = 200,
+                                     size_t max_file_bytes = 512 * 1024) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root(path_str);
+    if (!fs::exists(root, ec)) {
+        return 0;
+    }
+
+    auto is_text_ext = [](const fs::path& p) -> bool {
+        std::string ext = p.extension().string();
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return ext == ".cs" || ext == ".cpp" || ext == ".cc" || ext == ".c" ||
+               ext == ".h" || ext == ".hpp" || ext == ".py" || ext == ".js" ||
+               ext == ".ts" || ext == ".md" || ext == ".comp" || ext == ".hlsl" ||
+               ext == ".txt" || ext == ".json";
+    };
+
+    int32_t files_loaded = 0;
+    auto ingest_file = [&](const fs::path& fp) {
+        if (files_loaded >= max_files || tree.at_node_budget()) return;
+        std::error_code fec;
+        const auto fsz = fs::file_size(fp, fec);
+        if (fec || fsz == 0 || fsz > max_file_bytes) return;
+        std::ifstream ifs(fp, std::ios::binary);
+        if (!ifs) return;
+        std::string content(static_cast<size_t>(fsz), '\0');
+        ifs.read(content.data(), static_cast<std::streamsize>(fsz));
+        const auto nread = ifs.gcount();
+        if (nread <= 0) return;
+        content.resize(static_cast<size_t>(nread));
+        // Skip binary files containing NUL bytes
+        if (content.find('\0') != std::string::npos) return;
+        const std::vector<int32_t> toks = encode_fn(content);
+        if (!toks.empty()) {
+            tree.append_sequence(toks.data(), static_cast<int32_t>(toks.size()), files_loaded + 1);
+            tree.append_boundary();
+            ++files_loaded;
+        }
+    };
+
+    if (fs::is_regular_file(root, ec)) {
+        ingest_file(root);
+        return files_loaded;
+    }
+    if (fs::is_directory(root, ec)) {
+        std::vector<fs::path> candidates;
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+             it != end && !ec; it.increment(ec)) {
+            if (it->is_regular_file(ec) && is_text_ext(it->path())) {
+                candidates.push_back(it->path());
+                if (candidates.size() >= static_cast<size_t>(max_files) * 4) break;
+            }
+        }
+        std::sort(candidates.begin(), candidates.end());
+        for (const auto& fp : candidates) {
+            ingest_file(fp);
+            if (files_loaded >= max_files || tree.at_node_budget()) break;
+        }
+    }
+    return files_loaded;
+}
+
 struct LocalPreparedReq {
     uint64_t           req_seq    = 0;
     std::string        req_id;
     int64_t            created_ts = 0;
     ParsedTools        tools;
     bool               stream     = false;
+    bool               logprobs   = false;
+    int32_t            top_logprobs = 0;
     bool               thinking   = false;
     std::string        effort;
     std::string        prompt;
@@ -2598,6 +2673,10 @@ LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::str
     }
     p.tools         = parse_tools(body);
     p.stream        = get_json_bool(body, "stream", false);
+    p.logprobs      = get_json_bool(body, "logprobs", false);
+    p.top_logprobs  = p.logprobs
+        ? strix::LogprobConfig::clamp_top_k(static_cast<int32_t>(get_json_num(body, "top_logprobs", 0.0)))
+        : 0;
 
     p.raw_max_tok = get_json_num(body, "max_tokens", -1.0);
     if (p.raw_max_tok <= 0.0) {
@@ -3098,7 +3177,23 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         static_cast<std::string*>(ud)->append(piece);
         return 0;
     };
+    strix::LogprobConfig lp_cfg{};
+    lp_cfg.enabled      = p.logprobs;
+    lp_cfg.top_logprobs = p.top_logprobs;
+    std::vector<strix::TokenLogprobRecord> lp_records;
+    if (p.logprobs) {
+        lp_records.reserve(static_cast<size_t>(std::min<int32_t>(std::max<int32_t>(16, max_tok), 4096)));
+    }
+    auto lp_cb = [](const strix::TokenLogprobRecord& rec, void* ud) {
+        static_cast<std::vector<strix::TokenLogprobRecord>*>(ud)->push_back(rec);
+    };
+    const strix::LogprobConfig* lp_cfg_ptr = p.logprobs ? &lp_cfg : nullptr;
+    strix::TokenLogprobCallback lp_cb_ptr  = p.logprobs ? lp_cb : nullptr;
+    void*                       lp_ud_ptr  = p.logprobs ? &lp_records : nullptr;
+    bool                        lp_supported = false;
+
     if (ctx.is_gemma4 && ctx.gemma4) {
+        lp_supported = true;
         if (!encoded_media.empty()) {
             ctx.gemma4->reset();
             int32_t mpos = 0;
@@ -3116,9 +3211,9 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
                 }
                 mpos += blk.n_tokens;
             }
-            ctx.gemma4->generate_continuation(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+            ctx.gemma4->generate_continuation(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics, lp_cfg_ptr, lp_cb_ptr, lp_ud_ptr);
         } else {
-            ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+            ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics, lp_cfg_ptr, lp_cb_ptr, lp_ud_ptr);
         }
     } else if (ctx.is_dory2 && ctx.dory2) {
         ctx.dory2->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
@@ -3142,6 +3237,7 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         }
     } else {
 #if STRIX_HAS_VULKAN
+        lp_supported = true;
         if (ctx.engine.runner.is_device_lost()) {
             out.ok            = false;
             out.status_code   = 503;
@@ -3150,7 +3246,7 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
             return out;
         }
         ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
-        const int32_t gen_rc = ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+        const int32_t gen_rc = ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics, lp_cfg_ptr, lp_cb_ptr, lp_ud_ptr);
         if (ctx.engine.runner.is_device_lost() || gen_rc < 0) {
             out.ok            = false;
             out.status_code   = 503;
@@ -3240,7 +3336,26 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
     const std::string finish_reason = !parsed.tool_calls.empty()
         ? "tool_calls"
         : (hit_limit ? "length" : "stop");
-    js << "},\"finish_reason\":\"" << finish_reason << "\"}],"
+    js << "}";
+    if (p.logprobs && lp_supported) {
+        auto decode_tok_piece = [&](int32_t tid) -> std::string {
+            if (ctx.is_gemma4 && ctx.gemma4) {
+                return ctx.gemma4->tokenizer().decode_token(tid, /*skip_special=*/false);
+            }
+#if STRIX_HAS_VULKAN
+            return ctx.engine.runner.tokenizer().decode_token(tid, /*skip_special=*/false);
+#else
+            return {};
+#endif
+        };
+        js << ",\"logprobs\":{\"content\":[";
+        for (size_t i = 0; i < lp_records.size(); ++i) {
+            if (i > 0) js << ',';
+            strix::append_token_logprob_entry_json(js, lp_records[i], decode_tok_piece, json_escape);
+        }
+        js << "]}";
+    }
+    js << ",\"finish_reason\":\"" << finish_reason << "\"}],"
        << "\"usage\":{\"prompt_tokens\":" << metrics.prompt_tokens
        << ",\"completion_tokens\":" << metrics.generated_tokens
        << ",\"total_tokens\":" << (metrics.prompt_tokens + metrics.generated_tokens)
@@ -3433,6 +3548,36 @@ bool handle_local_chat_http(ServerContext&      ctx,
         std::string         utf8_pending;
         std::string         utf8_pending_r;
         std::string         pending_sse;
+        std::string         pending_lp_items;
+        const ServerContext* srv_ctx = nullptr;
+        bool                want_logprobs = false;
+
+        void record_logprob(const strix::TokenLogprobRecord& rec) {
+            if (!want_logprobs || !srv_ctx) return;
+            std::ostringstream lps;
+            if (!pending_lp_items.empty()) lps << ',';
+            auto decode_tok_piece = [&](int32_t tid) -> std::string {
+                if (srv_ctx->is_gemma4 && srv_ctx->gemma4) {
+                    return srv_ctx->gemma4->tokenizer().decode_token(tid, /*skip_special=*/false);
+                }
+#if STRIX_HAS_VULKAN
+                return srv_ctx->engine.runner.tokenizer().decode_token(tid, /*skip_special=*/false);
+#else
+                return {};
+#endif
+            };
+            strix::append_token_logprob_entry_json(lps, rec, decode_tok_piece, json_escape);
+            pending_lp_items.append(lps.str());
+        }
+
+        void flush_logprobs_chunk() {
+            if (pending_lp_items.empty()) return;
+            pending_sse += chunk_pfx;
+            pending_sse += "{},\"logprobs\":{\"content\":[";
+            pending_sse += pending_lp_items;
+            pending_sse += "]},\"finish_reason\":null}]}\n\n";
+            pending_lp_items.clear();
+        }
 
         void emit_raw_chunk(const char* field, const std::string& text) {
             if (text.empty()) return;
@@ -3479,9 +3624,18 @@ bool handle_local_chat_http(ServerContext&      ctx,
         }
     };
     StreamCtx sctx{&sink, is_g4, is_nc, is_d2 || is_nh, !p.tools.compact_defs.empty(), false,
-                   is_nc ? false : p.enable_thinking_eff, false, chunk_pfx, "", "", "", "", ""};
+                   is_nc ? false : p.enable_thinking_eff, false, chunk_pfx, "", "", "", "", "", "", &ctx, p.logprobs && (is_g4 || (!is_d2 && !is_nh))};
     sctx.full_text.reserve(static_cast<size_t>(std::max<int32_t>(64, max_tok)) * 6);
     sctx.pending_sse.reserve(4096);
+    strix::LogprobConfig stream_lp_cfg{};
+    stream_lp_cfg.enabled      = sctx.want_logprobs;
+    stream_lp_cfg.top_logprobs = p.top_logprobs;
+    auto stream_lp_cb = [](const strix::TokenLogprobRecord& rec, void* ud) {
+        static_cast<StreamCtx*>(ud)->record_logprob(rec);
+    };
+    const strix::LogprobConfig* stream_lp_cfg_ptr = sctx.want_logprobs ? &stream_lp_cfg : nullptr;
+    strix::TokenLogprobCallback stream_lp_cb_ptr  = sctx.want_logprobs ? stream_lp_cb : nullptr;
+    void*                       stream_lp_ud_ptr  = sctx.want_logprobs ? &sctx : nullptr;
 
     auto cb = [](int32_t /*tok*/, const char* piece, void* ud) -> int {
         auto* s = static_cast<StreamCtx*>(ud);
@@ -3701,6 +3855,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
     };
     auto flush_cb = [](void* ud) {
         auto* s = static_cast<StreamCtx*>(ud);
+        s->flush_logprobs_chunk();
         if (!s->pending_sse.empty()) {
             s->sink->write_stream_chunk(s->pending_sse);
             s->pending_sse.clear();
@@ -3719,9 +3874,9 @@ bool handle_local_chat_http(ServerContext&      ctx,
                 if (!ok_m) break;
                 mpos += blk.n_tokens;
             }
-            ctx.gemma4->generate_continuation(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+            ctx.gemma4->generate_continuation(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics, stream_lp_cfg_ptr, stream_lp_cb_ptr, stream_lp_ud_ptr);
         } else {
-            ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+            ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics, stream_lp_cfg_ptr, stream_lp_cb_ptr, stream_lp_ud_ptr);
         }
     } else if (is_d2) {
         ctx.dory2->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
@@ -3743,7 +3898,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
         int32_t gen_rc = 0;
         {
             ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
-            gen_rc = ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+            gen_rc = ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics, stream_lp_cfg_ptr, stream_lp_cb_ptr, stream_lp_ud_ptr);
         }
         ctx.engine.round_flush_cb = nullptr;
         ctx.engine.round_flush_ud = nullptr;
@@ -4682,6 +4837,11 @@ int main(int argc, char** argv) {
     int         prompt_lookup_flag = -1; // -1 = auto (ON by default when use_mtp=true), 0 = OFF, 1 = ON
     int         hybrid_router_flag = -1; // -1 = auto (ON when both DFlash2 and MTP loaded), 0 = OFF, 1 = ON
     int32_t     lookup_max = 6;
+    bool        enable_suffix_decoding = false;
+    int32_t     suffix_max_nodes = strix::DraftTree::kMaxNodes;
+    int32_t     suffix_min_match = 2;
+    bool        suffix_disable_wide_moe = false;
+    std::string suffix_corpus_path;
     int32_t     dory2_num_loops      = 0;     // <= 0 -> GGUF dory2.num_loops
     int32_t     dory2_kv_mode        = -1;    // < 0 -> GGUF default; 0 = per_loop; 1 = last_loop
     float       dory2_early_exit_tau = 0.0f;  // <= 0 -> disabled; > 0 -> Ouro adaptive early-exit tau
@@ -4790,6 +4950,11 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-lookup")          prompt_lookup_flag = 1;
         else if (a == "--no-prompt-lookup")       prompt_lookup_flag = 0;
         else if (a == "--lookup-max")             lookup_max = std::atoi(next_val().c_str());
+        else if (a == "--suffix-decoding")        enable_suffix_decoding = true;
+        else if (a == "--suffix-max-nodes")       suffix_max_nodes = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--suffix-min-match")       suffix_min_match = std::clamp(std::atoi(next_val().c_str()), 1, 8);
+        else if (a == "--suffix-corpus")          suffix_corpus_path = next_val();
+        else if (a == "--suffix-disable-wide-moe") suffix_disable_wide_moe = true;
         else if (a == "--tree")                   { opts.use_mtp = true; opts.use_tree_mtp = true; }
         else if (a == "--cpu-shortlist")          opts.use_cpu_shortlist = true;
         else if (a == "--use-csv-svd")            opts.use_csv_svd = true;
@@ -4997,17 +5162,45 @@ int main(int argc, char** argv) {
         }
         // When a neural MTP sidecar (--mtp-gguf) is loaded, do not auto-override it with
         // heuristic n-gram prompt lookup unless the caller explicitly passed --prompt-lookup.
-        const bool g4_enable_lookup = (prompt_lookup_flag >= 0)
-            ? (prompt_lookup_flag != 0)
-            : (enable_prompt_lookup && !srv_ctx.gemma4->has_mtp());
-        if (g4_enable_lookup) {
-            srv_ctx.gemma4_lookup = std::make_unique<strix::PromptLookupDrafter>();
-            srv_ctx.gemma4_lookup->set_config(2, lookup_max, false, 3);
-            const auto* g4 = srv_ctx.gemma4.get();
-            srv_ctx.gemma4_lookup->set_boundary_predicate([g4](int32_t tok) {
-                return g4->tokenizer().is_stop_token(tok) || g4->tokenizer().is_special_token(tok);
-            });
-            srv_ctx.gemma4->set_drafter(srv_ctx.gemma4_lookup.get());
+        if (enable_suffix_decoding) {
+            const auto& gcfg = srv_ctx.gemma4->config();
+            const auto guard = strix::effective_suffix_max_nodes(
+                suffix_max_nodes, gcfg.n_experts, gcfg.top_k, suffix_disable_wide_moe);
+            std::printf("[strix-serve] SuffixDecoding (gemma4, E=%d, k=%d): req_N=%d -> eff_N=%d (%s)\n",
+                        gcfg.n_experts, gcfg.top_k, suffix_max_nodes, guard.effective_max_nodes, guard.reason);
+            if (!guard.disabled && guard.effective_max_nodes >= 2) {
+                if (!suffix_corpus_path.empty()) {
+                    srv_ctx.suffix_corpus = std::make_unique<strix::SuffixTreeIndex>(16, 2000000);
+                    const auto* g4 = srv_ctx.gemma4.get();
+                    const int32_t nf = load_suffix_corpus_from_path(
+                        *srv_ctx.suffix_corpus, suffix_corpus_path,
+                        [g4](const std::string& txt) { return g4->tokenizer().encode(txt, false); });
+                    std::printf("[strix-serve] SuffixDecoding corpus: files=%d nodes=%zu mem=%.2f MiB\n",
+                                nf, srv_ctx.suffix_corpus->num_nodes(),
+                                static_cast<double>(srv_ctx.suffix_corpus->memory_bytes()) / (1024.0 * 1024.0));
+                }
+                srv_ctx.gemma4_suffix = std::make_unique<strix::SuffixDecoderDrafter>(
+                    srv_ctx.suffix_corpus.get(), 16, 262144);
+                srv_ctx.gemma4_suffix->set_config(guard.effective_max_nodes, suffix_min_match, 0.03f, 12);
+                const auto* g4 = srv_ctx.gemma4.get();
+                srv_ctx.gemma4_suffix->set_boundary_predicate([g4](int32_t tok) {
+                    return g4->tokenizer().is_stop_token(tok) || g4->tokenizer().is_special_token(tok);
+                });
+                srv_ctx.gemma4->set_drafter(srv_ctx.gemma4_suffix.get());
+            }
+        } else {
+            const bool g4_enable_lookup = (prompt_lookup_flag >= 0)
+                ? (prompt_lookup_flag != 0)
+                : (enable_prompt_lookup && !srv_ctx.gemma4->has_mtp());
+            if (g4_enable_lookup) {
+                srv_ctx.gemma4_lookup = std::make_unique<strix::PromptLookupDrafter>();
+                srv_ctx.gemma4_lookup->set_config(2, lookup_max, false, 3);
+                const auto* g4 = srv_ctx.gemma4.get();
+                srv_ctx.gemma4_lookup->set_boundary_predicate([g4](int32_t tok) {
+                    return g4->tokenizer().is_stop_token(tok) || g4->tokenizer().is_special_token(tok);
+                });
+                srv_ctx.gemma4->set_drafter(srv_ctx.gemma4_lookup.get());
+            }
         }
         srv_ctx.gemma4_model_name = derive_gemma4_model_id(srv_ctx.gemma4->config());
     } else if (probed_arch == "dory2") {
@@ -5057,6 +5250,35 @@ int main(int argc, char** argv) {
         if (!engine.runner.init(opts, model_path, &err)) {
             std::fprintf(stderr, "[strix-serve] INIT FAILED: %s\n", err.c_str());
             return 1;
+        }
+        if (enable_suffix_decoding) {
+            const auto& qcfg = engine.runner.config();
+            const int32_t eff_experts = engine.runner.is_nemochonk() ? 512 : qcfg.n_experts;
+            const int32_t eff_topk    = engine.runner.is_nemochonk() ? 10 : qcfg.top_k;
+            const auto guard = strix::effective_suffix_max_nodes(
+                suffix_max_nodes, eff_experts, eff_topk, suffix_disable_wide_moe);
+            std::printf("[strix-serve] SuffixDecoding (%s, E=%d, k=%d): req_N=%d -> eff_N=%d (%s)\n",
+                        engine.runner.is_nemochonk() ? "nemochonk" : "qwen4",
+                        eff_experts, eff_topk, suffix_max_nodes, guard.effective_max_nodes, guard.reason);
+            if (!guard.disabled && guard.effective_max_nodes >= 2) {
+                if (!suffix_corpus_path.empty()) {
+                    srv_ctx.suffix_corpus = std::make_unique<strix::SuffixTreeIndex>(16, 2000000);
+                    const int32_t nf = load_suffix_corpus_from_path(
+                        *srv_ctx.suffix_corpus, suffix_corpus_path,
+                        [&engine](const std::string& txt) { return engine.runner.tokenizer().encode(txt, false); });
+                    std::printf("[strix-serve] SuffixDecoding corpus: files=%d nodes=%zu mem=%.2f MiB\n",
+                                nf, srv_ctx.suffix_corpus->num_nodes(),
+                                static_cast<double>(srv_ctx.suffix_corpus->memory_bytes()) / (1024.0 * 1024.0));
+                }
+                srv_ctx.qwen4_suffix = std::make_unique<strix::SuffixDecoderDrafter>(
+                    srv_ctx.suffix_corpus.get(), 16, 262144);
+                srv_ctx.qwen4_suffix->set_config(guard.effective_max_nodes, suffix_min_match, 0.03f, 12);
+                srv_ctx.qwen4_suffix->set_boundary_predicate([&engine](int32_t tok) {
+                    return engine.runner.tokenizer().is_stop_token(tok) || engine.runner.tokenizer().is_special_token(tok);
+                });
+                engine.speculator.set_suffix_decoder(srv_ctx.qwen4_suffix.get());
+                engine.speculator.set_prompt_lookup(false, lookup_max, 3);
+            }
         }
         const bool both_drafters = engine.runner.dflash2().valid() && opts.use_mtp && engine.runner.weights().has_mtp_layer;
         try_configure_hybrid_router(opts, engine.speculator, hybrid_router_flag, both_drafters);

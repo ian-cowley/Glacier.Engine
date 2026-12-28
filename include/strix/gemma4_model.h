@@ -3,6 +3,7 @@
 #include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
 #include "strix/htq2_format.h"
+#include "strix/logprobs.h"
 #include "strix/ple_engram.h"
 #include "strix/qwen4_model.h"
 #include "strix/speculative_drafter.h"
@@ -590,7 +591,10 @@ public:
                      const strix_gen_params_t& gen_params,
                      strix_token_cb_t callback,
                      void* user_data,
-                     strix_metrics_t* out_metrics = nullptr);
+                     strix_metrics_t* out_metrics = nullptr,
+                     const LogprobConfig* lp_cfg = nullptr,
+                     TokenLogprobCallback lp_cb = nullptr,
+                     void* lp_ud = nullptr);
 
     // Continue generation from the current KV cache position (e.g. after encode_image_tokens / encode_audio_tokens).
     int32_t generate_continuation(const int32_t* prompt_tokens,
@@ -598,7 +602,10 @@ public:
                                   const strix_gen_params_t& gen_params,
                                   strix_token_cb_t callback,
                                   void* user_data,
-                                  strix_metrics_t* out_metrics = nullptr);
+                                  strix_metrics_t* out_metrics = nullptr,
+                                  const LogprobConfig* lp_cfg = nullptr,
+                                  TokenLogprobCallback lp_cb = nullptr,
+                                  void* lp_ud = nullptr);
 
     // Phase 4 Multimodal Soft-Token Embedding Prefill (SigLIP Vision / Audio Conformer outputs)
     bool prefill_embeddings(const float* embeds,
@@ -667,7 +674,10 @@ private:
                               strix_token_cb_t callback,
                               void* user_data,
                               strix_metrics_t* out_metrics,
-                              bool do_reset);
+                              bool do_reset,
+                              const LogprobConfig* lp_cfg = nullptr,
+                              TokenLogprobCallback lp_cb = nullptr,
+                              void* lp_ud = nullptr);
     bool forward_token_internal(int32_t token_id,
                                 int32_t q_pos,
                                 bool is_verify_node,
@@ -804,6 +814,7 @@ private:
     int32_t   last_verify_start_pos_ = 0;
     bool      has_last_verify_       = false;
     bool      last_step_committed_tree_ = false;
+    int32_t   last_step_logit_rows_[DraftTree::kMaxNodes]{};
 
     // Optional Vulkan compute pipelines & staging (when STRIX_HAS_VULKAN == 1)
     struct LayerGpuBdAs {
