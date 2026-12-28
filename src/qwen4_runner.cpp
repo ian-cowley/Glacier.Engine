@@ -1151,6 +1151,7 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
                        std::string* err) {
     destroy();
     opts_ = opts;
+    model_path_ = trunk_gguf_path;
 
 #if !STRIX_HAS_VULKAN
     (void)trunk_gguf_path;
@@ -1451,8 +1452,14 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
         }
         prefix_qsa_bytes_ = align256(qoff);
 
-        // Memory-aware hot VRAM slot count (6 when <= 1 GiB/slot on >=48 GiB UMA, 4 up to 2 GiB/slot, 3 up to 4 GiB, 2 above)
-        if (rt_.caps().device_local_bytes >= (48ULL << 30) && prefix_qsa_bytes_ <= (1ULL << 30)) {
+        // Memory-aware hot VRAM slot count:
+        // On discrete <=16 GiB GPUs (e.g. RTX 3060 12 GB), cap to 1 hot VRAM prefix slot (reclaiming
+        // ~1.6-2.1 GiB of lazy QSA/DFlash2 backup buffers for Tier-0 lossless Q4_K experts!) while
+        // preserving generous Host-RAM prefix spillover.
+        if (!rt_.caps().is_unified_memory && rt_.caps().device_local_bytes > 0ULL &&
+            rt_.caps().device_local_bytes <= (16ULL << 30)) {
+            prefix_max_slots_ = 1;
+        } else if (rt_.caps().device_local_bytes >= (48ULL << 30) && prefix_qsa_bytes_ <= (1ULL << 30)) {
             prefix_max_slots_ = 6;
         } else if (rt_.caps().device_local_bytes >= (48ULL << 30) || prefix_qsa_bytes_ <= (2ULL << 30)) {
             prefix_max_slots_ = 4;
@@ -1546,6 +1553,17 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
 
 void Qwen4Runner::destroy() {
     release_pending_slab_pins();
+    if (dynamic_slab_mode_ && !auto_profile_save_path_.empty() &&
+        expert_mgr_.is_initialized() && expert_mgr_.profile_step_count() >= 100) {
+        std::string save_err;
+        if (expert_mgr_.save_profile(auto_profile_save_path_, &save_err)) {
+            std::fprintf(stderr, "[strix-slab] Saved expert routing profile (%lld steps) -> %s\n",
+                         static_cast<long long>(expert_mgr_.profile_step_count()),
+                         auto_profile_save_path_.c_str());
+        }
+    }
+    auto_profile_save_path_.clear();
+    model_path_.clear();
     expert_mgr_.shutdown();
     dynamic_slab_mode_ = false;
     active_drafter_ = nullptr;
@@ -3576,6 +3594,7 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         if (uk > 0u) {
             expert_mgr_.wait_and_resolve(u_layer, unique_exps, uk,
                                          resolved_slots, miss_indices, &miss_count, slot_bdas);
+            expert_mgr_.record_profile_activations(u_layer, unique_exps, uk);
             // Measure zero-weight Fate cross-layer prediction Recall@K against Layer L's true routed experts
             if (fate_pred_layer_ == u_layer && !fate_pred_exps_.empty()) {
                 uint32_t matched = 0u;
@@ -3712,8 +3731,32 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
             tok_ranges[b * 2u + 1u] = n_gpu_hits - start_h;
         }
 
-        // Compute ONLY the unpromoted cold-miss subset on CPU (0 work when all experts are GPU hits!)
+        // Concurrent Dual-Bus GPU+CPU Execution on Misses (Zero Quality Loss, Bit-Exact IEEE-754):
+        // When both GPU work (Tier-0 hit experts + shared expert) and CPU cold-miss work exist,
+        // submit GPU dispatches asynchronously FIRST (with has_cpu_miss=false), compute CPU cold misses
+        // concurrently on AVX2/AVX-512 threads while the GPU executes at full GDDR6 bandwidth, then
+        // wait on slab_fence_ and add moe_slab_cpu_out into proj_out (MODE 5) before HC combine!
         const bool has_any_cpu_miss = (n_native_cpu_miss > 0u) || !htq2_cpu_misses.empty();
+        const bool can_overlap_gpu_cpu = has_any_cpu_miss &&
+                                         (n_gpu_hits > 0u || n_htq2_gpu_hits > 0u) &&
+                                         (slab_fence_ != VK_NULL_HANDLE);
+        const bool router_q8_ready = !((ffn_batch >= 32u) && rt_.caps().has_coop_matrix_f16);
+
+        if (can_overlap_gpu_cpu) {
+            vk_.invalidate_q8();
+            rt_.begin_cmd(cb, true);
+            rt_.cmd_barrier_transfer_to_compute(cb);
+            vk_.cmd_moe_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_gpu_hits,
+                                      /*has_cpu_miss=*/false, router_q8_ready);
+            if (n_htq2_groups > 0u) {
+                rt_.cmd_barrier_compute(cb);
+                vk_.cmd_htq2_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_htq2_groups, n_htq2_gpu_hits,
+                                           /*accumulate_into_proj_out=*/true, /*swiglu_limit=*/1e30f);
+            }
+            rt_.end_cmd(cb);
+            rt_.submit_async(cb, slab_fence_);
+        }
+
         if (has_any_cpu_miss) {
             expert_mgr_.record_cpu_split();
             auto* cpu_out = static_cast<float*>(sc.moe_slab_cpu_out.host_ptr);
@@ -3786,18 +3829,26 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
             fate_pending_toks_  = 0u;
         }
 
-        vk_.invalidate_q8();
-        rt_.begin_cmd(cb, true);
-        rt_.cmd_barrier_transfer_to_compute(cb);
-        const bool router_q8_ready = !((ffn_batch >= 32u) && rt_.caps().has_coop_matrix_f16);
-        vk_.cmd_moe_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_gpu_hits,
-                                  has_any_cpu_miss, router_q8_ready);
-        if (n_htq2_groups > 0u) {
+        if (can_overlap_gpu_cpu) {
+            rt_.wait_fence(slab_fence_);
+            rt_.begin_cmd(cb, true);
+            rt_.cmd_barrier_transfer_to_compute(cb);
+            vk_.cmd_moe_slab_add_cpu_miss(cb, sc.proj_out.bda, sc.moe_slab_cpu_out.bda,
+                                          ffn_batch, static_cast<uint32_t>(cfg.d_model));
             rt_.cmd_barrier_compute(cb);
-            vk_.cmd_htq2_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_htq2_groups, n_htq2_gpu_hits,
-                                       /*accumulate_into_proj_out=*/true, /*swiglu_limit=*/1e30f);
+        } else {
+            vk_.invalidate_q8();
+            rt_.begin_cmd(cb, true);
+            rt_.cmd_barrier_transfer_to_compute(cb);
+            vk_.cmd_moe_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_gpu_hits,
+                                      has_any_cpu_miss, router_q8_ready);
+            if (n_htq2_groups > 0u) {
+                rt_.cmd_barrier_compute(cb);
+                vk_.cmd_htq2_slab_dispatch(cb, lw, sc, cfg, ffn_batch, n_htq2_groups, n_htq2_gpu_hits,
+                                           /*accumulate_into_proj_out=*/true, /*swiglu_limit=*/1e30f);
+            }
+            rt_.cmd_barrier_compute(cb);
         }
-        rt_.cmd_barrier_compute(cb);
     } else if (forced_cpu_moe || use_expert_mgr) {
         const bool gpu_shared = forced_cpu_moe && vk_.shared_overlap_enabled();
         if (gpu_shared) {
@@ -5733,10 +5784,11 @@ void Qwen4Runner::release_pending_slab_pins() {
 
 bool Qwen4Runner::init_expert_memory(std::string* err) {
     const bool want_strixe2 = !opts_.strixe2_cold_dir.empty();
-    dynamic_slab_mode_ = (opts_.vram_expert_budget_mb > 0u || want_strixe2);
+    dynamic_slab_mode_ = (opts_.vram_expert_budget_mb > 0u || want_strixe2 || weights_.auto_dynamic_slab);
     const bool need_expert_mgr = (weights_.cfg.moe_cpu_layers > 0 ||
                                   opts_.arena_budget_mb > 0 ||
                                   opts_.vram_expert_budget_mb > 0 ||
+                                  weights_.auto_dynamic_slab ||
                                   !opts_.gmoe_profile_path.empty() ||
                                   want_strixe2);
     if (!need_expert_mgr) {
@@ -5962,18 +6014,80 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         }
     }
 
+    // Resolve async prefetch default: ON on large-ReBAR UMA GPUs, OFF on discrete non-UMA GPUs
+    // (eliminates Windows NVIDIA Vulkan async DMA fence contention unless explicitly opted in).
+    const int32_t pref_ov = (opts_.async_prefetch_override >= 0)
+        ? opts_.async_prefetch_override
+        : (opts_.enable_async_prefetch ? -1 : 0);
+    opts_.enable_async_prefetch = (resolve_async_prefetch_default(pref_ov, rt_.caps().has_large_rebar_uma) != 0u);
+
     ExpertMemoryConfig emc{};
     emc.arena_budget_mb = opts_.arena_budget_mb;
+    const uint64_t total_exps = static_cast<uint64_t>(std::max(1, n_layers)) * static_cast<uint64_t>(std::max(1, n_exp));
+    const uint64_t all_mb = (total_exps * align256(max_exp_bytes) + (1ULL << 20) - 1ULL) >> 20;
     if (opts_.vram_expert_budget_mb > 0u) {
         emc.vram_expert_budget_mb = opts_.vram_expert_budget_mb;
+    } else if (dynamic_slab_mode_ && !rt_.caps().is_unified_memory) {
+        // Auto-size lossless Tier-0 expert budget on discrete GPUs using real VK_EXT_memory_budget
+        // while preserving 1,536 MiB WDDM safety floor (512 MiB POSIX) + lazy prefix slot headroom.
+        const VkMemoryBudgetInfo vbi = rt_.query_device_local_memory_budget();
+        const uint64_t lazy_prefix_bytes = (prefix_max_slots_ > 0)
+            ? static_cast<uint64_t>(prefix_max_slots_) *
+              (prefix_qsa_bytes_ + (dflash2_.valid() ? dflash2_.kv_backup_bytes() : 0ULL))
+            : 0ULL;
+#ifdef _WIN32
+        const uint64_t os_reserve = kDefaultWindowsWddmReserveBytes;
+        const uint64_t budget_guard = 1280ULL << 20; // keep total process + WDDM driver overhead strictly below paging cliff
+#else
+        const uint64_t os_reserve = kDefaultDiscreteReserveBytes;
+        const uint64_t budget_guard = 512ULL << 20;
+#endif
+        const uint64_t heap_ceiling = (vbi.heap_size_bytes > os_reserve)
+            ? (vbi.heap_size_bytes - os_reserve) : 0ULL;
+        const uint64_t ext_ceiling = (vbi.from_ext && vbi.budget_bytes > budget_guard)
+            ? (vbi.budget_bytes - budget_guard) : heap_ceiling;
+        const uint64_t safe_ceiling = std::min(heap_ceiling, ext_ceiling);
+        const uint64_t used_plus_lazy = vbi.usage_bytes + lazy_prefix_bytes;
+        const uint64_t safe_bytes = (safe_ceiling > used_plus_lazy) ? (safe_ceiling - used_plus_lazy) : 0ULL;
+        const uint64_t auto_mb_raw = (safe_bytes >> 20) & ~63ULL;
+        emc.vram_expert_budget_mb = static_cast<uint32_t>(std::clamp<uint64_t>(auto_mb_raw, 256ULL, all_mb));
+        std::fprintf(stderr,
+                     "[strix-vram] Discrete auto-budget (%s): heap=%llu MiB budget=%llu MiB ceiling=%llu MiB "
+                     "used=%llu MiB tracked=%llu MiB (weights=%llu MiB scratch=%llu MiB prefix_slots=%d "
+                     "lazy_prefix=%llu MiB reserve=%llu MiB) -> expert_slab=%u MiB\n",
+                     vbi.from_ext ? "VK_EXT_memory_budget" : "tracked",
+                     static_cast<unsigned long long>(vbi.heap_size_bytes >> 20),
+                     static_cast<unsigned long long>(vbi.budget_bytes >> 20),
+                     static_cast<unsigned long long>(safe_ceiling >> 20),
+                     static_cast<unsigned long long>(vbi.usage_bytes >> 20),
+                     static_cast<unsigned long long>(vbi.tracked_alloc_bytes >> 20),
+                     static_cast<unsigned long long>(weights_.weight_arena.total_allocated_bytes() >> 20),
+                     static_cast<unsigned long long>(scratch_.state_arena.total_allocated_bytes() >> 20),
+                     prefix_max_slots_,
+                     static_cast<unsigned long long>(lazy_prefix_bytes >> 20),
+                     static_cast<unsigned long long>(os_reserve >> 20),
+                     emc.vram_expert_budget_mb);
     } else if (want_strixe2) {
-        // Standalone --strixe2-dir without explicit --vram-expert-mb: size a practical slab cache budget
-        const uint64_t total_exps = static_cast<uint64_t>(std::max(1, n_layers)) * static_cast<uint64_t>(std::max(1, n_exp));
-        const uint64_t all_mb = (total_exps * align256(max_exp_bytes) + (1ULL << 20) - 1ULL) >> 20;
         emc.vram_expert_budget_mb = static_cast<uint32_t>(std::clamp<uint64_t>(all_mb, 256ULL, 8192ULL));
     }
     emc.enable_async_prefetch        = opts_.enable_async_prefetch ? 1u : 0u;
-    emc.gmoe_profile_path            = opts_.gmoe_profile_path;
+
+    // Auto-discover & persist .gmoe.profile sidecar (supports both GPRF v1 and Strata Q4US v1).
+    std::string effective_profile = opts_.gmoe_profile_path;
+    const std::string sidecar_profile = model_path_.empty() ? std::string() : (model_path_ + ".gmoe.profile");
+    if (effective_profile.empty() && !sidecar_profile.empty()) {
+        std::error_code pec;
+        if (std::filesystem::is_regular_file(std::filesystem::path(sidecar_profile), pec) && !pec) {
+            effective_profile = sidecar_profile;
+            std::fprintf(stderr, "[strix-slab] Auto-loading expert routing profile: %s\n", effective_profile.c_str());
+        }
+    }
+    if (!effective_profile.empty() && !is_q4us_profile_file(effective_profile)) {
+        auto_profile_save_path_ = effective_profile;
+    } else {
+        auto_profile_save_path_ = sidecar_profile;
+    }
+    emc.gmoe_profile_path            = effective_profile;
     emc.moe_cpu_layers               = weights_.cfg.moe_cpu_layers;
     emc.total_layers                 = n_layers;
     emc.experts_per_layer            = dynamic_slab_mode_ ? n_exp : (n_exp * 3);

@@ -39,6 +39,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer UVe
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32InBuf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RwBuf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2OutBuf { vec2 d[]; };
 
@@ -390,6 +391,14 @@ float dotRow1DownDp4a(uint qt, uint64_t w_base, uint row, uint K, uint lane, uin
 }
 
 void main() {
+    if (MODE == 5u) {
+        // Dual-Bus GPU+CPU overlap merge: proj_out[gid] += cpu_miss_out[gid] (bit-exact IEEE-754 add)
+        uint gid = gl_GlobalInvocationID.x;
+        uint total = pc.B * pc.N;
+        if (gid >= total) return;
+        F32RwBuf(pc.out_addr).d[gid] += F32InBuf(pc.cpu_miss_addr).d[gid];
+        return;
+    }
     if (MODE == 2u) {
         // Combine weighted slab hits + shared_gate * sh_down + optional cpu_miss_out -> proj_out [B, N]
         uint gid = gl_GlobalInvocationID.x;

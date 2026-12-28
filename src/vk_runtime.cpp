@@ -449,6 +449,7 @@ void VkRuntime::destroy() {
     pfn_get_bda_ = nullptr;
     pfn_get_fence_status_ = nullptr;
     device_lost_.store(false, std::memory_order_release);
+    device_local_allocated_bytes_.store(0ULL, std::memory_order_relaxed);
     caps_ = {};
 }
 
@@ -457,6 +458,15 @@ uint32_t VkRuntime::find_memory_type(uint32_t, VkMemoryPropertyFlags, VkMemoryPr
 }
 
 uint64_t VkRuntime::max_buffer_alloc_bytes() const { return 0; }
+VkMemoryBudgetInfo VkRuntime::query_device_local_memory_budget() const {
+    VkMemoryBudgetInfo info{};
+    info.heap_size_bytes     = caps_.device_local_bytes;
+    info.budget_bytes        = caps_.device_local_bytes;
+    info.tracked_alloc_bytes = device_local_allocated_bytes_.load(std::memory_order_relaxed);
+    info.usage_bytes         = info.tracked_alloc_bytes;
+    info.from_ext            = false;
+    return info;
+}
 VkBufferRef VkRuntime::alloc_buffer(size_t, bool, bool) { return {}; }
 void VkRuntime::free_buffer(VkBufferRef& ref) { ref = {}; }
 VkBufferRef VkRuntime::create_pinned_host_buffer(size_t, bool) { return {}; }
@@ -701,8 +711,10 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
         return false;
     };
 
-    const bool ext_coop_mat = has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
-    const bool ext_host_mem = has_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    const bool ext_coop_mat   = has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    const bool ext_host_mem   = has_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    const bool ext_mem_budget = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    caps_.has_memory_budget   = ext_mem_budget;
     caps_.has_host_cached_mem_type = false;
     for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
         if ((mem_props_.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u) {
@@ -851,6 +863,9 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     const bool enable_ext_host = ext_host_mem && !caps_.has_host_cached_mem_type;
     if (enable_ext_host) {
         enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+    if (ext_mem_budget) {
+        enabled_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     }
 
     float q_prio = 1.0f;
@@ -1026,6 +1041,7 @@ void VkRuntime::destroy() {
     pfn_get_bda_ = nullptr;
     pfn_get_fence_status_ = nullptr;
     device_lost_.store(false, std::memory_order_release);
+    device_local_allocated_bytes_.store(0ULL, std::memory_order_relaxed);
     caps_ = {};
 }
 
@@ -1072,6 +1088,47 @@ uint64_t VkRuntime::max_buffer_alloc_bytes() const {
         lim -= kHugePageAlign;
     }
     return lim;
+}
+
+VkMemoryBudgetInfo VkRuntime::query_device_local_memory_budget() const {
+    VkMemoryBudgetInfo info{};
+    info.heap_size_bytes     = caps_.device_local_bytes;
+    info.budget_bytes        = caps_.device_local_bytes;
+    info.tracked_alloc_bytes = device_local_allocated_bytes_.load(std::memory_order_relaxed);
+    info.usage_bytes         = info.tracked_alloc_bytes;
+    info.from_ext            = false;
+
+    if (phys_dev_ == VK_NULL_HANDLE || !caps_.has_memory_budget) {
+        return info;
+    }
+
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_props{};
+    budget_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    props2.pNext = &budget_props;
+    vkGetPhysicalDeviceMemoryProperties2(phys_dev_, &props2);
+
+    uint64_t best_heap_size = 0;
+    uint64_t best_budget    = 0;
+    uint64_t best_usage     = 0;
+    for (uint32_t h = 0; h < props2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; ++h) {
+        if ((props2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u) {
+            const uint64_t hsz = props2.memoryProperties.memoryHeaps[h].size;
+            if (hsz >= best_heap_size) {
+                best_heap_size = hsz;
+                best_budget    = budget_props.heapBudget[h];
+                best_usage     = budget_props.heapUsage[h];
+            }
+        }
+    }
+    if (best_heap_size > 0 && best_budget > 0) {
+        info.heap_size_bytes = best_heap_size;
+        info.budget_bytes    = best_budget;
+        info.usage_bytes     = best_usage;
+        info.from_ext        = true;
+    }
+    return info;
 }
 
 VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached, bool device_only) {
@@ -1213,6 +1270,10 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached, bool device_
     ref.offset       = 0;
     ref.mem_type_idx = mem_idx;
     ref.is_suballoc  = false;
+    if (mem_idx < mem_props_.memoryTypeCount &&
+        (mem_props_.memoryTypes[mem_idx].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) {
+        device_local_allocated_bytes_.fetch_add(static_cast<uint64_t>(alloc_sz), std::memory_order_relaxed);
+    }
     return ref;
 }
 
@@ -1222,6 +1283,15 @@ void VkRuntime::free_buffer(VkBufferRef& ref) {
         return;
     }
     if (ref.memory != VK_NULL_HANDLE) {
+        if (ref.mem_type_idx < mem_props_.memoryTypeCount &&
+            (mem_props_.memoryTypes[ref.mem_type_idx].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) {
+            const uint64_t sz = static_cast<uint64_t>(ref.size);
+            uint64_t cur = device_local_allocated_bytes_.load(std::memory_order_relaxed);
+            while (cur > 0) {
+                const uint64_t next = (cur > sz) ? (cur - sz) : 0ULL;
+                if (device_local_allocated_bytes_.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+            }
+        }
         if (ref.host_ptr && !ref.imported_host_ptr) {
             vkUnmapMemory(device_, ref.memory);
         }

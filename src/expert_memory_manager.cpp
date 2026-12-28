@@ -226,6 +226,15 @@ std::vector<GmoeProfileEntry> GmoeProfile::top_pairs(size_t max_count, bool incl
     return out;
 }
 
+bool is_q4us_profile_file(const std::string& path) noexcept {
+    if (path.empty()) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    uint8_t m[4]{};
+    if (!ifs.read(reinterpret_cast<char*>(m), 4)) return false;
+    return read_le_u32(m) == kQ4usProfileMagic;
+}
+
 bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::string* err) {
     out_profile = {};
     if (path.empty()) {
@@ -242,14 +251,98 @@ bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::s
     }
 
     const std::streamoff raw_len = ifs.tellg();
+    if (raw_len < static_cast<std::streamoff>(kQ4usProfileHeaderSize)) {
+        if (err) *err = "Truncated profile header (<24 bytes)";
+        std::fprintf(stderr, "[strix] WARNING: profile '%s' is smaller than 24-byte header; ignoring\n",
+                     path.c_str());
+        return false;
+    }
+    const uint64_t file_bytes = static_cast<uint64_t>(raw_len);
+    ifs.seekg(0, std::ios::beg);
+
+    uint8_t magic_raw[4]{};
+    if (!ifs.read(reinterpret_cast<char*>(magic_raw), 4)) {
+        if (err) *err = "Failed reading profile magic";
+        return false;
+    }
+    const uint32_t magic = read_le_u32(magic_raw);
+    ifs.seekg(0, std::ios::beg);
+
+    // Strata Q4US v1 format: 24-byte header (magic="Q4US", version=1, num_entries=N, meta[12B]) + N * float32 scores.
+    if (magic == kQ4usProfileMagic) {
+        uint8_t qhdr[kQ4usProfileHeaderSize]{};
+        if (!ifs.read(reinterpret_cast<char*>(qhdr), static_cast<std::streamsize>(kQ4usProfileHeaderSize))) {
+            if (err) *err = "Failed reading Q4US profile header";
+            return false;
+        }
+        const uint32_t version     = read_le_u32(qhdr + 4);
+        const uint32_t num_entries = read_le_u32(qhdr + 8);
+        uint32_t tok_bits          = read_le_u32(qhdr + 20);
+        float hdr_tokens           = 0.0f;
+        std::memcpy(&hdr_tokens, &tok_bits, sizeof(float));
+
+        if (version != kQ4usProfileVersion) {
+            if (err) *err = "Unsupported Q4US profile version";
+            std::fprintf(stderr, "[strix] WARNING: unsupported Q4US version %u in '%s'; ignoring\n",
+                         version, path.c_str());
+            return false;
+        }
+        constexpr uint64_t kMaxProfileEntries = (1ULL << 25);
+        if (num_entries == 0u || static_cast<uint64_t>(num_entries) > kMaxProfileEntries) {
+            if (err) *err = "Invalid Q4US entry count";
+            std::fprintf(stderr, "[strix] WARNING: invalid Q4US entry count %u in '%s'; ignoring\n",
+                         num_entries, path.c_str());
+            return false;
+        }
+        const uint64_t expected_bytes = kQ4usProfileHeaderSize + static_cast<uint64_t>(num_entries) * sizeof(float);
+        if (file_bytes != expected_bytes) {
+            if (err) *err = "Truncated or size-mismatched Q4US profile";
+            std::fprintf(stderr, "[strix] WARNING: Q4US '%s' length %llu != expected %llu; ignoring\n",
+                         path.c_str(),
+                         static_cast<unsigned long long>(file_bytes),
+                         static_cast<unsigned long long>(expected_bytes));
+            return false;
+        }
+
+        const size_t n = static_cast<size_t>(num_entries);
+        std::vector<uint8_t> body(n * sizeof(float));
+        if (!ifs.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(body.size()))) {
+            if (err) *err = "Truncated Q4US profile body read";
+            return false;
+        }
+
+        GmoeProfile prof;
+        prof.num_layers   = 1;
+        prof.num_experts  = static_cast<int32_t>(num_entries);
+        prof.decay_factor = 0.995;
+        prof.step_count   = (std::isfinite(hdr_tokens) && hdr_tokens >= 1.0f && hdr_tokens < 1e15f)
+            ? static_cast<int64_t>(hdr_tokens) : 1;
+        prof.scores.resize(n);
+        prof.total_activations.resize(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t raw_u32 = read_le_u32(body.data() + i * sizeof(float));
+            float fv = 0.0f;
+            std::memcpy(&fv, &raw_u32, sizeof(float));
+            if (!std::isfinite(fv) || fv < 0.0f) {
+                if (err) *err = "Non-finite or negative score in Q4US profile";
+                std::fprintf(stderr, "[strix] WARNING: invalid Q4US score at index %zu in '%s'; ignoring\n",
+                             i, path.c_str());
+                return false;
+            }
+            prof.scores[i] = static_cast<double>(fv);
+            prof.total_activations[i] = (fv > 0.0f && fv < 1e15f) ? static_cast<int64_t>(std::llround(fv)) : 0;
+        }
+        out_profile = std::move(prof);
+        return true;
+    }
+
     if (raw_len < static_cast<std::streamoff>(kGmoeProfileHeaderSize)) {
         if (err) *err = "Truncated .gmoe.profile header (<32 bytes)";
         std::fprintf(stderr, "[strix] WARNING: .gmoe.profile '%s' is smaller than 32-byte header; ignoring\n",
                      path.c_str());
         return false;
     }
-    const uint64_t file_bytes = static_cast<uint64_t>(raw_len);
-    ifs.seekg(0, std::ios::beg);
 
     uint8_t hdr[kGmoeProfileHeaderSize]{};
     if (!ifs.read(reinterpret_cast<char*>(hdr), static_cast<std::streamsize>(kGmoeProfileHeaderSize))) {
@@ -258,7 +351,6 @@ bool load_gmoe_profile(const std::string& path, GmoeProfile& out_profile, std::s
         return false;
     }
 
-    const uint32_t magic       = read_le_u32(hdr + 0);
     const uint32_t version     = read_le_u32(hdr + 4);
     const int32_t  num_layers  = read_le_i32(hdr + 8);
     const int32_t  num_experts = read_le_i32(hdr + 12);
@@ -534,7 +626,14 @@ ExpertMemoryBudgets compute_expert_memory_budgets(const ExpertMemoryConfig& cfg,
         if (cfg.vram_expert_budget_mb > 0) {
             b.tier0_budget_bytes = explicit_tier0_cap;
         } else if (device_local_bytes > 0) {
-            const uint64_t reserve = cfg.trunk_resident_bytes + cfg.kv_cache_bytes + (512ULL * 1024ULL * 1024ULL);
+#ifdef _WIN32
+            const uint64_t default_floor = kDefaultWindowsWddmReserveBytes;
+#else
+            const uint64_t default_floor = kDefaultDiscreteReserveBytes;
+#endif
+            const uint64_t vram_floor = (cfg.discrete_vram_reserve_bytes > 0ULL)
+                ? cfg.discrete_vram_reserve_bytes : default_floor;
+            const uint64_t reserve = cfg.trunk_resident_bytes + cfg.kv_cache_bytes + vram_floor;
             b.tier0_budget_bytes = (device_local_bytes > reserve) ? (device_local_bytes - reserve) : 0ULL;
         } else {
             b.tier0_budget_bytes = 0ULL;
@@ -765,6 +864,36 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
         GmoeProfile prof;
         std::string prof_err;
         if (load_gmoe_profile(cfg_.gmoe_profile_path, prof, &prof_err)) {
+            // Reshape flat Q4US v1 profile (num_layers == 1, num_experts == L * E) to (L, E)
+            if (prof.num_layers == 1 && cfg_.total_layers > 0 && cfg_.experts_per_layer > 0) {
+                const uint64_t flat_n = static_cast<uint64_t>(prof.num_experts);
+                const uint64_t full_n = static_cast<uint64_t>(cfg_.total_layers) * static_cast<uint64_t>(cfg_.experts_per_layer);
+                if (flat_n == full_n) {
+                    prof.num_layers  = cfg_.total_layers;
+                    prof.num_experts = cfg_.experts_per_layer;
+                } else if ((cfg_.experts_per_layer % 2) == 0 &&
+                           flat_n == static_cast<uint64_t>(cfg_.total_layers) * static_cast<uint64_t>(cfg_.experts_per_layer / 2)) {
+                    // Expand per-expert profile to paired (gate_up + down) slice layout (e.g. Gemma 4)
+                    const int32_t ne = cfg_.experts_per_layer / 2;
+                    std::vector<double> exp_scores(static_cast<size_t>(full_n), 0.0);
+                    std::vector<int64_t> exp_acts(static_cast<size_t>(full_n), 0);
+                    for (int32_t l = 0; l < cfg_.total_layers; ++l) {
+                        for (int32_t e = 0; e < ne; ++e) {
+                            const size_t src_i = static_cast<size_t>(l) * static_cast<size_t>(ne) + static_cast<size_t>(e);
+                            const size_t dst0  = static_cast<size_t>(l) * static_cast<size_t>(cfg_.experts_per_layer) + static_cast<size_t>(e);
+                            const size_t dst1  = dst0 + static_cast<size_t>(ne);
+                            exp_scores[dst0] = prof.scores[src_i];
+                            exp_scores[dst1] = prof.scores[src_i];
+                            exp_acts[dst0]   = prof.total_activations[src_i];
+                            exp_acts[dst1]   = prof.total_activations[src_i];
+                        }
+                    }
+                    prof.num_layers        = cfg_.total_layers;
+                    prof.num_experts       = cfg_.experts_per_layer;
+                    prof.scores            = std::move(exp_scores);
+                    prof.total_activations = std::move(exp_acts);
+                }
+            }
             if (!profile_scores_.empty() &&
                 prof.num_layers == cfg_.total_layers &&
                 prof.num_experts == cfg_.experts_per_layer) {
@@ -775,8 +904,9 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
             }
             if (budgets_.tier0_slots > 0) {
                 const uint32_t seed_cap = static_cast<uint32_t>(
-                    std::floor(static_cast<double>(budgets_.tier0_slots) * 0.75));
+                    std::floor(static_cast<double>(budgets_.tier0_slots) * kProfileSeedCapFraction));
                 const auto hot = prof.top_pairs(static_cast<size_t>(prof.num_layers) * prof.num_experts, false);
+                const double max_seed_score = (!hot.empty() && hot.front().score > 0.0) ? hot.front().score : 1.0;
                 uint32_t seeded = 0;
                 for (const auto& entry : hot) {
                     if (seeded >= seed_cap) break;
@@ -787,7 +917,11 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
                     const ExpertKey key = ExpertKey::make(entry.layer_idx, entry.expert_idx);
                     if (key_to_tier0_.find(key) != key_to_tier0_.end()) continue;
 
-                    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, std::max(1.0, entry.score));
+                    // Normalize initial LFU into [1.0, 4.0] so raw-count profiles (e.g. Strata Q4US
+                    // scores up to 10,000+) warm-start the cache without permanently freezing eviction
+                    // against live prompt-local hot experts.
+                    const double init_lfu = 1.0 + 3.0 * std::clamp(entry.score / max_seed_score, 0.0, 1.0);
+                    const uint32_t slot_idx = allocate_or_evict_tier0_locked(key, init_lfu);
                     if (slot_idx == UINT32_MAX) break;
                     tier0_slots_[slot_idx].seeded_pending_load = true;
                     tier0_slots_[slot_idx].tier = ExpertResidencyTier::Tier0Device;
@@ -1686,29 +1820,36 @@ uint8_t* ExpertMemoryManager::ensure_tier1_cached_locked(ExpertKey key, const Ex
 // Prefetch / Wait-and-Resolve / Pin Release / CPU Fallback
 // ============================================================================
 
+void ExpertMemoryManager::record_profile_activations(uint32_t layer, const uint32_t* expert_ids, uint32_t k) {
+    if (!initialized_ || !expert_ids || k == 0) return;
+    std::lock_guard<std::mutex> plk(mu_);
+    if (!profile_scores_.empty() &&
+        layer < static_cast<uint32_t>(cfg_.total_layers) &&
+        cfg_.experts_per_layer > 0) {
+        const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(cfg_.experts_per_layer);
+        for (int32_t e = 0; e < cfg_.experts_per_layer; ++e) {
+            profile_scores_[base + static_cast<size_t>(e)] *= profile_decay_;
+        }
+        for (uint32_t i = 0; i < k; ++i) {
+            const uint32_t eid = expert_ids[i];
+            if (eid < static_cast<uint32_t>(cfg_.experts_per_layer)) {
+                const size_t idx = base + static_cast<size_t>(eid);
+                profile_scores_[idx] += 1.0;
+                profile_activations_[idx] += 1;
+            }
+        }
+        ++profile_step_count_;
+    }
+}
+
+int64_t ExpertMemoryManager::profile_step_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return profile_step_count_;
+}
+
 void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t k) {
     if (!initialized_ || !expert_ids || k == 0) return;
-
-    {
-        std::lock_guard<std::mutex> plk(mu_);
-        if (!profile_scores_.empty() &&
-            layer < static_cast<uint32_t>(cfg_.total_layers) &&
-            cfg_.experts_per_layer > 0) {
-            const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(cfg_.experts_per_layer);
-            for (int32_t e = 0; e < cfg_.experts_per_layer; ++e) {
-                profile_scores_[base + static_cast<size_t>(e)] *= profile_decay_;
-            }
-            for (uint32_t i = 0; i < k; ++i) {
-                const uint32_t eid = expert_ids[i];
-                if (eid < static_cast<uint32_t>(cfg_.experts_per_layer)) {
-                    const size_t idx = base + static_cast<size_t>(eid);
-                    profile_scores_[idx] += 1.0;
-                    profile_activations_[idx] += 1;
-                }
-            }
-            ++profile_step_count_;
-        }
-    }
+    record_profile_activations(layer, expert_ids, k);
 
     if (tier0_slots_.empty()) return;
     if (is_layer_forced_cpu(layer)) return;

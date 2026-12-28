@@ -148,11 +148,12 @@ struct RuntimeOptions {
     int32_t     moe_cpu_layers          = 0;    // --moe-cpu-layers <N>: tail trunk layers with routed MoE on CPU
     float       vram_budget_gb          = 0.0f; // --vram-budget-gb <GB>: auto-compute moe_cpu_layers when moe_cpu_layers == 0
 
-    // Workstream A: Dynamic Tiered Expert Memory & Async Prefetch (default 0 = legacy residency)
+    // Workstream A: Dynamic Tiered Expert Memory & Async Prefetch (default 0 = auto-size when model exceeds VRAM)
     uint32_t    arena_budget_mb         = 0;    // host pinned/mapped expert arena budget (MB; 0 = auto/unlimited)
-    uint32_t    vram_expert_budget_mb   = 0;    // device VRAM expert cache budget (MB; 0 = all fit)
+    uint32_t    vram_expert_budget_mb   = 0;    // device VRAM expert cache budget (MB; 0 = auto-size on discrete GPU)
     bool        enable_async_prefetch   = true; // overlap async H2D/storage expert prefetch
-    std::string gmoe_profile_path;              // optional .gmoe.profile hot-expert warmup profile path
+    int32_t     async_prefetch_override = -1;   // -1 = auto (ON on large-ReBAR UMA, OFF on discrete non-UMA); 0=off, 1=on
+    std::string gmoe_profile_path;              // optional .gmoe.profile / Q4US hot-expert warmup profile path
     // Phase B: Mixed-Bit STRIXE2 (2.25 bpw HTQ2) Cold-Expert Sidecars + FlatQuant Kronecker Online Rotation
     std::string strixe2_cold_dir;               // --strixe2-dir <dir>: directory containing layer_XX_cold.strixe (+ optional flatquant_factors.safetensors)
     std::string flatquant_factors_path;         // --flatquant-factors <path>: optional explicit flatquant_factors.safetensors override
@@ -279,6 +280,7 @@ struct Qwen4Weights {
     std::vector<Qwen4LayerWeights> layers;          // size = cfg.n_layers (40)
     Qwen4LayerWeights              mtp_layer;       // blk.40
     bool                           has_mtp_layer = false;
+    bool                           auto_dynamic_slab = false;
 
     int32_t n_gdn_layers = 0; // 30
     int32_t n_qsa_layers = 0; // 10 (trunk; +1 if has_mtp_layer)
@@ -607,6 +609,8 @@ public:
     void cmd_moe_slab_dispatch(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
                                const Qwen4Config& cfg, uint32_t batch, uint32_t n_hits,
                                bool has_cpu_miss, bool router_already_q8);
+    void cmd_moe_slab_add_cpu_miss(VkCommandBuffer cb, uint64_t proj_out_bda,
+                                   uint64_t cpu_miss_bda, uint32_t batch, uint32_t d_model);
 
     // Phase B: FlatQuant Kronecker online activation rotation (mode 0 = forward P_L X P_R^T, 1 = inverse).
     void cmd_flatquant_kronecker(VkCommandBuffer cb, uint64_t x_bda, uint64_t pl_bda, uint64_t pr_bda,

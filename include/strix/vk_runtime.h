@@ -212,11 +212,27 @@ struct VkCapabilities {
     bool        has_host_cached_mem_type     = false;
     bool        has_ext_external_memory_host = false;
     bool        ext_host_coherent_verified   = false;
+    bool        has_memory_budget            = false;
     uint64_t    min_imported_host_ptr_align  = 4096;
     uint32_t    ext_host_mem_type_idx        = UINT32_MAX;
     uint32_t    driver_id                    = 0;
     std::string driver_name;
     bool        is_layered_dozen          = false;
+};
+
+struct VkMemoryBudgetInfo {
+    uint64_t heap_size_bytes     = 0;
+    uint64_t budget_bytes        = 0;
+    uint64_t usage_bytes         = 0;
+    uint64_t tracked_alloc_bytes = 0;
+    bool     from_ext            = false;
+
+    uint64_t available_bytes() const noexcept {
+        if (from_ext) {
+            return (budget_bytes > usage_bytes) ? (budget_bytes - usage_bytes) : 0ULL;
+        }
+        return (heap_size_bytes > tracked_alloc_bytes) ? (heap_size_bytes - tracked_alloc_bytes) : 0ULL;
+    }
 };
 
 // Reusable host-visible staging slot for asynchronous Tier 1 -> Tier 0 DMA transfers.
@@ -304,6 +320,12 @@ public:
 
     // Safe upper bound for a single buffer/slab allocation aligned down to 2 MiB.
     uint64_t max_buffer_alloc_bytes() const;
+
+    // Query real-time DEVICE_LOCAL VRAM budget/usage via VK_EXT_memory_budget (fallback: heap - tracked).
+    VkMemoryBudgetInfo query_device_local_memory_budget() const;
+    uint64_t           device_local_allocated_bytes() const noexcept {
+        return device_local_allocated_bytes_.load(std::memory_order_relaxed);
+    }
 
     // Upload host bytes into a buffer (direct memcpy if host-mapped, chunked staging copy if device_only).
     bool upload_to_buffer(const VkBufferRef& dst, const void* src, size_t bytes, size_t dst_offset = 0);
@@ -412,6 +434,7 @@ private:
     PFN_vkGetFenceStatus             pfn_get_fence_status_ = nullptr;
     uint64_t                         fence_spin_ns_        = 1500ULL * 1000ULL;
     std::atomic<bool>                device_lost_{false};
+    std::atomic<uint64_t>            device_local_allocated_bytes_{0};
     mutable std::mutex               compute_queue_mutex_{};
     mutable std::mutex               transfer_mutex_{};
 };

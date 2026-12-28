@@ -1084,6 +1084,10 @@ void Gemma4Runner::destroy_vulkan_resources() {
             rt_.free_command_buffer(vk_cb_);
             vk_cb_ = VK_NULL_HANDLE;
         }
+        if (vk_moe_fence_ != VK_NULL_HANDLE) {
+            rt_.destroy_fence(vk_moe_fence_);
+            vk_moe_fence_ = VK_NULL_HANDLE;
+        }
         rt_.destroy_pipeline(p_geglu_);
         rt_.destroy_pipeline(p_ple_direct_);
         rt_.destroy_pipeline(p_gemma4_attn_);
@@ -1940,6 +1944,9 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         }
 
         vk_cb_ = rt_.alloc_command_buffer();
+        if (vk_moe_fence_ == VK_NULL_HANDLE) {
+            vk_moe_fence_ = rt_.create_fence(false);
+        }
         if (!vk_ple_gpu_proj_ && ple_.is_direct_token_mode() && cfg.ple_dim > 0 && vk_ple_staging_.host_ptr == nullptr) {
             upload_ok = false;
         }
@@ -1963,6 +1970,10 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
         if (vk_cb_ != VK_NULL_HANDLE) {
             rt_.free_command_buffer(vk_cb_);
             vk_cb_ = VK_NULL_HANDLE;
+        }
+        if (vk_moe_fence_ != VK_NULL_HANDLE) {
+            rt_.destroy_fence(vk_moe_fence_);
+            vk_moe_fence_ = VK_NULL_HANDLE;
         }
         vk_host_arena_.destroy();
         vk_scratch_arena_.destroy();
@@ -4362,6 +4373,16 @@ bool Gemma4Runner::forward_batch_metal(const int32_t* token_ids,
 }
 
 void Gemma4Runner::destroy() {
+    if (!auto_profile_save_path_.empty() && expert_mem_.is_initialized() && expert_mem_.profile_step_count() >= 100) {
+        std::string save_err;
+        if (expert_mem_.save_profile(auto_profile_save_path_, &save_err)) {
+            std::fprintf(stderr, "[strix-gemma4] Saved expert routing profile (%lld steps) -> %s\n",
+                         static_cast<long long>(expert_mem_.profile_step_count()),
+                         auto_profile_save_path_.c_str());
+        }
+    }
+    auto_profile_save_path_.clear();
+    model_path_.clear();
     destroy_mtp();
     expert_mem_.shutdown();
     destroy_vulkan_resources();
@@ -4415,6 +4436,7 @@ bool Gemma4Runner::init(const Gemma4LoadOptions& opts, const std::string& gguf_p
     if (!weights_.archive.open(gguf_path, err)) {
         return false;
     }
+    model_path_ = gguf_path;
     return init_loaded_archive(opts, err);
 }
 
@@ -4750,17 +4772,72 @@ bool Gemma4Runner::init_loaded_archive(const Gemma4LoadOptions& opts, std::strin
         ExpertMemoryConfig mcfg{};
         mcfg.arena_budget_mb         = opts.arena_budget_mb;
         mcfg.vram_expert_budget_mb   = opts.vram_expert_budget_mb;
-        mcfg.enable_async_prefetch   = opts.enable_async_prefetch;
-        mcfg.gmoe_profile_path       = opts.gmoe_profile_path;
+        const int32_t pref_ov = (opts.async_prefetch_override >= 0)
+            ? opts.async_prefetch_override
+            : (opts.enable_async_prefetch ? -1 : 0);
+        mcfg.enable_async_prefetch   = vk_active_
+            ? resolve_async_prefetch_default(pref_ov, rt_.caps().has_large_rebar_uma)
+            : opts.enable_async_prefetch;
         mcfg.moe_cpu_layers          = opts.moe_cpu_layers;
         mcfg.total_layers            = cfg.n_layers;
         mcfg.experts_per_layer       = cfg.n_experts * max_slices_per_exp;
         mcfg.slot_size_bytes         = max_exp_bytes;
         mcfg.allow_host_tier0_fallback = true;
+        // Keep immediate cold-fill & fast LFU decay defaults for Gemma 4 so paired (gate_up + down)
+        // expert slices adapt immediately across domain shifts without deep-layer thrashing.
+        mcfg.admission_min_hits      = 1u;
         if (vk_active_) {
             mcfg.is_unified_memory = rt_.caps().is_unified_memory;
             mcfg.uma_shared_alias  = rt_.caps().has_large_rebar_uma;
+            if (mcfg.vram_expert_budget_mb == 0u && !rt_.caps().is_unified_memory) {
+                const VkMemoryBudgetInfo vbi = rt_.query_device_local_memory_budget();
+#ifdef _WIN32
+                const uint64_t os_reserve = kDefaultWindowsWddmReserveBytes;
+                const uint64_t budget_guard = 1280ULL << 20;
+#else
+                const uint64_t os_reserve = kDefaultDiscreteReserveBytes;
+                const uint64_t budget_guard = 512ULL << 20;
+#endif
+                const uint64_t heap_ceiling = (vbi.heap_size_bytes > os_reserve)
+                    ? (vbi.heap_size_bytes - os_reserve) : 0ULL;
+                const uint64_t ext_ceiling = (vbi.from_ext && vbi.budget_bytes > budget_guard)
+                    ? (vbi.budget_bytes - budget_guard) : heap_ceiling;
+                const uint64_t safe_ceiling = std::min(heap_ceiling, ext_ceiling);
+                const uint64_t used_plus_pad = vbi.usage_bytes + (256ULL << 20);
+                const uint64_t safe_bytes = (safe_ceiling > used_plus_pad) ? (safe_ceiling - used_plus_pad) : 0ULL;
+                const uint64_t total_slots = static_cast<uint64_t>(cfg.n_layers) * static_cast<uint64_t>(mcfg.experts_per_layer);
+                const uint64_t all_mb = (total_slots * ((max_exp_bytes + 255ULL) & ~255ULL) + (1ULL << 20) - 1ULL) >> 20;
+                const uint64_t auto_mb_raw = (safe_bytes >> 20) & ~63ULL;
+                mcfg.vram_expert_budget_mb = static_cast<uint32_t>(std::clamp<uint64_t>(auto_mb_raw, 256ULL, all_mb));
+                std::fprintf(stderr,
+                             "[strix-vram] Gemma4 discrete auto-budget (%s): heap=%llu MiB budget=%llu MiB "
+                             "ceiling=%llu MiB used=%llu MiB tracked=%llu MiB reserve=%llu MiB -> expert_slab=%u MiB (async_prefetch=%u)\n",
+                             vbi.from_ext ? "VK_EXT_memory_budget" : "tracked",
+                             static_cast<unsigned long long>(vbi.heap_size_bytes >> 20),
+                             static_cast<unsigned long long>(vbi.budget_bytes >> 20),
+                             static_cast<unsigned long long>(safe_ceiling >> 20),
+                             static_cast<unsigned long long>(vbi.usage_bytes >> 20),
+                             static_cast<unsigned long long>(vbi.tracked_alloc_bytes >> 20),
+                             static_cast<unsigned long long>(os_reserve >> 20),
+                             mcfg.vram_expert_budget_mb,
+                             mcfg.enable_async_prefetch);
+            }
         }
+        std::string effective_profile = opts.gmoe_profile_path;
+        const std::string sidecar_profile = model_path_.empty() ? std::string() : (model_path_ + ".gmoe.profile");
+        if (effective_profile.empty() && !sidecar_profile.empty()) {
+            std::error_code pec;
+            if (std::filesystem::is_regular_file(std::filesystem::path(sidecar_profile), pec) && !pec) {
+                effective_profile = sidecar_profile;
+                std::fprintf(stderr, "[strix-gemma4] Auto-loading expert routing profile: %s\n", effective_profile.c_str());
+            }
+        }
+        if (!effective_profile.empty() && !is_q4us_profile_file(effective_profile)) {
+            auto_profile_save_path_ = effective_profile;
+        } else {
+            auto_profile_save_path_ = sidecar_profile;
+        }
+        mcfg.gmoe_profile_path = effective_profile;
         mcfg.cpu_fallback = [this](const MoeCpuFallbackRequest& req) {
             if (req.layer_idx >= static_cast<uint32_t>(weights_.layers.size())) return;
             const Gemma4LayerWeights& lw = weights_.layers[req.layer_idx];
@@ -6507,7 +6584,11 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                     }
                 }
                 if (total_slices > 0) {
-                    expert_mem_.prefetch_experts(u_layer, moe_slice_ids_.data(), total_slices);
+                    if (expert_mem_.config().enable_async_prefetch != 0u) {
+                        expert_mem_.prefetch_experts(u_layer, moe_slice_ids_.data(), total_slices);
+                    } else {
+                        expert_mem_.record_profile_activations(u_layer, moe_slice_ids_.data(), total_slices);
+                    }
                     std::fill_n(moe_resolved_slots_.data(), total_slices, UINT32_MAX);
                     std::fill_n(moe_miss_indices_.data(), total_slices, 0u);
                     uint32_t miss_count = 0;
@@ -6515,7 +6596,8 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                                                  moe_resolved_slots_.data(), moe_miss_indices_.data(), &miss_count);
                     for (uint32_t i = 0; i < total_slices; ++i) {
                         if (moe_resolved_slots_[i] == UINT32_MAX) {
-                            const uint32_t promoted = expert_mem_.promote_to_tier0(ExpertKey::make(u_layer, moe_slice_ids_[i]));
+                            const uint32_t promoted = expert_mem_.admit_and_promote_to_tier0(
+                                ExpertKey::make(u_layer, moe_slice_ids_[i]), nullptr, /*pin_on_success=*/true);
                             if (promoted != UINT32_MAX) {
                                 moe_resolved_slots_[i] = promoted;
                             }
@@ -6524,18 +6606,22 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 }
 
                 std::fill_n(moe_out_.data(), static_cast<size_t>(cur_u_bd), 0.0f);
-                bool any_cpu_expert = false;
                 const float* moe_in_cpu = static_cast<const float*>(vk_moe_in_host_.host_ptr);
-
-                rt_.begin_cmd(vk_cb_, true);
-                cmd_zero(vk_moe_out_.bda, cur_u_bd);
-                rt_.cmd_barrier_compute(vk_cb_);
 
                 const size_t gu_half_bytes = fused_gu
                     ? static_cast<size_t>(cfg.moe_ffn) * ggml_row_bytes(lw.ffn_gate_up_exps.type, static_cast<uint64_t>(d_model))
                     : 0u;
                 const uint32_t u_mffn = static_cast<uint32_t>(cfg.moe_ffn);
                 const size_t d_row_bytes = static_cast<size_t>(d_model) * sizeof(float);
+
+                // Partition GPU-hit experts vs CPU-miss experts so we can overlap GPU dispatch
+                // asynchronously with concurrent CPU miss execution (bit-exact IEEE-754 addition!).
+                std::vector<size_t> cpu_miss_u;
+                bool any_gpu_hit = false;
+
+                rt_.begin_cmd(vk_cb_, true);
+                cmd_zero(vk_moe_out_.bda, cur_u_bd);
+                rt_.cmd_barrier_compute(vk_cb_);
 
                 for (size_t u = 0; u < unique_exps.size(); ++u) {
                     const uint32_t eid = unique_exps[u].eid;
@@ -6549,6 +6635,7 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
 
                     const bool gpu_hit = (bda0 != 0ULL) && (bda2 != 0ULL) && (fused_gu || bda1 != 0ULL);
                     if (gpu_hit) {
+                        any_gpu_hit = true;
                         const uint64_t g_bda = bda0;
                         const uint64_t u_bda = fused_gu ? (bda0 + gu_half_bytes) : bda1;
                         const uint64_t d_bda = bda2;
@@ -6586,26 +6673,47 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                         }
                         rt_.cmd_barrier_compute(vk_cb_);
                     } else {
-                        any_cpu_expert = true;
-                        const uint8_t* gu_p = (s0 != UINT32_MAX && expert_mem_.slot_host_ptr(s0))
-                            ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s0))
-                            : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * n_parts + 0u]), moe_scr_g_);
-                        const uint8_t* up_p = fused_gu ? nullptr
-                            : ((s1 != UINT32_MAX && expert_mem_.slot_host_ptr(s1))
-                                ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s1))
-                                : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * 3u + 1u]), moe_scr_u_));
-                        const uint32_t d_slot = fused_gu ? s1 : s2;
-                        const uint8_t* dn_p = (d_slot != UINT32_MAX && expert_mem_.slot_host_ptr(d_slot))
-                            ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(d_slot))
-                            : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * n_parts + (fused_gu ? 1u : 2u)]), moe_scr_d_);
-                        for (const ExpAssign& a : assigns) {
-                            execute_single_gemma4_expert_cpu(lw, d_model, cfg.moe_ffn, eid, a.wt,
-                                                             moe_in_cpu + static_cast<size_t>(a.tok) * static_cast<size_t>(d_model),
-                                                             gu_p, up_p, dn_p,
-                                                             moe_out_.data() + static_cast<size_t>(a.tok) * static_cast<size_t>(d_model),
-                                                             moe_sg_, moe_su_, dequant_tmp_);
-                        }
+                        cpu_miss_u.push_back(u);
                     }
+                }
+
+                const bool any_cpu_expert = !cpu_miss_u.empty();
+                const bool overlap_vk_cpu = any_cpu_expert && any_gpu_hit && (vk_moe_fence_ != VK_NULL_HANDLE);
+                if (overlap_vk_cpu) {
+                    rt_.end_cmd(vk_cb_);
+                    rt_.submit_async(vk_cb_, vk_moe_fence_);
+                }
+
+                for (size_t u : cpu_miss_u) {
+                    const uint32_t eid = unique_exps[u].eid;
+                    const auto& assigns = unique_exps[u].assigns;
+                    const uint32_t s0 = moe_resolved_slots_[u * n_parts + 0u];
+                    const uint32_t s1 = moe_resolved_slots_[u * n_parts + 1u];
+                    const uint32_t s2 = fused_gu ? UINT32_MAX : moe_resolved_slots_[u * 3u + 2u];
+                    const uint8_t* gu_p = (s0 != UINT32_MAX && expert_mem_.slot_host_ptr(s0))
+                        ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s0))
+                        : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * n_parts + 0u]), moe_scr_g_);
+                    const uint8_t* up_p = fused_gu ? nullptr
+                        : ((s1 != UINT32_MAX && expert_mem_.slot_host_ptr(s1))
+                            ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(s1))
+                            : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * 3u + 1u]), moe_scr_u_));
+                    const uint32_t d_slot = fused_gu ? s1 : s2;
+                    const uint8_t* dn_p = (d_slot != UINT32_MAX && expert_mem_.slot_host_ptr(d_slot))
+                        ? static_cast<const uint8_t*>(expert_mem_.slot_host_ptr(d_slot))
+                        : expert_mem_.acquire_host_slice(ExpertKey::make(u_layer, moe_slice_ids_[u * n_parts + (fused_gu ? 1u : 2u)]), moe_scr_d_);
+                    for (const ExpAssign& a : assigns) {
+                        execute_single_gemma4_expert_cpu(lw, d_model, cfg.moe_ffn, eid, a.wt,
+                                                         moe_in_cpu + static_cast<size_t>(a.tok) * static_cast<size_t>(d_model),
+                                                         gu_p, up_p, dn_p,
+                                                         moe_out_.data() + static_cast<size_t>(a.tok) * static_cast<size_t>(d_model),
+                                                         moe_sg_, moe_su_, dequant_tmp_);
+                    }
+                }
+
+                if (overlap_vk_cpu) {
+                    rt_.wait_fence(vk_moe_fence_);
+                    rt_.begin_cmd(vk_cb_, true);
+                    rt_.cmd_barrier_transfer_to_compute(vk_cb_);
                 }
                 if (total_slices > 0) {
                     expert_mem_.release_pins(u_layer, moe_slice_ids_.data(), total_slices);
@@ -6613,6 +6721,7 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
 
                 if (any_cpu_expert) {
                     std::memcpy(vk_moe_out_host_.host_ptr, moe_out_.data(), static_cast<size_t>(cur_u_bd) * sizeof(float));
+                    rt_.cmd_barrier_transfer_to_compute(vk_cb_);
                     cmd_add(vk_moe_out_.bda, vk_moe_out_host_.bda, vk_moe_out_.bda, cur_u_bd);
                     rt_.cmd_barrier_compute(vk_cb_);
                 }
