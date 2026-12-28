@@ -495,6 +495,192 @@ void test_xattention_tiled_vk(strix::VkRuntime& rt, const std::string& sdir) {
     rt.destroy_pipeline(p_dense); rt.destroy_pipeline(p_score); rt.destroy_pipeline(p_sparse);
 }
 
+void test_xattn_ongpu_wmma_vk(strix::VkRuntime& rt, const std::string& sdir) {
+    if (!rt.caps().has_coop_matrix_f16) {
+        std::printf("  [XAttention-OnGPU-WMMA] SKIP (no KHR_coopmat f16)\n");
+        return;
+    }
+    struct PcGemma4AttnLean {
+        uint64_t q_addr, k_cache_addr, v_cache_addr, k_verify_addr, v_verify_addr, out_addr;
+        uint64_t partial_ml_addr, tree_mask_addr, node_pos_addr;
+        uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, n_splits;
+        float attn_scale, softcap;
+        uint32_t verify_node_idx, _pad;
+    };
+    static_assert(sizeof(PcGemma4AttnLean) == 120, "PcGemma4AttnLean ABI mismatch");
+
+    std::string err;
+    auto p_cast  = rt.create_pipeline_from_file(sdir + "/xattn_prep.spv", sizeof(strix::PcXAttnPrep), 32, {{0, 0u}}, &err);
+    auto p_topk  = rt.create_pipeline_from_file(sdir + "/xattn_prep.spv", sizeof(strix::PcXAttnPrep), 32, {{0, 1u}}, &err);
+    auto p_score = rt.create_pipeline_from_file(sdir + "/flash_xattn_tiled.spv", sizeof(strix::PcXAttentionTiled), 32, {{0, 1u}, {1, 512u}, {2, 16u}}, &err);
+    auto p_xwmma = rt.create_pipeline_from_file(sdir + "/gemma4_attn_xattn_wmma.spv", sizeof(strix::PcGemma4AttnXAttnWmma), 32, {{0, 0u}}, &err);
+    auto p_dwmma = rt.create_pipeline_from_file(sdir + "/gemma4_attn_flash_wmma.spv", sizeof(PcGemma4AttnLean), 32, {{0, 1u}, {1, 0u}}, &err);
+    if (!p_cast.valid() || !p_topk.valid() || !p_score.valid() || !p_xwmma.valid() || !p_dwmma.valid()) {
+        std::fprintf(stderr, "FAIL: XAttention OnGPU-WMMA pipeline load failed: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+
+    constexpr uint32_t nQH = 4u, nKVH = 2u, HD = 512u;
+    constexpr uint32_t base_pos = 512u, batch = 513u, T = base_pos + batch;
+    constexpr uint32_t n_blk = (T + 63u) / 64u, qb_off = base_pos / 64u, n_blk_chunk = n_blk - qb_off;
+    constexpr uint32_t k_keep_full = n_blk;
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 0.15f);
+    std::vector<float> h_qf(static_cast<size_t>(batch) * nQH * HD);
+    std::vector<uint16_t> h_k16(static_cast<size_t>(T) * nKVH * HD), h_v16(static_cast<size_t>(T) * nKVH * HD);
+    for (float& x : h_qf) x = nd(rng);
+    for (auto& x : h_k16) x = float_to_half_test(nd(rng));
+    for (auto& x : h_v16) x = float_to_half_test(nd(rng));
+
+    auto b_qf  = rt.alloc_buffer(h_qf.size() * 4, false, false);
+    auto b_qh  = rt.alloc_buffer(h_qf.size() * 2, true, false);
+    auto b_k   = rt.alloc_buffer(h_k16.size() * 2, false, false);
+    auto b_v   = rt.alloc_buffer(h_v16.size() * 2, false, false);
+    auto b_od  = rt.alloc_buffer(h_qf.size() * 4, true, false);
+    auto b_ox  = rt.alloc_buffer(h_qf.size() * 4, true, false);
+    auto b_sc  = rt.alloc_buffer(static_cast<size_t>(nQH) * n_blk_chunk * n_blk * 4, true, false);
+    auto b_kp  = rt.alloc_buffer(static_cast<size_t>(nQH) * n_blk_chunk * k_keep_full * 4, true, false);
+    rt.upload_to_buffer(b_qf, h_qf.data(), h_qf.size() * 4, 0);
+    rt.upload_to_buffer(b_k, h_k16.data(), h_k16.size() * 2, 0);
+    rt.upload_to_buffer(b_v, h_v16.data(), h_v16.size() * 2, 0);
+
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    VkFence fn = rt.create_fence(false);
+
+    // 1. Cast + Score + On-GPU Top-K (k_keep = 5 for strict tie-break parity check vs CPU)
+    const uint32_t k_test = 5u;
+    const uint32_t q_elems = batch * nQH * HD;
+    strix::PcXAttnPrep pc_cast{b_qf.bda, b_qh.bda, q_elems, 0u, 0u, 0u, 0u, 0u};
+    strix::PcXAttentionTiled pc_sc{b_qh.bda, b_k.bda, b_v.bda, b_ox.bda, b_sc.bda, b_kp.bda,
+                                   T, nQH, nKVH, n_blk, k_test, 1.0f, base_pos, qb_off};
+    strix::PcXAttnPrep pc_tk{b_sc.bda, b_kp.bda, n_blk, n_blk_chunk, qb_off, k_test, 0u, 0u};
+    rt.begin_cmd(cb, true);
+    rt.cmd_dispatch(cb, p_cast, &pc_cast, sizeof(pc_cast), (q_elems + 511u) / 512u, 1u, 1u);
+    rt.cmd_barrier_compute(cb);
+    rt.cmd_dispatch(cb, p_score, &pc_sc, sizeof(pc_sc), (n_blk + 15u) / 16u, n_blk_chunk, nQH);
+    rt.cmd_barrier_compute(cb);
+    rt.cmd_dispatch(cb, p_topk, &pc_tk, sizeof(pc_tk), n_blk_chunk, nQH, 1u);
+    rt.cmd_barrier_host_read(cb);
+    rt.end_cmd(cb);
+    rt.submit_and_wait(cb, fn);
+
+    const auto* sc_ptr = static_cast<const float*>(b_sc.host_ptr);
+    const auto* kp_gpu = static_cast<const uint32_t*>(b_kp.host_ptr);
+    uint32_t topk_mism = 0u;
+    std::vector<uint32_t> kp_cpu(k_test);
+    for (uint32_t qh = 0; qh < nQH; ++qh) {
+        for (uint32_t qbl = 0; qbl < n_blk_chunk; ++qbl) {
+            strix::select_xattention_keep_blocks(
+                sc_ptr + (static_cast<size_t>(qh) * n_blk_chunk + qbl) * n_blk,
+                qb_off + qbl, k_test, kp_cpu.data());
+            for (uint32_t i = 0; i < k_test; ++i) {
+                const uint32_t g = kp_gpu[(static_cast<size_t>(qh) * n_blk_chunk + qbl) * k_test + i];
+                if (g != kp_cpu[i]) ++topk_mism;
+            }
+        }
+    }
+    std::printf("  [XAttention-OnGPU TopK] qh=%u nb_ch=%u nb=%u k=%u | mismatches=%u\n",
+                nQH, n_blk_chunk, n_blk, k_test, topk_mism);
+    check(topk_mism == 0u, "xattn_prep.spv MODE=1 on-GPU Top-K matches CPU exact");
+
+    // 2. Full-keep WMMA parity: gemma4_attn_xattn_wmma.spv (k_keep == n_blk) vs gemma4_attn_flash_wmma.spv
+    strix::PcXAttnPrep pc_tk_full{b_sc.bda, b_kp.bda, n_blk, n_blk_chunk, qb_off, k_keep_full, 0u, 0u};
+    PcGemma4AttnLean pc_dw{b_qf.bda, b_k.bda, b_v.bda, 0ul, 0ul, b_od.bda, 0ul, 0ul, 0ul,
+                           nQH, nKVH, HD, base_pos, batch, 0u, 0u, 1u, 1.0f, 0.0f, 0u, 0u};
+    strix::PcGemma4AttnXAttnWmma pc_xw{b_qf.bda, b_k.bda, b_v.bda, b_ox.bda, b_kp.bda,
+                                       nQH, nKVH, base_pos, batch, n_blk, qb_off, k_keep_full, 1.0f, 0.0f, 0u};
+    rt.begin_cmd(cb, true);
+    rt.cmd_dispatch(cb, p_topk, &pc_tk_full, sizeof(pc_tk_full), n_blk_chunk, nQH, 1u);
+    rt.cmd_barrier_compute(cb);
+    rt.cmd_dispatch(cb, p_dwmma, &pc_dw, sizeof(pc_dw), (batch + 31u) / 32u, nQH, 1u);
+    rt.cmd_dispatch(cb, p_xwmma, &pc_xw, sizeof(pc_xw), (batch + 31u) / 32u, nQH, 1u);
+    rt.cmd_barrier_host_read(cb);
+    rt.end_cmd(cb);
+    rt.submit_and_wait(cb, fn);
+
+    const auto* od = static_cast<const float*>(b_od.host_ptr);
+    const auto* ox = static_cast<const float*>(b_ox.host_ptr);
+    double dot = 0.0, nd_ = 0.0, nx = 0.0, max_diff = 0.0;
+    bool nf = false;
+    for (size_t i = 0; i < h_qf.size(); ++i) {
+        if (!std::isfinite(ox[i])) nf = true;
+        dot += static_cast<double>(od[i]) * ox[i];
+        nd_ += static_cast<double>(od[i]) * od[i];
+        nx  += static_cast<double>(ox[i]) * ox[i];
+        max_diff = std::max(max_diff, std::fabs(static_cast<double>(od[i]) - ox[i]));
+    }
+    const double cos_sim = dot / (std::sqrt(nd_) * std::sqrt(nx));
+    std::printf("  [XAttention-WMMA FullKeep] base=%u batch=%u T=%u HD=%u | cos=%.6f maxDiff=%.6g nonFin=%d\n",
+                base_pos, batch, T, HD, cos_sim, max_diff, nf ? 1 : 0);
+    check(!nf && cos_sim >= 0.99999 && max_diff < 1e-4,
+          "gemma4_attn_xattn_wmma.spv matches gemma4_attn_flash_wmma.spv exact (k_keep==n_blk)");
+
+    rt.free_command_buffer(cb);
+    rt.destroy_fence(fn);
+    rt.free_buffer(b_qf); rt.free_buffer(b_qh); rt.free_buffer(b_k); rt.free_buffer(b_v);
+    rt.free_buffer(b_od); rt.free_buffer(b_ox); rt.free_buffer(b_sc); rt.free_buffer(b_kp);
+
+    // 3. Gemma 4 26B global-layer single-chunk microbenchmark (T=24576, chunk=512, nQH=16, nKVH=8, HD=512, keep=0.25)
+    {
+        constexpr uint32_t bQH = 16u, bKVH = 8u, bB = 512u, bBase = 24064u, bT = bBase + bB;
+        constexpr uint32_t bNB = bT / 64u, bQbOff = bBase / 64u, bCh = bNB - bQbOff;
+        const uint32_t bKeep = strix::compute_xattention_k_keep(bNB, 0.25f);
+        auto bqf = rt.alloc_buffer(static_cast<size_t>(bB) * bQH * HD * 4, false, false);
+        auto bqh = rt.alloc_buffer(static_cast<size_t>(bB) * bQH * HD * 2, false, false);
+        auto bk  = rt.alloc_buffer(static_cast<size_t>(bT) * bKVH * HD * 2, false, false);
+        auto bv  = rt.alloc_buffer(static_cast<size_t>(bT) * bKVH * HD * 2, false, false);
+        auto bo  = rt.alloc_buffer(static_cast<size_t>(bB) * bQH * HD * 4, false, false);
+        auto bsc = rt.alloc_buffer(static_cast<size_t>(bQH) * bCh * bNB * 4, false, false);
+        auto bkp = rt.alloc_buffer(static_cast<size_t>(bQH) * bCh * bNB * 4, false, false);
+        rt.zero_buffer(bqf); rt.zero_buffer(bk); rt.zero_buffer(bv);
+        VkCommandBuffer bcb = rt.alloc_command_buffer();
+        VkFence bfn = rt.create_fence(false);
+        const uint32_t qe = bB * bQH * HD;
+        PcGemma4AttnLean pcd{bqf.bda, bk.bda, bv.bda, 0ul, 0ul, bo.bda, 0ul, 0ul, 0ul,
+                             bQH, bKVH, HD, bBase, bB, 0u, 0u, 1u, 1.0f, 0.0f, 0u, 0u};
+        strix::PcXAttnPrep pcc{bqf.bda, bqh.bda, qe, 0u, 0u, 0u, 0u, 0u};
+        strix::PcXAttentionTiled pcs{bqh.bda, bk.bda, bv.bda, bo.bda, bsc.bda, bkp.bda,
+                                     bT, bQH, bKVH, bNB, bKeep, 1.0f, bBase, bQbOff};
+        strix::PcXAttnPrep pct{bsc.bda, bkp.bda, bNB, bCh, bQbOff, bKeep, 0u, 0u};
+        strix::PcGemma4AttnXAttnWmma pcx{bqf.bda, bk.bda, bv.bda, bo.bda, bkp.bda,
+                                         bQH, bKVH, bBase, bB, bNB, bQbOff, bKeep, 1.0f, 0.0f, 0u};
+
+        auto run_dense = [&]() {
+            rt.begin_cmd(bcb, true);
+            rt.cmd_dispatch(bcb, p_dwmma, &pcd, sizeof(pcd), (bB + 31u) / 32u, bQH, 1u);
+            rt.end_cmd(bcb);
+            return rt.submit_and_wait(bcb, bfn);
+        };
+        auto run_xattn = [&]() {
+            rt.begin_cmd(bcb, true);
+            rt.cmd_dispatch(bcb, p_cast, &pcc, sizeof(pcc), (qe + 511u) / 512u, 1u, 1u);
+            rt.cmd_barrier_compute(bcb);
+            rt.cmd_dispatch(bcb, p_score, &pcs, sizeof(pcs), (bNB + 15u) / 16u, bCh, bQH);
+            rt.cmd_barrier_compute(bcb);
+            rt.cmd_dispatch(bcb, p_topk, &pct, sizeof(pct), bCh, bQH, 1u);
+            rt.cmd_barrier_compute(bcb);
+            rt.cmd_dispatch(bcb, p_xwmma, &pcx, sizeof(pcx), (bB + 31u) / 32u, bQH, 1u);
+            rt.end_cmd(bcb);
+            return rt.submit_and_wait(bcb, bfn);
+        };
+        run_dense(); run_xattn();
+        double td = 0.0, tx = 0.0;
+        for (int it = 0; it < 5; ++it) td += run_dense();
+        for (int it = 0; it < 5; ++it) tx += run_xattn();
+        td /= 5.0; tx /= 5.0;
+        std::printf("  [XAttention-WMMA Bench L05 T=24576 chunk=512 keep=%u/%u] DenseWMMA=%.2f ms OnGPU-XAttn=%.2f ms (%.2fx)\n",
+                    bKeep, bNB, td, tx, td / tx);
+        rt.free_command_buffer(bcb); rt.destroy_fence(bfn);
+        rt.free_buffer(bqf); rt.free_buffer(bqh); rt.free_buffer(bk); rt.free_buffer(bv);
+        rt.free_buffer(bo); rt.free_buffer(bsc); rt.free_buffer(bkp);
+    }
+
+    rt.destroy_pipeline(p_cast); rt.destroy_pipeline(p_topk);
+    rt.destroy_pipeline(p_score); rt.destroy_pipeline(p_xwmma); rt.destroy_pipeline(p_dwmma);
+}
+
 void test_gemma4_htq2_grp_dp4a_vk(strix::VkRuntime& rt, const std::string& sdir) {
     if (!rt.caps().has_dp4a) {
         std::printf("  [Gemma4-HTQ2-Grp-DP4A] SKIP (no integer dot product)\n");
@@ -648,6 +834,7 @@ int main() {
         test_htq2_dp4a_vk(rt, sdir);
         test_gemma4_htq2_grp_dp4a_vk(rt, sdir);
         test_xattention_tiled_vk(rt, sdir);
+        test_xattn_ongpu_wmma_vk(rt, sdir);
         rt.destroy();
     } else {
         std::printf("SKIP: Vulkan tests (%s)\n", err.c_str());

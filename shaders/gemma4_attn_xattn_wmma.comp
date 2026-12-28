@@ -1,0 +1,293 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Gemma 4 RDNA 3.5 Cooperative Matrix (FP16 WMMA) Block-Sparse XAttention Prefill Shader:
+//   - Drops directly into Gemma4Runner global FP16 KV prefill (zero CPU syncs / zero WC stalls!).
+//   - Reads Q directly from FP32 [batch, n_heads, HD], K/V from FP16 [kv_cap, n_kv_heads, HD]
+//     using coalesced uvec4 (16 B = 8 FP16) loads, and writes FP32 O [batch, n_heads, HD].
+//   - BR = 32 queries/WG (2 halves x 16), strictly aligned inside ONE 64-token XAttention block
+//     whenever base_pos is a multiple of 64 -> uniform keep_addr list across all 256 threads!
+//   - Loops over ONLY the k_keep selected 64-token blocks (4 x BC=16 WMMA tiles per kept block!).
+//   - Total LDS = 16640 + 8192 + 1536 + 384 = 26,752 B (<= 32 KiB RDNA 3.5 LDS!).
+//   - Dispatch: gx = (batch + 31) / 32, gy = n_heads, gz = 1, local_size_x = 256 (Wave32).
+#define BR 32u
+#define BC 16u
+#define KVPITCH 520u
+#define PPITCH 24u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint HD_256 = 0u; // 1 = head_dim==256, 0 = head_dim==512
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer UVec4ROBuf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;       // [batch, n_heads, head_dim] F32
+    uint64_t k_cache_addr; // [T, n_kv_heads, head_dim] FP16
+    uint64_t v_cache_addr; // [T, n_kv_heads, head_dim] FP16
+    uint64_t out_addr;     // [batch, n_heads, head_dim] F32
+    uint64_t keep_addr;    // [n_heads, n_blk_chunk, k_keep] uint32
+    uint     n_heads;
+    uint     n_kv_heads;
+    uint     base_pos;     // multiple of 64
+    uint     batch;        // <= kVkMaxBatch
+    uint     n_blk;        // ceil((base_pos + batch) / 64)
+    uint     qb_off;       // base_pos / 64
+    uint     k_keep;
+    float    attn_scale;   // 1.0f for Gemma 4
+    float    softcap;      // >0 = logit softcap, 0 = disabled
+    uint     _pad0;
+} pc; // 80 bytes
+
+shared float16_t sKV[16 * KVPITCH];
+shared float     sScore[8][256];
+shared float16_t sP[32 * PPITCH];
+shared float     sRowM[32];
+shared float     sRowL[32];
+shared float     sAlpha[32];
+
+float applySoftcap(float s) {
+    if (pc.softcap <= 0.0) return s;
+    float r = s / pc.softcap;
+    if (r > 15.0) return pc.softcap;
+    if (r < -15.0) return -pc.softcap;
+    return pc.softcap * tanh(r);
+}
+
+void storeH8ToSmem(uint dst, uvec4 v) {
+    vec2 a0 = unpackHalf2x16(v.x);
+    vec2 a1 = unpackHalf2x16(v.y);
+    vec2 a2 = unpackHalf2x16(v.z);
+    vec2 a3 = unpackHalf2x16(v.w);
+    sKV[dst + 0u] = float16_t(a0.x); sKV[dst + 1u] = float16_t(a0.y);
+    sKV[dst + 2u] = float16_t(a1.x); sKV[dst + 3u] = float16_t(a1.y);
+    sKV[dst + 4u] = float16_t(a2.x); sKV[dst + 5u] = float16_t(a2.y);
+    sKV[dst + 6u] = float16_t(a3.x); sKV[dst + 7u] = float16_t(a3.y);
+}
+
+void main() {
+    uint t      = gl_LocalInvocationID.x; // 0..255
+    uint sg     = gl_SubgroupID;          // 0..7
+    uint lane   = gl_SubgroupInvocationID;// 0..31
+    uint sgB    = sg >> 2u;               // 0: queries 0..15, 1: queries 16..31
+    uint sgD    = sg & 3u;                // 0..3: D-slice
+    uint bBlock = gl_WorkGroupID.x;
+    uint qh     = gl_WorkGroupID.y;
+    if (qh >= pc.n_heads) return;
+
+    uint tokMin = bBlock * BR;
+    if (tokMin >= pc.batch) return;
+    uint tokMax = min(pc.batch - 1u, tokMin + BR - 1u);
+    uint brLen  = tokMax - tokMin + 1u;
+    bool hasSgB = (sgB * 16u < brLen);
+
+    uint groupSize = max(1u, pc.n_heads / pc.n_kv_heads);
+    uint kvh       = qh / groupSize;
+    uint hd        = (HD_256 != 0u) ? 256u : 512u;
+    uint dPerSg    = hd >> 2u; // 64 (hd=256) or 128 (hd=512)
+    uint dOff      = sgD * dPerSg;
+    uint n_u4      = hd >> 3u; // 32 (hd=256) or 64 (hd=512) uvec4 per token row
+
+    uint qPosMin = pc.base_pos + tokMin;
+    uint qPosMax = pc.base_pos + tokMax;
+    uint qb      = qPosMin >> 6u; // uniform across all 32 queries (base_pos % 64 == 0)
+    uint n_blk_chunk = pc.n_blk - pc.qb_off;
+    uint keep_base   = (qh * n_blk_chunk + (qb - pc.qb_off)) * pc.k_keep;
+
+    if (t < BR) {
+        sRowM[t]  = -1e30;
+        sRowL[t]  = 0.0;
+        sAlpha[t] = 1.0;
+    }
+
+    F32ROBuf   Q    = F32ROBuf(pc.q_addr);
+    F32Buf     YO   = F32Buf(pc.out_addr);
+    U32ROBuf   KEEP = U32ROBuf(pc.keep_addr);
+
+    // Load Q tiles into WMMA A registers once per subgroup (16 queries per sgB)
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qA[8];
+    uint totalQ = 16u * hd;
+    for (uint h = 0u; h < 2u; ++h) {
+        for (uint idx = t; idx < totalQ; idx += 256u) {
+            uint rLoc = idx / hd;
+            uint d    = idx - rLoc * hd;
+            uint r    = h * 16u + rLoc;
+            if (r < brLen) {
+                uint qOff = ((tokMin + r) * pc.n_heads + qh) * hd;
+                sKV[rLoc * KVPITCH + d] = float16_t(clamp(Q.d[qOff + d] * pc.attn_scale, -65504.0, 65504.0));
+            } else {
+                sKV[rLoc * KVPITCH + d] = float16_t(0.0);
+            }
+        }
+        barrier();
+        if (sgB == h) {
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                if (HD_256 != 0u && k >= 4u) break;
+                coopMatLoad(qA[k], sKV, dOff + k * 16u, KVPITCH, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        barrier();
+    }
+
+    float acc[8][8];
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        if (HD_256 != 0u && k >= 4u) break;
+        [[unroll]] for (uint it = 0u; it < 8u; ++it) acc[k][it] = 0.0;
+    }
+
+    uint64_t kv_tok_stride_bytes = uint64_t(pc.n_kv_heads) * uint64_t(hd) * 2ul;
+    uint64_t kv_head_bytes       = uint64_t(kvh) * uint64_t(hd) * 2ul;
+    uint total_u4_tile = BC * n_u4; // 512 (HD=256) or 1024 (HD=512) -> 2 or 4 uvec4 per thread!
+
+    // Loop over ONLY k_keep selected 64-token blocks (up to 4 x BC=16 WMMA tiles each!)
+    for (uint bi = 0u; bi < pc.k_keep; ++bi) {
+        uint kb = KEEP.d[keep_base + bi];
+        if (kb > qb) continue;
+        uint blkStart = kb * 64u;
+        uint blkEnd   = min(blkStart + 64u, qPosMax + 1u);
+
+        for (uint tileP = blkStart; tileP < blkEnd; tileP += BC) {
+            uint tileLen = min(BC, blkEnd - tileP);
+
+            // Coalesced uvec4 (16 B = 8 FP16) K load -> sKV
+            for (uint i4 = t; i4 < total_u4_tile; i4 += 256u) {
+                uint c  = i4 / n_u4;
+                uint d4 = i4 - c * n_u4;
+                uint dst = c * KVPITCH + d4 * 8u;
+                if (c < tileLen) {
+                    uint64_t addr = pc.k_cache_addr + uint64_t(tileP + c) * kv_tok_stride_bytes + kv_head_bytes;
+                    storeH8ToSmem(dst, UVec4ROBuf(addr).d[d4]);
+                } else {
+                    [[unroll]] for (uint j = 0u; j < 8u; ++j) sKV[dst + j] = float16_t(0.0);
+                }
+            }
+            barrier();
+
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sAcc =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            if (hasSgB) {
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    if (HD_256 != 0u && k >= 4u) break;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kB;
+                    coopMatLoad(kB, sKV, dOff + k * 16u, KVPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    sAcc = coopMatMulAdd(qA[k], kB, sAcc);
+                }
+            }
+            coopMatStore(sAcc, sScore[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+
+            // Reduce partial scores across 4 D-subgroups + causal mask + optional softcap
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                uint i = t;
+                uint r = h * 16u + (i >> 4u);
+                uint c = i & 15u;
+                float val = -1e30;
+                if (r < brLen && c < tileLen) {
+                    uint myQPos = pc.base_pos + tokMin + r;
+                    uint p = tileP + c;
+                    if (p <= myQPos) {
+                        uint b0 = h * 4u;
+                        float raw = sScore[b0 + 0u][i] + sScore[b0 + 1u][i] + sScore[b0 + 2u][i] + sScore[b0 + 3u][i];
+                        val = applySoftcap(raw);
+                    }
+                }
+                sScore[h * 4u][i] = val;
+            }
+            barrier();
+
+            // Online softmax per query row (threads 0..31)
+            if (t < BR) {
+                uint r  = t;
+                uint h  = r >> 4u;
+                uint rl = r & 15u;
+                float rowMax = -1e30;
+                if (r < brLen) {
+                    for (uint c = 0u; c < tileLen; ++c) {
+                        rowMax = max(rowMax, sScore[h * 4u][rl * 16u + c]);
+                    }
+                }
+                if (rowMax <= -1e29) {
+                    sAlpha[r] = 1.0;
+                    [[unroll]] for (uint c = 0u; c < 16u; ++c) sP[r * PPITCH + c] = float16_t(0.0);
+                } else {
+                    float mOld  = sRowM[r];
+                    float mNew  = max(mOld, rowMax);
+                    float alpha = (mOld <= -1e29) ? 0.0 : exp(mOld - mNew);
+                    float lAdd  = 0.0;
+                    [[unroll]] for (uint c = 0u; c < 16u; ++c) {
+                        float sc = (c < tileLen) ? sScore[h * 4u][rl * 16u + c] : -1e30;
+                        float w  = (sc > -1e29) ? exp(sc - mNew) : 0.0;
+                        sP[r * PPITCH + c] = float16_t(w);
+                        lAdd += w;
+                    }
+                    sRowM[r]  = mNew;
+                    sRowL[r]  = sRowL[r] * alpha + lAdd;
+                    sAlpha[r] = alpha;
+                }
+            }
+
+            // Coalesced uvec4 (16 B = 8 FP16) V load -> sKV (overlaps with softmax!)
+            for (uint i4 = t; i4 < total_u4_tile; i4 += 256u) {
+                uint c  = i4 / n_u4;
+                uint d4 = i4 - c * n_u4;
+                uint dst = c * KVPITCH + d4 * 8u;
+                if (c < tileLen) {
+                    uint64_t addr = pc.v_cache_addr + uint64_t(tileP + c) * kv_tok_stride_bytes + kv_head_bytes;
+                    storeH8ToSmem(dst, UVec4ROBuf(addr).d[d4]);
+                } else {
+                    [[unroll]] for (uint j = 0u; j < 8u; ++j) sKV[dst + j] = float16_t(0.0);
+                }
+            }
+            barrier();
+
+            // WMMA dO = P * V and accumulate acc = diag(alpha) * acc + dO
+            if (hasSgB) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pA;
+                coopMatLoad(pA, sP, (sgB * 16u) * PPITCH, PPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    if (HD_256 != 0u && k >= 4u) break;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vB;
+                    coopMatLoad(vB, sKV, dOff + k * 16u, KVPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dv =
+                        coopMatMulAdd(pA, vB, coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0));
+                    coopMatStore(dv, sScore[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    subgroupMemoryBarrierShared();
+                    [[unroll]] for (uint it = 0u; it < 8u; ++it) {
+                        uint idx = lane + it * 32u;
+                        uint r   = sgB * 16u + (idx >> 4u);
+                        acc[k][it] = acc[k][it] * sAlpha[r] + sScore[sg][idx];
+                    }
+                    subgroupMemoryBarrierShared();
+                }
+            }
+            barrier();
+        }
+    }
+
+    // Normalize and write final output [brLen, hd]
+    if (hasSgB) {
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            if (HD_256 != 0u && k >= 4u) break;
+            [[unroll]] for (uint it = 0u; it < 8u; ++it) {
+                uint idx = lane + it * 32u;
+                uint r   = sgB * 16u + (idx >> 4u);
+                if (r < brLen) {
+                    uint col = idx & 15u;
+                    float invL = (sRowL[r] > 0.0) ? (1.0 / sRowL[r]) : 0.0;
+                    uint qOff = ((tokMin + r) * pc.n_heads + qh) * hd;
+                    YO.d[qOff + dOff + k * 16u + col] = acc[k][it] * invL;
+                }
+            }
+        }
+    }
+}

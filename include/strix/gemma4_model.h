@@ -877,7 +877,10 @@ private:
     VkComputePipeline p_gemma4_attn_flash_512_{};
     VkComputePipeline p_gemma4_attn_flash_wmma_256_{};
     VkComputePipeline p_gemma4_attn_flash_wmma_512_{};
+    VkComputePipeline p_xattn_cast_{};
     VkComputePipeline p_xattn_score_{};
+    VkComputePipeline p_xattn_topk_{};
+    VkComputePipeline p_xattn_wmma_{};
     VkComputePipeline p_xattn_sparse_{};
     VkComputePipeline p_gemma4_tq3_pack_{};
     VkComputePipeline p_gemma4_ops_{};
@@ -976,9 +979,9 @@ private:
     VkBufferRef       vk_logits_{};
     VkBufferRef       vk_lean_o_{};
     VkBufferRef       vk_lean_ml_{};
-    VkBufferRef       vk_q_fp16_host_{};
-    VkBufferRef       vk_xattn_scores_host_{};
-    VkBufferRef       vk_xattn_keep_host_{};
+    VkBufferRef       vk_q_fp16_{};
+    VkBufferRef       vk_xattn_scores_buf_{};
+    VkBufferRef       vk_xattn_keep_buf_{};
     uint64_t          vk_output_norm_bda_ = 0;
     uint64_t          vk_rope_freqs_bda_  = 0;
     uint64_t          vk_ple_model_proj_bda_ = 0;
