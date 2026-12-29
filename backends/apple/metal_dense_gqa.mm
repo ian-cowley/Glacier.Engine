@@ -714,8 +714,11 @@ private:
             mtl_.encoder_dispatch_threadgroups(enc, (un + 63u) / 64u, (static_cast<uint32_t>(batch) + bm - 1u) / bm, 1u, 128u, 1u, 1u);
         };
 
-        // Metal 4 Neural Accelerator batched prefill GEMMs (12.6-14.3 TF/s on M6!)
+        // Metal 4 Neural Accelerator batched prefill GEMMs (14.2-16.9 TF/s on M6!)
+        // 128x64_h wins HUGE on large-K/N FFN matrices (32768->5120: 14.17 vs 7.27 TF/s = 1.95x; 5120->32768: 16.86 TF/s!)
+        // while 64x64_h wins on square projections (5120->5120: 14.26 vs 12.64 TF/s).
         if (t == GgmlType::Q4_K && (uk % 256u) == 0u && batch >= 8) {
+            if (can_halfx && batch >= 128 && (uk >= 8192u || un >= 8192u) && mp_gemm_q4_k_128x64_h_.valid()) { run_gemm(mp_gemm_q4_k_128x64_h_, 128u, true); return; }
             if (can_halfx && batch >= 48 && mp_gemm_q4_k_64x64_h_.valid())  { run_gemm(mp_gemm_q4_k_64x64_h_,  64u, true); return; }
             if (can_halfx && batch >= 20 && mp_gemm_q4_k_32x64_h_.valid())  { run_gemm(mp_gemm_q4_k_32x64_h_,  32u, true); return; }
             if (can_halfx && mp_gemm_q4_k_16x64_h_.valid())                 { run_gemm(mp_gemm_q4_k_16x64_h_,  16u, true); return; }
