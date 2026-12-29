@@ -72,6 +72,19 @@ public:
     // sliding-window KV ring buffer at positions `[start_pos .. start_pos + n_tokens - 1]`.
     void cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, uint32_t n_tokens);
 
+    // Compact non-contiguous accepted DraftTree rows `taps_[accept_nodes[i]] -> taps_[i]` on GPU
+    // before calling cmd_inject_context (safe in ascending i order by topological DraftTree invariant).
+    void cmd_compact_taps(VkCommandBuffer cb, int32_t n_accept, const int32_t* accept_nodes);
+
+    // CaDDTree (arXiv:2606.01813) dynamic node-budget controls & online per-B latency EWMA
+    void    configure_caddtree(bool enabled, int32_t max_nodes = 8, float alpha = 1.40f) noexcept;
+    void    observe_single_ms(double single_ms) noexcept;
+    void    observe_verify_ms(int32_t n_nodes, double verify_plus_commit_ms) noexcept;
+    double  estimate_round_cost_ms(int32_t n_nodes) const noexcept;
+    bool    caddtree_enabled() const noexcept { return caddtree_enabled_; }
+    int32_t caddtree_max_nodes() const noexcept { return caddtree_max_nodes_; }
+    float   caddtree_alpha() const noexcept { return caddtree_alpha_; }
+
     // Model-agnostic linear block draft over SpeculativeTargetView.
     bool draft_block(VkCommandBuffer cb,
                      const SpeculativeTargetView& view,
@@ -230,6 +243,16 @@ private:
     int32_t  last_draft_start_pos_ = -1;
     uint64_t last_target_out_bda_  = 0;
     uint32_t active_batch_         = 1;
+
+    // CaDDTree (arXiv:2606.01813) dynamic node budget + online EWMA hardware cost model
+    bool     caddtree_enabled_     = true;
+    int32_t  caddtree_max_nodes_   = 8;
+    float    caddtree_alpha_       = 1.40f;
+    double   ewma_draft_ms_        = 4.4;
+    double   ewma_single_ms_       = 18.5;
+    bool     ewma_single_init_     = false;
+    std::array<double, DraftTree::kMaxNodes + 1> ewma_verify_ms_{};
+    std::array<uint32_t, DraftTree::kMaxNodes + 1> ewma_verify_cnt_{};
 
     std::vector<float> sel_hidden_f32_; // [rank, D] F32 cached in system RAM
     std::vector<float> h_norm_cache_;   // [B, D] F32 cached copy per draft_block

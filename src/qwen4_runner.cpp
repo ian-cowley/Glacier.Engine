@@ -1518,6 +1518,9 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
                            weights_.cfg.max_batch, opts_.dflash2_quant_mode, err)) {
             return false;
         }
+        dflash2_.configure_caddtree(opts_.dflash2_caddtree,
+                                    opts_.dflash2_caddtree_max_nodes,
+                                    opts_.dflash2_caddtree_alpha);
     }
 
     if (dflash2_.valid()) {
@@ -5246,12 +5249,16 @@ bool Qwen4Runner::commit_verify_path(const int32_t* tokens,
     }
 
     if (active_drafter_ == &dflash2_) {
-        if (contiguous) {
-            active_drafter_->inject_context(work_cb_, static_cast<uint32_t>(start_pos), static_cast<uint32_t>(n_accept));
+        if (!contiguous) {
+            dflash2_.cmd_compact_taps(work_cb_, n_accept, accept_nodes);
         }
+        active_drafter_->inject_context(work_cb_, static_cast<uint32_t>(start_pos), static_cast<uint32_t>(n_accept));
         active_drafter_->commit_accepted(nullptr, n_accept, accept_nodes);
     } else {
-        if (dflash2_.valid() && contiguous) {
+        if (dflash2_.valid()) {
+            if (!contiguous) {
+                dflash2_.cmd_compact_taps(work_cb_, n_accept, accept_nodes);
+            }
             dflash2_.cmd_inject_context(work_cb_, static_cast<uint32_t>(start_pos), static_cast<uint32_t>(n_accept));
         }
         if (active_drafter_) {

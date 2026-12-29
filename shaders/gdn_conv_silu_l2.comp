@@ -79,26 +79,43 @@ void main() {
             ST.d[1u * C + ch] = h1;
             ST.d[2u * C + ch] = h2;
         } else {
-            // Tree-aware non-mutating verify: save each node b's post-conv [h0,h1,h2] into conv_snap[b]
-            uint K = min(pc.batch, 8u);
-            float nh0[8], nh1[8], nh2[8];
-            for (uint b = 0u; b < K; b++) {
-                int p = (pc.tree_parents_addr != 0ul) ? I32Buf(pc.tree_parents_addr).d[b] : (int(b) - 1);
-                float h0 = (p < 0) ? bh0 : nh0[uint(p)];
-                float h1 = (p < 0) ? bh1 : nh1[uint(p)];
-                float h2 = (p < 0) ? bh2 : nh2[uint(p)];
-                float cur = QKVZ.d[b * QKVZ_STRIDE + ch];
-                float cv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
-                OUT.d[b * C + ch] = cv / (1.0 + exp(-cv));
-                nh0[b] = h1;
-                nh1[b] = h2;
-                nh2[b] = cur;
-                if (pc.conv_snap_addr != 0ul) {
-                    F32Buf SNAP = F32Buf(pc.conv_snap_addr);
+            // Tree-aware non-mutating verify (supports DraftTree::kMaxNodes = 16):
+            // read parent's post-conv [h0,h1,h2] from conv_snap (zero local-memory spill!) and write node b's snapshot
+            uint K = min(pc.batch, 16u);
+            if (pc.conv_snap_addr != 0ul) {
+                F32Buf SNAP = F32Buf(pc.conv_snap_addr);
+                for (uint b = 0u; b < K; b++) {
+                    int p = (pc.tree_parents_addr != 0ul) ? I32Buf(pc.tree_parents_addr).d[b] : (int(b) - 1);
+                    float h0, h1, h2;
+                    if (p < 0 || uint(p) >= b) {
+                        h0 = bh0; h1 = bh1; h2 = bh2;
+                    } else {
+                        uint pBase = uint(p) * 3u * C;
+                        h0 = SNAP.d[pBase + 0u * C + ch];
+                        h1 = SNAP.d[pBase + 1u * C + ch];
+                        h2 = SNAP.d[pBase + 2u * C + ch];
+                    }
+                    float cur = QKVZ.d[b * QKVZ_STRIDE + ch];
+                    float cv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+                    OUT.d[b * C + ch] = cv / (1.0 + exp(-cv));
                     uint sBase = b * 3u * C;
                     SNAP.d[sBase + 0u * C + ch] = h1;
                     SNAP.d[sBase + 1u * C + ch] = h2;
                     SNAP.d[sBase + 2u * C + ch] = cur;
+                }
+            } else {
+                float nh0[16], nh1[16], nh2[16];
+                for (uint b = 0u; b < K; b++) {
+                    int p = (pc.tree_parents_addr != 0ul) ? I32Buf(pc.tree_parents_addr).d[b] : (int(b) - 1);
+                    float h0 = (p < 0 || uint(p) >= b) ? bh0 : nh0[uint(p)];
+                    float h1 = (p < 0 || uint(p) >= b) ? bh1 : nh1[uint(p)];
+                    float h2 = (p < 0 || uint(p) >= b) ? bh2 : nh2[uint(p)];
+                    float cur = QKVZ.d[b * QKVZ_STRIDE + ch];
+                    float cv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+                    OUT.d[b * C + ch] = cv / (1.0 + exp(-cv));
+                    nh0[b] = h1;
+                    nh1[b] = h2;
+                    nh2[b] = cur;
                 }
             }
         }

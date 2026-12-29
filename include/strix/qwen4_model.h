@@ -132,7 +132,10 @@ struct RuntimeOptions {
     std::string dflash2_gguf_path;            // optional DFlash2 block-diffusion drafter GGUF (B=8 parallel draft)
     int32_t     dflash2_quant_mode   = 2;     // 0=BF16, 1=Q8_0, 2=Q4_K(big)+Q8_0(small) (fastest!)
     bool        dflash2_full_lmhead  = false; // A/B toggle: full 248K Q6_K lm_head vs 16K Q4_K shortlist for DFlash2
-    int32_t     dflash2_depth        = 5;     // Max DFlash2 draft tokens verified per round (1..7, K = depth+1)
+    int32_t     dflash2_depth        = 5;     // Max DFlash2 linear draft tokens verified per round (1..7, K = depth+1)
+    bool        dflash2_caddtree     = true;  // Cost-Aware Diffusion Draft Tree (arXiv:2606.01813) dynamic N* in {1..max_nodes}
+    int32_t     dflash2_caddtree_max_nodes = 8; // Max CaDDTree verify budget (2..16; 8 optimal for 256E MoE)
+    float       dflash2_caddtree_alpha     = 1.40f; // Probability calibration exponent P(v)^alpha (empirical ~1.03x pred/real)
     bool        hybrid_router        = false; // Safe-Fallback Hybrid Drafter Router (DFlash2 <-> blk.40 MTP)
     int32_t     drafter_long_ctx     = 8192;  // pos >= drafter_long_ctx routes directly to blk.40 MTP
     int32_t     prefix_cache_ram_mb  = -1;    // -1 = auto generous host-RAM spillover budget; 0 = VRAM only

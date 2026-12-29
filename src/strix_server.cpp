@@ -4935,6 +4935,10 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-q4k")            opts.dflash2_quant_mode = 2;
         else if (a == "--dflash2-full-lmhead")    opts.dflash2_full_lmhead = true;
         else if (a == "--dflash2-depth")          opts.dflash2_depth = std::clamp(std::atoi(next_val().c_str()), 1, 7);
+        else if (a == "--caddtree")               opts.dflash2_caddtree = true;
+        else if (a == "--no-caddtree")            opts.dflash2_caddtree = false;
+        else if (a == "--caddtree-max-nodes")     opts.dflash2_caddtree_max_nodes = std::clamp(std::atoi(next_val().c_str()), 2, strix::DraftTree::kMaxNodes);
+        else if (a == "--caddtree-alpha")         opts.dflash2_caddtree_alpha = std::clamp(std::strtof(next_val().c_str(), nullptr), 0.25f, 4.0f);
         else if (a == "--hybrid-router")          { hybrid_router_flag = 1; opts.use_mtp = true; }
         else if (a == "--no-hybrid-router")       hybrid_router_flag = 0;
         else if (a == "--drafter-long-ctx")       try_set_opt_drafter_long_ctx(opts, std::max(0, std::atoi(next_val().c_str())));
@@ -5459,6 +5463,12 @@ int main(int argc, char** argv) {
             ? (", ExpSlab=" + std::to_string(emgr_b.config().vram_expert_budget_mb) + "MB(cap=" + std::to_string(emgr_b.tier0_capacity()) +
                (!opts.strixe2_cold_dir.empty() ? (",HTQ2=" + std::to_string(emgr_b.telemetry().strixe2_cold_registered)) : "") + ")")
             : std::string("");
+        const std::string df_banner = engine.runner.dflash2().valid()
+            ? (std::string(engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0" : "ON(BF16")) +
+               (engine.runner.dflash2().caddtree_enabled()
+                    ? (",CaDDTree<=N" + std::to_string(engine.runner.dflash2().caddtree_max_nodes()) + ")")
+                    : ")"))
+            : std::string("OFF");
         std::printf("[strix-serve] Listening on http://%s:%d (%s, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d%s, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, DefaultEffort=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                     host.c_str(), port,
                     arch_label,
@@ -5468,7 +5478,7 @@ int main(int argc, char** argv) {
                     exp_slab_banner.c_str(),
                     opts.use_mtp ? "ON" : "OFF",
                     mtp_adaptive ? "(adaptive)" : "",
-                    engine.runner.dflash2().valid() ? (engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K)" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0)" : "ON(BF16)")) : "OFF",
+                    df_banner.c_str(),
                     engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF",
                     engine.speculator.lookup_max(),
                     hybrid_banner.c_str(),

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -176,6 +177,43 @@ inline int32_t extract_accepted_path(
         }
     }
     return res.path_len;
+}
+
+// ============================================================================
+// Cost-Aware Diffusion Draft Tree Budget Selection (CaDDTree, arXiv:2606.01813)
+// Given a best-first heap DraftTree whose nodes [0..num_nodes-1] are ordered by
+// non-increasing cumulative path probability `path_probs[i] = P(path to node i)`,
+// selects the exact throughput-maximizing nested prefix size:
+//   N* = argmax_{N in [min_nodes..max_nodes]} (1 + sum_{i=1..N-1} path_probs[i]^alpha) / round_cost_ms[N]
+// ============================================================================
+inline int32_t select_caddtree_budget(const float* path_probs,
+                                      int32_t num_nodes,
+                                      const double* round_cost_ms,
+                                      int32_t min_nodes = 1,
+                                      int32_t max_nodes = DraftTree::kMaxNodes,
+                                      float alpha = 1.40f) noexcept {
+    if (!path_probs || !round_cost_ms || num_nodes <= 1) return 1;
+    const int32_t n_hi = std::clamp<int32_t>(std::min<int32_t>(num_nodes, max_nodes), 1, DraftTree::kMaxNodes);
+    const int32_t n_lo = std::clamp<int32_t>(min_nodes, 1, n_hi);
+    const double  a    = std::clamp<double>(static_cast<double>(alpha), 0.25, 4.0);
+
+    double best_tps = -1.0;
+    int32_t best_n  = n_lo;
+    double cum_e    = 1.0;
+    for (int32_t n = 1; n <= n_hi; ++n) {
+        if (n >= 2) {
+            const double p = std::clamp<double>(static_cast<double>(path_probs[n - 1]), 0.0, 1.0);
+            cum_e += (a == 1.0) ? p : ((p > 1e-12) ? std::pow(p, a) : 0.0);
+        }
+        if (n >= n_lo && round_cost_ms[n] > 1e-6) {
+            const double tps = cum_e / round_cost_ms[n];
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_n   = n;
+            }
+        }
+    }
+    return best_n;
 }
 
 // ============================================================================
