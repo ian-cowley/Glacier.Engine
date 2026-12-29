@@ -1002,8 +1002,8 @@ private:
                 mtl_.encoder_memory_barrier(enc);
             }
 
-            // Write K/V to cache (or verify staging buffer)
-            const bool staged_swa = (!is_verify && swa > 0u && batch >= 8);
+            // Write K/V to cache (or verify staging buffer; stage whenever batch > swa to prevent ring-slot races!)
+            const bool staged_swa = (!is_verify && swa > 0u && (batch >= 8 || uB > swa));
             const bool write_to_ver = (is_verify || staged_swa);
             if (kv_k8v3_) {
                 TqEncodePc ep{uKv, uHd, uB, static_cast<uint32_t>(start_pos), write_to_ver ? 0u : swa, write_to_ver ? 1u : 0u, 0u, 0u};
@@ -1189,32 +1189,36 @@ private:
             }
             mtl_.encoder_memory_barrier(enc);
 
-            // Commit staged SWA prefill KV into ring buffer
+            // Commit staged SWA prefill KV into ring buffer (if batch > swa, only write the last `swa` tokens to avoid slot races!)
             if (staged_swa) {
+                const uint32_t keep_n     = (swa > 0u && uB > swa) ? swa : uB;
+                const uint32_t keep_start = uB - keep_n;
+                const uint32_t dst_pos0   = static_cast<uint32_t>(start_pos) + keep_start;
                 if (kv_k8v3_) {
-                    const uint32_t blks = uHd >> 5u;
+                    const uint32_t blks  = uHd >> 5u;
                     const uint32_t kRowW = uKv * (9u * blks);
                     const uint32_t vRowW = uKv * (1u + 3u * blks);
-                    TqCommitPc cp{uKv, uHd, uB, static_cast<uint32_t>(start_pos), swa, 0u, 0u, 0u};
+                    TqCommitPc cp{uKv, uHd, keep_n, dst_pos0, swa, 0u, 0u, 0u};
                     mtl_.encoder_set_pipeline(enc, mp_k8v3_commit_);
                     mtl_.encoder_set_bytes(enc, &cp, sizeof(cp), 0, cb);
-                    mtl_.encoder_set_buffer(enc, &kv.k_verify, 0, 1);
-                    mtl_.encoder_set_buffer(enc, &kv.v_verify, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &kv.k_verify, static_cast<size_t>(keep_start) * kv.k_row_bytes, 1);
+                    mtl_.encoder_set_buffer(enc, &kv.v_verify, static_cast<size_t>(keep_start) * kv.v_row_bytes, 2);
                     mtl_.encoder_set_buffer(enc, &kv.k_cache,  0, 3);
                     mtl_.encoder_set_buffer(enc, &kv.v_cache,  0, 4);
                     mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
-                    mtl_.encoder_dispatch_threads(enc, uB * std::max(kRowW, vRowW), 1u, 1u, 256u, 1u, 1u);
+                    mtl_.encoder_dispatch_threads(enc, keep_n * std::max(kRowW, vRowW), 1u, 1u, 256u, 1u, 1u);
                 } else {
                     const uint32_t sflags = (kv_fp16_ ? 1u : 0u);
-                    DenseOpsPc sp{uK, uB, swa, static_cast<uint32_t>(start_pos), sflags, 0u, 0.0f, 0.0f};
+                    const size_t src_off  = static_cast<size_t>(keep_start) * static_cast<size_t>(uK) * sizeof(float);
+                    DenseOpsPc sp{uK, keep_n, swa, dst_pos0, sflags, 0u, 0.0f, 0.0f};
                     mtl_.encoder_set_pipeline(enc, mp_kv_scatter_);
                     mtl_.encoder_set_bytes(enc, &sp, sizeof(sp), 0, cb);
-                    mtl_.encoder_set_buffer(enc, &buf_k_, 0, 1);
-                    mtl_.encoder_set_buffer(enc, &buf_v_, 0, 2);
+                    mtl_.encoder_set_buffer(enc, &buf_k_, src_off, 1);
+                    mtl_.encoder_set_buffer(enc, &buf_v_, src_off, 2);
                     mtl_.encoder_set_buffer(enc, &kv.k_cache, 0, 3);
                     mtl_.encoder_set_buffer(enc, &kv.v_cache, 0, 4);
                     mtl_.encoder_set_buffer(enc, nullptr, 0, 5);
-                    mtl_.encoder_dispatch_threads(enc, uB * uK, 1u, 1u, 256u, 1u, 1u);
+                    mtl_.encoder_dispatch_threads(enc, keep_n * uK, 1u, 1u, 256u, 1u, 1u);
                 }
                 mtl_.encoder_memory_barrier(enc);
             }

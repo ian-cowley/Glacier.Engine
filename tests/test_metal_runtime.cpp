@@ -146,6 +146,31 @@ int main() {
                 lib_kernels.emplace_back(stem, "turboquant_kv_encode");
                 lib_kernels.emplace_back(stem, "turboquant_kv_commit");
                 lib_kernels.emplace_back(stem, "turboquant_attn_streamk");
+            } else if (stem == "gemm_kquant") {
+                lib_kernels.emplace_back(stem, "gemm_q4_k_sg");
+                lib_kernels.emplace_back(stem, "gemm_q6_k_sg");
+                if (caps.supports_tensor_ops) {
+                    lib_kernels.emplace_back(stem, "gemm_q4_k_16x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q4_k_32x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q4_k_64x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q4_k_128x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q5_k_64x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q6_k_16x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q6_k_32x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q6_k_64x64_h");
+                    lib_kernels.emplace_back(stem, "gemm_q6_k_128x64_h");
+                }
+            } else if (stem == "dense_gqa_ops") {
+                lib_kernels.emplace_back(stem, "dense_gqa_rmsnorm");
+                lib_kernels.emplace_back(stem, "dense_gqa_qk_norm_rope");
+                lib_kernels.emplace_back(stem, "dense_gqa_rope_table");
+                lib_kernels.emplace_back(stem, "dense_gqa_act_glu");
+                lib_kernels.emplace_back(stem, "dense_gqa_elem");
+                lib_kernels.emplace_back(stem, "dense_gqa_kv_scatter");
+                lib_kernels.emplace_back(stem, "dense_gqa_argmax");
+                lib_kernels.emplace_back(stem, "dense_gqa_embed_lookup");
+                lib_kernels.emplace_back(stem, "dense_gqa_sigmoid_mul");
+                lib_kernels.emplace_back(stem, "dense_gqa_bias_add");
             } else if (stem == "strixe2_htq2_gemv") {
                 lib_kernels.emplace_back(stem, "wht64_transform_f32");
                 lib_kernels.emplace_back(stem, "strixe2_htq2_gemv");
