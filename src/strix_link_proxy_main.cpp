@@ -1,3 +1,4 @@
+#include "strix/lazy_model_supervisor.h"
 #include "strix/strix_link.h"
 
 #ifdef _WIN32
@@ -11,6 +12,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -52,8 +54,12 @@ bool parse_host_port(const std::string& hp, std::string& out_host, int& out_port
 
 void print_usage(const char* prog) {
     std::fprintf(stderr,
-        "Usage: %s --listen <host:port> --upstream <host:port> (--psk-file <path> | --psk-env <VAR>)\n"
-        "          [--no-compress] [--idle-timeout <sec>] [--upstream-timeout <sec>] [--max-conns <N>]\n",
+        "Usage: %s --listen <host:port> (--upstream <host:port> | --model-manifest <path>)\n"
+        "          (--psk-file <path> | --psk-env <VAR>)\n"
+        "          [--no-compress] [--idle-timeout <sec>] [--upstream-timeout <sec>] [--max-conns <N>]\n"
+        "          [--idle-unload-sec <N>] [--startup-timeout-sec <N>] [--max-loaded-models <N>]\n"
+        "          [--drain-timeout-sec <N>] [--max-wait-queue <N>]\n"
+        "          [--admin-api-key <key> | --admin-api-key-env <VAR>]\n",
         prog);
 }
 
@@ -64,6 +70,9 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+#ifdef SIGBREAK
+    std::signal(SIGBREAK, on_signal);
+#endif
 #else
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     struct sigaction sa{};
@@ -77,12 +86,20 @@ int main(int argc, char** argv) {
 
     std::string listen_arg   = "0.0.0.0:8091";
     std::string upstream_arg = "127.0.0.1:18091";
+    std::string manifest_path;
     std::string psk_file;
     std::string psk_env;
-    bool        compress            = true;
-    int         idle_timeout_sec    = 180;
+    std::string admin_api_key;
+    std::string admin_api_key_env;
+    bool        compress             = true;
+    int         idle_timeout_sec     = 180;
     int         upstream_timeout_sec = 300;
-    int         max_conns           = 128;
+    int         max_conns            = 128;
+    int         idle_unload_sec      = 300;
+    int         startup_timeout_sec  = 60;
+    int         max_loaded_models    = 1;
+    int         drain_timeout_sec    = 120;
+    int         max_wait_queue       = 16;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -95,12 +112,20 @@ int main(int argc, char** argv) {
         };
         if (a == "--listen" || a == "-l")                listen_arg = next_val();
         else if (a == "--upstream" || a == "-u")         upstream_arg = next_val();
+        else if (a == "--model-manifest")                manifest_path = next_val();
         else if (a == "--psk-file")                      psk_file = next_val();
         else if (a == "--psk-env")                       psk_env = next_val();
+        else if (a == "--admin-api-key")                 admin_api_key = next_val();
+        else if (a == "--admin-api-key-env")             admin_api_key_env = next_val();
         else if (a == "--no-compress")                   compress = false;
         else if (a == "--idle-timeout")                  idle_timeout_sec = std::max(5, std::atoi(next_val().c_str()));
         else if (a == "--upstream-timeout")              upstream_timeout_sec = std::max(5, std::atoi(next_val().c_str()));
         else if (a == "--max-conns")                     max_conns = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--idle-unload-sec")               idle_unload_sec = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--startup-timeout-sec")           startup_timeout_sec = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--max-loaded-models")             max_loaded_models = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--drain-timeout-sec")             drain_timeout_sec = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--max-wait-queue")                max_wait_queue = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--help" || a == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -111,15 +136,38 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (admin_api_key.empty() && !admin_api_key_env.empty()) {
+        if (const char* env_val = std::getenv(admin_api_key_env.c_str())) {
+            admin_api_key = env_val;
+        }
+        if (admin_api_key.empty()) {
+            std::fprintf(stderr,
+                "[strix-link-proxy] Failed loading --admin-api-key-env: environment variable '%s' is unset or empty\n",
+                admin_api_key_env.c_str());
+            return 1;
+        }
+    }
+
     std::string listen_host, upstream_host;
     int         listen_port = 0, upstream_port = 0;
     if (!parse_host_port(listen_arg, listen_host, listen_port)) {
         std::fprintf(stderr, "[strix-link-proxy] Invalid --listen '%s' (expected host:port)\n", listen_arg.c_str());
         return 2;
     }
-    if (!parse_host_port(upstream_arg, upstream_host, upstream_port)) {
-        std::fprintf(stderr, "[strix-link-proxy] Invalid --upstream '%s' (expected host:port)\n", upstream_arg.c_str());
-        return 2;
+
+    strix::proxy::ModelManifest manifest;
+    const bool lazy_mode = !manifest_path.empty();
+    if (lazy_mode) {
+        std::string man_err;
+        if (!strix::proxy::load_model_manifest_file(manifest_path, manifest, &man_err)) {
+            std::fprintf(stderr, "[strix-link-proxy] Failed loading --model-manifest: %s\n", man_err.c_str());
+            return 1;
+        }
+    } else {
+        if (!parse_host_port(upstream_arg, upstream_host, upstream_port)) {
+            std::fprintf(stderr, "[strix-link-proxy] Invalid --upstream '%s' (expected host:port)\n", upstream_arg.c_str());
+            return 2;
+        }
     }
 
     strix::link::Psk psk;
@@ -145,11 +193,13 @@ int main(int argc, char** argv) {
     }
 
     if (listen_host == "localhost") listen_host = "127.0.0.1";
-    if (upstream_host == "localhost") upstream_host = "127.0.0.1";
-    in_addr upstream_check{};
-    if (::inet_pton(AF_INET, upstream_host.c_str(), &upstream_check) != 1) {
-        std::fprintf(stderr, "[strix-link-proxy] Invalid IPv4 upstream address '%s'\n", upstream_host.c_str());
-        return 2;
+    if (!lazy_mode) {
+        if (upstream_host == "localhost") upstream_host = "127.0.0.1";
+        in_addr upstream_check{};
+        if (::inet_pton(AF_INET, upstream_host.c_str(), &upstream_check) != 1) {
+            std::fprintf(stderr, "[strix-link-proxy] Invalid IPv4 upstream address '%s'\n", upstream_host.c_str());
+            return 2;
+        }
     }
 
     if (!strix::link::ensure_sockets_initialized()) {
@@ -170,6 +220,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[strix-link-proxy] Failed to create listen socket\n");
         return 1;
     }
+    ::fcntl(srv, F_SETFD, FD_CLOEXEC);
 #endif
 
     int reuse = 1;
@@ -202,23 +253,34 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("[strix-link-proxy] StrixLink-PQ v1 (X25519+ML-KEM-768+ChaCha20-Poly1305) listening on %s:%d -> http://%s:%d (compress=%s, psk=%s)\n",
-                listen_host.c_str(), listen_port,
-                upstream_host.c_str(), upstream_port,
-                compress ? "ON" : "OFF",
-                !psk_file.empty() ? "file" : ("env:" + psk_env).c_str());
+    if (lazy_mode) {
+        std::printf("[strix-link-proxy] StrixLink-PQ v1 (X25519+ML-KEM-768+ChaCha20-Poly1305) listening on %s:%d -> lazy manifest (%zu models, idle_unload=%ds, max_loaded=%d, compress=%s, psk=%s)\n",
+                    listen_host.c_str(), listen_port,
+                    manifest.models.size(),
+                    idle_unload_sec,
+                    max_loaded_models,
+                    compress ? "ON" : "OFF",
+                    !psk_file.empty() ? "file" : ("env:" + psk_env).c_str());
+    } else {
+        std::printf("[strix-link-proxy] StrixLink-PQ v1 (X25519+ML-KEM-768+ChaCha20-Poly1305) listening on %s:%d -> http://%s:%d (compress=%s, psk=%s)\n",
+                    listen_host.c_str(), listen_port,
+                    upstream_host.c_str(), upstream_port,
+                    compress ? "ON" : "OFF",
+                    !psk_file.empty() ? "file" : ("env:" + psk_env).c_str());
+    }
     std::fflush(stdout);
 
     struct ProxyState {
-        strix::link::Psk        psk;
-        std::string             upstream_host;
-        int                     upstream_port = 0;
-        int                     upstream_timeout_sec = 0;
-        int                     idle_timeout_sec = 0;
-        bool                    compress = true;
-        std::atomic<int>        active_conns{0};
-        std::mutex              conn_mu;
-        std::condition_variable conn_cv;
+        strix::link::Psk                                 psk;
+        std::string                                      upstream_host;
+        int                                              upstream_port = 0;
+        int                                              upstream_timeout_sec = 0;
+        int                                              idle_timeout_sec = 0;
+        bool                                             compress = true;
+        std::shared_ptr<strix::proxy::LazyModelSupervisor> supervisor;
+        std::atomic<int>                                 active_conns{0};
+        std::mutex                                       conn_mu;
+        std::condition_variable                          conn_cv;
     };
 
     auto state = std::make_shared<ProxyState>();
@@ -228,6 +290,18 @@ int main(int argc, char** argv) {
     state->upstream_timeout_sec = upstream_timeout_sec;
     state->idle_timeout_sec = idle_timeout_sec;
     state->compress = compress;
+    if (lazy_mode) {
+        strix::proxy::SupervisorConfig scfg;
+        scfg.idle_unload_sec      = idle_unload_sec;
+        scfg.startup_timeout_sec  = startup_timeout_sec;
+        scfg.max_loaded_models    = max_loaded_models;
+        scfg.drain_timeout_sec    = drain_timeout_sec;
+        scfg.upstream_timeout_sec = upstream_timeout_sec;
+        scfg.max_wait_queue       = max_wait_queue;
+        scfg.admin_api_key        = admin_api_key;
+        state->supervisor = std::make_shared<strix::proxy::LazyModelSupervisor>(
+            std::move(manifest), std::move(scfg));
+    }
 
     struct TrackedWorker {
         std::shared_ptr<std::atomic<bool>> done;
@@ -268,6 +342,7 @@ int main(int argc, char** argv) {
 #else
         int cfd = ::accept(srv, reinterpret_cast<sockaddr*>(&peer), &peer_len);
         if (cfd < 0) continue;
+        ::fcntl(cfd, F_SETFD, FD_CLOEXEC);
 #endif
 
         if (state->active_conns.load() >= max_conns) {
@@ -309,6 +384,9 @@ int main(int argc, char** argv) {
                 const bool ok = strix::link::strix_link_accept_and_serve_http(
                     cfd, state->psk,
                     [state, peer_str](const strix::link::LinkServerRequest& req, strix::link::LinkResponseWriter& writer) -> bool {
+                        if (state->supervisor) {
+                            return state->supervisor->handle_http_request(req, writer, peer_str);
+                        }
                         std::string fwd_err;
                         const bool fwd_ok = strix::link::forward_http_to_local_upstream(
                             state->upstream_host, state->upstream_port, req, writer,
@@ -338,6 +416,9 @@ int main(int argc, char** argv) {
     }
 
     strix::link::close_native_socket(srv);
+    if (state->supervisor) {
+        state->supervisor->shutdown();
+    }
     for (auto& w : worker_threads) {
         if (w.thread.joinable()) w.thread.join();
     }
