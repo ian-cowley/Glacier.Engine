@@ -1,0 +1,500 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Unified Generic Dense GQA Compute Operations Shader:
+//   Supports llama, qwen2, qwen3, olmo2, mistral3, and muse-glimmer.
+//   Mode  0: RMSNorm (optional weight, optional += residual accumulate for post-norm)
+//   Mode  1: QK-Norm (PerHead [head_dim] or FullDim [n_heads*head_dim] for olmo2)
+//   Mode  2: RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional Mistral3 Q temp scale
+//   Mode  3: Bias Add (y[b, d] += bias[d])
+//   Mode  4: SwiGLU (out = silu(gate) * up)
+//   Mode  5: Residual Add (x += delta)
+//   Mode  6: Attention Output Sigmoid Gate (attn_out *= sigmoid(gate), muse-glimmer)
+//   Mode  7: KV Cache Write (F32 or FP16, SWA ring or linear verify staging)
+//   Mode  8: KV Commit from Verify Staging (F32 or FP16, SWA ring)
+//   Mode  9: Logit Post-Processing (scale + optional tanh softcap, muse-glimmer)
+//   Mode 10: Per-Head Symmetric INT8 KV Write (packed [hd/4 u32 | f32 scale] per (slot, kv_head))
+//   Mode 11: Per-Head Symmetric INT8 KV GQA Attention (causal, SWA ring, speculative tree verify)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32ROBuf { int d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint64_t f_addr;
+    uint     mode;
+    uint     p0;
+    uint     p1;
+    uint     p2;
+    uint     p3;
+    uint     flags;
+    float    f0;
+    float    f1;
+    float    f2;
+    uint     _pad;
+} pc;
+
+shared float sRed[16];
+shared float sQ[512];
+shared float sO[512];
+shared float sMax[8];
+shared float sSum[8];
+
+float wgSum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) tot += sRed[i];
+    barrier();
+    return tot;
+}
+
+float wgMax(float v) {
+    float sg = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = sg;
+    barrier();
+    float mx = 0.0;
+    uint nSg = gl_NumSubgroups;
+    for (uint i = 0u; i < nSg; ++i) mx = max(mx, sRed[i]);
+    barrier();
+    return mx;
+}
+
+uint16_t f32ToF16(float v) {
+    return uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xFFFFu);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+
+    // Mode 0: RMSNorm (optional weight, optional += residual accumulate)
+    //   a=x [batch, dim], b=w [dim] (0 => parameter-free), c=out [batch, dim]
+    //   p0=dim, p1=batch, flags bit0=accumulate (+= out), f0=eps
+    if (pc.mode == 0u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p1) return;
+        uint dim = pc.p0;
+        uint base = b * dim;
+        F32ROBuf X = F32ROBuf(pc.a_addr);
+        F32Buf   Y = F32Buf(pc.c_addr);
+
+        float ss = 0.0;
+        for (uint i = t; i < dim; i += 256u) {
+            float v = X.d[base + i];
+            ss += v * v;
+        }
+        float invRms = inversesqrt(wgSum(ss) / float(dim) + pc.f0);
+        bool hasW = (pc.b_addr != 0ul);
+        bool acc  = (pc.flags & 1u) != 0u;
+        for (uint i = t; i < dim; i += 256u) {
+            float v = X.d[base + i] * invRms;
+            if (hasW) v *= F32ROBuf(pc.b_addr).d[i];
+            if (acc) Y.d[base + i] += v;
+            else     Y.d[base + i]  = v;
+        }
+        return;
+    }
+
+    // Mode 1: In-place QK-Norm (PerHead [head_dim] or FullDim [n_heads*head_dim])
+    //   a=qk [n_rows, dim], b=w [dim], p0=dim, p1=n_rows, f0=eps
+    if (pc.mode == 1u) {
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.p1) return;
+        uint dim = pc.p0;
+        uint base = row * dim;
+        F32Buf   QK = F32Buf(pc.a_addr);
+        F32ROBuf W  = F32ROBuf(pc.b_addr);
+
+        float ss = 0.0;
+        for (uint i = t; i < dim; i += 256u) {
+            float v = QK.d[base + i];
+            ss += v * v;
+        }
+        float invRms = inversesqrt(wgSum(ss) / float(dim) + pc.f0);
+        for (uint i = t; i < dim; i += 256u) {
+            QK.d[base + i] = QK.d[base + i] * invRms * W.d[i];
+        }
+        return;
+    }
+
+    // Mode 2: RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional Mistral3 Q temp scale
+    //   a=qk [batch, n_heads, head_dim] (in-place), b=inv_freq [rope_dim/2] (0 => skip RoPE),
+    //   c=node_pos [batch] uint32 (0 => start_pos + b)
+    //   p0=n_heads, p1=head_dim, p2=rope_dim, p3=start_pos
+    //   flags: bit0=is_neox, bit1=has_rope, bit2=apply_temp_scale
+    //   f0=mscale, f1=attn_temp_scale, f2=float(attn_temp_floor_scale)
+    if (pc.mode == 2u) {
+        uint wg = gl_WorkGroupID.x;
+        uint b  = wg / pc.p0;
+        uint h  = wg % pc.p0;
+        uint hd = pc.p1;
+        uint rd = pc.p2;
+        uint halfRd = rd >> 1u;
+        uint base = (b * pc.p0 + h) * hd;
+        uint pos = (pc.c_addr != 0ul) ? U32ROBuf(pc.c_addr).d[b] : (pc.p3 + b);
+
+        F32Buf QK = F32Buf(pc.a_addr);
+        bool doRope = ((pc.flags & 2u) != 0u) && (pc.b_addr != 0ul) && (halfRd > 0u);
+        bool isNeox = (pc.flags & 1u) != 0u;
+
+        float qScale = 1.0;
+        if ((pc.flags & 4u) != 0u && pc.f1 != 0.0 && pc.f2 > 0.0) {
+            qScale = log(floor(float(pos) / pc.f2) + 1.0) * pc.f1 + 1.0;
+        }
+
+        if (doRope) {
+            F32ROBuf INVF = F32ROBuf(pc.b_addr);
+            float mscale = pc.f0 * qScale;
+            for (uint i = t; i < halfRd; i += 256u) {
+                float theta = float(pos) * INVF.d[i];
+                float ct = cos(theta) * mscale;
+                float st = sin(theta) * mscale;
+                uint i0 = isNeox ? i : (2u * i);
+                uint i1 = isNeox ? (i + halfRd) : (2u * i + 1u);
+                float x0 = QK.d[base + i0];
+                float x1 = QK.d[base + i1];
+                QK.d[base + i0] = x0 * ct - x1 * st;
+                QK.d[base + i1] = x0 * st + x1 * ct;
+            }
+            if (qScale != 1.0 && rd < hd) {
+                for (uint d = rd + t; d < hd; d += 256u) {
+                    QK.d[base + d] *= qScale;
+                }
+            }
+        } else if (qScale != 1.0) {
+            for (uint d = t; d < hd; d += 256u) {
+                QK.d[base + d] *= qScale;
+            }
+        }
+        return;
+    }
+
+    // Mode 3: Bias Add (y[b, d] += bias[d])
+    if (pc.mode == 3u) {
+        uint idx = gl_WorkGroupID.x * 256u + t;
+        uint dim = pc.p0;
+        uint total = pc.p1 * dim;
+        if (idx >= total) return;
+        F32Buf(pc.a_addr).d[idx] += F32ROBuf(pc.b_addr).d[idx % dim];
+        return;
+    }
+
+    // Mode 4: SwiGLU (out = silu(gate) * up)
+    if (pc.mode == 4u) {
+        uint idx = gl_WorkGroupID.x * 256u + t;
+        if (idx >= pc.p0) return;
+        float g = F32ROBuf(pc.a_addr).d[idx];
+        float u = F32ROBuf(pc.b_addr).d[idx];
+        F32Buf(pc.c_addr).d[idx] = (g / (1.0 + exp(-g))) * u;
+        return;
+    }
+
+    // Mode 5: Residual Add (x += delta)
+    if (pc.mode == 5u) {
+        uint idx = gl_WorkGroupID.x * 256u + t;
+        if (idx >= pc.p0) return;
+        F32Buf(pc.a_addr).d[idx] += F32ROBuf(pc.b_addr).d[idx];
+        return;
+    }
+
+    // Mode 6: Attention Output Sigmoid Gate (attn_out *= sigmoid(gate))
+    if (pc.mode == 6u) {
+        uint idx = gl_WorkGroupID.x * 256u + t;
+        if (idx >= pc.p0) return;
+        float g = F32ROBuf(pc.b_addr).d[idx];
+        F32Buf(pc.a_addr).d[idx] *= 1.0 / (1.0 + exp(-g));
+        return;
+    }
+
+    // Mode 7: KV Cache Write (F32 or FP16, SWA ring or linear staging)
+    //   a=k_cur [batch, kv_dim], b=v_cur [batch, kv_dim], c=k_dst, d=v_dst
+    //   p0=kv_dim, p1=batch, p2=kv_capacity (0 => linear 0..batch-1), p3=start_pos
+    //   flags bit0=is_fp16
+    if (pc.mode == 7u) {
+        uint idx = gl_WorkGroupID.x * 256u + t;
+        uint kvDim = pc.p0;
+        if (idx >= pc.p1 * kvDim) return;
+        uint b = idx / kvDim;
+        uint d = idx - b * kvDim;
+        uint slot = (pc.p2 > 0u) ? ((pc.p3 + b) % pc.p2) : b;
+        uint dstIdx = slot * kvDim + d;
+        float kv = F32ROBuf(pc.a_addr).d[idx];
+        float vv = F32ROBuf(pc.b_addr).d[idx];
+        if ((pc.flags & 1u) != 0u) {
+            U16Buf(pc.c_addr).d[dstIdx] = f32ToF16(kv);
+            U16Buf(pc.d_addr).d[dstIdx] = f32ToF16(vv);
+        } else {
+            F32Buf(pc.c_addr).d[dstIdx] = kv;
+            F32Buf(pc.d_addr).d[dstIdx] = vv;
+        }
+        return;
+    }
+
+    // Mode 8: KV Commit from Verify Staging -> Ring KV Cache
+    //   a=k_verify [16, kv_dim] F32, b=v_verify [16, kv_dim] F32, c=k_cache, d=v_cache, e=accept_nodes [n_accept] i32
+    //   p0=kv_dim, p1=n_accept, p2=kv_capacity, p3=start_pos, flags bit0=is_fp16
+    if (pc.mode == 8u) {
+        uint idx = gl_WorkGroupID.x * 256u + t;
+        uint kvDim = pc.p0;
+        if (idx >= pc.p1 * kvDim) return;
+        uint i = idx / kvDim;
+        uint d = idx - i * kvDim;
+        int node = I32ROBuf(pc.e_addr).d[i];
+        if (node < 0) return;
+        uint srcIdx = uint(node) * kvDim + d;
+        uint slot = (pc.p2 > 0u) ? ((pc.p3 + i) % pc.p2) : (pc.p3 + i);
+        uint dstIdx = slot * kvDim + d;
+        float kv = F32ROBuf(pc.a_addr).d[srcIdx];
+        float vv = F32ROBuf(pc.b_addr).d[srcIdx];
+        if ((pc.flags & 1u) != 0u) {
+            U16Buf(pc.c_addr).d[dstIdx] = f32ToF16(kv);
+            U16Buf(pc.d_addr).d[dstIdx] = f32ToF16(vv);
+        } else {
+            F32Buf(pc.c_addr).d[dstIdx] = kv;
+            F32Buf(pc.d_addr).d[dstIdx] = vv;
+        }
+        return;
+    }
+
+    // Mode 9: Logit Post-Processing (scale + optional tanh softcap)
+    //   a=logits [total_elems] in-place, p0=total_elems, f0=logit_scale, f1=softcap
+    if (pc.mode == 9u) {
+        uint idx = gl_WorkGroupID.x * 256u + t;
+        if (idx >= pc.p0) return;
+        float v = F32Buf(pc.a_addr).d[idx] * pc.f0;
+        if (pc.f1 > 0.0) {
+            float r = v / pc.f1;
+            if (r > 15.0)       v =  pc.f1;
+            else if (r < -15.0) v = -pc.f1;
+            else                v = pc.f1 * tanh(r);
+        }
+        F32Buf(pc.a_addr).d[idx] = v;
+        return;
+    }
+
+    // Mode 10: Per-Head Symmetric INT8 KV Write (packed [hd/4 u32 | f32 scale] per (slot, kv_head))
+    //   a=k_cur [batch, n_kv_heads, hd], b=v_cur [batch, n_kv_heads, hd],
+    //   c=k_cache_i8, d=v_cache_i8, e=accept_nodes (0 => write k_cur[b] else commit k_verify[accept[b]])
+    //   p0=n_kv_heads, p1=head_dim, p2=kv_capacity, p3=start_pos
+    //   Dispatch: gx = batch * n_kv_heads, local_size_x = 256
+    if (pc.mode == 10u) {
+        uint wg = gl_WorkGroupID.x;
+        uint b  = wg / pc.p0;
+        uint kh = wg % pc.p0;
+        uint hd = pc.p1;
+        uint hd4 = hd >> 2u;
+        uint strideU32 = hd4 + 1u;
+        uint srcTok = (pc.e_addr != 0ul) ? uint(max(0, I32ROBuf(pc.e_addr).d[b])) : b;
+        uint slot = (pc.p2 > 0u) ? ((pc.p3 + b) % pc.p2) : (pc.p3 + b);
+        uint srcBase = (srcTok * pc.p0 + kh) * hd;
+        uint dstBase = (slot * pc.p0 + kh) * strideU32;
+
+        // K quantize
+        float maxK = 0.0;
+        for (uint d = t; d < hd; d += 256u) {
+            float v = F32ROBuf(pc.a_addr).d[srcBase + d];
+            sQ[d] = v;
+            maxK = max(maxK, abs(v));
+        }
+        maxK = wgMax(maxK);
+        float scK = (maxK > 0.0) ? (maxK / 127.0) : 0.0;
+        float invK = (scK > 0.0) ? (1.0 / scK) : 0.0;
+        for (uint w = t; w < hd4; w += 256u) {
+            uint d0 = w * 4u;
+            int q0 = clamp(int(roundEven(sQ[d0 + 0u] * invK)), -127, 127);
+            int q1 = clamp(int(roundEven(sQ[d0 + 1u] * invK)), -127, 127);
+            int q2 = clamp(int(roundEven(sQ[d0 + 2u] * invK)), -127, 127);
+            int q3 = clamp(int(roundEven(sQ[d0 + 3u] * invK)), -127, 127);
+            U32Buf(pc.c_addr).d[dstBase + w] =
+                (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u) |
+                ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
+        }
+        if (t == 0u) U32Buf(pc.c_addr).d[dstBase + hd4] = floatBitsToUint(scK);
+        barrier();
+
+        // V quantize
+        float maxV = 0.0;
+        for (uint d = t; d < hd; d += 256u) {
+            float v = F32ROBuf(pc.b_addr).d[srcBase + d];
+            sQ[d] = v;
+            maxV = max(maxV, abs(v));
+        }
+        maxV = wgMax(maxV);
+        float scV = (maxV > 0.0) ? (maxV / 127.0) : 0.0;
+        float invV = (scV > 0.0) ? (1.0 / scV) : 0.0;
+        for (uint w = t; w < hd4; w += 256u) {
+            uint d0 = w * 4u;
+            int q0 = clamp(int(roundEven(sQ[d0 + 0u] * invV)), -127, 127);
+            int q1 = clamp(int(roundEven(sQ[d0 + 1u] * invV)), -127, 127);
+            int q2 = clamp(int(roundEven(sQ[d0 + 2u] * invV)), -127, 127);
+            int q3 = clamp(int(roundEven(sQ[d0 + 3u] * invV)), -127, 127);
+            U32Buf(pc.d_addr).d[dstBase + w] =
+                (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u) |
+                ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
+        }
+        if (t == 0u) U32Buf(pc.d_addr).d[dstBase + hd4] = floatBitsToUint(scV);
+        return;
+    }
+
+    // Mode 11: Per-Head Symmetric INT8 KV GQA Attention (causal, SWA ring, optional F32 verify staging)
+    //   a=q [batch, n_heads, hd], b=k_cache_i8, c=v_cache_i8, d=out [batch, n_heads, hd],
+    //   e=k_verify F32 (when flags&1), f=v_verify F32 (when flags&1)
+    //   p0 = (n_heads << 16) | n_kv_heads, p1 = (head_dim << 16) | batch,
+    //   p2 = sliding_window (0 => global), p3 = base_pos
+    //   flags: bit0=is_staged_or_verify, bit1=single_tree_node (ancestor mask in flags>>16, node depth in f2),
+    //          f0=attn_scale, f1=float(kv_cap), f2=float(node_depth_when_bit1)
+    //   Dispatch: gx = batch * n_heads, local_size_x = 256 (8 Wave32 subgroups split sequence)
+    if (pc.mode == 11u) {
+        uint nHeads   = pc.p0 >> 16u;
+        uint nKvHeads = pc.p0 & 0xFFFFu;
+        uint hd       = pc.p1 >> 16u;
+        uint batch    = pc.p1 & 0xFFFFu;
+        uint wg       = gl_WorkGroupID.x;
+        uint tok      = wg / nHeads;
+        uint qh       = wg % nHeads;
+        if (tok >= batch) return;
+
+        uint kh = qh / max(1u, nHeads / max(1u, nKvHeads));
+        uint hd4 = hd >> 2u;
+        uint strideU32 = hd4 + 1u;
+        uint kvCap = uint(pc.f1 + 0.5);
+        uint swa = pc.p2;
+        uint qBase = (tok * nHeads + qh) * hd;
+
+        for (uint d = t; d < hd; d += 256u) {
+            sQ[d] = F32ROBuf(pc.a_addr).d[qBase + d] * pc.f0;
+            sO[d] = 0.0;
+        }
+        barrier();
+
+        bool isSingleTree = (pc.flags & 2u) != 0u;
+        uint curPos = isSingleTree ? (pc.p3 + uint(pc.f2 + 0.5)) : (pc.p3 + tok);
+        uint winStart = (swa > 0u && curPos + 1u > swa) ? (curPos + 1u - swa) : 0u;
+        bool isVerify = (pc.flags & 1u) != 0u;
+        uint committedEnd = isVerify ? pc.p3 : (curPos + 1u);
+
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint nSg = gl_NumSubgroups;
+
+        float acc[16];
+        uint nStepsD = (hd + 31u) >> 5u;
+        for (uint k = 0u; k < nStepsD; ++k) acc[k] = 0.0;
+        float mVal = -1e30;
+        float lVal = 0.0;
+
+        U32ROBuf KC = U32ROBuf(pc.b_addr);
+        U32ROBuf VC = U32ROBuf(pc.c_addr);
+
+        // 1. Committed INT8 KV range [winStart .. committedEnd)
+        for (uint p = winStart + sg; p < committedEnd; p += nSg) {
+            uint slot = (kvCap > 0u) ? (p % kvCap) : p;
+            uint kBase = (slot * nKvHeads + kh) * strideU32;
+            float scK = uintBitsToFloat(KC.d[kBase + hd4]);
+            float dotSum = 0.0;
+            for (uint w = lane; w < hd4; w += 32u) {
+                int packed = int(KC.d[kBase + w]);
+                uint d0 = w * 4u;
+                dotSum += sQ[d0 + 0u] * float(bitfieldExtract(packed,  0, 8))
+                        + sQ[d0 + 1u] * float(bitfieldExtract(packed,  8, 8))
+                        + sQ[d0 + 2u] * float(bitfieldExtract(packed, 16, 8))
+                        + sQ[d0 + 3u] * float(bitfieldExtract(packed, 24, 8));
+            }
+            float score = subgroupAdd(dotSum) * scK;
+            float mNew = max(mVal, score);
+            float alpha = exp(mVal - mNew);
+            float w = exp(score - mNew);
+            lVal = lVal * alpha + w;
+
+            float scV = uintBitsToFloat(VC.d[kBase + hd4]);
+            float ws = w * scV;
+            for (uint k = 0u; k < nStepsD; ++k) {
+                uint d = k * 32u + lane;
+                float vVal = 0.0;
+                if (d < hd) {
+                    int pv = int(VC.d[kBase + (d >> 2u)]);
+                    vVal = float(bitfieldExtract(pv, int((d & 3u) * 8u), 8));
+                }
+                acc[k] = acc[k] * alpha + ws * vVal;
+            }
+            mVal = mNew;
+        }
+
+        // 2. Staged F32 verify/prefill nodes (causal [0..tok] or arbitrary 16-bit ancestor mask)
+        if (isVerify && pc.e_addr != 0ul && pc.f_addr != 0ul) {
+            F32ROBuf KV = F32ROBuf(pc.e_addr);
+            F32ROBuf VV = F32ROBuf(pc.f_addr);
+            uint nStaged = isSingleTree ? 16u : (tok + 1u);
+            uint treeMask = isSingleTree ? (pc.flags >> 16u) : 0xFFFFFFFFu;
+            for (uint ni = sg; ni < nStaged; ni += nSg) {
+                if (isSingleTree) {
+                    if ((treeMask & (1u << ni)) == 0u) continue;
+                } else {
+                    if ((pc.p3 + ni) < winStart) continue;
+                }
+                uint vBase = (ni * nKvHeads + kh) * hd;
+                float dotSum = 0.0;
+                for (uint d = lane; d < hd; d += 32u) {
+                    dotSum += sQ[d] * KV.d[vBase + d];
+                }
+                float score = subgroupAdd(dotSum);
+                float mNew = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                for (uint k = 0u; k < nStepsD; ++k) {
+                    uint d = k * 32u + lane;
+                    float vVal = (d < hd) ? VV.d[vBase + d] : 0.0;
+                    acc[k] = acc[k] * alpha + w * vVal;
+                }
+                mVal = mNew;
+            }
+        }
+
+        if (lane == 0u) {
+            sMax[sg] = mVal;
+            sSum[sg] = lVal;
+        }
+        barrier();
+
+        float mAll = -1e30;
+        for (uint s = 0u; s < nSg; ++s) mAll = max(mAll, sMax[s]);
+        float lAll = 0.0;
+        for (uint s = 0u; s < nSg; ++s) {
+            if (sSum[s] > 0.0) lAll += sSum[s] * exp(sMax[s] - mAll);
+        }
+        float invL = 1.0 / max(lAll, 1e-30);
+        float wSg = (lVal > 0.0) ? (exp(mVal - mAll) * invL) : 0.0;
+
+        // Sequentially accumulate each subgroup's weighted contribution into sO[0..hd-1]
+        for (uint s = 0u; s < nSg; ++s) {
+            if (sg == s) {
+                for (uint k = 0u; k < nStepsD; ++k) {
+                    uint d = k * 32u + lane;
+                    if (d < hd) sO[d] += acc[k] * wSg;
+                }
+            }
+            barrier();
+        }
+
+        F32Buf OUT = F32Buf(pc.d_addr);
+        for (uint d = t; d < hd; d += 256u) {
+            OUT.d[qBase + d] = sO[d];
+        }
+        return;
+    }
+}

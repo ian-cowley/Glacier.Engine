@@ -70,8 +70,9 @@ private:
     void encode_sentencepiece_segment(const std::string& segment, bool prepend_space_prefix, std::vector<int32_t>& out) const;
     void bpe_merge_pieces(std::vector<std::string>& pieces) const;
     void add_utf8_byte_fallback(const std::string& piece, std::vector<int32_t>& out) const;
-    std::vector<std::string> pretokenize_qwen(const std::string& text) const;
+    std::vector<std::string> pretokenize_qwen(const std::string& text, int32_t max_num_digits = 1) const;
     std::vector<std::string> pretokenize_tekken(const std::string& text, bool num3) const;
+    std::vector<std::string> pretokenize_gpt4o(const std::string& text) const;
 
     std::vector<std::string>             id_to_piece_;
     std::vector<int32_t>                 token_types_;
@@ -83,6 +84,11 @@ private:
 
     bool    is_nemochonk_    = false;
     bool    is_gemma_        = false;
+    bool    is_mistral3_     = false;
+    bool    is_llama3_       = false;
+    bool    is_olmo2_        = false;
+    bool    is_muse_glimmer_ = false;
+    bool    is_qwen2_        = false;
     bool    is_sentencepiece_ = false;
     bool    add_space_prefix_ = false;
     bool    add_bos_token_   = false;
@@ -90,6 +96,8 @@ private:
     bool    has_gemma4_turns_ = false;
     bool    tekken_pre_      = false;
     bool    tekken_num3_     = false;
+    bool    gpt4o_pre_       = false;
+    bool    llama3_num3_pre_ = false;
     int32_t bos_id_          = -1;
     int32_t eos_id_          = 248046;
     int32_t pad_id_          = 248044;
