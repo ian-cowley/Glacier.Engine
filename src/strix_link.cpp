@@ -3240,7 +3240,8 @@ bool strix_link_accept_and_serve_http(NativeSocket                 client_fd,
                                       bool                         compress,
                                       int                          handshake_timeout_ms,
                                       int                          idle_timeout_ms,
-                                      std::string*                 out_err) {
+                                      std::string*                 out_err,
+                                      const std::atomic<bool>*     stop_flag) {
     if (client_fd == kInvalidSocket) {
         if (out_err) *out_err = "invalid client socket";
         return false;
@@ -3257,6 +3258,28 @@ bool strix_link_accept_and_serve_http(NativeSocket                 client_fd,
 
     // Serve sequential keep-alive HTTP requests on this authenticated PQ session
     while (true) {
+        if (stop_flag) {
+            const auto idle_deadline = std::chrono::steady_clock::now() +
+                                       std::chrono::milliseconds(std::max(1, idle_timeout_ms));
+            while (true) {
+                if (stop_flag->load(std::memory_order_relaxed)) {
+                    return true;
+                }
+                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    idle_deadline - std::chrono::steady_clock::now()).count();
+                if (rem_ms <= 0) {
+                    return true;
+                }
+                const int slice_ms = static_cast<int>(std::min<long long>(250, rem_ms));
+                const int ready = session.wait_readable(slice_ms);
+                if (ready > 0) {
+                    break;
+                }
+                if (ready < 0) {
+                    return true;
+                }
+            }
+        }
         uint8_t flags = 0;
         std::vector<uint8_t> req_payload;
         if (!session.recv_frame(flags, req_payload, idle_timeout_ms, nullptr, &err)) {
