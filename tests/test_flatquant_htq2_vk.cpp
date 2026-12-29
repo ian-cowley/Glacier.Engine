@@ -547,14 +547,15 @@ void run_vulkan_htq2_slab_parity_suite() {
     }
 
     // 8. End-to-end GPU-Direct Dual-Precision (Hot Native Q4_K + Cold HTQ2+EoRA16 + Shared Q4_K)
-    //    Tests BOTH B=1 (4-row/warp moe_dual_prec_direct.spv) AND B=4 (vkCmdDispatchIndirect moe_dual_prec_grouped.spv)!
+    //    Tests BOTH B=1 (4-row/warp moe_dual_prec_direct.spv) AND B=10 (vkCmdDispatchIndirect moe_dual_prec_grouped.spv,
+    //    covering full 8-token MODE 0 register blocking + 2-token tail and 4-subwarp nb==8 MODE 1 Down + 2-token tail)!
     if (can_run_wave32_dp4a) {
         constexpr uint32_t Q_D = 2048u;
         constexpr uint32_t Q_F = 512u;
         constexpr uint32_t Q_R = 16u;
         constexpr uint32_t Q_TOPK = 8u;
         constexpr uint32_t Q_ACTIVE_K = 2u;
-        constexpr uint32_t Q_BMAX = 4u;
+        constexpr uint32_t Q_BMAX = 10u;
         const size_t htq2_bytes = strix::htq2_soa_expert_stride_bytes(Q_D, Q_F);
         const size_t eora_b_bytes = strix::htq2_inline_eora_b_bytes(Q_D, Q_F, Q_R);
         const size_t cold_stride = strix::htq2_soa_eora_expert_stride_bytes(Q_D, Q_F, Q_R);
@@ -798,7 +799,7 @@ void run_vulkan_htq2_slab_parity_suite() {
         rt.submit_and_wait(cb);
         check_cos("GPU-Direct Dual-Prec B=1 (4-row/warp Hot Q4K + Cold HTQ2+EoRA16)", 1u);
 
-        // 8b. B=4 (vkCmdDispatchIndirect moe_dual_prec_grouped.spv, precomputed sh_down)
+        // 8b. B=10 (vkCmdDispatchIndirect moe_dual_prec_grouped.spv, precomputed sh_down)
         std::memset(dsc.proj_out.host_ptr, 0, Q_BMAX * Q_D * sizeof(float));
         rt.begin_cmd(cb, true);
         rt.cmd_barrier_transfer_to_compute(cb);
@@ -808,7 +809,7 @@ void run_vulkan_htq2_slab_parity_suite() {
         rt.cmd_barrier_host_read(cb);
         rt.end_cmd(cb);
         rt.submit_and_wait(cb);
-        check_cos("GPU-Direct Dual-Prec B=4 (Indirect-Grouped Hot Q4K + Cold HTQ2+EoRA16)", Q_BMAX);
+        check_cos("GPU-Direct Dual-Prec B=10 (Indirect-Grouped 8-tok/4-subwarp Hot Q4K + Cold HTQ2+EoRA16)", Q_BMAX);
 
         darena.destroy();
     }

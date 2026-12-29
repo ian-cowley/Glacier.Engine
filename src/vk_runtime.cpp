@@ -517,6 +517,11 @@ VkFence VkRuntime::create_fence(bool) { return VK_NULL_HANDLE; }
 void VkRuntime::destroy_fence(VkFence) {}
 VkSemaphore VkRuntime::create_timeline_semaphore(uint64_t) { return VK_NULL_HANDLE; }
 void VkRuntime::destroy_semaphore(VkSemaphore) {}
+VkQueryPool VkRuntime::create_timestamp_query_pool(uint32_t) { return VK_NULL_HANDLE; }
+void VkRuntime::destroy_query_pool(VkQueryPool) {}
+void VkRuntime::cmd_reset_query_pool(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) {}
+void VkRuntime::cmd_write_timestamp(VkCommandBuffer, VkQueryPool, uint32_t) {}
+bool VkRuntime::read_timestamp_queries_u64(VkQueryPool, uint32_t, std::vector<uint64_t>&) { return false; }
 void VkRuntime::begin_cmd(VkCommandBuffer, bool) {}
 void VkRuntime::end_cmd(VkCommandBuffer) {}
 void VkRuntime::cmd_barrier_compute(VkCommandBuffer) {}
@@ -671,6 +676,7 @@ bool VkRuntime::init(int device_ordinal, std::string* err, bool allow_dozen_over
     caps_.max_memory_alloc_size     = maint3_props.maxMemoryAllocationSize;
     caps_.max_buffer_size           = has_vk13 ? maint4_props.maxBufferSize : 0;
     caps_.max_compute_shared_memory = props2.properties.limits.maxComputeSharedMemorySize;
+    caps_.timestamp_period_ns       = props2.properties.limits.timestampPeriod;
     caps_.is_unified_memory         = (props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 
     vkGetPhysicalDeviceMemoryProperties(phys_dev_, &mem_props_);
@@ -2239,6 +2245,53 @@ void VkRuntime::wait_idle() {
         const VkResult r = vkDeviceWaitIdle(device_);
         if (r == VK_ERROR_DEVICE_LOST) mark_device_lost("vkDeviceWaitIdle", r);
     }
+}
+
+VkQueryPool VkRuntime::create_timestamp_query_pool(uint32_t query_count) {
+    if (device_ == VK_NULL_HANDLE || query_count == 0u || caps_.timestamp_period_ns <= 0.0f) return VK_NULL_HANDLE;
+    VkQueryPoolCreateInfo ci{};
+    ci.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    ci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = query_count;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (vkCreateQueryPool(device_, &ci, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return pool;
+}
+
+void VkRuntime::destroy_query_pool(VkQueryPool pool) {
+    if (device_ != VK_NULL_HANDLE && pool != VK_NULL_HANDLE) {
+        vkDestroyQueryPool(device_, pool, nullptr);
+    }
+}
+
+void VkRuntime::cmd_reset_query_pool(VkCommandBuffer cb, VkQueryPool pool, uint32_t first, uint32_t count) {
+    if (cb != VK_NULL_HANDLE && pool != VK_NULL_HANDLE && count > 0u) {
+        vkCmdResetQueryPool(cb, pool, first, count);
+    }
+}
+
+void VkRuntime::cmd_write_timestamp(VkCommandBuffer cb, VkQueryPool pool, uint32_t query) {
+    if (cb != VK_NULL_HANDLE && pool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, query);
+    }
+}
+
+bool VkRuntime::read_timestamp_queries_u64(VkQueryPool pool, uint32_t count, std::vector<uint64_t>& out) {
+    out.clear();
+    if (device_ == VK_NULL_HANDLE || pool == VK_NULL_HANDLE || count == 0u || is_device_lost()) return false;
+    // Use WITH_AVAILABILITY_BIT without WAIT_BIT (fence already completed via submit_and_wait) so unwritten
+    // optional timestamps (e.g. non-final prefill chunks) never stall waiting for an unwritten query slot.
+    std::vector<uint64_t> raw(static_cast<size_t>(count) * 2u, 0ULL);
+    const VkResult r = vkGetQueryPoolResults(
+        device_, pool, 0u, count,
+        raw.size() * sizeof(uint64_t), raw.data(), 2u * sizeof(uint64_t),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (r != VK_SUCCESS && r != VK_NOT_READY) return false;
+    out.resize(count, 0ULL);
+    for (uint32_t i = 0u; i < count; ++i) {
+        out[i] = (raw[static_cast<size_t>(i) * 2u + 1u] != 0ULL) ? raw[static_cast<size_t>(i) * 2u] : 0ULL;
+    }
+    return true;
 }
 
 #endif // STRIX_HAS_VULKAN

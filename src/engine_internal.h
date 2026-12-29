@@ -252,6 +252,7 @@ public:
     const ExpertMemoryManager& expert_memory_manager() const {
         return nemochonk_ ? nemochonk_->expert_memory_manager() : expert_mgr_;
     }
+    bool is_gpu_direct_dual_prec() const { return gpu_direct_dual_prec_; }
     SpeculativeTargetView target_view(bool use_shortlist = false) const;
     ISpeculativeDrafter* active_drafter() const {
         return nemochonk_ ? nemochonk_->active_drafter() : active_drafter_;
@@ -503,6 +504,11 @@ private:
     VkBufferRef            eora_shared_a_buf_{};
     VkBufferRef            expert_bda_table_buf_{};
     bool                   gpu_direct_dual_prec_ = false;
+    VkQueryPool            vk_prof_pool_         = VK_NULL_HANDLE;
+    uint32_t               vk_prof_samples_b1_   = 0u;
+    uint32_t               vk_prof_samples_ver_  = 0u;
+    uint32_t               vk_prof_samples_pre_  = 0u;
+    void dump_vk_profile(const char* tag, uint32_t batch, double wall_ms, int32_t n_layers_ran);
     std::string            dump_moe_states_path_;
     std::vector<std::vector<uint16_t>> dump_moe_states_;
     std::vector<uint8_t>   htq2_cpu_slice_scratch_;

@@ -943,10 +943,13 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
 
     if (qt < 5u) {
         const bool k_ok_wmma = (qt == 3u) ? ((K & 31u) == 0u) : ((K & 255u) == 0u);
-        // Use FP16 WMMA at B >= 16 (prefill) OR B >= 6 when N >= 1024 (Prompt-Lookup verify K=6..8 -> -3.3 to -5.5 ms & higher FP16 precision!).
-        // Skip WMMA when x_f32_bda == 0ul (caller passes pre-quantized Q8_1 DP4A, e.g. Fused-Q8 sh_down).
-        const bool use_wmma_small_b = (x_f32_bda != 0ul) && (batch >= 6u) && (N >= 1024u) && (qt != 2u);
-        if ((x_f32_bda != 0ul) && (batch >= 16u || use_wmma_small_b) && impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
+        const bool discrete_dp4a = (!rt->caps().is_unified_memory && rt->caps().has_dp4a);
+        // On discrete NVIDIA GPUs with hardware IDP4A, gemv_q_dp4a[Q8_0] reads Q8_0 directly in registers
+        // without BM=64 zero-padding or LDS FP16 dequant, beating 64x128 WMMA by 2-3x for B=2..8!
+        const bool use_wmma_small_b = (x_f32_bda != 0ul) && (batch >= 6u) && (N >= 1024u) && (qt != 2u) &&
+                                      !(discrete_dp4a && qt == 3u && x_q8_q_bda != 0ul && x_q8_ds_bda != 0ul);
+        if ((x_f32_bda != 0ul) && (batch >= 16u || use_wmma_small_b) &&
+            impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
             // Direct FP32 -> FP16 Cooperative Matrix GEMM: 64x128x32 (8 waves) for all Q4K/Q5K/Q6K/Q8_0/Q3K
             PcGemvQ pc{w.bda, x_f32_bda, 0ul, y_f32_bda, K, N, batch, 0u};
             uint32_t gx = (batch + 63u) >> 6;
@@ -955,10 +958,12 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
             return;
         }
 
-        // Phase 5A Hybrid Precision: Wave32 INT8 DP4A for Q3_K/Q4_K/Q5_K/Q6_K (and B>5, K==256, or pre-quantized x_f32_bda==0ul Q8_0), Direct FP32 for B<=5 Q8_0 when FP32 input is provided!
-        // Outlier-sensitive hc_down_inject, ffn_gate_inp (router), and output.weight pass x_q8_q_bda == 0ul -> strictly Direct FP32!
+        // Phase 5A Hybrid Precision: Wave32 INT8 DP4A for Q3_K/Q4_K/Q5_K/Q6_K (and on discrete NVIDIA GPUs
+        // also Q8_0 B=1..8 when Q8_1 scratch is provided -> 2x faster GDN/QSA decode & verify!).
+        // Outlier-sensitive hc_down_inject, ffn_gate_inp (router), and B=1 output.weight pass x_q8_q_bda == 0ul -> strictly Direct FP32!
         const bool use_dp4a = should_use_dp4a_linear(rt->caps().has_dp4a, qt, K, batch,
-                                                     x_f32_bda, x_q8_q_bda, x_q8_ds_bda);
+                                                     x_f32_bda, x_q8_q_bda, x_q8_ds_bda) ||
+                              (discrete_dp4a && qt == 3u && x_q8_q_bda != 0ul && x_q8_ds_bda != 0ul && ((K & 31u) == 0u));
         if (use_dp4a && x_f32_bda != 0ul) {
             impl_->ensure_q8(cb, x_f32_bda, x_q8_q_bda, x_q8_ds_bda, K, batch);
         }
@@ -983,7 +988,7 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
         }
 
         const bool split_k = !use_dp4a && (N <= 512u) && (K >= 4096u)
-                             && ((qt == 1u) || (qt == 3u && batch > 5u));
+                             && ((qt == 1u) || (qt == 3u));
         const bool fast_k256 = use_dp4a && (qt == 1u || qt == 3u) && (K == 256u);
         const uint32_t flags = split_k ? 2u : (fast_k256 ? 4u : 0u);
         const uint32_t wg_total = split_k ? N : (fast_k256 ? ((N + 15u) >> 4) : ((N + 3u) >> 2));
@@ -1760,7 +1765,10 @@ void VkKernelDispatch::cmd_moe_router(VkCommandBuffer cb, const Qwen4LayerWeight
         pc.d_model         = D;
         pc.moe_ffn         = F;
         pc.moe_spec_budget = uint32_t(moe_spec_budget);
-        pc._pad            = (use_fused_q8_gate_up ? 1u : 0u) | ((use_wmma_moe || use_dp4a_prefill_moe) ? 0u : 2u);
+        const bool force_dp_grouped = (lw.dual_prec_bda_table != 0ul);
+        pc._pad            = force_dp_grouped
+            ? 3u
+            : ((use_fused_q8_gate_up ? 1u : 0u) | ((use_wmma_moe || use_dp4a_prefill_moe) ? 0u : 2u));
         rt->cmd_dispatch(cb, impl_->moe_router, &pc, sizeof(pc), 1u);
 
         if (impl_->use_shared_overlap && (use_wmma_moe || use_fused_q8_gate_up)) {
@@ -2349,7 +2357,7 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
             rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qsg, qsu, 2u, chunk, 1u), &pc, sizeof(pc), (SF + 3u) >> 2, (batch + chunk - 1u) / chunk, 1u);
         }
     }
-    const bool use_indirect_grp = (batch > 1u) && (batch < 32u) && (topk == 8u) && router_fused_q8 &&
+    const bool use_indirect_grp = (batch > 1u) && (topk == 8u) &&
                                   (qg <= 2u) && (qu <= 2u) && (qd <= 2u) &&
                                   impl_->get_moe_dual_prec_grp(qg, qu, qd, 0u).valid() &&
                                   impl_->get_moe_dual_prec_grp(qg, qu, qd, 1u).valid();
@@ -2559,6 +2567,19 @@ void VkKernelDispatch::cmd_lm_head_and_argmax(VkCommandBuffer cb, const TensorRe
                                               const Qwen4Config& cfg, uint32_t batch) {
     auto* rt = impl_->rt;
     const uint32_t qt = ggml_to_qtype(output_w.type);
+    const uint32_t D = static_cast<uint32_t>(cfg.d_model);
+    const bool k_ok_wmma = (qt == 3u) ? ((D & 31u) == 0u) : ((D & 255u) == 0u);
+    // For discrete NVIDIA multi-token speculative verify (B >= 2), FP16 Tensor Core WMMA reads the 540 MB
+    // LM head ONCE across all tokens (~5.8 ms vs 16.5 ms scalar FP32 on SM86) while keeping UMA on lm_head_extrema.
+    if (!rt->caps().is_unified_memory && batch >= 2u && qt < 5u && impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
+        PcGemvQ pc{output_w.bda, sc.final_hidden.bda, 0ul, sc.logits.bda, D, static_cast<uint32_t>(cfg.vocab_size), batch, 0u};
+        rt->cmd_dispatch(cb, impl_->gemm_wmma_q[qt], &pc, sizeof(pc),
+                         (batch + 63u) >> 6, (static_cast<uint32_t>(cfg.vocab_size) + 127u) >> 7, 1u);
+        rt->cmd_barrier_compute(cb);
+        cmd_argmax(cb, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), batch,
+                   sc.argmax_out.bda, sc.argmax_val.bda);
+        return;
+    }
     const uint32_t n_chunks = (uint32_t(cfg.vocab_size) + 63u) >> 6;
     if (impl_->use_lmhead_extrema && (qt == 2u || qt == 3u) &&
         batch >= 1u && batch <= uint32_t(cfg.max_verify_k) &&

@@ -288,20 +288,19 @@ void main() {
         uint rBase = blk32 * 32u;
         U32Buf STOKS = U32Buf(pc.sorted_toks_addr);
 
-        for (uint off = 0u; off < cnt; off += 4u) {
-            uint n_c = min(4u, cnt - off);
-            uint p0 = SPAIRS.d[start + off + 0u];
-            uint p1 = (n_c >= 2u) ? SPAIRS.d[start + off + 1u] : 0u;
-            uint p2 = (n_c >= 3u) ? SPAIRS.d[start + off + 2u] : 0u;
-            uint p3 = (n_c >= 4u) ? SPAIRS.d[start + off + 3u] : 0u;
-            uint t0 = STOKS.d[start + off + 0u];
-            uint t1 = (n_c >= 2u) ? STOKS.d[start + off + 1u] : 0u;
-            uint t2 = (n_c >= 3u) ? STOKS.d[start + off + 2u] : 0u;
-            uint t3 = (n_c >= 4u) ? STOKS.d[start + off + 3u] : 0u;
-
-            if (!is_htq2) {
-                uint64_t up_bda = base_bda + uint64_t(pc.slab_off0);
-                uint n4 = pc.N >> 2;
+        if (!is_htq2) {
+            uint64_t up_bda = base_bda + uint64_t(pc.slab_off0);
+            uint n4 = pc.N >> 2;
+            for (uint off = 0u; off < cnt; off += 4u) {
+                uint n_c = min(4u, cnt - off);
+                uint p0 = SPAIRS.d[start + off + 0u];
+                uint p1 = (n_c >= 2u) ? SPAIRS.d[start + off + 1u] : 0u;
+                uint p2 = (n_c >= 3u) ? SPAIRS.d[start + off + 2u] : 0u;
+                uint p3 = (n_c >= 4u) ? SPAIRS.d[start + off + 3u] : 0u;
+                uint t0 = STOKS.d[start + off + 0u];
+                uint t1 = (n_c >= 2u) ? STOKS.d[start + off + 1u] : 0u;
+                uint t2 = (n_c >= 3u) ? STOKS.d[start + off + 2u] : 0u;
+                uint t3 = (n_c >= 4u) ? STOKS.d[start + off + 3u] : 0u;
                 for (uint r = warp; r < 32u; r += 4u) {
                     uint row = rBase + r;
                     float g0, g1, g2, g3, u0, u1, u2, u3;
@@ -330,70 +329,122 @@ void main() {
                     if (lane == 0u) Vec2OutBuf(pc.aux0_addr).d[pIdx * nBlk32 + blk32] = vec2(d, s);
                 }
                 if (off + 4u < cnt) barrier();
-            } else {
-                uint nb = pc.K >> 6u;
-                uint k16 = pc.K >> 4u;
-                uint64_t q2_mat_bytes = uint64_t(pc.N) * uint64_t(pc.K >> 2u);
-                uint64_t sc_mat_bytes = uint64_t(pc.N) * uint64_t(nb) * 2ul;
-                uint64_t gate_mat_bytes = q2_mat_bytes + sc_mat_bytes;
-                uint64_t up_base = base_bda + gate_mat_bytes;
-                uint64_t down_mat_bytes = uint64_t(pc.K) * (uint64_t(pc.N >> 2u) + uint64_t(pc.N >> 6u) * 2ul);
-                uint64_t eora_b_base = base_bda + 2ul * gate_mat_bytes + down_mat_bytes;
+            }
+            return;
+        }
 
-                Uvec4Buf XQ4 = Uvec4Buf(pc.htq2_x_addr);
-                F32InBuf XSC = F32InBuf(pc.htq2_x_addr + uint64_t(pc.q8_sc_off));
-                F32OutBuf Mid = F32OutBuf(pc.htq2_mid_addr);
+        // Cold HTQ2 + Inline EoRA-16 Gate+Up+SwiGLU: 8-token register blocking (reads Tier-1 PCIe WG/WU ONCE per 8 tokens!)
+        uint nb = pc.K >> 6u;
+        uint k16 = pc.K >> 4u;
+        uint64_t q2_mat_bytes = uint64_t(pc.N) * uint64_t(pc.K >> 2u);
+        uint64_t sc_mat_bytes = uint64_t(pc.N) * uint64_t(nb) * 2ul;
+        uint64_t gate_mat_bytes = q2_mat_bytes + sc_mat_bytes;
+        uint64_t up_base = base_bda + gate_mat_bytes;
+        uint64_t down_mat_bytes = uint64_t(pc.K) * (uint64_t(pc.N >> 2u) + uint64_t(pc.N >> 6u) * 2ul);
+        uint64_t eora_b_base = base_bda + 2ul * gate_mat_bytes + down_mat_bytes;
 
-                uint v0 = t0 * k16, v1 = t1 * k16, v2 = t2 * k16, v3 = t3 * k16;
-                uint s0i = t0 * nb, s1i = t1 * nb, s2i = t2 * nb, s3i = t3 * nb;
+        Uvec4Buf XQ4 = Uvec4Buf(pc.htq2_x_addr);
+        F32InBuf XSC = F32InBuf(pc.htq2_x_addr + uint64_t(pc.q8_sc_off));
+        F32OutBuf Mid = F32OutBuf(pc.htq2_mid_addr);
 
-                for (uint r = warp; r < 32u; r += 4u) {
-                    uint row = rBase + r;
-                    uint64_t rq2 = uint64_t(row) * uint64_t(nb) * 16ul;
-                    uint64_t rsc = uint64_t(row) * uint64_t(nb) * 2ul;
-                    Uvec4Buf WG_q4 = Uvec4Buf(base_bda + rq2);
-                    U16Buf   WG_sc = U16Buf(base_bda + q2_mat_bytes + rsc);
-                    Uvec4Buf WU_q4 = Uvec4Buf(up_base + rq2);
-                    U16Buf   WU_sc = U16Buf(up_base + q2_mat_bytes + rsc);
-                    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
-                    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
-                    for (uint blk = lane; blk < nb; blk += 32u) {
-                        uvec4 gp = WG_q4.d[blk];
-                        uvec4 up = WU_q4.d[blk];
-                        float g_sc = unpackHalf2x16(uint(WG_sc.d[blk])).x;
-                        float u_sc = unpackHalf2x16(uint(WU_sc.d[blk])).x;
-                        uint xo = blk * 4u;
-                        { uvec4 x0 = XQ4.d[v0+xo+0u], x1 = XQ4.d[v0+xo+1u], x2 = XQ4.d[v0+xo+2u], x3 = XQ4.d[v0+xo+3u]; float xs = XSC.d[s0i+blk];
-                          g0 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g0);
-                          u0 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u0); }
-                        if (n_c >= 2u) { uvec4 x0 = XQ4.d[v1+xo+0u], x1 = XQ4.d[v1+xo+1u], x2 = XQ4.d[v1+xo+2u], x3 = XQ4.d[v1+xo+3u]; float xs = XSC.d[s1i+blk];
-                          g1 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g1);
-                          u1 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u1); }
-                        if (n_c >= 3u) { uvec4 x0 = XQ4.d[v2+xo+0u], x1 = XQ4.d[v2+xo+1u], x2 = XQ4.d[v2+xo+2u], x3 = XQ4.d[v2+xo+3u]; float xs = XSC.d[s2i+blk];
-                          g2 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g2);
-                          u2 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u2); }
-                        if (n_c >= 4u) { uvec4 x0 = XQ4.d[v3+xo+0u], x1 = XQ4.d[v3+xo+1u], x2 = XQ4.d[v3+xo+2u], x3 = XQ4.d[v3+xo+3u]; float xs = XSC.d[s3i+blk];
-                          g3 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g3);
-                          u3 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u3); }
-                    }
-                    float gt0 = subgroupAdd(g0), ut0 = subgroupAdd(u0);
-                    float gt1 = (n_c >= 2u) ? subgroupAdd(g1) : 0.0, ut1 = (n_c >= 2u) ? subgroupAdd(u1) : 0.0;
-                    float gt2 = (n_c >= 3u) ? subgroupAdd(g2) : 0.0, ut2 = (n_c >= 3u) ? subgroupAdd(u2) : 0.0;
-                    float gt3 = (n_c >= 4u) ? subgroupAdd(g3) : 0.0, ut3 = (n_c >= 4u) ? subgroupAdd(u3) : 0.0;
-                    if (has_eora) {
-                        uint64_t bgr = eora_b_base + uint64_t(row) * 32ul;
-                        uint64_t bur = eora_b_base + uint64_t(pc.N) * 32ul + uint64_t(row) * 32ul;
-                        gt0 += eora16Dot32(bgr, ZBuf, t0, lane); ut0 += eora16Dot32(bur, ZBuf, t0, lane);
-                        if (n_c >= 2u) { gt1 += eora16Dot32(bgr, ZBuf, t1, lane); ut1 += eora16Dot32(bur, ZBuf, t1, lane); }
-                        if (n_c >= 3u) { gt2 += eora16Dot32(bgr, ZBuf, t2, lane); ut2 += eora16Dot32(bur, ZBuf, t2, lane); }
-                        if (n_c >= 4u) { gt3 += eora16Dot32(bgr, ZBuf, t3, lane); ut3 += eora16Dot32(bur, ZBuf, t3, lane); }
-                    }
-                    if (lane == 0u) {
-                        Mid.d[p0 * pc.N + row] = (gt0 / (1.0 + exp(-gt0))) * ut0;
-                        if (n_c >= 2u) Mid.d[p1 * pc.N + row] = (gt1 / (1.0 + exp(-gt1))) * ut1;
-                        if (n_c >= 3u) Mid.d[p2 * pc.N + row] = (gt2 / (1.0 + exp(-gt2))) * ut2;
-                        if (n_c >= 4u) Mid.d[p3 * pc.N + row] = (gt3 / (1.0 + exp(-gt3))) * ut3;
-                    }
+        for (uint off = 0u; off < cnt; off += 8u) {
+            uint n_c = min(8u, cnt - off);
+            uint p0 = SPAIRS.d[start + off + 0u];
+            uint p1 = (n_c >= 2u) ? SPAIRS.d[start + off + 1u] : 0u;
+            uint p2 = (n_c >= 3u) ? SPAIRS.d[start + off + 2u] : 0u;
+            uint p3 = (n_c >= 4u) ? SPAIRS.d[start + off + 3u] : 0u;
+            uint p4 = (n_c >= 5u) ? SPAIRS.d[start + off + 4u] : 0u;
+            uint p5 = (n_c >= 6u) ? SPAIRS.d[start + off + 5u] : 0u;
+            uint p6 = (n_c >= 7u) ? SPAIRS.d[start + off + 6u] : 0u;
+            uint p7 = (n_c >= 8u) ? SPAIRS.d[start + off + 7u] : 0u;
+            uint t0 = STOKS.d[start + off + 0u];
+            uint t1 = (n_c >= 2u) ? STOKS.d[start + off + 1u] : 0u;
+            uint t2 = (n_c >= 3u) ? STOKS.d[start + off + 2u] : 0u;
+            uint t3 = (n_c >= 4u) ? STOKS.d[start + off + 3u] : 0u;
+            uint t4 = (n_c >= 5u) ? STOKS.d[start + off + 4u] : 0u;
+            uint t5 = (n_c >= 6u) ? STOKS.d[start + off + 5u] : 0u;
+            uint t6 = (n_c >= 7u) ? STOKS.d[start + off + 6u] : 0u;
+            uint t7 = (n_c >= 8u) ? STOKS.d[start + off + 7u] : 0u;
+
+            uint v0 = t0 * k16, v1 = t1 * k16, v2 = t2 * k16, v3 = t3 * k16;
+            uint v4 = t4 * k16, v5 = t5 * k16, v6 = t6 * k16, v7 = t7 * k16;
+            uint s0i = t0 * nb, s1i = t1 * nb, s2i = t2 * nb, s3i = t3 * nb;
+            uint s4i = t4 * nb, s5i = t5 * nb, s6i = t6 * nb, s7i = t7 * nb;
+
+            for (uint r = warp; r < 32u; r += 4u) {
+                uint row = rBase + r;
+                uint64_t rq2 = uint64_t(row) * uint64_t(nb) * 16ul;
+                uint64_t rsc = uint64_t(row) * uint64_t(nb) * 2ul;
+                Uvec4Buf WG_q4 = Uvec4Buf(base_bda + rq2);
+                U16Buf   WG_sc = U16Buf(base_bda + q2_mat_bytes + rsc);
+                Uvec4Buf WU_q4 = Uvec4Buf(up_base + rq2);
+                U16Buf   WU_sc = U16Buf(up_base + q2_mat_bytes + rsc);
+                float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0, g4 = 0.0, g5 = 0.0, g6 = 0.0, g7 = 0.0;
+                float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0, u4 = 0.0, u5 = 0.0, u6 = 0.0, u7 = 0.0;
+                for (uint blk = lane; blk < nb; blk += 32u) {
+                    uvec4 gp = WG_q4.d[blk];
+                    uvec4 up = WU_q4.d[blk];
+                    float g_sc = unpackHalf2x16(uint(WG_sc.d[blk])).x;
+                    float u_sc = unpackHalf2x16(uint(WU_sc.d[blk])).x;
+                    uint xo = blk * 4u;
+                    { uvec4 x0 = XQ4.d[v0+xo+0u], x1 = XQ4.d[v0+xo+1u], x2 = XQ4.d[v0+xo+2u], x3 = XQ4.d[v0+xo+3u]; float xs = XSC.d[s0i+blk];
+                      g0 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g0);
+                      u0 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u0); }
+                    if (n_c >= 2u) { uvec4 x0 = XQ4.d[v1+xo+0u], x1 = XQ4.d[v1+xo+1u], x2 = XQ4.d[v1+xo+2u], x3 = XQ4.d[v1+xo+3u]; float xs = XSC.d[s1i+blk];
+                      g1 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g1);
+                      u1 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u1); }
+                    if (n_c >= 3u) { uvec4 x0 = XQ4.d[v2+xo+0u], x1 = XQ4.d[v2+xo+1u], x2 = XQ4.d[v2+xo+2u], x3 = XQ4.d[v2+xo+3u]; float xs = XSC.d[s2i+blk];
+                      g2 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g2);
+                      u2 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u2); }
+                    if (n_c >= 4u) { uvec4 x0 = XQ4.d[v3+xo+0u], x1 = XQ4.d[v3+xo+1u], x2 = XQ4.d[v3+xo+2u], x3 = XQ4.d[v3+xo+3u]; float xs = XSC.d[s3i+blk];
+                      g3 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g3);
+                      u3 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u3); }
+                    if (n_c >= 5u) { uvec4 x0 = XQ4.d[v4+xo+0u], x1 = XQ4.d[v4+xo+1u], x2 = XQ4.d[v4+xo+2u], x3 = XQ4.d[v4+xo+3u]; float xs = XSC.d[s4i+blk];
+                      g4 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g4);
+                      u4 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u4); }
+                    if (n_c >= 6u) { uvec4 x0 = XQ4.d[v5+xo+0u], x1 = XQ4.d[v5+xo+1u], x2 = XQ4.d[v5+xo+2u], x3 = XQ4.d[v5+xo+3u]; float xs = XSC.d[s5i+blk];
+                      g5 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g5);
+                      u5 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u5); }
+                    if (n_c >= 7u) { uvec4 x0 = XQ4.d[v6+xo+0u], x1 = XQ4.d[v6+xo+1u], x2 = XQ4.d[v6+xo+2u], x3 = XQ4.d[v6+xo+3u]; float xs = XSC.d[s6i+blk];
+                      g6 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g6);
+                      u6 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u6); }
+                    if (n_c >= 8u) { uvec4 x0 = XQ4.d[v7+xo+0u], x1 = XQ4.d[v7+xo+1u], x2 = XQ4.d[v7+xo+2u], x3 = XQ4.d[v7+xo+3u]; float xs = XSC.d[s7i+blk];
+                      g7 = fma(g_sc*xs, float(dp4aU32V4(gp.x,x0)+dp4aU32V4(gp.y,x1)+dp4aU32V4(gp.z,x2)+dp4aU32V4(gp.w,x3)), g7);
+                      u7 = fma(u_sc*xs, float(dp4aU32V4(up.x,x0)+dp4aU32V4(up.y,x1)+dp4aU32V4(up.z,x2)+dp4aU32V4(up.w,x3)), u7); }
+                }
+                float gt0 = subgroupAdd(g0), ut0 = subgroupAdd(u0);
+                float gt1 = (n_c >= 2u) ? subgroupAdd(g1) : 0.0, ut1 = (n_c >= 2u) ? subgroupAdd(u1) : 0.0;
+                float gt2 = (n_c >= 3u) ? subgroupAdd(g2) : 0.0, ut2 = (n_c >= 3u) ? subgroupAdd(u2) : 0.0;
+                float gt3 = (n_c >= 4u) ? subgroupAdd(g3) : 0.0, ut3 = (n_c >= 4u) ? subgroupAdd(u3) : 0.0;
+                float gt4 = (n_c >= 5u) ? subgroupAdd(g4) : 0.0, ut4 = (n_c >= 5u) ? subgroupAdd(u4) : 0.0;
+                float gt5 = (n_c >= 6u) ? subgroupAdd(g5) : 0.0, ut5 = (n_c >= 6u) ? subgroupAdd(u5) : 0.0;
+                float gt6 = (n_c >= 7u) ? subgroupAdd(g6) : 0.0, ut6 = (n_c >= 7u) ? subgroupAdd(u6) : 0.0;
+                float gt7 = (n_c >= 8u) ? subgroupAdd(g7) : 0.0, ut7 = (n_c >= 8u) ? subgroupAdd(u7) : 0.0;
+                if (has_eora) {
+                    uint64_t bgr = eora_b_base + uint64_t(row) * 32ul;
+                    uint64_t bur = eora_b_base + uint64_t(pc.N) * 32ul + uint64_t(row) * 32ul;
+                    vec2 bg = (lane < 8u) ? unpackHalf2x16(U32Buf(bgr).d[lane]) : vec2(0.0);
+                    vec2 bu = (lane < 8u) ? unpackHalf2x16(U32Buf(bur).d[lane]) : vec2(0.0);
+                    uint l2 = lane * 2u;
+                    gt0 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t0*16u+l2], bg.y * ZBuf.d[t0*16u+l2+1u]) : 0.0);
+                    ut0 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t0*16u+l2], bu.y * ZBuf.d[t0*16u+l2+1u]) : 0.0);
+                    if (n_c >= 2u) { gt1 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t1*16u+l2], bg.y * ZBuf.d[t1*16u+l2+1u]) : 0.0); ut1 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t1*16u+l2], bu.y * ZBuf.d[t1*16u+l2+1u]) : 0.0); }
+                    if (n_c >= 3u) { gt2 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t2*16u+l2], bg.y * ZBuf.d[t2*16u+l2+1u]) : 0.0); ut2 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t2*16u+l2], bu.y * ZBuf.d[t2*16u+l2+1u]) : 0.0); }
+                    if (n_c >= 4u) { gt3 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t3*16u+l2], bg.y * ZBuf.d[t3*16u+l2+1u]) : 0.0); ut3 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t3*16u+l2], bu.y * ZBuf.d[t3*16u+l2+1u]) : 0.0); }
+                    if (n_c >= 5u) { gt4 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t4*16u+l2], bg.y * ZBuf.d[t4*16u+l2+1u]) : 0.0); ut4 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t4*16u+l2], bu.y * ZBuf.d[t4*16u+l2+1u]) : 0.0); }
+                    if (n_c >= 6u) { gt5 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t5*16u+l2], bg.y * ZBuf.d[t5*16u+l2+1u]) : 0.0); ut5 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t5*16u+l2], bu.y * ZBuf.d[t5*16u+l2+1u]) : 0.0); }
+                    if (n_c >= 7u) { gt6 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t6*16u+l2], bg.y * ZBuf.d[t6*16u+l2+1u]) : 0.0); ut6 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t6*16u+l2], bu.y * ZBuf.d[t6*16u+l2+1u]) : 0.0); }
+                    if (n_c >= 8u) { gt7 += sub8Add((lane < 8u) ? fma(bg.x, ZBuf.d[t7*16u+l2], bg.y * ZBuf.d[t7*16u+l2+1u]) : 0.0); ut7 += sub8Add((lane < 8u) ? fma(bu.x, ZBuf.d[t7*16u+l2], bu.y * ZBuf.d[t7*16u+l2+1u]) : 0.0); }
+                }
+                if (lane == 0u) {
+                    Mid.d[p0 * pc.N + row] = (gt0 / (1.0 + exp(-gt0))) * ut0;
+                    if (n_c >= 2u) Mid.d[p1 * pc.N + row] = (gt1 / (1.0 + exp(-gt1))) * ut1;
+                    if (n_c >= 3u) Mid.d[p2 * pc.N + row] = (gt2 / (1.0 + exp(-gt2))) * ut2;
+                    if (n_c >= 4u) Mid.d[p3 * pc.N + row] = (gt3 / (1.0 + exp(-gt3))) * ut3;
+                    if (n_c >= 5u) Mid.d[p4 * pc.N + row] = (gt4 / (1.0 + exp(-gt4))) * ut4;
+                    if (n_c >= 6u) Mid.d[p5 * pc.N + row] = (gt5 / (1.0 + exp(-gt5))) * ut5;
+                    if (n_c >= 7u) Mid.d[p6 * pc.N + row] = (gt6 / (1.0 + exp(-gt6))) * ut6;
+                    if (n_c >= 8u) Mid.d[p7 * pc.N + row] = (gt7 / (1.0 + exp(-gt7))) * ut7;
                 }
             }
         }
@@ -425,7 +476,7 @@ void main() {
         return;
     }
 
-    // Cold HTQ2 + Inline EoRA-16 Down (reads WD_q4 ONCE per 4 pairs!)
+    // Cold HTQ2 + Inline EoRA-16 Down (reads WD_q4 ONCE per 4 pairs; 4-subwarp parallel when nb==8!)
     uint nb = pc.K >> 6u, k16 = pc.K >> 4u;
     uint64_t gate_mat_bytes = uint64_t(pc.K) * (uint64_t(pc.N >> 2u) + uint64_t(pc.N >> 6u) * 2ul);
     uint64_t down_off_htq2  = 2ul * gate_mat_bytes;
@@ -436,6 +487,37 @@ void main() {
     U16Buf   WD_sc = U16Buf(base_bda + down_off_htq2 + down_q2_bytes + uint64_t(row) * uint64_t(nb) * 2ul);
     Uvec4Buf MQ4   = Uvec4Buf(pc.htq2_x_addr);
     F32InBuf MSC   = F32InBuf(pc.htq2_x_addr + uint64_t(pc.q8_sc_off));
+
+    if (nb == 8u) {
+        // 100% lane occupancy: 4 sub-warps of 8 lanes process 4 tokens (p0..p3) in parallel!
+        // Weight WD_q4/WD_sc/B_down loaded ONCE into registers outside the cnt loop (shared across all tokens!).
+        uint sub_tok  = lane >> 3u; // 0..3
+        uint sub_lane = lane & 7u;  // 0..7
+        uvec4 dp = WD_q4.d[sub_lane];
+        float d_sc = unpackHalf2x16(uint(WD_sc.d[sub_lane])).x;
+        vec2 bv = vec2(0.0);
+        if (has_eora) {
+            bv = unpackHalf2x16(U32Buf(bd_row).d[sub_lane]);
+        }
+        for (uint off = 0u; off < cnt; off += 4u) {
+            uint n_c = min(4u, cnt - off);
+            if (sub_tok < n_c) {
+                uint pi = SPAIRS.d[start + off + sub_tok];
+                uint xo = pi * k16 + sub_lane * 4u;
+                int dd = dp4aU32V4(dp.x, MQ4.d[xo + 0u]) + dp4aU32V4(dp.y, MQ4.d[xo + 1u])
+                       + dp4aU32V4(dp.z, MQ4.d[xo + 2u]) + dp4aU32V4(dp.w, MQ4.d[xo + 3u]);
+                float dt = sub8Add(d_sc * MSC.d[pi * 8u + sub_lane] * float(dd));
+                if (has_eora) {
+                    uint zb = pi * 16u + sub_lane * 2u;
+                    dt += sub8Add(fma(bv.x, ZBuf.d[zb], bv.y * ZBuf.d[zb + 1u]));
+                }
+                if (sub_lane == 0u) {
+                    OUT.d[pi * pc.N + row] = dt;
+                }
+            }
+        }
+        return;
+    }
 
     for (uint off = 0u; off < cnt; off += 4u) {
         uint n_c = min(4u, cnt - off);

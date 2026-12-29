@@ -1539,6 +1539,14 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
         std::memset(steer_buf_.host_ptr, 0, static_cast<size_t>(kMaxSteerLayers * 2) * kSteerSlotBytes);
     }
 
+    if (std::getenv("STRIX_VK_PROFILE") != nullptr && rt_.caps().timestamp_period_ns > 0.0f) {
+        vk_prof_pool_ = rt_.create_timestamp_query_pool(512u);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) {
+            std::fprintf(stderr, "[strix-vkprof] Hardware VkQueryPool timestamp profiler ACTIVE (period=%.3f ns)\n",
+                         rt_.caps().timestamp_period_ns);
+        }
+    }
+
     if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0 &&
         (!expert_mgr_.is_initialized() || gpu_direct_dual_prec_)) {
         record_prerecorded_single_cb();
@@ -1707,6 +1715,7 @@ void Qwen4Runner::destroy() {
         cache_disk_dir_.clear();
     }
     if (slab_fence_ != VK_NULL_HANDLE)     { rt_.destroy_fence(slab_fence_);           slab_fence_ = VK_NULL_HANDLE; }
+    if (vk_prof_pool_ != VK_NULL_HANDLE)   { rt_.destroy_query_pool(vk_prof_pool_);    vk_prof_pool_ = VK_NULL_HANDLE; }
     fate_pred_layer_    = UINT32_MAX;
     fate_pred_exps_.clear();
     fate_pending_layer_ = UINT32_MAX;
@@ -3339,6 +3348,10 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
 
+    const bool prof_this = (vk_prof_pool_ != VK_NULL_HANDLE && !is_mtp && lw.layer_idx >= 0 && lw.layer_idx < 40);
+    const uint32_t pq_base = 16u + static_cast<uint32_t>(std::max(0, lw.layer_idx)) * 8u;
+    if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 0u);
+
     // 1. Optional PLE 3-gram Engram injection (blk.1 only, BEFORE hc_attn_mix!)
     if (lw.has_ple && ple_.is_enabled()) {
         vk_.cmd_ple_inject(cb, lw, sc, cfg, batch, /*update_history=*/!is_tree_verify);
@@ -3359,6 +3372,7 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                    static_cast<uint32_t>(cfg.hc_low_rank),
                    cfg.rms_eps, batch, /*has_inject=*/true);
     rt_.cmd_barrier_compute(cb);
+    if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 1u);
 
     if (!is_mtp && probe_active_ && lw.layer_idx >= 0 && lw.layer_idx < cfg.n_layers && probe_hidden_buf_.bda != 0) {
         const uint64_t src_off = static_cast<uint64_t>(batch - 1u) * static_cast<uint64_t>(cfg.d_model) * sizeof(float);
@@ -3460,6 +3474,7 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
     }
 
     // 4. Post-Attention Hyper-Connections combine
+    if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 2u);
     vk_.cmd_hc_combine(cb, sc.res_hc.bda, sc.proj_out.bda, sc.hc_lo_inj.bda,
                        static_cast<uint32_t>(cfg.hc_low_rank),
                        static_cast<uint32_t>(cfg.hc_low_rank + cfg.hc_count),
@@ -3499,10 +3514,12 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
     }
 
     // 6. MoE FFN (256 experts Top-8 + 1 gated shared expert)
+    if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 3u);
     vk_.cmd_moe_router(cb, lw, sc, cfg, ffn_batch,
                        opts_.adaptive_k_threshold,
                        opts_.adaptive_k_min,
                        is_tree_verify ? opts_.moe_spec_budget : 0);
+    if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 4u);
     const bool use_gpu_direct_dp = (!is_mtp && gpu_direct_dual_prec_ && lw.dual_prec_bda_table != 0ul);
     const bool use_dynamic_slab = (!use_gpu_direct_dp && !is_mtp && dynamic_slab_mode_ && lw.routed_moe_dynamic_slab &&
                                    expert_mgr_.is_initialized() && sc.moe_cpu_xfer.valid() &&
@@ -3517,6 +3534,7 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         const bool router_q8_ready = !((ffn_batch >= 32u) && rt_.caps().has_coop_matrix_f16);
         vk_.cmd_moe_dual_prec_direct(cb, lw, sc, cfg, ffn_batch, router_q8_ready);
         rt_.cmd_barrier_compute(cb);
+        if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 5u);
     } else if (use_dynamic_slab) {
         // Strata-style Per-Expert Dynamic LFU/LRU VRAM Slab Cache:
         //   1. Copy router outputs + mixed input to host-cached transfer buffer & sync GPU.
@@ -4234,6 +4252,44 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                        static_cast<uint32_t>(cfg.hc_count),
                        ffn_batch);
     rt_.cmd_barrier_compute(cb);
+    if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 6u);
+#endif
+}
+
+void Qwen4Runner::dump_vk_profile(const char* tag, uint32_t batch, double wall_ms, int32_t n_layers_ran) {
+#if !STRIX_HAS_VULKAN
+    (void)tag; (void)batch; (void)wall_ms; (void)n_layers_ran;
+    return;
+#else
+    if (vk_prof_pool_ == VK_NULL_HANDLE || n_layers_ran <= 0) return;
+    std::vector<uint64_t> ts;
+    const uint32_t nq = 16u + static_cast<uint32_t>(std::min(n_layers_ran, 40)) * 8u;
+    if (!rt_.read_timestamp_queries_u64(vk_prof_pool_, nq, ts)) return;
+    const double ns_to_ms = static_cast<double>(rt_.caps().timestamp_period_ns) * 1e-6;
+    auto dm = [&](uint32_t a, uint32_t b) -> double {
+        if (b >= ts.size() || a >= ts.size() || ts[a] == 0ULL || ts[b] == 0ULL || ts[b] < ts[a]) return 0.0;
+        return static_cast<double>(ts[b] - ts[a]) * ns_to_ms;
+    };
+    double hc_pre = 0.0, gdn_ms = 0.0, qsa_ms = 0.0, hc_mid = 0.0, rtr_ms = 0.0, moe_ms = 0.0, hc_post = 0.0;
+    for (int32_t il = 0; il < std::min(n_layers_ran, 40); ++il) {
+        const uint32_t q = 16u + static_cast<uint32_t>(il) * 8u;
+        hc_pre  += dm(q + 0u, q + 1u);
+        if (weights_.layers[static_cast<size_t>(il)].is_recurrent) gdn_ms += dm(q + 1u, q + 2u);
+        else                                                       qsa_ms += dm(q + 1u, q + 2u);
+        hc_mid  += dm(q + 2u, q + 3u);
+        rtr_ms  += dm(q + 3u, q + 4u);
+        moe_ms  += dm(q + 4u, q + 5u);
+        hc_post += dm(q + 5u, q + 6u);
+    }
+    const double gpu_tot = dm(0u, 4u);
+    const double lm_ms   = dm(3u, 4u);
+    const double out_hc  = dm(2u, 3u);
+    std::fprintf(stderr,
+                 "[strix-vkprof] %-8s B=%2u | wall=%6.2fms gpu=%6.2fms | PLE+HC=%5.2f GDN30=%5.2f QSA10=%5.2f "
+                 "Rtr+Sh=%5.2f MoE_DP=%6.2f OutHC=%4.2f LM=%5.2f | sub/host=%5.2fms\n",
+                 tag, batch, wall_ms, gpu_tot, hc_pre + hc_mid + hc_post, gdn_ms, qsa_ms,
+                 rtr_ms, moe_ms, out_hc, lm_ms, wall_ms - gpu_tot);
+    std::fflush(stderr);
 #endif
 }
 
@@ -4246,17 +4302,23 @@ void Qwen4Runner::record_prerecorded_single_cb() {
 
     auto build_one = [&](VkCommandBuffer cb, bool include_lm_head) {
         rt_.begin_cmd(cb, /*one_time_submit=*/false);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) {
+            rt_.cmd_reset_query_pool(cb, vk_prof_pool_, 0u, 512u);
+            rt_.cmd_write_timestamp(cb, vk_prof_pool_, 0u);
+        }
         rt_.cmd_barrier_transfer_to_compute(cb);
 
         vk_.cmd_hc_broadcast(cb, sc.emb_in.bda, sc.res_hc.bda,
                              static_cast<uint32_t>(cfg.d_model),
                              static_cast<uint32_t>(cfg.hc_count), 1);
         rt_.cmd_barrier_compute(cb);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 1u);
 
         for (int32_t il = 0; il < cfg.n_layers; ++il) {
             record_layer(cb, weights_.layers[il], /*start_pos=*/0, /*batch=*/1,
                          /*use_ctrl_block=*/true, /*is_mtp=*/false, /*is_tree_verify=*/false);
         }
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 2u);
 
         // Tap trunk res_hc [4, 2048] BEFORE final output_hc collapse for native MTP!
         vk_.cmd_copy_f32(cb, sc.res_hc.bda, sc.mtp_h_in.bda, static_cast<uint32_t>(cfg.hc_dim()));
@@ -4273,12 +4335,14 @@ void Qwen4Runner::record_prerecorded_single_cb() {
                        static_cast<uint32_t>(cfg.hc_low_rank),
                        cfg.rms_eps, 1, /*has_inject=*/false);
         rt_.cmd_barrier_compute(cb);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 3u);
 
         if (include_lm_head) {
             vk_.cmd_lm_head_and_argmax(cb, weights_.output, sc, cfg, 1);
         }
 
         rt_.cmd_barrier_host_read(cb);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 4u);
         rt_.end_cmd(cb);
     };
 
@@ -4287,15 +4351,21 @@ void Qwen4Runner::record_prerecorded_single_cb() {
 
     auto build_verify = [&](VkCommandBuffer cb, uint32_t k_nodes) {
         rt_.begin_cmd(cb, /*one_time_submit=*/false);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) {
+            rt_.cmd_reset_query_pool(cb, vk_prof_pool_, 0u, 512u);
+            rt_.cmd_write_timestamp(cb, vk_prof_pool_, 0u);
+        }
         rt_.cmd_barrier_transfer_to_compute(cb);
         vk_.cmd_hc_broadcast(cb, sc.emb_in.bda, sc.res_hc.bda,
                              static_cast<uint32_t>(cfg.d_model),
                              static_cast<uint32_t>(cfg.hc_count), k_nodes);
         rt_.cmd_barrier_compute(cb);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 1u);
         for (int32_t il = 0; il < cfg.n_layers; ++il) {
             record_layer(cb, weights_.layers[il], /*start_pos=*/0, k_nodes,
                          /*use_ctrl_block=*/true, /*is_mtp=*/false, /*is_tree_verify=*/true);
         }
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 2u);
         vk_.cmd_copy_f32(cb, sc.res_hc.bda, sc.mtp_h_in.bda, k_nodes * static_cast<uint32_t>(cfg.hc_dim()));
         vk_.cmd_hc_mix(cb, weights_.output_hc_norm, TensorRef{},
                        weights_.output_hc_down, TensorRef{}, weights_.output_hc_up,
@@ -4304,8 +4374,10 @@ void Qwen4Runner::record_prerecorded_single_cb() {
                        static_cast<uint32_t>(cfg.d_model), static_cast<uint32_t>(cfg.hc_count),
                        static_cast<uint32_t>(cfg.hc_low_rank), cfg.rms_eps, k_nodes, false);
         rt_.cmd_barrier_compute(cb);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 3u);
         vk_.cmd_lm_head_and_argmax(cb, weights_.output, sc, cfg, k_nodes);
         rt_.cmd_barrier_host_read(cb);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(cb, vk_prof_pool_, 4u);
         rt_.end_cmd(cb);
     };
     for (uint32_t k = 2u; k <= static_cast<uint32_t>(kMaxPreRecVerifyK); ++k) {
@@ -4429,6 +4501,10 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
             if (v >= 1 && v <= cfg.n_layers) layers_per_cb = v;
         }
         rt_.begin_cmd(work_cb_, true);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) {
+            rt_.cmd_reset_query_pool(work_cb_, vk_prof_pool_, 0u, 512u);
+            rt_.cmd_write_timestamp(work_cb_, vk_prof_pool_, 0u);
+        }
         rt_.cmd_barrier_transfer_to_compute(work_cb_);
 
         vk_.cmd_hc_broadcast(work_cb_, sc.emb_in.bda, sc.res_hc.bda,
@@ -4543,12 +4619,18 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
                            cfg.rms_eps, 1, /*has_inject=*/false);
             rt_.cmd_barrier_compute(work_cb_);
 
+            if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(work_cb_, vk_prof_pool_, 3u);
             vk_.cmd_lm_head_and_argmax(work_cb_, weights_.output, sc, cfg, 1);
         }
 
         rt_.cmd_barrier_host_read(work_cb_);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) rt_.cmd_write_timestamp(work_cb_, vk_prof_pool_, 4u);
         rt_.end_cmd(work_cb_);
-        rt_.submit_and_wait(work_cb_);
+        const double pre_sub_ms = rt_.submit_and_wait(work_cb_);
+        if (vk_prof_pool_ != VK_NULL_HANDLE && layers_per_cb >= cfg.n_layers && vk_prof_samples_pre_ < 8u) {
+            ++vk_prof_samples_pre_;
+            dump_vk_profile("prefill", static_cast<uint32_t>(chunk), pre_sub_ms, cfg.n_layers);
+        }
         release_pending_slab_pins();
         ple_.wait_prefetch_batch();
         if (rt_.is_device_lost()) return false;
@@ -4681,7 +4763,11 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
     const bool run_full_lm   = compute_full_lmhead && !use_eb_greedy;
 
     if (opts_.use_prerecorded_cb && single_cb_valid_) {
-        rt_.submit_and_wait(run_full_lm ? single_cb_ : single_nolm_cb_);
+        const double sub_ms = rt_.submit_and_wait(run_full_lm ? single_cb_ : single_nolm_cb_);
+        if (vk_prof_pool_ != VK_NULL_HANDLE && vk_prof_samples_b1_ < 8u) {
+            ++vk_prof_samples_b1_;
+            dump_vk_profile("decode", 1u, sub_ms, cfg.n_layers);
+        }
         if (dflash2_.valid() || (active_drafter_ && active_drafter_ != &lookup_drafter_)) {
             rt_.begin_cmd(work_cb_, true);
             rt_.cmd_barrier_transfer_to_compute(work_cb_);
@@ -4699,6 +4785,10 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
         }
     } else {
         rt_.begin_cmd(work_cb_, true);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) {
+            rt_.cmd_reset_query_pool(work_cb_, vk_prof_pool_, 0u, 512u);
+            rt_.cmd_write_timestamp(work_cb_, vk_prof_pool_, 0u);
+        }
         rt_.cmd_barrier_transfer_to_compute(work_cb_);
         vk_.cmd_hc_broadcast(work_cb_, sc.emb_in.bda, sc.res_hc.bda,
                              static_cast<uint32_t>(cfg.d_model), static_cast<uint32_t>(cfg.hc_count), 1);
@@ -4810,6 +4900,10 @@ int32_t Qwen4Runner::forward_single_latent(const float* soft_embed,
         }
     } else {
         rt_.begin_cmd(work_cb_, true);
+        if (vk_prof_pool_ != VK_NULL_HANDLE) {
+            rt_.cmd_reset_query_pool(work_cb_, vk_prof_pool_, 0u, 512u);
+            rt_.cmd_write_timestamp(work_cb_, vk_prof_pool_, 0u);
+        }
         rt_.cmd_barrier_transfer_to_compute(work_cb_);
         vk_.cmd_hc_broadcast(work_cb_, sc.emb_in.bda, sc.res_hc.bda,
                              static_cast<uint32_t>(cfg.d_model), static_cast<uint32_t>(cfg.hc_count), 1);
@@ -4924,7 +5018,11 @@ bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
     high_water_pos_ = std::max(high_water_pos_, start_pos + n_nodes);
     if (opts_.use_prerecorded_cb && single_cb_valid_ && compute_full_lmhead &&
         n_nodes >= 2 && n_nodes <= kMaxPreRecVerifyK) {
-        rt_.submit_and_wait(verify_cb_[n_nodes - 2]);
+        const double sub_ms = rt_.submit_and_wait(verify_cb_[n_nodes - 2]);
+        if (vk_prof_pool_ != VK_NULL_HANDLE && vk_prof_samples_ver_ < 8u) {
+            ++vk_prof_samples_ver_;
+            dump_vk_profile("verify", static_cast<uint32_t>(n_nodes), sub_ms, cfg.n_layers);
+        }
         return !rt_.is_device_lost();
     }
 
