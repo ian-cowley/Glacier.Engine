@@ -1672,6 +1672,10 @@ void Qwen4Runner::destroy() {
         rt_.free_buffer(expert_bda_table_buf_);
         expert_bda_table_buf_ = {};
     }
+    if (expert_hit_counts_buf_.valid()) {
+        rt_.free_buffer(expert_hit_counts_buf_);
+        expert_hit_counts_buf_ = {};
+    }
     gpu_direct_dual_prec_ = false;
     if (!dump_moe_states_path_.empty() && !dump_moe_states_.empty() && weights_.cfg.d_model > 0) {
         std::ofstream ofs(dump_moe_states_path_, std::ios::binary | std::ios::trunc);
@@ -1764,6 +1768,17 @@ void Qwen4Runner::reset() {
     reset_qwen4_state(rt_, scratch_);
     ple_.reset();
     shortlist_.reset_dynamic();
+    // Between-request zero-sync GPU-Direct Tier-0/Tier-1 hot-swap (GPU is idle, updates BDA table in-place!)
+    if (gpu_direct_dual_prec_ && expert_hit_counts_buf_.valid() && expert_hit_counts_buf_.host_ptr &&
+        expert_bda_table_buf_.valid() && expert_bda_table_buf_.host_ptr &&
+        weights_.cfg.n_layers > 0 && weights_.cfg.n_experts > 0) {
+        (void)expert_mgr_.hotswap_gpu_direct_experts(
+            static_cast<uint32_t>(weights_.cfg.n_layers),
+            static_cast<uint32_t>(weights_.cfg.n_experts),
+            static_cast<uint32_t*>(expert_hit_counts_buf_.host_ptr),
+            static_cast<uint64_t*>(expert_bda_table_buf_.host_ptr),
+            /*max_swaps=*/48u);
+    }
     if (dflash2_.valid()) dflash2_.reset();
     lookup_drafter_.reset();
     mtp_drafter_.reset();
@@ -3359,6 +3374,10 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
     }
 
     // 2. Pre-Attention Hyper-Connections mix: res_hc [B, 4, 2048] -> mixed [B, 2048] + inject [B, 4]
+    //    When preceding layer's Post-FFN hc_combine fused this layer's hc_attn_norm into sc.hc_xn, skip Mode 0!
+    const bool prev_fused_attn_norm = !is_mtp && (lw.layer_idx > 0) &&
+                                      !(lw.has_ple && ple_.is_enabled()) &&
+                                      lw.hc_attn_norm.valid();
     vk_.cmd_hc_mix(cb,
                    lw.hc_attn_norm,
                    lw.hc_attn_down_inject,
@@ -3370,7 +3389,8 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                    static_cast<uint32_t>(cfg.d_model),
                    static_cast<uint32_t>(cfg.hc_count),
                    static_cast<uint32_t>(cfg.hc_low_rank),
-                   cfg.rms_eps, batch, /*has_inject=*/true);
+                   cfg.rms_eps, batch, /*has_inject=*/true,
+                   /*xn_already_ready=*/prev_fused_attn_norm);
     rt_.cmd_barrier_compute(cb);
     if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 1u);
 
@@ -3473,25 +3493,28 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         rt_.cmd_barrier_compute(cb);
     }
 
-    // 4. Post-Attention Hyper-Connections combine
+    // 4. Post-Attention Hyper-Connections combine (+ fused Pre-FFN RMSNorm when full batch enters FFN!)
     if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 2u);
-    vk_.cmd_hc_combine(cb, sc.res_hc.bda, sc.proj_out.bda, sc.hc_lo_inj.bda,
-                       static_cast<uint32_t>(cfg.hc_low_rank),
-                       static_cast<uint32_t>(cfg.hc_low_rank + cfg.hc_count),
-                       static_cast<uint32_t>(cfg.d_model),
-                       static_cast<uint32_t>(cfg.hc_count),
-                       batch);
-    rt_.cmd_barrier_compute(cb);
-
-    if (skip_ffn) {
-        return;
-    }
-
     const uint32_t eff_ffn_tail = (ffn_tail_tokens > 0u) ? ffn_tail_tokens : (ffn_last_token_only ? 1u : 0u);
     const uint32_t ffn_batch = (eff_ffn_tail > 0u && eff_ffn_tail < batch) ? eff_ffn_tail : batch;
     const uint64_t ffn_res_bda = (ffn_batch < batch)
         ? (sc.res_hc.bda + static_cast<uint64_t>(batch - ffn_batch) * static_cast<uint64_t>(cfg.hc_dim()) * sizeof(float))
         : sc.res_hc.bda;
+    const bool fuse_post_attn_norm = !skip_ffn && (ffn_batch == batch) && lw.hc_ffn_norm.valid();
+    vk_.cmd_hc_combine(cb, sc.res_hc.bda, sc.proj_out.bda, sc.hc_lo_inj.bda,
+                       static_cast<uint32_t>(cfg.hc_low_rank),
+                       static_cast<uint32_t>(cfg.hc_low_rank + cfg.hc_count),
+                       static_cast<uint32_t>(cfg.d_model),
+                       static_cast<uint32_t>(cfg.hc_count),
+                       batch,
+                       fuse_post_attn_norm ? lw.hc_ffn_norm.bda : 0ul,
+                       fuse_post_attn_norm ? sc.hc_xn.bda : 0ul,
+                       cfg.rms_eps);
+    rt_.cmd_barrier_compute(cb);
+
+    if (skip_ffn) {
+        return;
+    }
 
     // 5. Pre-FFN Hyper-Connections mix
     vk_.cmd_hc_mix(cb,
@@ -3505,7 +3528,8 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                    static_cast<uint32_t>(cfg.d_model),
                    static_cast<uint32_t>(cfg.hc_count),
                    static_cast<uint32_t>(cfg.hc_low_rank),
-                   cfg.rms_eps, ffn_batch, /*has_inject=*/true);
+                   cfg.rms_eps, ffn_batch, /*has_inject=*/true,
+                   /*xn_already_ready=*/fuse_post_attn_norm);
     rt_.cmd_barrier_compute(cb);
 
     if (hadamard_moe_in_ && !is_mtp) {
@@ -4244,13 +4268,20 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
         rt_.cmd_barrier_compute(cb);
     }
 
-    // 7. Post-FFN Hyper-Connections combine
+    // 7. Post-FFN Hyper-Connections combine (+ fused next-layer Pre-Attn RMSNorm when eligible!)
+    const bool fuse_next_attn_norm = !is_mtp && (ffn_batch == batch) &&
+                                     (lw.layer_idx >= 0) && (lw.layer_idx + 1 < cfg.n_layers) &&
+                                     !(weights_.layers[static_cast<size_t>(lw.layer_idx + 1)].has_ple && ple_.is_enabled()) &&
+                                     weights_.layers[static_cast<size_t>(lw.layer_idx + 1)].hc_attn_norm.valid();
     vk_.cmd_hc_combine(cb, ffn_res_bda, sc.proj_out.bda, sc.hc_lo_inj.bda,
                        static_cast<uint32_t>(cfg.hc_low_rank),
                        static_cast<uint32_t>(cfg.hc_low_rank + cfg.hc_count),
                        static_cast<uint32_t>(cfg.d_model),
                        static_cast<uint32_t>(cfg.hc_count),
-                       ffn_batch);
+                       ffn_batch,
+                       fuse_next_attn_norm ? weights_.layers[static_cast<size_t>(lw.layer_idx + 1)].hc_attn_norm.bda : 0ul,
+                       fuse_next_attn_norm ? sc.hc_xn.bda : 0ul,
+                       cfg.rms_eps);
     rt_.cmd_barrier_compute(cb);
     if (prof_this) rt_.cmd_write_timestamp(cb, vk_prof_pool_, pq_base + 6u);
 #endif
@@ -6782,6 +6813,11 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
                                                        bda_table, &t0_cnt, &t1_cnt)) {
                 const size_t tbytes = bda_table.size() * sizeof(uint64_t);
                 expert_bda_table_buf_ = rt_.alloc_buffer(tbytes, /*host_cached=*/false, /*device_only=*/false);
+                const size_t hbytes = bda_table.size() * sizeof(uint32_t);
+                expert_hit_counts_buf_ = rt_.alloc_buffer(hbytes, /*host_cached=*/false, /*device_only=*/false);
+                if (expert_hit_counts_buf_.valid() && expert_hit_counts_buf_.host_ptr) {
+                    std::memset(expert_hit_counts_buf_.host_ptr, 0, hbytes);
+                }
                 if (expert_bda_table_buf_.valid() && expert_bda_table_buf_.host_ptr) {
                     std::memcpy(expert_bda_table_buf_.host_ptr, bda_table.data(), tbytes);
                     for (int32_t il = 0; il < n_layers; ++il) {
@@ -6789,14 +6825,20 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
                         const auto& view = cpu_moe_views_[static_cast<size_t>(il)];
                         lw.dual_prec_bda_table = expert_bda_table_buf_.bda +
                             static_cast<uint64_t>(il) * static_cast<uint64_t>(n_exp) * sizeof(uint64_t);
+                        lw.dual_prec_hits_bda = (expert_hit_counts_buf_.valid() && expert_hit_counts_buf_.host_ptr)
+                            ? (expert_hit_counts_buf_.bda +
+                               static_cast<uint64_t>(il) * static_cast<uint64_t>(n_exp) * sizeof(uint32_t))
+                            : 0ul;
                         lw.slab_up_off   = static_cast<uint32_t>(view.slab_up_off);
                         lw.slab_down_off = static_cast<uint32_t>(view.slab_down_off);
                     }
                     gpu_direct_dual_prec_ = true;
                     std::fprintf(stderr,
                                  "[strix-direct] Zero-CPU-Sync GPU-Direct Dual-Precision ACTIVE: "
-                                 "table=%.1f KiB (Tier0-VRAM=%u, Tier1-PCIe-BDA=%u, 0 per-layer WDDM syncs!)\n",
-                                 static_cast<double>(tbytes) / 1024.0, t0_cnt, t1_cnt);
+                                 "table=%.1f KiB hits=%.1f KiB (Tier0-VRAM=%u, Tier1-PCIe-BDA=%u, 0 per-layer WDDM syncs, between-req hot-swap=ON!)\n",
+                                 static_cast<double>(tbytes) / 1024.0,
+                                 expert_hit_counts_buf_.valid() ? (static_cast<double>(hbytes) / 1024.0) : 0.0,
+                                 t0_cnt, t1_cnt);
                 }
             }
         }

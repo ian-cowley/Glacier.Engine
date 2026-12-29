@@ -1,0 +1,181 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Coalesced High-Bandwidth Small-Batch Cooperative Matrix LM Head (16x64x128) for Q8_0 x Direct FP32 X.
+// Designed for multi-token speculative verify LM head (B=2..16, V=248320, K=2048, K % 128 == 0):
+//   - 4 Wave32 subgroups (128 threads), 100% active: each subgroup computes one 16x16 FP32-accumulated tile
+//     covering 16 vocab rows -> 64 rows/WG = exact match for 3,880 LM chunk-extrema workgroups!
+//   - BK = 128 (4 consecutive Q8_0 blocks = 136 contiguous bytes/row): 8 consecutive threads cooperatively
+//     load 1 full row (136 B = ~1 DRAM cache line -> 8x better coalescing than 1 thread/row, 4x fewer barriers!).
+//   - Exact FP16 Tensor Core precision (zero INT8 activation quantization noise on 248K logits).
+//   - Fused epilogue: coopMatStore directly into shared sLog[16*64], emits coalesced 256-byte PCIe burst writes
+//     to host-visible sc.logits, AND computes per-64-row chunk extrema (eliminating 5 MB PCIe readback argmax!).
+// Dispatch: gx = (N + 63) / 64, gy = 1, gz = 1, local_size_x = 128 (requiredSubgroupSize = 32).
+#define BM 16u
+#define BN 64u
+#define BK 128u
+#define HPITCH 136u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t logits_addr;
+    uint64_t chunk_vals_addr;
+    uint64_t chunk_ids_addr;
+    uint64_t out_ids_addr;
+    uint64_t out_vals_addr;
+    uint K;         // multiple of 128
+    uint N;
+    uint B;         // 1..16
+    uint n_chunks;
+} pc;
+
+shared float16_t sX[BM * HPITCH]; // 4,352 B
+shared float16_t sW[BN * HPITCH]; // 17,408 B
+shared float     sLog[BM * BN];   // 4,096 B
+shared float     sRedV[BM][2];    // 128 B
+shared uint      sRedI[BM][2];    // 128 B (26.1 KiB total -> 3 WGs/SM on SM86)
+
+void main() {
+    uint chunkId = gl_WorkGroupID.x;
+    uint rowBase = chunkId * BN;
+    if (rowBase >= pc.N || pc.B == 0u) return;
+
+    uint t    = gl_LocalInvocationID.x;  // 0..127
+    uint sg   = gl_SubgroupID;           // 0..3
+    uint lane = gl_SubgroupInvocationID; // 0..31
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint k4   = pc.K >> 2;
+    uint nb32 = pc.K >> 5;
+    uint64_t rowStrideBytes = uint64_t(nb32) * 34ul;
+
+    // X load mapping: 32 consecutive threads load 128 consecutive floats (512 B) of 1 token row!
+    uint xRow0 = t >> 5;  // 0..3
+    uint xCol4 = t & 31u; // 0..31
+    Vec4Buf X4 = Vec4Buf(pc.x_addr);
+
+    // Zero unused padded sX rows (br >= pc.B) ONCE before the K-loop
+    [[unroll]] for (uint rIt = 0u; rIt < 4u; ++rIt) {
+        uint br = rIt * 4u + xRow0;
+        if (br >= pc.B) {
+            uint xDst = br * HPITCH + xCol4 * 4u;
+            sX[xDst + 0u] = float16_t(0.0);
+            sX[xDst + 1u] = float16_t(0.0);
+            sX[xDst + 2u] = float16_t(0.0);
+            sX[xDst + 3u] = float16_t(0.0);
+        }
+    }
+
+    // W load mapping: 8 consecutive threads load 4 consecutive Q8_0 blocks (136 contiguous bytes) of 1 row!
+    uint rOff     = t >> 3;        // 0..15 (16 rows per iteration -> 4 iters = 64 rows)
+    uint blkInRow = (t >> 1) & 3u; // 0..3
+    uint halfBlk  = t & 1u;        // 0..1 (16 elems/thread)
+    uint wColOff  = blkInRow * 32u + halfBlk * 16u;
+
+    for (uint kBase = 0u; kBase < pc.K; kBase += BK) {
+        uint k4Off = (kBase >> 2) + xCol4;
+        [[unroll]] for (uint rIt = 0u; rIt < 4u; ++rIt) {
+            uint br = rIt * 4u + xRow0;
+            if (br < pc.B) {
+                vec4 v = X4.d[br * k4 + k4Off];
+                uint xDst = br * HPITCH + xCol4 * 4u;
+                sX[xDst + 0u] = float16_t(v.x);
+                sX[xDst + 1u] = float16_t(v.y);
+                sX[xDst + 2u] = float16_t(v.z);
+                sX[xDst + 3u] = float16_t(v.w);
+            }
+        }
+
+        uint bo = ((kBase >> 5) + blkInRow) * 17u;
+        uint qBase = bo + 1u + halfBlk * 8u;
+        [[unroll]] for (uint rIt = 0u; rIt < 4u; ++rIt) {
+            uint rLoc = rIt * 16u + rOff;
+            uint row  = rowBase + rLoc;
+            uint wDst = rLoc * HPITCH + wColOff;
+            if (row < pc.N) {
+                uint64_t rAddr = pc.w_addr + uint64_t(row) * rowStrideBytes;
+                float wd = unpackHalf2x16(uint(U16Buf(rAddr).d[bo])).x;
+                u16vec4 qv0 = U16x4Buf(rAddr + uint64_t(qBase + 0u) * 2ul).d[0];
+                u16vec4 qv1 = U16x4Buf(rAddr + uint64_t(qBase + 4u) * 2ul).d[0];
+                uint16_t qa[8] = {qv0.x, qv0.y, qv0.z, qv0.w, qv1.x, qv1.y, qv1.z, qv1.w};
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    int u = int(uint(qa[j]));
+                    sW[wDst + j * 2u + 0u] = float16_t(float(bitfieldExtract(u, 0, 8)) * wd);
+                    sW[wDst + j * 2u + 1u] = float16_t(float(bitfieldExtract(u, 8, 8)) * wd);
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 16u; ++j) sW[wDst + j] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        uint wSgBase = (sg * 16u) * HPITCH;
+        [[unroll]] for (uint ks = 0u; ks < BK; ks += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, sX, ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, sW, wSgBase + ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            c = coopMatMulAdd(a, b, c);
+        }
+        barrier();
+    }
+
+    // Store all 4 subgroups' 16x16 tiles directly into contiguous sLog[16][64]
+    coopMatStore(c, sLog, sg * 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    F32Buf LOG = F32Buf(pc.logits_addr);
+    if (sg < 2u) {
+        uint gRow = rowBase + t;
+        bool validRow = (gRow < pc.N);
+        for (uint bi = 0u; bi < pc.B; ++bi) {
+            float v = validRow ? sLog[bi * BN + t] : -3.402823466e+38;
+            if (validRow) {
+                LOG.d[bi * pc.N + gRow] = v;
+            }
+            if (pc.chunk_vals_addr != 0ul) {
+                uint id = validRow ? gRow : 0xFFFFFFFFu;
+                float wMax = subgroupMax(v);
+                uint  wIdx = subgroupMin((v == wMax) ? id : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    sRedV[bi][sg] = wMax;
+                    sRedI[bi][sg] = wIdx;
+                }
+            }
+        }
+    }
+
+    if (pc.chunk_vals_addr != 0ul) {
+        barrier();
+        if (t < pc.B) {
+            float gV = sRedV[t][0];
+            uint  gI = sRedI[t][0];
+            if (sRedV[t][1] > gV || (sRedV[t][1] == gV && sRedI[t][1] < gI)) {
+                gV = sRedV[t][1];
+                gI = sRedI[t][1];
+            }
+            F32Buf CVAL = F32Buf(pc.chunk_vals_addr);
+            U32Buf CIDX = U32Buf(pc.chunk_ids_addr);
+            CVAL.d[t * pc.n_chunks + chunkId] = gV;
+            CIDX.d[t * pc.n_chunks + chunkId] = gI;
+        }
+    }
+}

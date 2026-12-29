@@ -119,13 +119,34 @@ void main() {
     } else if (pc.mode == 1u) {
         // Scale by 1/hc on ALL elements [0..stride-1], SiLU on [0..low_rank-1].
         // If b_addr != 0, also pack contiguous lo[b, 0..low_rank-1] into b_addr for batch > 1!
+        // Fast fused Q8_1 path: when d_addr != 0 && e_addr != 0 && low_rank == 256 (gx = batch, 256 threads/WG),
+        // also emits Q8_1(lo) directly into d_addr/e_addr -> eliminates 80 quantize_q8_1 dispatches & barriers!
         uint stride = pc.p0;
         uint low_rank = pc.p1;
+        F32Buf U = F32Buf(pc.a_addr);
+        if (pc.d_addr != 0ul && pc.e_addr != 0ul && low_rank == 256u) {
+            uint b = gl_WorkGroupID.x;
+            if (b >= pc.p2) return;
+            uint base = b * stride;
+            float v = U.d[base + t] * pc.eps;
+            v = v / (1.0 + exp(-v));
+            U.d[base + t] = v;
+            if (pc.b_addr != 0ul) {
+                F32Buf(pc.b_addr).d[b * 256u + t] = v;
+            }
+            emitQ8BlockWave32(v, b * 8u + gl_SubgroupID, gl_SubgroupInvocationID,
+                              U32OutBuf(pc.d_addr), Vec2OutBuf(pc.e_addr));
+            uint rem = stride - 256u;
+            if (t < rem) {
+                uint idx = base + 256u + t;
+                U.d[idx] = U.d[idx] * pc.eps;
+            }
+            return;
+        }
         uint total = pc.p2 * stride;
         if (gid >= total) return;
         uint b = gid / stride;
         uint col = gid % stride;
-        F32Buf U = F32Buf(pc.a_addr);
         float v = U.d[gid] * pc.eps; // pc.eps holds 1.0 / hc
         if (col < low_rank) {
             v = v / (1.0 + exp(-v));

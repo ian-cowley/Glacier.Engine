@@ -503,6 +503,7 @@ private:
     EoraSharedAFactors     eora_shared_a_{};
     VkBufferRef            eora_shared_a_buf_{};
     VkBufferRef            expert_bda_table_buf_{};
+    VkBufferRef            expert_hit_counts_buf_{};
     bool                   gpu_direct_dual_prec_ = false;
     VkQueryPool            vk_prof_pool_         = VK_NULL_HANDLE;
     uint32_t               vk_prof_samples_b1_   = 0u;

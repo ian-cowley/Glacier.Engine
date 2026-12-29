@@ -103,14 +103,17 @@ struct PcHcCombine {
     uint64_t res_hc_addr;
     uint64_t block_out_addr;
     uint64_t lo_inj_addr;
+    uint64_t w_norm_addr;
+    uint64_t xn_addr;
     uint32_t inj_offset;
     uint32_t lo_inj_stride;
     uint32_t d_model;
     uint32_t hc;
     uint32_t batch;
+    float    eps;
     uint32_t _pad;
 };
-static_assert(sizeof(PcHcCombine) == 48);
+static_assert(sizeof(PcHcCombine) == 72);
 
 struct PcPleInject {
     uint64_t a_addr;
@@ -416,6 +419,8 @@ struct VkKernelDispatch::Impl {
     VkComputePipeline gemv_q_dp4a_b8[5];
     VkComputePipeline gemm_dp4a_q[5];
     VkComputePipeline gemm_wmma_q[5];
+    VkComputePipeline gemm_wmma_q8_0_n16;
+    VkComputePipeline gemm_wmma_q8_0_b16;
     VkComputePipeline gemv_q2_k[4]; // MAX_B = 1, 3, 5, 8 (DP4A Q2_K x Q8_1)
 
     // Recording-time Q8_1 cache to avoid redundant quantize_q8_1 & barriers across concurrent projections
@@ -485,7 +490,7 @@ struct VkKernelDispatch::Impl {
 
     VkComputePipeline lm_head_shortlist;
     VkComputePipeline lm_head_indexed[5];
-    VkComputePipeline lm_head_extrema_s1[2][4]; // [0=Q6_K, 1=Q8_0][MAX_B: 1,3,5,8]
+    VkComputePipeline lm_head_extrema_s1[2][4];      // [0=Q6_K, 1=Q8_0][MAX_B: 1,3,5,8] Direct FP32
     VkComputePipeline lm_head_extrema_s2;
     VkComputePipeline argmax;
     VkComputePipeline fwht;
@@ -705,6 +710,8 @@ struct VkKernelDispatch::Impl {
             d(lm_head_extrema_s1[0][b]);
             d(lm_head_extrema_s1[1][b]);
         }
+        d(gemm_wmma_q8_0_n16);
+        d(gemm_wmma_q8_0_b16);
         d(lm_head_extrema_s2);
         d(gemv_bf16_b1); d(gemv_bf16_b3); d(gemv_bf16_b5); d(gemv_bf16_b8); d(gemm_wmma_bf16);
         d(gemv_f32_b1);  d(gemv_f32_b3);  d(gemv_f32_b5);  d(gemv_f32_b8);  d(gemm_wmma_f32);
@@ -779,6 +786,11 @@ bool VkKernelDispatch::init(VkRuntime* rt, const std::string& shader_dir, std::s
         if (rt->caps().has_coop_matrix_f16) {
             std::vector<VkSpecEntry> sw = (q == 4u) ? std::vector<VkSpecEntry>{{0, 1u}} : std::vector<VkSpecEntry>{};
             if (!I.load_pipe(I.gemm_wmma_q[q], wmma_names[q], sizeof(PcGemvQ), sg, sw, err)) return false;
+            if (q == 3u) {
+                std::string n16_err, b16_err;
+                (void)I.load_pipe(I.gemm_wmma_q8_0_n16, "gemm_wmma_q8_0_n16", sizeof(PcGemvQ), sg, {}, &n16_err);
+                (void)I.load_pipe(I.gemm_wmma_q8_0_b16, "gemm_wmma_q8_0_b16", sizeof(PcLmExtrema), sg, {}, &b16_err);
+            }
         }
         if (!I.load_pipe(I.moe_down_grp[0][q], I.moe_down_shader(), sizeof(PcMoeDown), sg, {{0, q}, {1, 1u}, {2, 3u}, {3, 3u}, {4, 1u}}, err)) return false;
         if (!I.load_pipe(I.moe_down_grp[1][q], I.moe_down_shader(), sizeof(PcMoeDown), sg, {{0, q}, {1, 1u}, {2, 5u}, {3, 3u}, {4, 1u}}, err)) return false;
@@ -946,6 +958,16 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
         const bool discrete_dp4a = (!rt->caps().is_unified_memory && rt->caps().has_dp4a);
         const bool q8_dp4a_ok = rt->caps().has_dp4a &&
                                 (discrete_dp4a || batch >= 2u);
+        // On discrete GPUs, narrow/tall Q8_0 prefill projections (e.g. hc_down_inject [8192->260]) only get 3-12 WGs
+        // with 64x128 WMMA; use our 16x16x128 split-K WMMA (17-272 WGs, 0 K-loop barriers!) for B >= 16.
+        // Strictly keep B < 16 decode/verify on exact Direct FP32 gemv_q8_0 to preserve max=14.0 res_hc outliers!
+        if (!rt->caps().is_unified_memory && qt == 3u && (x_f32_bda != 0ul) &&
+            batch >= 16u && N <= 512u && K >= 4096u && ((K & 127u) == 0u) &&
+            impl_->gemm_wmma_q8_0_n16.valid()) {
+            PcGemvQ pc{w.bda, x_f32_bda, 0ul, y_f32_bda, K, N, batch, 0u};
+            rt->cmd_dispatch(cb, impl_->gemm_wmma_q8_0_n16, &pc, sizeof(pc), (batch + 15u) >> 4, (N + 15u) >> 4, 1u);
+            return;
+        }
         // On discrete NVIDIA GPUs with hardware IDP4A (and RADV Wave32 for B>=2 verify), gemv_q_dp4a[Q8_0] reads Q8_0
         // directly in registers without BM=64 zero-padding or LDS FP16 dequant!
         const bool use_wmma_small_b = (x_f32_bda != 0ul) && (batch >= 6u) && (N >= 1024u) && (qt != 2u) &&
@@ -1178,12 +1200,12 @@ void VkKernelDispatch::cmd_hc_mix(VkCommandBuffer cb,
                                   uint64_t res_hc_bda, uint64_t xn_bda, uint64_t lo_inj_bda, uint64_t up_bda,
                                   uint64_t q8_q_bda, uint64_t q8_ds_bda, uint64_t mixed_out_bda,
                                   uint32_t d_model, uint32_t hc, uint32_t low_rank, float eps,
-                                  uint32_t batch, bool has_inject) {
+                                  uint32_t batch, bool has_inject, bool xn_already_ready) {
     impl_->invalidate_q8();
     auto* rt = impl_->rt;
 
-    // 1. Per-stream RMSNorm: R[b, c, d] -> xn[b, c, d]
-    {
+    // 1. Per-stream RMSNorm: R[b, c, d] -> xn[b, c, d] (skipped when fused into preceding hc_combine!)
+    if (!xn_already_ready) {
         PcHcMix pc{};
         pc.a_addr = res_hc_bda;
         pc.b_addr = w_norm.bda;
@@ -1210,20 +1232,32 @@ void VkKernelDispatch::cmd_hc_mix(VkCommandBuffer cb,
     rt->cmd_barrier_compute(cb);
 
     // 3. Apply 1/hc scale to BOTH lo and inject + SiLU on lo; pack contiguous lo into mixed_out_bda if batch > 1 && stride != low_rank
+    //    Fuse Q8_1(lo) quantization when low_rank == 256 and w_up will consume Q8_1 (eliminates 80 dispatches + 80 barriers!).
     const bool need_pack = (batch > 1u && stride != low_rank);
     const uint64_t lo_contig_bda = need_pack ? mixed_out_bda : lo_inj_bda;
+    const bool fuse_lo_q8 = rt->caps().has_dp4a && (low_rank == 256u) && (stride >= 256u) &&
+                            (q8_q_bda != 0ul) && (q8_ds_bda != 0ul) && (batch < 16u);
     {
         PcHcMix pc{};
         pc.a_addr = lo_inj_bda;
         pc.b_addr = need_pack ? mixed_out_bda : 0ul;
+        pc.d_addr = fuse_lo_q8 ? q8_q_bda  : 0ul;
+        pc.e_addr = fuse_lo_q8 ? q8_ds_bda : 0ul;
         pc.mode = 1u;
         pc.p0 = stride;
         pc.p1 = low_rank;
         pc.p2 = batch;
         pc.eps = 1.0f / float(hc);
-        uint32_t total = batch * stride;
-        rt->cmd_dispatch(cb, impl_->hc_mix, &pc, sizeof(pc), (total + 255u) >> 8);
+        uint32_t gx = fuse_lo_q8 ? batch : ((batch * stride + 255u) >> 8);
+        rt->cmd_dispatch(cb, impl_->hc_mix, &pc, sizeof(pc), gx);
         rt->cmd_barrier_compute(cb);
+    }
+    if (fuse_lo_q8) {
+        impl_->q8_cb    = cb;
+        impl_->q8_src   = lo_contig_bda;
+        impl_->q8_dst_q = q8_q_bda;
+        impl_->q8_k     = low_rank;
+        impl_->q8_b     = batch;
     }
 
     // 4. Up projection: lo = SiLU(0.25 * down) [batch, 256] -> up [batch, 8192]
@@ -1262,12 +1296,17 @@ void VkKernelDispatch::cmd_hc_mix(VkCommandBuffer cb,
 void VkKernelDispatch::cmd_hc_combine(VkCommandBuffer cb, uint64_t res_hc_bda, uint64_t block_out_bda,
                                       uint64_t lo_inj_bda, uint32_t inj_offset_floats,
                                       uint32_t lo_inj_stride_floats, uint32_t d_model,
-                                      uint32_t hc, uint32_t batch) {
+                                      uint32_t hc, uint32_t batch,
+                                      uint64_t next_w_norm_bda, uint64_t xn_bda, float rms_eps) {
     impl_->invalidate_q8();
-    PcHcCombine pc{res_hc_bda, block_out_bda, lo_inj_bda, inj_offset_floats,
-                   lo_inj_stride_floats, d_model, hc, batch, 0u};
-    uint32_t total = batch * hc * d_model;
-    impl_->rt->cmd_dispatch(cb, impl_->hc_combine, &pc, sizeof(pc), (total + 255u) >> 8);
+    const bool fused_norm = (next_w_norm_bda != 0ul && xn_bda != 0ul);
+    PcHcCombine pc{res_hc_bda, block_out_bda, lo_inj_bda,
+                   fused_norm ? next_w_norm_bda : 0ul,
+                   fused_norm ? xn_bda : 0ul,
+                   inj_offset_floats, lo_inj_stride_floats,
+                   d_model, hc, batch, rms_eps, 0u};
+    uint32_t gx = fused_norm ? (batch * hc) : ((batch * hc * d_model + 255u) >> 8);
+    impl_->rt->cmd_dispatch(cb, impl_->hc_combine, &pc, sizeof(pc), gx);
 }
 
 void VkKernelDispatch::cmd_rank1_steer(VkCommandBuffer cb, uint64_t y_bda, uint64_t v_bda,
@@ -1731,6 +1770,7 @@ void VkKernelDispatch::cmd_moe_router(VkCommandBuffer cb, const Qwen4LayerWeight
         pc.e_addr         = sc.mixed.bda;
         pc.f_addr         = lw.ffn_gate_inp_shexp.bda;
         pc.g_addr         = sc.shared_gate.bda;
+        pc.h_addr         = lw.dual_prec_hits_bda;
         pc.mode           = 0u;
         pc.batch          = batch;
         pc.d_model        = D;
@@ -2570,22 +2610,30 @@ void VkKernelDispatch::cmd_lm_head_and_argmax(VkCommandBuffer cb, const TensorRe
     auto* rt = impl_->rt;
     const uint32_t qt = ggml_to_qtype(output_w.type);
     const uint32_t D = static_cast<uint32_t>(cfg.d_model);
+    const uint32_t n_chunks = (uint32_t(cfg.vocab_size) + 63u) >> 6;
+    // On discrete NVIDIA GPUs for multi-token verify (B=2..16) on Q8_0 LM head, use coalesced 16x64x128
+    // FP16 Tensor Core WMMA with fused 256-byte PCIe bursts + chunk extrema (exact FP16 precision, 0 PCIe readback!).
+    // Keep B=1 strictly Direct FP32 (1.64 ms) and keep UMA untouched on Direct FP32 lm_head_extrema.
     const bool k_ok_wmma = (qt == 3u) ? ((D & 31u) == 0u) : ((D & 255u) == 0u);
-    // For discrete NVIDIA multi-token speculative verify (B >= 2), FP16 Tensor Core WMMA reads the 540 MB
-    // LM head ONCE across all tokens (~5.8 ms vs 16.5 ms scalar FP32 on SM86) while keeping UMA on lm_head_extrema.
-    if (!rt->caps().is_unified_memory && batch >= 2u && qt < 5u && impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
-        PcGemvQ pc{output_w.bda, sc.final_hidden.bda, 0ul, sc.logits.bda, D, static_cast<uint32_t>(cfg.vocab_size), batch, 0u};
-        rt->cmd_dispatch(cb, impl_->gemm_wmma_q[qt], &pc, sizeof(pc),
-                         (batch + 63u) >> 6, (static_cast<uint32_t>(cfg.vocab_size) + 127u) >> 7, 1u);
+    if (!rt->caps().is_unified_memory && batch >= 2u && qt == 3u && batch <= 16u &&
+        (D & 127u) == 0u && impl_->gemm_wmma_q8_0_b16.valid() &&
+        n_chunks <= 4096u && sc.lm_extrema_ids.valid() && sc.lm_extrema_vals.valid()) {
+        PcLmExtrema pc{
+            output_w.bda, sc.final_hidden.bda, sc.logits.bda,
+            sc.lm_extrema_vals.bda, sc.lm_extrema_ids.bda,
+            sc.argmax_out.bda, sc.argmax_val.bda,
+            D, uint32_t(cfg.vocab_size), batch, n_chunks
+        };
+        rt->cmd_dispatch(cb, impl_->gemm_wmma_q8_0_b16, &pc, sizeof(pc), n_chunks);
         rt->cmd_barrier_compute(cb);
-        cmd_argmax(cb, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), batch,
-                   sc.argmax_out.bda, sc.argmax_val.bda);
+        rt->cmd_dispatch(cb, impl_->lm_head_extrema_s2, &pc, sizeof(pc), batch);
         return;
     }
-    const uint32_t n_chunks = (uint32_t(cfg.vocab_size) + 63u) >> 6;
+    // Prefer software-pipelined bit-exact FP32 lm_head_extrema (with coalesced sLog[8][64] PCIe bursts!)
+    // for B=1 (1.64 ms) and UMA multi-token verify.
     if (impl_->use_lmhead_extrema && (qt == 2u || qt == 3u) &&
-        batch >= 1u && batch <= uint32_t(cfg.max_verify_k) &&
-        (uint32_t(cfg.d_model) & 255u) == 0u &&
+        batch >= 1u && batch <= std::min<uint32_t>(8u, uint32_t(cfg.max_verify_k)) &&
+        (D & 255u) == 0u &&
         n_chunks <= 4096u && sc.lm_extrema_ids.valid() && sc.lm_extrema_vals.valid()) {
         const uint32_t qidx = (qt == 2u) ? 0u : 1u;
         const uint32_t bidx = (batch == 1u) ? 0u : ((batch <= 3u) ? 1u : ((batch <= 5u) ? 2u : 3u));
@@ -2593,11 +2641,20 @@ void VkKernelDispatch::cmd_lm_head_and_argmax(VkCommandBuffer cb, const TensorRe
             output_w.bda, sc.final_hidden.bda, sc.logits.bda,
             sc.lm_extrema_vals.bda, sc.lm_extrema_ids.bda,
             sc.argmax_out.bda, sc.argmax_val.bda,
-            uint32_t(cfg.d_model), uint32_t(cfg.vocab_size), batch, n_chunks
+            D, uint32_t(cfg.vocab_size), batch, n_chunks
         };
         rt->cmd_dispatch(cb, impl_->lm_head_extrema_s1[qidx][bidx], &pc, sizeof(pc), n_chunks);
         rt->cmd_barrier_compute(cb);
         rt->cmd_dispatch(cb, impl_->lm_head_extrema_s2, &pc, sizeof(pc), batch);
+        return;
+    }
+    if (!rt->caps().is_unified_memory && batch >= 2u && qt < 5u && impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
+        PcGemvQ pc{output_w.bda, sc.final_hidden.bda, 0ul, sc.logits.bda, D, static_cast<uint32_t>(cfg.vocab_size), batch, 0u};
+        rt->cmd_dispatch(cb, impl_->gemm_wmma_q[qt], &pc, sizeof(pc),
+                         (batch + 63u) >> 6, (static_cast<uint32_t>(cfg.vocab_size) + 127u) >> 7, 1u);
+        rt->cmd_barrier_compute(cb);
+        cmd_argmax(cb, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), batch,
+                   sc.argmax_out.bda, sc.argmax_val.bda);
         return;
     }
     cmd_lm_head_full(cb, output_w, sc, cfg, batch);

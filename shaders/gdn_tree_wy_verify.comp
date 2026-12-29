@@ -65,7 +65,9 @@ shared vec4  sK[16][32];
 shared float sKK[16][16];
 shared float sKQ[16][16];
 shared float sGamma[16];
+shared float sInvGamma[16];
 shared int   sParent[16];
+shared float sU[4][16]; // Per-subgroup WY vector in LDS (eliminates float u[16] dynamic local-memory spill!)
 
 void main() {
     uint sg = gl_SubgroupID;
@@ -111,6 +113,7 @@ void main() {
                 float dec = BA.d[t * 64u + 32u + h];
                 float g = (p < 0 || uint(p) >= t) ? dec : (sGamma[uint(p)] * dec);
                 sGamma[t] = g;
+                sInvGamma[t] = 1.0 / max(g, 1e-30);
                 if ((gl_WorkGroupID.x & 31u) == 0u) TG.d[t * 32u + h] = g;
             }
         }
@@ -138,31 +141,29 @@ void main() {
         }
         barrier();
 
-        float u[16];
         for (uint t = 0u; t < K; t++) {
             float At = subgroupAdd(dot(s0, sK[t][lane]));
             float Bt = subgroupAdd(dot(s0, sQ[t][lane]));
-            float vh = CONVF.d[t * 8192u + 4096u + h * 128u + i];
-            float beta = BA.d[t * 64u + h];
-            float gt = sGamma[t];
-
-            float acc_u = 0.0;
-            float acc_o = 0.0;
-            int anc = sParent[t];
-            for (uint step = 0u; step < 16u && anc >= 0; ++step) {
-                uint j = uint(anc);
-                if (j >= t) break;
-                float ratio = gt / max(sGamma[j], 1e-30);
-                float ru = ratio * u[j];
-                acc_u = fma(ru, sKK[j][t], acc_u);
-                acc_o = fma(ru, sKQ[j][t], acc_o);
-                anc = sParent[j];
-            }
-            float ut = beta * (vh - gt * At - acc_u);
-            u[t] = ut;
-            float ot = (gt * Bt + acc_o + sKQ[t][t] * ut) * INV_SQRT_128;
-
             if (lane == 0u) {
+                float vh = CONVF.d[t * 8192u + 4096u + h * 128u + i];
+                float beta = BA.d[t * 64u + h];
+                float gt = sGamma[t];
+
+                float acc_u = 0.0;
+                float acc_o = 0.0;
+                int anc = sParent[t];
+                for (uint step = 0u; step < 16u && anc >= 0; ++step) {
+                    uint j = uint(anc);
+                    if (j >= t) break;
+                    float ru = gt * sInvGamma[j] * sU[sg][j];
+                    acc_u = fma(ru, sKK[j][t], acc_u);
+                    acc_o = fma(ru, sKQ[j][t], acc_o);
+                    anc = sParent[j];
+                }
+                float ut = beta * (vh - gt * At - acc_u);
+                sU[sg][t] = ut;
+                float ot = (gt * Bt + acc_o + sKQ[t][t] * ut) * INV_SQRT_128;
+
                 Y.d[t * 4096u + h * 128u + i] = ot;
                 TU.d[(t * 32u + h) * 128u + i] = ut;
             }

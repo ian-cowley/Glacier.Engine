@@ -180,6 +180,7 @@ struct Qwen4LayerWeights {
     uint64_t eora_a_in_bda             = 0;     // GPU BDA of [16, d_model] F32 Shared-A for gate/up
     uint64_t eora_a_down_bda           = 0;     // GPU BDA of [16, moe_ffn] F32 Shared-A for down
     uint64_t dual_prec_bda_table       = 0;     // GPU BDA of uint64_t[n_experts] (base_bda | is_htq2) for 0-CPU-sync dispatch
+    uint64_t dual_prec_hits_bda        = 0;     // GPU BDA of uint32_t[n_experts] hit counter for between-request hot-swap
     uint32_t slab_up_off               = 0;     // byte offset of native up_exps inside Tier 0 slab (gate_off == 0)
     uint32_t slab_down_off             = 0;     // byte offset of native down_exps inside Tier 0 slab
     int32_t gdn_slot     = -1; // 0..29 for DeltaNet layers
@@ -551,12 +552,14 @@ public:
                     uint64_t res_hc_bda, uint64_t xn_bda, uint64_t lo_inj_bda, uint64_t up_bda,
                     uint64_t q8_q_bda, uint64_t q8_ds_bda, uint64_t mixed_out_bda,
                     uint32_t d_model, uint32_t hc, uint32_t low_rank, float eps,
-                    uint32_t batch, bool has_inject);
+                    uint32_t batch, bool has_inject, bool xn_already_ready = false);
 
     // res_hc[b, c, d] += (2 * sigmoid(inject[b, c])) * block_out[b, d] (inject already scaled by 1/hc!).
+    // Optional fused next-stage RMSNorm into xn_bda using next_w_norm_bda when both != 0.
     void cmd_hc_combine(VkCommandBuffer cb, uint64_t res_hc_bda, uint64_t block_out_bda,
                         uint64_t lo_inj_bda, uint32_t inj_offset_floats, uint32_t lo_inj_stride_floats,
-                        uint32_t d_model, uint32_t hc, uint32_t batch);
+                        uint32_t d_model, uint32_t hc, uint32_t batch,
+                        uint64_t next_w_norm_bda = 0ul, uint64_t xn_bda = 0ul, float rms_eps = 1e-6f);
     void cmd_rank1_steer(VkCommandBuffer cb, uint64_t y_bda, uint64_t v_bda, uint32_t d_model, uint32_t batch);
 
     // --- PLE 3-Gram Engram Injection (blk.1) ---

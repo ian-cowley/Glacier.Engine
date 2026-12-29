@@ -814,6 +814,205 @@ void run_vulkan_htq2_slab_parity_suite() {
         darena.destroy();
     }
 
+    // 9. Phase 4 Fused HC Combine+RMSNorm & Small-N Q8_0 Split-K WMMA (16x16x128) Parity
+    {
+        constexpr uint32_t HC_B = 5u, HC_C = 4u, HC_D = 2048u, HC_STRIDE = 260u, HC_INJ_OFF = 256u;
+        strix::VkMegaArena harena;
+        harena.init(&rt, 32ULL << 20, /*host_cached=*/true, /*device_only=*/false);
+        auto b_res  = harena.alloc_host_zeroed(HC_B * HC_C * HC_D * sizeof(float));
+        auto b_out  = harena.alloc_host_zeroed(HC_B * HC_D * sizeof(float));
+        auto b_inj  = harena.alloc_host_zeroed(HC_B * HC_STRIDE * sizeof(float));
+        auto b_wn   = harena.alloc_host_zeroed(HC_C * HC_D * sizeof(float));
+        auto b_xn   = harena.alloc_host_zeroed(HC_B * HC_C * HC_D * sizeof(float));
+
+        uint32_t hrng = 0x91A42026u;
+        auto rf = [&]() -> float {
+            hrng = hrng * 1664525u + 1013904223u;
+            return (static_cast<float>(hrng & 0xFFFFu) / 32767.5f) - 1.0f;
+        };
+        auto* p_res = static_cast<float*>(b_res.host_ptr);
+        auto* p_out = static_cast<float*>(b_out.host_ptr);
+        auto* p_inj = static_cast<float*>(b_inj.host_ptr);
+        auto* p_wn  = static_cast<float*>(b_wn.host_ptr);
+        std::vector<float> ref_res(HC_B * HC_C * HC_D), ref_xn(HC_B * HC_C * HC_D);
+        for (size_t i = 0; i < ref_res.size(); ++i) { p_res[i] = rf() * 2.0f; ref_res[i] = p_res[i]; }
+        for (size_t i = 0; i < HC_B * HC_D; ++i) p_out[i] = rf() * 1.5f;
+        for (size_t i = 0; i < HC_B * HC_STRIDE; ++i) p_inj[i] = rf() * 0.8f;
+        for (size_t i = 0; i < HC_C * HC_D; ++i) p_wn[i] = 0.5f + rf() * 0.5f;
+
+        const float eps = 1e-6f;
+        for (uint32_t b = 0; b < HC_B; ++b) {
+            for (uint32_t c = 0; c < HC_C; ++c) {
+                const float inj = p_inj[b * HC_STRIDE + HC_INJ_OFF + c];
+                const float sc  = 2.0f / (1.0f + std::exp(-inj));
+                double ss = 0.0;
+                const size_t base = (static_cast<size_t>(b) * HC_C + c) * HC_D;
+                for (uint32_t d = 0; d < HC_D; ++d) {
+                    const float v = ref_res[base + d] + sc * p_out[b * HC_D + d];
+                    ref_res[base + d] = v;
+                    ss += static_cast<double>(v) * static_cast<double>(v);
+                }
+                const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / HC_D) + eps);
+                for (uint32_t d = 0; d < HC_D; ++d) {
+                    ref_xn[base + d] = ref_res[base + d] * inv_rms * p_wn[c * HC_D + d];
+                }
+            }
+        }
+
+        rt.begin_cmd(cb, true);
+        rt.cmd_barrier_transfer_to_compute(cb);
+        vk.cmd_hc_combine(cb, b_res.bda, b_out.bda, b_inj.bda, HC_INJ_OFF, HC_STRIDE,
+                          HC_D, HC_C, HC_B, b_wn.bda, b_xn.bda, eps);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        double max_res_err = 0.0, max_xn_err = 0.0;
+        const auto* g_xn = static_cast<const float*>(b_xn.host_ptr);
+        for (size_t i = 0; i < ref_res.size(); ++i) {
+            max_res_err = std::max(max_res_err, std::abs(static_cast<double>(p_res[i]) - ref_res[i]));
+            max_xn_err  = std::max(max_xn_err,  std::abs(static_cast<double>(g_xn[i])  - ref_xn[i]));
+        }
+        std::printf("  [parity] Fused HC Combine+RMSNorm (B=5, hc=4, D=2048): maxResErr=%.3e maxXnErr=%.3e\n",
+                    max_res_err, max_xn_err);
+        CHECK(max_res_err < 1e-5 && max_xn_err < 1e-5, "Fused HC Combine+RMSNorm exact parity (<1e-5)");
+
+        // 9b. Small-N Q8_0 Split-K WMMA (K=4096, N=260, B=5 and B=20) when coop_matrix_f16 is available
+        if (rt.caps().has_coop_matrix_f16) {
+            constexpr uint32_t WK = 4096u, WN = 260u, WB = 20u;
+            const uint32_t nb32 = WK / 32u;
+            auto b_w = harena.alloc_host_zeroed(static_cast<size_t>(WN) * nb32 * 34u);
+            auto b_x = harena.alloc_host_zeroed(static_cast<size_t>(WB) * WK * sizeof(float));
+            auto b_y = harena.alloc_host_zeroed(static_cast<size_t>(WB) * WN * sizeof(float));
+            auto* pw = static_cast<uint8_t*>(b_w.host_ptr);
+            auto* px = static_cast<float*>(b_x.host_ptr);
+            std::vector<float> w_f32(static_cast<size_t>(WN) * WK);
+            for (uint32_t r = 0; r < WN; ++r) {
+                for (uint32_t b = 0; b < nb32; ++b) {
+                    uint8_t* blk = pw + (static_cast<size_t>(r) * nb32 + b) * 34u;
+                    const uint16_t d16 = strix::f32_to_fp16(0.01f * (1.0f + 0.3f * rf()));
+                    const float df = strix::fp16_to_f32(d16);
+                    std::memcpy(blk, &d16, 2u);
+                    auto* qs = reinterpret_cast<int8_t*>(blk + 2u);
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        hrng = hrng * 1664525u + 1013904223u;
+                        qs[j] = static_cast<int8_t>(static_cast<int>((hrng >> 16) & 63u) - 32);
+                        w_f32[static_cast<size_t>(r) * WK + b * 32u + j] = df * static_cast<float>(qs[j]);
+                    }
+                }
+            }
+            for (size_t i = 0; i < static_cast<size_t>(WB) * WK; ++i) px[i] = rf() * 0.5f;
+
+            strix::TensorRef tw{};
+            tw.bda = b_w.bda; tw.type = strix::GgmlType::Q8_0; tw.ne[0] = WK; tw.ne[1] = WN;
+
+            for (uint32_t b_run : {5u, 20u}) {
+                std::memset(b_y.host_ptr, 0, static_cast<size_t>(b_run) * WN * sizeof(float));
+                rt.begin_cmd(cb, true);
+                rt.cmd_barrier_transfer_to_compute(cb);
+                vk.cmd_linear(cb, tw, b_x.bda, 0ul, 0ul, b_y.bda, b_run, false);
+                rt.cmd_barrier_host_read(cb);
+                rt.end_cmd(cb);
+                rt.submit_and_wait(cb);
+
+                const auto* gy = static_cast<const float*>(b_y.host_ptr);
+                double dot = 0.0, na = 0.0, nb2 = 0.0;
+                bool fin = true;
+                for (uint32_t bi = 0; bi < b_run; ++bi) {
+                    for (uint32_t r = 0; r < WN; ++r) {
+                        double ref = 0.0;
+                        const float* xr = px + static_cast<size_t>(bi) * WK;
+                        const float* wr = w_f32.data() + static_cast<size_t>(r) * WK;
+                        for (uint32_t k = 0; k < WK; ++k) ref += static_cast<double>(xr[k]) * wr[k];
+                        const double g = gy[static_cast<size_t>(bi) * WN + r];
+                        if (!std::isfinite(g)) fin = false;
+                        dot += g * ref; na += g * g; nb2 += ref * ref;
+                    }
+                }
+                const double cs = dot / (std::sqrt(na) * std::sqrt(nb2) + 1e-18);
+                std::printf("  [parity] Small-N Q8_0 Split-K WMMA (K=4096, N=260, B=%u): cos=%.6f finite=%d\n",
+                            b_run, cs, fin ? 1 : 0);
+                CHECK(fin && cs >= 0.9998, "Small-N Q8_0 Split-K WMMA parity >= 0.9998");
+            }
+
+            // 9c. Coalesced 16x64x128 FP16 WMMA LM Head + Fused Chunk Extrema (K=2048, V=256, B=5)
+            {
+                constexpr uint32_t LK = 2048u, LV = 256u, LB = 5u;
+                const uint32_t lnb32 = LK / 32u;
+                const uint32_t n_chunks = (LV + 63u) / 64u;
+                auto b_lw = harena.alloc_host_zeroed(static_cast<size_t>(LV) * lnb32 * 34u);
+                auto b_lx = harena.alloc_host_zeroed(static_cast<size_t>(LB) * LK * sizeof(float));
+                auto* plw = static_cast<uint8_t*>(b_lw.host_ptr);
+                auto* plx = static_cast<float*>(b_lx.host_ptr);
+                std::vector<float> lw_f32(static_cast<size_t>(LV) * LK);
+                for (uint32_t r = 0; r < LV; ++r) {
+                    for (uint32_t b = 0; b < lnb32; ++b) {
+                        uint8_t* blk = plw + (static_cast<size_t>(r) * lnb32 + b) * 34u;
+                        const uint16_t d16 = strix::f32_to_fp16(0.015f * (1.0f + 0.4f * rf()));
+                        const float df = strix::fp16_to_f32(d16);
+                        std::memcpy(blk, &d16, 2u);
+                        auto* qs = reinterpret_cast<int8_t*>(blk + 2u);
+                        for (uint32_t j = 0; j < 32u; ++j) {
+                            hrng = hrng * 1664525u + 1013904223u;
+                            qs[j] = static_cast<int8_t>(static_cast<int>((hrng >> 16) & 63u) - 32);
+                            lw_f32[static_cast<size_t>(r) * LK + b * 32u + j] = df * static_cast<float>(qs[j]);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < static_cast<size_t>(LB) * LK; ++i) plx[i] = rf() * 0.5f;
+
+                strix::Qwen4Config lcfg{};
+                lcfg.d_model = LK;
+                lcfg.vocab_size = LV;
+                lcfg.max_verify_k = 8;
+                strix::Qwen4Scratch lsc{};
+                lsc.final_hidden   = b_lx;
+                lsc.logits         = harena.alloc_host_zeroed(static_cast<size_t>(LB) * LV * sizeof(float));
+                lsc.lm_extrema_vals = harena.alloc_host_zeroed(static_cast<size_t>(LB) * n_chunks * sizeof(float));
+                lsc.lm_extrema_ids  = harena.alloc_host_zeroed(static_cast<size_t>(LB) * n_chunks * sizeof(uint32_t));
+                lsc.argmax_out     = harena.alloc_host_zeroed(static_cast<size_t>(LB) * sizeof(uint32_t));
+                lsc.argmax_val     = harena.alloc_host_zeroed(static_cast<size_t>(LB) * sizeof(float));
+                strix::TensorRef ltw{};
+                ltw.bda = b_lw.bda; ltw.type = strix::GgmlType::Q8_0; ltw.ne[0] = LK; ltw.ne[1] = LV;
+
+                rt.begin_cmd(cb, true);
+                rt.cmd_barrier_transfer_to_compute(cb);
+                vk.cmd_lm_head_and_argmax(cb, ltw, lsc, lcfg, LB);
+                rt.cmd_barrier_host_read(cb);
+                rt.end_cmd(cb);
+                rt.submit_and_wait(cb);
+
+                const auto* glog = static_cast<const float*>(lsc.logits.host_ptr);
+                const auto* gids = static_cast<const uint32_t*>(lsc.argmax_out.host_ptr);
+                const auto* gval = static_cast<const float*>(lsc.argmax_val.host_ptr);
+                double dot = 0.0, na = 0.0, nb2 = 0.0;
+                bool fin = true, argmax_ok = true;
+                for (uint32_t bi = 0; bi < LB; ++bi) {
+                    double best_v = -1e30;
+                    uint32_t best_i = 0u;
+                    for (uint32_t r = 0; r < LV; ++r) {
+                        double ref = 0.0;
+                        const float* xr = plx + static_cast<size_t>(bi) * LK;
+                        const float* wr = lw_f32.data() + static_cast<size_t>(r) * LK;
+                        for (uint32_t k = 0; k < LK; ++k) ref += static_cast<double>(xr[k]) * wr[k];
+                        const double g = glog[static_cast<size_t>(bi) * LV + r];
+                        if (!std::isfinite(g)) fin = false;
+                        dot += g * ref; na += g * g; nb2 += ref * ref;
+                        if (g > best_v) { best_v = g; best_i = r; }
+                    }
+                    if (gids[bi] != best_i || std::abs(static_cast<double>(gval[bi]) - best_v) > 1e-5) {
+                        argmax_ok = false;
+                    }
+                }
+                const double cs = dot / (std::sqrt(na) * std::sqrt(nb2) + 1e-18);
+                std::printf("  [parity] Coalesced 16x64x128 Q8_0 WMMA LM Head + Fused Extrema (K=2048, V=256, B=5): cos=%.6f argmaxOk=%d finite=%d\n",
+                            cs, argmax_ok ? 1 : 0, fin ? 1 : 0);
+                CHECK(fin && argmax_ok && cs >= 0.9998, "Coalesced 16x64x128 Q8_0 WMMA LM Head + Extrema parity");
+            }
+        }
+        harena.destroy();
+    }
+
     rt.free_command_buffer(cb);
     vk.destroy();
     rt.destroy();
