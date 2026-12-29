@@ -256,6 +256,7 @@ bool Qwen4Tokenizer::init(const GgufArchive& archive, std::string* err) {
     static constexpr const char* kKnownSpecials[] = {
         "<|im_start|>", "<|im_end|>", "<|im_sep|>", "<|endoftext|>",
         "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
+        "<|start|>", "<|message|>", "<|eot|>", "<|eom|>",
         "<s>", "</s>", "[INST]", "[/INST]", "[TOOL_CALLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
         "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
         "<|tool_call|>", "<|/tool_call|>", "<|python_tag|>", "<think>", "</think>",
@@ -274,11 +275,18 @@ bool Qwen4Tokenizer::init(const GgufArchive& archive, std::string* err) {
     const std::string arch_str  = archive.get_str("general.architecture", "");
     const std::string pre_str   = archive.get_str("tokenizer.ggml.pre", "");
     const std::string tok_model = archive.get_str("tokenizer.ggml.model", "");
-    is_nemochonk_ = (arch_str == "nemochonk");
-    is_gemma_     = (arch_str == "gemma4" || arch_str == "gemma3" || arch_str == "gemma2" || arch_str == "gemma" ||
-                     tok_model == "gemma" || tok_model == "gemma4");
-    tekken_num3_  = (pre_str == "tekken-num3");
-    tekken_pre_   = tekken_num3_ || (pre_str == "tekken") || (pre_str == "pixtral") || is_nemochonk_;
+    is_nemochonk_    = (arch_str == "nemochonk");
+    is_gemma_        = (arch_str == "gemma4" || arch_str == "gemma3" || arch_str == "gemma2" || arch_str == "gemma" ||
+                        tok_model == "gemma" || tok_model == "gemma4");
+    is_mistral3_     = (arch_str == "mistral3");
+    is_olmo2_        = (arch_str == "olmo2");
+    is_muse_glimmer_ = (arch_str == "muse-glimmer");
+    is_qwen2_        = (arch_str == "qwen2");
+    is_llama3_       = (arch_str == "llama" && piece_to_id("<|start_header_id|>") >= 0 && piece_to_id("<|eot_id|>") >= 0);
+    tekken_num3_     = (pre_str == "tekken-num3");
+    tekken_pre_      = tekken_num3_ || (pre_str == "tekken") || (pre_str == "pixtral") || is_nemochonk_ || is_mistral3_;
+    gpt4o_pre_       = (pre_str == "inkling2") || (pre_str == "gpt-4o") || (pre_str == "gpt4o") || is_muse_glimmer_;
+    llama3_num3_pre_ = (pre_str == "llama3") || (pre_str == "llama-bpe") || (pre_str == "olmo") || is_olmo2_ || is_llama3_;
 
     const bool has_sp_space   = piece_to_id("\xE2\x96\x81the") >= 0 || piece_to_id("\xE2\x96\x81" "a") >= 0 || piece_to_id(kSentencePieceSpace) >= 0;
     const bool has_gpt2_space = piece_to_id("\xC4\xA0the") >= 0 || piece_to_id("\xC4\xA0" "a") >= 0;
@@ -344,6 +352,19 @@ bool Qwen4Tokenizer::init(const GgufArchive& archive, std::string* err) {
     add_stop(eos_id_);
     add_stop(im_end_id_);
     add_stop(pad_id_);
+    const int32_t eot_id = archive.get_i32("tokenizer.ggml.eot_token_id", -1);
+    if (eot_id >= 0 && eot_id < vocab_size()) {
+        register_special(id_to_piece_[static_cast<size_t>(eot_id)]);
+        add_stop(eot_id);
+    }
+    if (is_muse_glimmer_) {
+        add_stop(piece_to_id("<|eot|>"));
+        add_stop(piece_to_id("<|end_of_text|>"));
+    }
+    if (is_llama3_) {
+        add_stop(piece_to_id("<|eot_id|>"));
+        add_stop(piece_to_id("<|end_of_text|>"));
+    }
     if (is_gemma_ || has_gemma4_turns_) {
         add_stop(piece_to_id("<turn|>"));
         add_stop(piece_to_id("<end_of_turn>"));
@@ -394,7 +415,7 @@ bool Qwen4Tokenizer::is_stop_token(int32_t id) const {
 
 // Exact Qwen3.5 / Qwen4 pre-tokenizer regex:
 // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-std::vector<std::string> Qwen4Tokenizer::pretokenize_qwen(const std::string& text) const {
+std::vector<std::string> Qwen4Tokenizer::pretokenize_qwen(const std::string& text, int32_t max_num_digits) const {
     std::vector<uint32_t> cps;
     std::vector<size_t> byte_off;
     cps.reserve(text.size());
@@ -454,10 +475,13 @@ std::vector<std::string> Qwen4Tokenizer::pretokenize_qwen(const std::string& tex
             continue;
         }
 
-        // 3. \p{N} (single digit!)
+        // 3. \p{N} (1 digit for Qwen2/3/4, or 1..3 digits for Llama3/OLMo)
         if (is_cp_number(cps[i])) {
-            emit(i, i + 1);
-            ++i;
+            size_t j = i + 1;
+            const size_t max_d = static_cast<size_t>(std::max<int32_t>(1, max_num_digits));
+            while (j < n && (j - i) < max_d && is_cp_number(cps[j])) ++j;
+            emit(i, j);
+            i = j;
             continue;
         }
 
@@ -574,6 +598,121 @@ std::vector<std::string> Qwen4Tokenizer::pretokenize_tekken(const std::string& t
                 emit(i, i + chunk);
                 i += chunk;
             }
+            continue;
+        }
+
+        // 3.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        {
+            const size_t start = i;
+            size_t cur = i;
+            if (cps[cur] == ' ' && cur + 1 < n) ++cur;
+            if (cur < n && !is_cp_space(cps[cur]) && !is_cp_letter_or_mark(cps[cur]) && !is_cp_number(cps[cur])) {
+                size_t j = cur + 1;
+                while (j < n && !is_cp_space(cps[j]) && !is_cp_letter_or_mark(cps[j]) && !is_cp_number(cps[j])) ++j;
+                while (j < n && (is_cp_newline(cps[j]) || cps[j] == '/')) ++j;
+                emit(start, j);
+                i = j;
+                continue;
+            }
+        }
+
+        // 4. \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_cp_space(cps[i])) {
+            size_t j = i;
+            size_t last_nl = std::string::npos;
+            while (j < n && is_cp_space(cps[j])) {
+                if (is_cp_newline(cps[j])) last_nl = j;
+                ++j;
+            }
+            if (last_nl != std::string::npos) {
+                emit(i, last_nl + 1);
+                i = last_nl + 1;
+                continue;
+            }
+            if (j < n && j - i > 1) {
+                emit(i, j - 1);
+                i = j - 1;
+            } else {
+                emit(i, j);
+                i = j;
+            }
+            continue;
+        }
+
+        emit(i, i + 1);
+        ++i;
+    }
+    return out;
+}
+
+// Exact GPT-4o / inkling2 pre-tokenizer (`llama-vocab.cpp:464`, used by Muse-Glimmer-1.5-30B):
+// [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'s|'t|'re|'ve|'m|'ll|'d)? |
+// [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'s|'t|'re|'ve|'m|'ll|'d)? |
+// \p{N}{1,3} |  ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+std::vector<std::string> Qwen4Tokenizer::pretokenize_gpt4o(const std::string& text) const {
+    std::vector<uint32_t> cps;
+    std::vector<size_t> byte_off;
+    cps.reserve(text.size());
+    byte_off.reserve(text.size() + 1);
+    size_t p = 0;
+    while (p < text.size()) {
+        byte_off.push_back(p);
+        cps.push_back(utf8_decode(text, p));
+    }
+    byte_off.push_back(text.size());
+
+    std::vector<std::string> out;
+    const size_t n = cps.size();
+    size_t i = 0;
+
+    auto emit = [&](size_t start, size_t end) {
+        if (end > start) {
+            out.emplace_back(text.data() + byte_off[start], byte_off[end] - byte_off[start]);
+        }
+    };
+    auto is_lower_ascii = [](uint32_t cp) { return cp >= 'a' && cp <= 'z'; };
+    auto is_upper_ascii = [](uint32_t cp) { return cp >= 'A' && cp <= 'Z'; };
+    auto match_contraction = [&](size_t pos) -> size_t {
+        if (pos >= n || cps[pos] != '\'' || pos + 1 >= n) return 0;
+        const uint32_t c1 = cps[pos + 1];
+        const uint32_t c1l = (c1 >= 'A' && c1 <= 'Z') ? (c1 + 32) : c1;
+        if (c1l == 's' || c1l == 't' || c1l == 'm' || c1l == 'd') return 2;
+        if (pos + 2 < n) {
+            const uint32_t c2 = cps[pos + 2];
+            const uint32_t c2l = (c2 >= 'A' && c2 <= 'Z') ? (c2 + 32) : c2;
+            if ((c1l == 'r' && c2l == 'e') || (c1l == 'v' && c2l == 'e') || (c1l == 'l' && c2l == 'l')) return 3;
+        }
+        return 0;
+    };
+
+    while (i < n) {
+        // 1. Optional non-\r\n\p{L}\p{N} prefix + cased letter/mark run + optional trailing contraction
+        size_t l0 = std::string::npos;
+        if (is_cp_letter_or_mark(cps[i])) {
+            l0 = i;
+        } else if (!is_cp_newline(cps[i]) && !is_cp_number(cps[i]) &&
+                   i + 1 < n && is_cp_letter_or_mark(cps[i + 1])) {
+            l0 = i + 1;
+        }
+        if (l0 != std::string::npos) {
+            size_t j = l0;
+            while (j < n && is_cp_letter_or_mark(cps[j]) && !is_lower_ascii(cps[j])) ++j;
+            size_t k = j;
+            while (k < n && is_cp_letter_or_mark(cps[k]) && !is_upper_ascii(cps[k])) ++k;
+            if (k > l0) {
+                k += match_contraction(k);
+                emit(i, k);
+                i = k;
+                continue;
+            }
+        }
+
+        // 2. \p{N}{1,3} (left-aligned groups of up to 3 digits)
+        if (is_cp_number(cps[i])) {
+            size_t j = i + 1;
+            while (j < n && (j - i) < 3 && is_cp_number(cps[j])) ++j;
+            emit(i, j);
+            i = j;
             continue;
         }
 
@@ -902,7 +1041,9 @@ std::vector<int32_t> Qwen4Tokenizer::encode(const std::string& text, bool parse_
             encode_sentencepiece_segment(seg, is_first_seg && add_space_prefix_, out);
             return;
         }
-        auto chunks = tekken_pre_ ? pretokenize_tekken(seg, tekken_num3_) : pretokenize_qwen(seg);
+        auto chunks = gpt4o_pre_
+            ? pretokenize_gpt4o(seg)
+            : (tekken_pre_ ? pretokenize_tekken(seg, tekken_num3_) : pretokenize_qwen(seg, llama3_num3_pre_ ? 3 : 1));
         for (const auto& c : chunks) {
             bpe_encode_chunk(codec.encode_bytes(c), out);
         }
@@ -1069,6 +1210,74 @@ std::string Qwen4Tokenizer::apply_chat_template(const std::vector<ChatMessage>& 
         return oss.str();
     }
 
+    if (is_muse_glimmer_) {
+        std::ostringstream oss;
+        if (bos_id_ >= 0 && bos_id_ < vocab_size()) {
+            oss << id_to_piece_[static_cast<size_t>(bos_id_)];
+        }
+        bool has_sys = (!messages.empty() && messages[0].role == "system");
+        if (has_sys) {
+            oss << "<|start|>system<|message|>" << messages[0].content << "<|eot|>";
+        }
+        const size_t s0 = has_sys ? 1 : 0;
+        for (size_t i = s0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "user") {
+                oss << "<|start|>user<|message|>" << m.content << "<|eot|>";
+            } else if (m.role == "assistant") {
+                oss << "<|start|>assistant to=user<|message|>" << m.content << "<|eot|>";
+            } else if (m.role == "tool") {
+                oss << "<|start|>tool<|message|>" << m.content << "<|eot|>";
+            } else {
+                oss << "<|start|>" << m.role << "<|message|>" << m.content << "<|eot|>";
+            }
+        }
+        if (add_generation_prompt) {
+            oss << "<|start|>assistant";
+            if (!enable_thinking) {
+                oss << " to=user<|message|>";
+            }
+        }
+        return oss.str();
+    }
+
+    if (is_mistral3_) {
+        std::ostringstream oss;
+        oss << "<s>";
+        bool first_user = true;
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "system") {
+                oss << "[SYSTEM_PROMPT]" << m.content << "[/SYSTEM_PROMPT]";
+            } else if (m.role == "user") {
+                if (first_user) {
+                    first_user = false;
+                    if (!tools_json.empty()) {
+                        oss << "[AVAILABLE_TOOLS]" << tools_json << "[/AVAILABLE_TOOLS]";
+                    }
+                }
+                oss << "[INST]" << m.content << "[/INST]";
+            } else if (m.role == "assistant") {
+                oss << m.content << "</s>";
+            } else if (m.role == "tool") {
+                oss << "[TOOL_RESULTS]" << m.content << "[/TOOL_RESULTS]";
+            }
+        }
+        return oss.str();
+    }
+
+    if (is_llama3_) {
+        std::ostringstream oss;
+        oss << "<|begin_of_text|>";
+        for (const auto& m : messages) {
+            oss << "<|start_header_id|>" << m.role << "<|end_header_id|>\n\n" << m.content << "<|eot_id|>";
+        }
+        if (add_generation_prompt) {
+            oss << "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        }
+        return oss.str();
+    }
+
     if (is_nemochonk_) {
         std::ostringstream oss;
         oss << "<s>";
@@ -1127,7 +1336,14 @@ std::string Qwen4Tokenizer::apply_chat_template(const std::vector<ChatMessage>& 
 
     if (add_generation_prompt) {
         oss << "<|im_start|>assistant\n";
-        if (!enable_thinking) {
+        const bool has_think_tokens = (!is_qwen2_ && !is_muse_glimmer_ && think_start_id_ >= 0 && think_end_id_ >= 0);
+        if (is_olmo2_) {
+            if (enable_thinking) {
+                oss << "<think>\n";
+            } else if (think_start_id_ >= 0 && think_end_id_ >= 0) {
+                oss << "<think>\n</think>\n";
+            }
+        } else if (!enable_thinking && has_think_tokens) {
             oss << "<think>\n\n</think>\n\n";
         }
     }

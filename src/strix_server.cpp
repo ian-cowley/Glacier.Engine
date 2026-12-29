@@ -1,6 +1,7 @@
 #include "dory2_runner.h"
 #include "engine_internal.h"
 #include "nemotron_h_runner.h"
+#include "strix/dense_gqa_model.h"
 #include "strix/gemma4_model.h"
 #include "strix/gemma4_multimodal.h"
 #include "strix/logprobs.h"
@@ -1754,6 +1755,11 @@ struct ServerContext {
     std::unique_ptr<strix::NemotronHRunner> nemotron_h;
     bool                    is_nemotron_h = false;
     std::string             nemotron_h_model_name = "nemotron-h-moe";
+    std::unique_ptr<strix::DenseGqaRunner> dense_gqa;
+    std::unique_ptr<strix::PromptLookupDrafter> dense_gqa_lookup;
+    std::unique_ptr<strix::SuffixDecoderDrafter> dense_gqa_suffix;
+    bool                    is_dense_gqa = false;
+    std::string             dense_gqa_model_name = "dense-gqa";
     std::mutex              local_gpu_mu;
     std::string             default_effort;
     bool                    steer_thinking_only = false;
@@ -2745,6 +2751,17 @@ LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::str
         p.prompt = format_qwen4_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
     } else if (ctx.is_nemotron_h && ctx.nemotron_h) {
         p.prompt = format_nemotron_h_chat_prompt(msgs, p.tools, p.effort, /*add_generation_prompt=*/true);
+    } else if (ctx.is_dense_gqa && ctx.dense_gqa) {
+        std::vector<strix::ChatMessage> cmsgs;
+        cmsgs.reserve(msgs.size());
+        for (const auto& rm : msgs) cmsgs.push_back({rm.role, rm.content});
+        std::string tools_joined;
+        for (size_t ti = 0; ti < p.tools.compact_defs.size(); ++ti) {
+            if (ti > 0) tools_joined += "\n";
+            tools_joined += p.tools.compact_defs[ti];
+        }
+        p.prompt = ctx.dense_gqa->tokenizer().apply_chat_template(
+            cmsgs, /*add_generation_prompt=*/true, p.enable_thinking_eff, tools_joined);
     } else {
 #if STRIX_HAS_VULKAN
         p.prompt = ctx.engine.runner.is_nemochonk()
@@ -2813,6 +2830,22 @@ bool prepare_and_coalesce_local_req(ServerContext&          ctx,
     if (ctx.is_nemotron_h && ctx.nemotron_h) {
         prompt_ids = ctx.nemotron_h->tokenizer().encode(p.prompt, true, ctx.nemotron_h->tokenizer().add_bos_token());
         const int32_t max_ctx = ctx.nemotron_h->config().max_seq_len;
+        if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
+            const std::string msg = "Prompt exceeds server context length ("
+                                  + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx) + ")";
+            out_err_json = "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}";
+            return false;
+        }
+        const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
+        out_max_tok = (p.raw_max_tok <= 0.0)
+            ? std::min<int32_t>(32768, rem)
+            : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
+        out_is_short = (static_cast<int32_t>(prompt_ids.size()) <= 256 && out_max_tok <= 512);
+        return true;
+    }
+    if (ctx.is_dense_gqa && ctx.dense_gqa) {
+        prompt_ids = ctx.dense_gqa->tokenizer().encode(p.prompt, true, ctx.dense_gqa->tokenizer().add_bos_token());
+        const int32_t max_ctx = ctx.dense_gqa->config().max_seq_len;
         if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
             const std::string msg = "Prompt exceeds server context length ("
                                   + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx) + ")";
@@ -3136,7 +3169,7 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
 
     LocalGpuLease lease(ctx, is_short);
 #if STRIX_HAS_VULKAN
-    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h) {
+    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
                                      !p.enable_thinking_eff);
     }
@@ -3147,8 +3180,10 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
             ? ctx.dory2->config().max_seq_len
             : ((ctx.is_nemotron_h && ctx.nemotron_h)
                 ? ctx.nemotron_h->config().max_seq_len
-                : ctx.engine.runner.config().max_seq_len));
-    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+                : ((ctx.is_dense_gqa && ctx.dense_gqa)
+                    ? ctx.dense_gqa->config().max_seq_len
+                    : ctx.engine.runner.config().max_seq_len)));
+    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
         if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
             const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
             max_tok = (p.raw_max_tok <= 0.0)
@@ -3159,7 +3194,9 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
 #else
     const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
         ? ctx.gemma4->config().max_seq_len
-        : ((ctx.is_dory2 && ctx.dory2) ? ctx.dory2->config().max_seq_len : 0);
+        : ((ctx.is_dory2 && ctx.dory2)
+            ? ctx.dory2->config().max_seq_len
+            : ((ctx.is_dense_gqa && ctx.dense_gqa) ? ctx.dense_gqa->config().max_seq_len : 0));
 #endif
 
     strix_gen_params_t gp{};
@@ -3235,6 +3272,18 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
             out.response_json = "{\"error\":{\"message\":\"" + json_escape(out.error) + "\",\"type\":\"server_error\"}}";
             return out;
         }
+    } else if (ctx.is_dense_gqa && ctx.dense_gqa) {
+        lp_supported = true;
+        const int32_t gen_rc = ctx.dense_gqa->generate(
+            prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+            gp, cb, &full_text, &metrics, lp_cfg_ptr, lp_cb_ptr, lp_ud_ptr);
+        if (gen_rc < 0) {
+            out.ok            = false;
+            out.status_code   = 500;
+            out.error         = "DenseGqa inference generation failed";
+            out.response_json = "{\"error\":{\"message\":\"DenseGqa inference generation failed\",\"type\":\"server_error\"}}";
+            return out;
+        }
     } else {
 #if STRIX_HAS_VULKAN
         lp_supported = true;
@@ -3270,7 +3319,7 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         full_text.resize(full_text.size() - rem_utf8);
     }
 #if STRIX_HAS_VULKAN
-    const int32_t cache_n  = (ctx.is_gemma4 || ctx.is_dory2 || ctx.is_nemotron_h) ? 0 : ctx.engine.last_cache_n;
+    const int32_t cache_n  = (ctx.is_gemma4 || ctx.is_dory2 || ctx.is_nemotron_h || ctx.is_dense_gqa) ? 0 : ctx.engine.last_cache_n;
 #else
     const int32_t cache_n  = 0;
 #endif
@@ -3279,13 +3328,13 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
 #if STRIX_HAS_VULKAN
     auto parsed = ctx.is_gemma4
         ? parse_gemma4_response(full_text, p.req_seq)
-        : ((ctx.is_dory2 || ctx.is_nemotron_h)
+        : ((ctx.is_dory2 || ctx.is_nemotron_h || ctx.is_dense_gqa)
             ? parse_qwen4_response(full_text, p.tools.param_types, p.req_seq)
             : (ctx.engine.runner.is_nemochonk()
                 ? parse_nemochonk_response(full_text, p.req_seq)
                 : parse_qwen4_response(full_text, p.tools.param_types, p.req_seq)));
 #else
-    auto parsed = (ctx.is_dory2 || ctx.is_nemotron_h)
+    auto parsed = (ctx.is_dory2 || ctx.is_nemotron_h || ctx.is_dense_gqa)
         ? parse_qwen4_response(full_text, p.tools.param_types, p.req_seq)
         : parse_gemma4_response(full_text, p.req_seq);
 #endif
@@ -3308,9 +3357,15 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
             ? ctx.dory2_model_name
             : (ctx.is_nemotron_h
                 ? ctx.nemotron_h_model_name
-                : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b")));
+                : (ctx.is_dense_gqa
+                    ? ctx.dense_gqa_model_name
+                    : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b"))));
 #else
-    const std::string model_id_str = ctx.is_dory2 ? ctx.dory2_model_name : (ctx.is_nemotron_h ? ctx.nemotron_h_model_name : ctx.gemma4_model_name);
+    const std::string model_id_str = ctx.is_dory2
+        ? ctx.dory2_model_name
+        : (ctx.is_nemotron_h
+            ? ctx.nemotron_h_model_name
+            : (ctx.is_dense_gqa ? ctx.dense_gqa_model_name : ctx.gemma4_model_name));
 #endif
     const char* model_id = model_id_str.c_str();
     std::ostringstream js;
@@ -3341,6 +3396,9 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         auto decode_tok_piece = [&](int32_t tid) -> std::string {
             if (ctx.is_gemma4 && ctx.gemma4) {
                 return ctx.gemma4->tokenizer().decode_token(tid, /*skip_special=*/false);
+            }
+            if (ctx.is_dense_gqa && ctx.dense_gqa) {
+                return ctx.dense_gqa->tokenizer().decode_token(tid, /*skip_special=*/false);
             }
 #if STRIX_HAS_VULKAN
             return ctx.engine.runner.tokenizer().decode_token(tid, /*skip_special=*/false);
@@ -3403,6 +3461,20 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
                     metrics.generated_tokens, metrics.decode_tok_per_sec,
                     metrics.prefill_ms, finish_reason.c_str());
         std::fflush(stdout);
+    } else if (ctx.is_dense_gqa && ctx.dense_gqa) {
+        const std::string tag = member_id_log.empty() ? "" : (" [" + member_id_log + "]");
+        std::printf("[strix-serve]%s req#%llu arch=%s(%s) prompt=%d pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms spec=%lld/%lld(%.0f%%) finish=%s\n",
+                    tag.c_str(), static_cast<unsigned long long>(p.req_seq),
+                    ctx.dense_gqa->config().arch_name.c_str(),
+                    ctx.dense_gqa->execution_backend(),
+                    metrics.prompt_tokens, metrics.prefill_tok_per_sec,
+                    metrics.generated_tokens, metrics.decode_tok_per_sec,
+                    metrics.prefill_ms,
+                    static_cast<long long>(metrics.mtp_accepted_tokens),
+                    static_cast<long long>(metrics.mtp_rounds),
+                    metrics.mtp_accept_rate * 100.0,
+                    finish_reason.c_str());
+        std::fflush(stdout);
     } else {
 #if STRIX_HAS_VULKAN
         log_local_req_stats(p.req_seq, metrics, cache_n, ctx.engine.speculator, finish_reason, member_id_log,
@@ -3459,7 +3531,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
 
     LocalGpuLease lease(ctx, is_short);
 #if STRIX_HAS_VULKAN
-    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h) {
+    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
                                      !p.enable_thinking_eff);
     }
@@ -3470,8 +3542,10 @@ bool handle_local_chat_http(ServerContext&      ctx,
             ? ctx.dory2->config().max_seq_len
             : ((ctx.is_nemotron_h && ctx.nemotron_h)
                 ? ctx.nemotron_h->config().max_seq_len
-                : ctx.engine.runner.config().max_seq_len));
-    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+                : ((ctx.is_dense_gqa && ctx.dense_gqa)
+                    ? ctx.dense_gqa->config().max_seq_len
+                    : ctx.engine.runner.config().max_seq_len)));
+    if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa && ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
         if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
             const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
             max_tok = (p.raw_max_tok <= 0.0)
@@ -3482,7 +3556,9 @@ bool handle_local_chat_http(ServerContext&      ctx,
 #else
     const int32_t max_ctx = (ctx.is_gemma4 && ctx.gemma4)
         ? ctx.gemma4->config().max_seq_len
-        : ((ctx.is_dory2 && ctx.dory2) ? ctx.dory2->config().max_seq_len : 0);
+        : ((ctx.is_dory2 && ctx.dory2)
+            ? ctx.dory2->config().max_seq_len
+            : ((ctx.is_dense_gqa && ctx.dense_gqa) ? ctx.dense_gqa->config().max_seq_len : 0));
 #endif
 
     strix_gen_params_t gp{};
@@ -3496,7 +3572,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
     strix_metrics_t metrics{};
 
 #if STRIX_HAS_VULKAN
-    if ((!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && ctx.engine.runner.is_device_lost()) ||
+    if ((!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa && ctx.engine.runner.is_device_lost()) ||
         (ctx.is_nemotron_h && ctx.nemotron_h && ctx.nemotron_h->is_device_lost())) {
         sink.send_json(503,
             "{\"error\":{\"message\":\"Vulkan GPU device lost (VK_ERROR_DEVICE_LOST); restart required\",\"type\":\"server_error\"}}",
@@ -3512,18 +3588,25 @@ bool handle_local_chat_http(ServerContext&      ctx,
     const bool is_g4 = ctx.is_gemma4 && ctx.gemma4;
     const bool is_d2 = ctx.is_dory2 && ctx.dory2;
     const bool is_nh = ctx.is_nemotron_h && ctx.nemotron_h;
+    const bool is_dg = ctx.is_dense_gqa && ctx.dense_gqa;
 #if STRIX_HAS_VULKAN
-    const bool is_nc = !is_g4 && !is_d2 && !is_nh && ctx.engine.runner.is_nemochonk();
+    const bool is_nc = !is_g4 && !is_d2 && !is_nh && !is_dg && ctx.engine.runner.is_nemochonk();
     const std::string model_id_str = is_g4
         ? ctx.gemma4_model_name
         : (is_d2
             ? ctx.dory2_model_name
             : (is_nh
                 ? ctx.nemotron_h_model_name
-                : std::string(is_nc ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b")));
+                : (is_dg
+                    ? ctx.dense_gqa_model_name
+                    : std::string(is_nc ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b"))));
 #else
     const bool is_nc = false;
-    const std::string model_id_str = is_d2 ? ctx.dory2_model_name : (is_nh ? ctx.nemotron_h_model_name : ctx.gemma4_model_name);
+    const std::string model_id_str = is_d2
+        ? ctx.dory2_model_name
+        : (is_nh
+            ? ctx.nemotron_h_model_name
+            : (is_dg ? ctx.dense_gqa_model_name : ctx.gemma4_model_name));
 #endif
     const char* model_id = model_id_str.c_str();
     const std::string chunk_pfx = "data: {\"id\":\"" + p.req_id
@@ -3559,6 +3642,9 @@ bool handle_local_chat_http(ServerContext&      ctx,
             auto decode_tok_piece = [&](int32_t tid) -> std::string {
                 if (srv_ctx->is_gemma4 && srv_ctx->gemma4) {
                     return srv_ctx->gemma4->tokenizer().decode_token(tid, /*skip_special=*/false);
+                }
+                if (srv_ctx->is_dense_gqa && srv_ctx->dense_gqa) {
+                    return srv_ctx->dense_gqa->tokenizer().decode_token(tid, /*skip_special=*/false);
                 }
 #if STRIX_HAS_VULKAN
                 return srv_ctx->engine.runner.tokenizer().decode_token(tid, /*skip_special=*/false);
@@ -3891,6 +3977,16 @@ bool handle_local_chat_http(ServerContext&      ctx,
                 + "data: [DONE]\n\n");
             return false;
         }
+    } else if (is_dg) {
+        const int32_t gen_rc = ctx.dense_gqa->generate(
+            prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+            gp, cb, &sctx, &metrics, stream_lp_cfg_ptr, stream_lp_cb_ptr, stream_lp_ud_ptr);
+        if (gen_rc < 0) {
+            sink.write_stream_chunk(
+                std::string("data: {\"error\":{\"message\":\"DenseGqa inference generation failed\",\"type\":\"server_error\"}}\n\n")
+                + "data: [DONE]\n\n");
+            return false;
+        }
     } else {
 #if STRIX_HAS_VULKAN
         ctx.engine.round_flush_cb = flush_cb;
@@ -3927,7 +4023,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
     flush_cb(&sctx);
 
 #if STRIX_HAS_VULKAN
-    const int32_t cache_n  = (is_g4 || is_d2 || is_nh) ? 0 : ctx.engine.last_cache_n;
+    const int32_t cache_n  = (is_g4 || is_d2 || is_nh || is_dg) ? 0 : ctx.engine.last_cache_n;
 #else
     const int32_t cache_n  = 0;
 #endif
@@ -4468,7 +4564,7 @@ void dispatch_http_request(ServerContext&           ctx,
 
     if (req.path == "/health") {
 #if STRIX_HAS_VULKAN
-        if ((!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && ctx.engine.runner.is_device_lost()) ||
+        if ((!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa && ctx.engine.runner.is_device_lost()) ||
             (ctx.is_nemotron_h && ctx.nemotron_h && ctx.nemotron_h->is_device_lost())) {
             sink.send_json(503,
                 "{\"status\":\"error\",\"error\":{\"message\":\"Vulkan GPU device lost (VK_ERROR_DEVICE_LOST); restart required\",\"type\":\"server_error\"}}");
@@ -4478,7 +4574,7 @@ void dispatch_http_request(ServerContext&           ctx,
         std::string body = std::string("{\"status\":\"ok\",\"version\":\"") + STRIX_VERSION_STRING
                          + "\",\"abi_version\":" + std::to_string(STRIX_ABI_VERSION);
 #if STRIX_HAS_VULKAN
-        if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h) {
+        if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa) {
             const auto& emgr = ctx.engine.runner.expert_memory_manager();
             if (emgr.is_initialized()) {
                 const auto et = emgr.telemetry();
@@ -4553,6 +4649,24 @@ void dispatch_http_request(ServerContext&           ctx,
                           ds.early_exit_rate());
             body += dbuf;
         }
+        if (ctx.is_dense_gqa && ctx.dense_gqa) {
+            const auto& dc = ctx.dense_gqa->config();
+            const auto kvs = ctx.dense_gqa->kv_memory_stats();
+            char dgbuf[448];
+            std::snprintf(dgbuf, sizeof(dgbuf),
+                          ",\"backend\":\"%s\",\"dense_gqa\":{\"arch\":\"%s\",\"layers\":%d,\"d_model\":%d,"
+                          "\"n_heads\":%d,\"n_kv_heads\":%d,\"head_dim\":%d,\"swa_layers\":%d,\"global_layers\":%d,"
+                          "\"sliding_window\":%d,\"kv_fp16\":%s,\"kv_int8\":%s,\"kv_k8v3\":%s,\"actual_kv_mb\":%.2f}",
+                          ctx.dense_gqa->execution_backend(),
+                          dc.arch_name.c_str(), dc.n_layers, dc.d_model,
+                          dc.n_heads, dc.n_kv_heads, dc.head_dim,
+                          kvs.swa_layers, kvs.global_layers, kvs.sliding_window,
+                          kvs.kv_fp16 ? "true" : "false",
+                          kvs.kv_int8 ? "true" : "false",
+                          kvs.kv_k8v3 ? "true" : "false",
+                          static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0));
+            body += dgbuf;
+        }
         body += "}";
         sink.send_json(200, body);
         return;
@@ -4585,9 +4699,15 @@ void dispatch_http_request(ServerContext&           ctx,
                 ? ctx.dory2_model_name
                 : (ctx.is_nemotron_h
                     ? ctx.nemotron_h_model_name
-                    : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b")));
+                    : (ctx.is_dense_gqa
+                        ? ctx.dense_gqa_model_name
+                        : std::string(ctx.engine.runner.is_nemochonk() ? "nemochonk-nano-95b-a7b" : "qwen4-35b-a3b"))));
 #else
-        const std::string mid = ctx.is_dory2 ? ctx.dory2_model_name : (ctx.is_nemotron_h ? ctx.nemotron_h_model_name : ctx.gemma4_model_name);
+        const std::string mid = ctx.is_dory2
+            ? ctx.dory2_model_name
+            : (ctx.is_nemotron_h
+                ? ctx.nemotron_h_model_name
+                : (ctx.is_dense_gqa ? ctx.dense_gqa_model_name : ctx.gemma4_model_name));
 #endif
         std::string json = ctx.team_router.enabled()
             ? ctx.team_router.build_models_json(mid)
@@ -4719,6 +4839,166 @@ void dispatch_http_request(ServerContext&           ctx,
 #else
         sink.send_json(501, "{\"ok\":false,\"error\":\"Vulkan backend disabled\"}");
 #endif
+        return;
+    }
+
+    if (req.method == "POST" && (req.path == "/completion" || req.path == "/v1/completions" || req.path == "/completions")) {
+        std::string raw_prompt = get_json_str(req.body, "prompt", "");
+        const bool is_llama_ep = (req.path == "/completion");
+        const int32_t max_tok_req = static_cast<int32_t>(
+            get_json_num(req.body, is_llama_ep ? "n_predict" : "max_tokens",
+                         get_json_num(req.body, "max_tokens", 64.0)));
+        const float temp  = static_cast<float>(get_json_num(req.body, "temperature", 0.0));
+        const int32_t tk  = static_cast<int32_t>(get_json_num(req.body, "top_k", 20.0));
+        const float tp    = static_cast<float>(get_json_num(req.body, "top_p", 1.0));
+        const uint64_t sd = static_cast<uint64_t>(std::max(0.0, get_json_num(req.body, "seed", 42.0)));
+        const int32_t n_probs = std::clamp<int32_t>(
+            static_cast<int32_t>(get_json_num(req.body, is_llama_ep ? "n_probs" : "logprobs", 0.0)),
+            0, strix::LogprobConfig::kMaxTopLogprobs);
+        const bool cache_prompt = get_json_bool(req.body, "cache_prompt", true);
+
+        const strix::Qwen4Tokenizer* tok_ptr = nullptr;
+        int32_t max_ctx = 0;
+        if (ctx.is_dense_gqa && ctx.dense_gqa) {
+            tok_ptr = &ctx.dense_gqa->tokenizer();
+            max_ctx = ctx.dense_gqa->config().max_seq_len;
+        } else if (ctx.is_gemma4 && ctx.gemma4) {
+            tok_ptr = &ctx.gemma4->tokenizer();
+            max_ctx = ctx.gemma4->config().max_seq_len;
+        } else if (ctx.is_dory2 && ctx.dory2) {
+            tok_ptr = &ctx.dory2->tokenizer();
+            max_ctx = ctx.dory2->config().max_seq_len;
+        } else if (ctx.is_nemotron_h && ctx.nemotron_h) {
+            tok_ptr = &ctx.nemotron_h->tokenizer();
+            max_ctx = ctx.nemotron_h->config().max_seq_len;
+        }
+#if STRIX_HAS_VULKAN
+        else {
+            tok_ptr = &ctx.engine.runner.tokenizer();
+            max_ctx = ctx.engine.runner.config().max_seq_len;
+        }
+#endif
+        if (!tok_ptr) {
+            sink.send_json(500, "{\"error\":{\"message\":\"No active model\",\"type\":\"server_error\"}}");
+            return;
+        }
+        std::vector<int32_t> prompt_ids = tok_ptr->encode(raw_prompt, /*parse_special=*/true, tok_ptr->add_bos_token());
+        if (prompt_ids.empty() || static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 2) {
+            sink.send_json(400, "{\"error\":{\"message\":\"Invalid or too-long prompt\",\"type\":\"invalid_request_error\"}}");
+            return;
+        }
+        const int32_t max_tok = std::clamp<int32_t>(max_tok_req, 1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 1);
+
+        LocalGpuLease lease(ctx, true);
+        if (!cache_prompt && ctx.is_dense_gqa && ctx.dense_gqa) {
+            ctx.dense_gqa->clear_prefix_cache();
+            ctx.dense_gqa->reset();
+        }
+        strix_gen_params_t gp{};
+        gp.max_tokens  = max_tok;
+        gp.temperature = temp;
+        gp.top_k       = tk;
+        gp.top_p       = tp;
+        gp.seed        = sd;
+
+        strix_metrics_t metrics{};
+        std::string full_text;
+        auto cb = [](int32_t /*tid*/, const char* piece, void* ud) -> int {
+            static_cast<std::string*>(ud)->append(piece);
+            return 0;
+        };
+        strix::LogprobConfig lp_cfg{};
+        lp_cfg.enabled      = (n_probs > 0);
+        lp_cfg.top_logprobs = n_probs;
+        std::vector<strix::TokenLogprobRecord> lp_recs;
+        auto lp_cb = [](const strix::TokenLogprobRecord& rec, void* ud) {
+            static_cast<std::vector<strix::TokenLogprobRecord>*>(ud)->push_back(rec);
+        };
+        const strix::LogprobConfig* lp_ptr = lp_cfg.enabled ? &lp_cfg : nullptr;
+        strix::TokenLogprobCallback lcb_ptr = lp_cfg.enabled ? lp_cb : nullptr;
+        void* lud_ptr = lp_cfg.enabled ? &lp_recs : nullptr;
+
+        int32_t gen_rc = -1;
+        if (ctx.is_dense_gqa && ctx.dense_gqa) {
+            gen_rc = ctx.dense_gqa->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                                             gp, cb, &full_text, &metrics, lp_ptr, lcb_ptr, lud_ptr);
+        } else if (ctx.is_gemma4 && ctx.gemma4) {
+            gen_rc = ctx.gemma4->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                                          gp, cb, &full_text, &metrics, lp_ptr, lcb_ptr, lud_ptr);
+        } else if (ctx.is_dory2 && ctx.dory2) {
+            gen_rc = ctx.dory2->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                                         gp, cb, &full_text, &metrics);
+        } else if (ctx.is_nemotron_h && ctx.nemotron_h) {
+            gen_rc = ctx.nemotron_h->generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                                              gp, cb, &full_text, &metrics);
+        }
+#if STRIX_HAS_VULKAN
+        else {
+            gen_rc = ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                                         gp, cb, &full_text, &metrics, lp_ptr, lcb_ptr, lud_ptr);
+        }
+#endif
+        if (gen_rc < 0) {
+            sink.send_json(500, "{\"error\":{\"message\":\"Completion generation failed\",\"type\":\"server_error\"}}");
+            return;
+        }
+        std::ostringstream js;
+        if (is_llama_ep) {
+            js << "{\"content\":\"" << json_escape(full_text) << "\""
+               << ",\"tokens_predicted\":" << metrics.generated_tokens
+               << ",\"tokens_evaluated\":" << metrics.prompt_tokens
+               << ",\"timings\":{\"prompt_n\":" << metrics.prompt_tokens
+               << ",\"prompt_ms\":" << metrics.prefill_ms
+               << ",\"prompt_per_second\":" << metrics.prefill_tok_per_sec
+               << ",\"predicted_n\":" << metrics.generated_tokens
+               << ",\"predicted_ms\":" << metrics.decode_ms
+               << ",\"predicted_per_second\":" << metrics.decode_tok_per_sec << "}";
+            if (!lp_recs.empty()) {
+                js << ",\"completion_probabilities\":[";
+                for (size_t i = 0; i < lp_recs.size(); ++i) {
+                    if (i > 0) js << ',';
+                    const auto& r = lp_recs[i];
+                    const std::string tstr = tok_ptr->decode_token(r.token_id, false);
+                    js << "{\"id\":" << r.token_id << ",\"token\":\"" << json_escape(tstr)
+                       << "\",\"logprob\":" << r.logprob << ",\"top_logprobs\":[";
+                    for (size_t j = 0; j < r.top_logprobs.size(); ++j) {
+                        if (j > 0) js << ',';
+                        const std::string ts = tok_ptr->decode_token(r.top_logprobs[j].token_id, false);
+                        js << "{\"id\":" << r.top_logprobs[j].token_id
+                           << ",\"token\":\"" << json_escape(ts)
+                           << "\",\"logprob\":" << r.top_logprobs[j].logprob << "}";
+                    }
+                    js << "]}";
+                }
+                js << "]";
+            }
+            js << "}";
+        } else {
+            js << "{\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(full_text) << "\"";
+            if (!lp_recs.empty()) {
+                js << ",\"logprobs\":{\"tokens\":[";
+                for (size_t i = 0; i < lp_recs.size(); ++i) {
+                    if (i > 0) js << ',';
+                    js << "\"" << json_escape(tok_ptr->decode_token(lp_recs[i].token_id, false)) << "\"";
+                }
+                js << "],\"top_logprobs\":[";
+                for (size_t i = 0; i < lp_recs.size(); ++i) {
+                    if (i > 0) js << ',';
+                    js << "{";
+                    for (size_t j = 0; j < lp_recs[i].top_logprobs.size(); ++j) {
+                        if (j > 0) js << ',';
+                        js << "\"" << json_escape(tok_ptr->decode_token(lp_recs[i].top_logprobs[j].token_id, false))
+                           << "\":" << lp_recs[i].top_logprobs[j].logprob;
+                    }
+                    js << "}";
+                }
+                js << "]}";
+            }
+            js << ",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" << metrics.prompt_tokens
+               << ",\"completion_tokens\":" << metrics.generated_tokens
+               << ",\"total_tokens\":" << (metrics.prompt_tokens + metrics.generated_tokens) << "}}";
+        }
+        sink.send_json(200, js.str());
         return;
     }
 
@@ -5265,6 +5545,54 @@ int main(int argc, char** argv) {
         }
         srv_ctx.nemotron_h_model_name = srv_ctx.nemotron_h->config().model_name.empty()
             ? probed_arch : srv_ctx.nemotron_h->config().model_name;
+    } else if (strix::is_dense_gqa_architecture(probed_arch)) {
+        srv_ctx.is_dense_gqa = true;
+        srv_ctx.dense_gqa = std::make_unique<strix::DenseGqaRunner>();
+        strix::DenseGqaLoadOptions dgopts{};
+        dgopts.device_ordinal     = opts.device_ordinal;
+        dgopts.max_seq_len        = opts.max_seq_len;
+        dgopts.max_batch          = opts.max_batch;
+        dgopts.shader_dir         = opts.shader_dir;
+        dgopts.use_fp16_kv        = !kv_force_f32 && !opts.use_int8_kv && !kv_k8v3;
+        dgopts.use_int8_kv        = opts.use_int8_kv;
+        dgopts.use_k8v3_kv        = kv_k8v3;
+        dgopts.force_cpu          = force_cpu;
+        dgopts.prefix_cache_slots = prefix_cache ? 4 : 0;
+        std::string err;
+        if (!srv_ctx.dense_gqa->init(dgopts, model_path, &err)) {
+            std::fprintf(stderr, "[strix-serve] DenseGqa (%s) INIT FAILED: %s\n", probed_arch.c_str(), err.c_str());
+            return 1;
+        }
+        if (enable_suffix_decoding) {
+            const auto guard = strix::effective_suffix_max_nodes(suffix_max_nodes, 1, 1, false);
+            if (!guard.disabled && guard.effective_max_nodes >= 2) {
+                if (!suffix_corpus_path.empty()) {
+                    srv_ctx.suffix_corpus = std::make_unique<strix::SuffixTreeIndex>(16, 2000000);
+                    const auto* dg = srv_ctx.dense_gqa.get();
+                    (void)load_suffix_corpus_from_path(
+                        *srv_ctx.suffix_corpus, suffix_corpus_path,
+                        [dg](const std::string& txt) { return dg->tokenizer().encode(txt, false); });
+                }
+                srv_ctx.dense_gqa_suffix = std::make_unique<strix::SuffixDecoderDrafter>(
+                    srv_ctx.suffix_corpus.get(), 16, 262144);
+                srv_ctx.dense_gqa_suffix->set_config(guard.effective_max_nodes, suffix_min_match, 0.03f, 12);
+                const auto* dg = srv_ctx.dense_gqa.get();
+                srv_ctx.dense_gqa_suffix->set_boundary_predicate([dg](int32_t tok) {
+                    return dg->tokenizer().is_stop_token(tok) || dg->tokenizer().is_special_token(tok);
+                });
+                srv_ctx.dense_gqa->set_drafter(srv_ctx.dense_gqa_suffix.get());
+            }
+        } else if (prompt_lookup_flag == 1) {
+            srv_ctx.dense_gqa_lookup = std::make_unique<strix::PromptLookupDrafter>();
+            srv_ctx.dense_gqa_lookup->set_config(2, lookup_max, false, 3);
+            const auto* dg = srv_ctx.dense_gqa.get();
+            srv_ctx.dense_gqa_lookup->set_boundary_predicate([dg](int32_t tok) {
+                return dg->tokenizer().is_stop_token(tok) || dg->tokenizer().is_special_token(tok);
+            });
+            srv_ctx.dense_gqa->set_drafter(srv_ctx.dense_gqa_lookup.get());
+        }
+        srv_ctx.dense_gqa_model_name = srv_ctx.dense_gqa->config().model_name.empty()
+            ? probed_arch : srv_ctx.dense_gqa->config().model_name;
     } else {
 #if STRIX_HAS_VULKAN
         engine.enable_prefix_cache = prefix_cache;
@@ -5332,7 +5660,7 @@ int main(int argc, char** argv) {
     srv_ctx.debug_allowed_dir    = debug_allowed_dir;
     srv_ctx.allowed_cors_origins = allowed_cors_origins;
 #if STRIX_HAS_VULKAN
-    srv_ctx.steer_active.store(!srv_ctx.is_gemma4 && !srv_ctx.is_dory2 && !srv_ctx.is_nemotron_h && try_steering_enabled(engine.runner));
+    srv_ctx.steer_active.store(!srv_ctx.is_gemma4 && !srv_ctx.is_dory2 && !srv_ctx.is_nemotron_h && !srv_ctx.is_dense_gqa && try_steering_enabled(engine.runner));
 #else
     srv_ctx.steer_active.store(false);
 #endif
@@ -5452,6 +5780,22 @@ int main(int argc, char** argv) {
                     nc.kv_int8 ? "INT8" : "FP16",
                     nc.max_batch, nc.max_seq_len,
                     default_effort.empty() ? "auto" : default_effort.c_str(),
+                    srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
+                    srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
+    } else if (srv_ctx.is_dense_gqa && srv_ctx.dense_gqa) {
+        const auto& dc = srv_ctx.dense_gqa->config();
+        const auto kvs = srv_ctx.dense_gqa->kv_memory_stats();
+        const char* kv_lbl = kvs.kv_k8v3 ? "K8V3" : (kvs.kv_int8 ? "INT8" : (kvs.kv_fp16 ? "FP16" : "F32"));
+        std::printf("[strix-serve] Listening on http://%s:%d (%s [%s], %s, Layers=%d(SWA=%d,Global=%d,win=%d), D=%d, FF=%d, Heads=%d/%d(hd=%d), KV=%s(%.1fMiB), Batch=%d, Ctx=%d, Drafter=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+                    host.c_str(), port,
+                    srv_ctx.dense_gqa_model_name.c_str(),
+                    dc.arch_name.c_str(),
+                    srv_ctx.dense_gqa->execution_backend(),
+                    dc.n_layers, kvs.swa_layers, kvs.global_layers, kvs.sliding_window,
+                    dc.d_model, dc.ffn_dim, dc.n_heads, dc.n_kv_heads, dc.head_dim,
+                    kv_lbl, static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0),
+                    dc.max_batch, dc.max_seq_len,
+                    srv_ctx.dense_gqa->drafter() ? srv_ctx.dense_gqa->drafter()->name() : "OFF",
                     srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",
                     srv_ctx.require_secure_lan ? "REQUIRED" : "OPTIONAL");
     } else {

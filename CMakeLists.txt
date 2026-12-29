@@ -259,7 +259,8 @@ foreach(ENG_SRC
     src/gemma4_runner.cpp
     src/gemma4_multimodal.cpp
     src/dory2_runner.cpp
-    src/nemotron_h_runner.cpp)
+    src/nemotron_h_runner.cpp
+    src/dense_gqa_runner.cpp)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${ENG_SRC}")
         list(APPEND STRIX_ENGINE_SOURCES "${ENG_SRC}")
     endif()
@@ -694,6 +695,23 @@ if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dory2_
         add_dependencies(test_dory2_runner strix_shaders)
     endif()
     add_test(NAME test_dory2_runner COMMAND test_dory2_runner)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dense_gqa_runner.cpp")
+    enable_testing()
+    add_executable(test_dense_gqa_runner tests/test_dense_gqa_runner.cpp)
+    target_include_directories(test_dense_gqa_runner PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_options(test_dense_gqa_runner PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_dense_gqa_runner PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_dense_gqa_runner PRIVATE strix_engine Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_dense_gqa_runner strix_shaders)
+    endif()
+    add_test(NAME test_dense_gqa_runner COMMAND test_dense_gqa_runner)
 endif()
 
 # Stage 2A HTQ2 Vulkan benchmark & 3-node StrixLink-PQ pipeline ring benchmark
