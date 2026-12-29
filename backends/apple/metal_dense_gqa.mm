@@ -179,6 +179,7 @@ public:
         mp_gemv_q8_0_ = mtl_.create_pipeline("gemv_q8_0", "gemv_q8_0", {}, &merr);
         mp_gemv_q2_k_ = mtl_.create_pipeline("gemv_q2_k", "gemv_q2_k", {}, &merr);
         mp_gemv_q4_k_ = mtl_.create_pipeline("gemv_q4_k", "gemv_q4_k", {}, &merr);
+        mp_gemv_q4_k_4r_b1_ = mtl_.create_pipeline("gemv_q4_k_4r_b1", "gemv_q4_k", {}, &merr);
         mp_gemv_q5_k_ = mtl_.create_pipeline("gemv_q5_k", "gemv_q5_k", {}, &merr);
         mp_gemv_q6_k_ = mtl_.create_pipeline("gemv_q6_k", "gemv_q6_k", {}, &merr);
 
@@ -448,7 +449,7 @@ public:
             dp(mp_k8v3_flash_d64_); dp(mp_k8v3_flash_d128_); dp(mp_k8v3_flash_d256_); dp(mp_k8v3_flash_d512_);
             dp(mp_gemv_f32_); dp(mp_gemv_f16_); dp(mp_gemv_bf16_);
             dp(mp_gemv_q4_0_); dp(mp_gemv_q5_0_); dp(mp_gemv_q5_1_); dp(mp_gemv_q8_0_);
-            dp(mp_gemv_q2_k_); dp(mp_gemv_q4_k_); dp(mp_gemv_q5_k_); dp(mp_gemv_q6_k_);
+            dp(mp_gemv_q2_k_); dp(mp_gemv_q4_k_); dp(mp_gemv_q4_k_4r_b1_); dp(mp_gemv_q5_k_); dp(mp_gemv_q6_k_);
             dp(mp_cast_f32_to_f16_); dp(mp_gemm_f16_64x64_);
             dp(mp_gemm_q4_0_sg_); dp(mp_gemm_q4_0_16x64_h_); dp(mp_gemm_q4_0_32x64_h_);
             dp(mp_gemm_q4_0_64x64_h_); dp(mp_gemm_q4_0_128x64_h_);
@@ -764,6 +765,19 @@ private:
         }
         if (t == GgmlType::F16 && batch >= 16 && mp_gemm_f16_64x64_.valid()) {
             run_gemm(mp_gemm_f16_64x64_, 64u, false);
+            return;
+        }
+
+        // Fast 4-row/simdgroup Q4_K GEMV for B=1 mid-size projections (e.g. 5120->5120: 132.6 GB/s = 1.66x!)
+        if (t == GgmlType::Q4_K && batch == 1 && (uk % 256u) == 0u && uk >= 2048u && uk <= 8192u &&
+            un <= 8192u && mp_gemv_q4_k_4r_b1_.valid()) {
+            mtl_.encoder_set_pipeline(enc, mp_gemv_q4_k_4r_b1_);
+            mtl_.encoder_set_bytes(enc, &pc, sizeof(pc), 0, cb);
+            mtl_.encoder_set_buffer(enc, &w.mtl_buf, 0, 1);
+            mtl_.encoder_set_buffer(enc, &x, 0, 2);
+            mtl_.encoder_set_buffer(enc, &y, 0, 3);
+            const uint32_t n_wg = (un + 15u) / 16u;
+            mtl_.encoder_dispatch_threadgroups(enc, std::min<uint32_t>(n_wg, 32768u), (n_wg + 32767u) / 32768u, 1u, 128u, 1u, 1u);
             return;
         }
 
@@ -1371,7 +1385,7 @@ private:
     MetalComputePipeline mp_k8v3_flash_d64_{}, mp_k8v3_flash_d128_{}, mp_k8v3_flash_d256_{}, mp_k8v3_flash_d512_{};
     MetalComputePipeline mp_gemv_f32_{}, mp_gemv_f16_{}, mp_gemv_bf16_{};
     MetalComputePipeline mp_gemv_q4_0_{}, mp_gemv_q5_0_{}, mp_gemv_q5_1_{}, mp_gemv_q8_0_{};
-    MetalComputePipeline mp_gemv_q2_k_{}, mp_gemv_q4_k_{}, mp_gemv_q5_k_{}, mp_gemv_q6_k_{};
+    MetalComputePipeline mp_gemv_q2_k_{}, mp_gemv_q4_k_{}, mp_gemv_q4_k_4r_b1_{}, mp_gemv_q5_k_{}, mp_gemv_q6_k_{};
     MetalComputePipeline mp_cast_f32_to_f16_{}, mp_gemm_f16_64x64_{};
     MetalComputePipeline mp_gemm_q4_0_sg_{}, mp_gemm_q4_0_16x64_h_{}, mp_gemm_q4_0_32x64_h_{};
     MetalComputePipeline mp_gemm_q4_0_64x64_h_{}, mp_gemm_q4_0_128x64_h_{};

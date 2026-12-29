@@ -205,6 +205,7 @@ int main() {
                     lib_kernels.emplace_back(stem, "gemm_f16_64x64");
                 }
                 if (stem == "gemv_q5_0")   lib_kernels.emplace_back(stem, "gemm_q5_0");
+                if (stem == "gemv_q4_k")   lib_kernels.emplace_back(stem, "gemv_q4_k_4r_b1");
             }
         }
     }

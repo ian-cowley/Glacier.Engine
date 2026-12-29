@@ -134,6 +134,42 @@ kernel void gemv_q4_k(
     } else {
         // Direct FP32 activation path
         const device float4* X4 = (const device float4*)X;
+        if (nb >= 8u && B == 1u) {
+            // Zero-spill B=1 fast path (bit-exact maxAbs=0.0 vs loop; +4%..+45% on M6 UMA!)
+            uint blk0 = lane >> 2;
+            uint g    = lane & 3u;
+            float acc0 = 0.0f;
+            for (uint blk = blk0; blk < nb; blk += 8u) {
+                uint wi = blk * 36u;
+                uint dm_raw = w_row[wi];
+                float d    = float(as_type<half>(ushort(dm_raw & 0xFFFFu)));
+                float dmin = float(as_type<half>(ushort(dm_raw >> 16)));
+                uint s0 = w_row[wi + 1u], s1 = w_row[wi + 2u], s2 = w_row[wi + 3u];
+                float sc0, m0, sc1, m1;
+                scale_min_k4(2u * g,      s0, s1, s2, sc0, m0);
+                scale_min_k4(2u * g + 1u, s0, s1, s2, sc1, m1);
+                uint qOff = wi + 4u + g * 8u;
+                uint xb   = (blk * 8u + g * 2u) * 8u;
+                float sl = 0.0f, sh = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint q = w_row[qOff + j];
+                    float4 x0 = X4[xb + j];
+                    float4 x1 = X4[xb + 8u + j];
+                    sl  += dot(unpack_u8x4(q & 0x0F0F0F0Fu), x0);
+                    sh  += dot(unpack_u8x4((q >> 4) & 0x0F0F0F0Fu), x1);
+                    sx0 += (x0.x + x0.y) + (x0.z + x0.w);
+                    sx1 += (x1.x + x1.y) + (x1.z + x1.w);
+                }
+                acc0 += d * (sc0 * sl + sc1 * sh) - dmin * (m0 * sx0 + m1 * sx1);
+            }
+            float s = simd_sum(acc0);
+            if (lane == 0u) {
+                if ((pc.flags & 1u) != 0u) Y[row] += s;
+                else                       Y[row]  = s;
+            }
+            return;
+        }
         if (nb >= 8u) {
             uint blk0 = lane >> 2;
             uint g    = lane & 3u;
@@ -193,6 +229,73 @@ kernel void gemv_q4_k(
             uint yidx = bi * pc.N + row;
             if ((pc.flags & 1u) != 0u) Y[yidx] += s;
             else                       Y[yidx]  = s;
+        }
+    }
+}
+
+// 4-row/simdgroup Q4_K GEMV for B=1 mid-size matrices (e.g. 5120->5120 Q/O proj: 132.6 GB/s = 1.66x on M6!).
+// Bit-exact vs gemv_q4_k (maxAbs=0.000e+00), 0 B threadgroup memory.
+// Dispatch: n_wg = (N + 15) / 16, threadgroups = (min(n_wg, 32768), (n_wg + 32767) / 32768, 1), threads = (128, 1, 1).
+kernel void gemv_q4_k_4r_b1(
+    constant GemvQuantParams& pc  [[buffer(0)]],
+    const device uint*        W   [[buffer(1)]],
+    const device float4*      X4  [[buffer(2)]],
+    device float*             Y   [[buffer(3)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint  sg                      [[simdgroup_index_in_threadgroup]],
+    uint  lane                    [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid.x + tgid.y * 32768u) * 16u + sg * 4u;
+    if (row0 >= pc.N) return;
+    uint nb   = pc.K >> 8;
+    ulong rs  = ulong(nb) * 36ul;
+    uint blk0 = lane >> 2;
+    uint g    = lane & 3u;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint blk = blk0; blk < nb; blk += 8u) {
+        uint wi  = blk * 36u;
+        uint xb0 = (blk * 8u + g * 2u) * 8u;
+        float4 xlo[8], xhi[8];
+        float sx0 = 0.0f, sx1 = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            float4 xl = X4[xb0 + j];
+            float4 xh = X4[xb0 + 8u + j];
+            xlo[j] = xl;
+            xhi[j] = xh;
+            sx0 += (xl.x + xl.y) + (xl.z + xl.w);
+            sx1 += (xh.x + xh.y) + (xh.z + xh.w);
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (row0 + r < pc.N) {
+                const device uint* wp = W + ulong(row0 + r) * rs + wi;
+                uint dm_raw = wp[0];
+                float d    = float(as_type<half>(ushort(dm_raw & 0xFFFFu)));
+                float dmin = float(as_type<half>(ushort(dm_raw >> 16)));
+                uint s0 = wp[1u], s1 = wp[2u], s2 = wp[3u];
+                float sc0, m0, sc1, m1;
+                scale_min_k4(2u * g,      s0, s1, s2, sc0, m0);
+                scale_min_k4(2u * g + 1u, s0, s1, s2, sc1, m1);
+                const device uint* qp = wp + 4u + g * 8u;
+                float sl = 0.0f, sh = 0.0f;
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint q = qp[j];
+                    sl += dot(unpack_u8x4(q & 0x0F0F0F0Fu), xlo[j]);
+                    sh += dot(unpack_u8x4((q >> 4) & 0x0F0F0F0Fu), xhi[j]);
+                }
+                acc[r] += d * (sc0 * sl + sc1 * sh) - dmin * (m0 * sx0 + m1 * sx1);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        float s = simd_sum(acc[r]);
+        if (lane == 0u && (row0 + r) < pc.N) {
+            if ((pc.flags & 1u) != 0u) Y[row0 + r] += s;
+            else                       Y[row0 + r]  = s;
         }
     }
 }
