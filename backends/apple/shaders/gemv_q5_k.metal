@@ -53,7 +53,7 @@ kernel void gemv_q5_k(
     uint  sg                    [[simdgroup_index_in_threadgroup]],
     uint  lane                  [[thread_index_in_simdgroup]])
 {
-    uint row = tgid.x * 4u + sg;
+    uint row = (tgid.x + tgid.y * 32768u) * 4u + sg;
     if (row >= pc.N || pc.B == 0u) return;
 
     uint B    = min(pc.B, 8u);
