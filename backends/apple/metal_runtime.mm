@@ -76,10 +76,48 @@ struct MetalRuntime::Impl {
     uint64_t                               next_ticket = 1;
     std::unordered_map<uint64_t, bool>     ticket_done; // true when completed
 
+    // Metal 3/4 persistent MTLResidencySet (macOS 15+) eliminating per-CB residency tracking.
+    std::mutex residency_mutex;
+    id         residency_set   = nil;
+    bool       residency_dirty = false;
+
     // Staging pool for uniform blocks > kMetalMaxInlineBytes (4096 B).
     std::mutex                                          staging_mutex;
     std::unordered_map<void*, std::vector<MetalBufferRef>> cmd_staging_buffers;
     std::vector<MetalBufferRef>                         transient_staging_buffers;
+
+    void track_allocation(id<MTLBuffer> buf) {
+        if (!buf || !residency_set) return;
+        if (@available(macOS 15.0, *)) {
+            std::lock_guard<std::mutex> lk(residency_mutex);
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set;
+            [rset addAllocation:buf];
+            residency_dirty = true;
+        }
+    }
+
+    void untrack_allocation(id<MTLBuffer> buf) {
+        if (!buf || !residency_set) return;
+        if (@available(macOS 15.0, *)) {
+            std::lock_guard<std::mutex> lk(residency_mutex);
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set;
+            [rset removeAllocation:buf];
+            [rset commit];
+            residency_dirty = false;
+        }
+    }
+
+    void flush_residency() {
+        if (!residency_set) return;
+        if (@available(macOS 15.0, *)) {
+            std::lock_guard<std::mutex> lk(residency_mutex);
+            if (residency_dirty) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set;
+                [rset commit];
+                residency_dirty = false;
+            }
+        }
+    }
 };
 
 MetalRuntime::~MetalRuntime() {
@@ -133,6 +171,20 @@ bool MetalRuntime::init(int device_ordinal, std::string* err) {
         impl_->device      = chosen;
         impl_->queue       = q;
         impl_->initialized = true;
+
+        if (@available(macOS 15.0, *)) {
+            if ([chosen respondsToSelector:@selector(newResidencySetWithDescriptor:error:)] &&
+                [q respondsToSelector:@selector(addResidencySet:)]) {
+                MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+                rdesc.initialCapacity = 1024;
+                NSError* rerr = nil;
+                id<MTLResidencySet> rset = [chosen newResidencySetWithDescriptor:rdesc error:&rerr];
+                if (rset) {
+                    [q addResidencySet:rset];
+                    impl_->residency_set = rset;
+                }
+            }
+        }
 
         caps_ = MetalCapabilities{};
         caps_.device_name = nsstring_to_std([chosen name]);
@@ -262,6 +314,16 @@ void MetalRuntime::destroy() {
             impl_->libraries.clear();
             impl_->default_lib_name.clear();
         }
+        if (@available(macOS 15.0, *)) {
+            if (impl_->residency_set) {
+                if (impl_->queue && [impl_->queue respondsToSelector:@selector(removeResidencySet:)]) {
+                    [impl_->queue removeResidencySet:(id<MTLResidencySet>)impl_->residency_set];
+                }
+                std::lock_guard<std::mutex> lk(impl_->residency_mutex);
+                impl_->residency_set = nil;
+                impl_->residency_dirty = false;
+            }
+        }
         impl_->queue       = nil;
         impl_->device      = nil;
         impl_->initialized = false;
@@ -303,6 +365,8 @@ MetalBufferRef MetalRuntime::alloc_buffer(size_t bytes, size_t align) {
             gpu_addr = static_cast<uint64_t>([buf gpuAddress]);
         }
 
+        impl_->track_allocation(buf);
+
         ref.mtl_buffer  = (void*)CFBridgingRetain(buf);
         ref.gpu_address = gpu_addr;
         ref.host_ptr    = ptr;
@@ -343,6 +407,8 @@ MetalBufferRef MetalRuntime::wrap_no_copy(void* aligned_host_ptr,
             gpu_addr = static_cast<uint64_t>([buf gpuAddress]);
         }
 
+        impl_->track_allocation(buf);
+
         ref.mtl_buffer  = (void*)CFBridgingRetain(buf);
         ref.gpu_address = gpu_addr;
         ref.host_ptr    = aligned_host_ptr;
@@ -358,6 +424,9 @@ void MetalRuntime::free_buffer(MetalBufferRef& ref) {
     if (ref.mtl_buffer && !ref.is_suballoc) {
         @autoreleasepool {
             id<MTLBuffer> released = (__bridge_transfer id<MTLBuffer>)ref.mtl_buffer;
+            if (impl_) {
+                impl_->untrack_allocation(released);
+            }
             (void)released;
         }
     }
@@ -640,22 +709,18 @@ void* MetalRuntime::begin_compute_encoder(void* cmd_buf) {
 
 void MetalRuntime::encoder_set_pipeline(void* encoder, const MetalComputePipeline& pipe) {
     if (!encoder || !pipe.valid()) return;
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pipe.mtl_pipeline;
-        [enc setComputePipelineState:pso];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pipe.mtl_pipeline;
+    [enc setComputePipelineState:pso];
 }
 
 void MetalRuntime::encoder_set_buffer(void* encoder, const MetalBufferRef* buf, size_t offset, uint32_t index) {
     if (!encoder) return;
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        const MetalBufferRef* target = (buf && buf->valid()) ? buf : &dummy_buf_;
-        const size_t total_off = (buf && buf->valid()) ? (target->offset + offset) : 0;
-        id<MTLBuffer> mtl_buf = (__bridge id<MTLBuffer>)target->mtl_buffer;
-        [enc setBuffer:mtl_buf offset:static_cast<NSUInteger>(total_off) atIndex:static_cast<NSUInteger>(index)];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    const MetalBufferRef* target = (buf && buf->valid()) ? buf : &dummy_buf_;
+    const size_t total_off = (buf && buf->valid()) ? (target->offset + offset) : 0;
+    id<MTLBuffer> mtl_buf = (__bridge id<MTLBuffer>)target->mtl_buffer;
+    [enc setBuffer:mtl_buf offset:static_cast<NSUInteger>(total_off) atIndex:static_cast<NSUInteger>(index)];
 }
 
 void MetalRuntime::encoder_set_bytes(void* encoder,
@@ -664,12 +729,12 @@ void MetalRuntime::encoder_set_bytes(void* encoder,
                                      uint32_t index,
                                      void* cmd_buf_for_staging) {
     if (!encoder || !data || bytes == 0) return;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    if (bytes <= kMetalMaxInlineBytes) {
+        [enc setBytes:data length:static_cast<NSUInteger>(bytes) atIndex:static_cast<NSUInteger>(index)];
+        return;
+    }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        if (bytes <= kMetalMaxInlineBytes) {
-            [enc setBytes:data length:static_cast<NSUInteger>(bytes) atIndex:static_cast<NSUInteger>(index)];
-            return;
-        }
         // Exceeds Metal's 4096 B setBytes limit: automatically stage into shared MTLBuffer!
         MetalBufferRef staged = alloc_buffer(bytes, 256);
         if (!staged.valid()) return;
@@ -691,10 +756,8 @@ bool MetalRuntime::encoder_set_threadgroup_memory(void* encoder, size_t bytes, u
     if (bytes > kMetalMaxThreadgroupMem) {
         return false; // Hard Apple Silicon 32 KiB cap
     }
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(bytes) atIndex:static_cast<NSUInteger>(index)];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(bytes) atIndex:static_cast<NSUInteger>(index)];
     return true;
 }
 
@@ -702,32 +765,26 @@ void MetalRuntime::encoder_dispatch_threadgroups(void* encoder,
                                                uint32_t gx, uint32_t gy, uint32_t gz,
                                                uint32_t tx, uint32_t ty, uint32_t tz) {
     if (!encoder || gx == 0 || gy == 0 || gz == 0) return;
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        MTLSize groups  = MTLSizeMake(gx, gy, gz);
-        MTLSize threads = MTLSizeMake(tx, ty, tz);
-        [enc dispatchThreadgroups:groups threadsPerThreadgroup:threads];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    MTLSize groups  = MTLSizeMake(gx, gy, gz);
+    MTLSize threads = MTLSizeMake(tx, ty, tz);
+    [enc dispatchThreadgroups:groups threadsPerThreadgroup:threads];
 }
 
 void MetalRuntime::encoder_dispatch_threads(void* encoder,
                                           uint32_t total_x, uint32_t total_y, uint32_t total_z,
                                           uint32_t tx, uint32_t ty, uint32_t tz) {
     if (!encoder || total_x == 0 || total_y == 0 || total_z == 0) return;
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        MTLSize grid    = MTLSizeMake(total_x, total_y, total_z);
-        MTLSize threads = MTLSizeMake(tx, ty, tz);
-        [enc dispatchThreads:grid threadsPerThreadgroup:threads];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    MTLSize grid    = MTLSizeMake(total_x, total_y, total_z);
+    MTLSize threads = MTLSizeMake(tx, ty, tz);
+    [enc dispatchThreads:grid threadsPerThreadgroup:threads];
 }
 
 void MetalRuntime::encoder_memory_barrier(void* encoder) {
     if (!encoder) return;
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void MetalRuntime::end_encoder(void* encoder) {
@@ -741,6 +798,7 @@ void MetalRuntime::end_encoder(void* encoder) {
 double MetalRuntime::commit_and_wait(void* cmd_buf) {
     if (!cmd_buf) return 0.0;
     const auto t0 = std::chrono::steady_clock::now();
+    if (impl_) impl_->flush_residency();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;
         [cb commit];
@@ -775,6 +833,7 @@ uint64_t MetalRuntime::commit_async(void* cmd_buf,
     }
 
     Impl* impl_ptr = impl_;
+    impl_ptr->flush_residency();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;
         void* key_ptr = cmd_buf;

@@ -2680,6 +2680,342 @@ int main() {
         rt.destroy_pipeline(pmg_grp); rt.destroy_pipeline(pmg_gemv); rt.destroy_pipeline(pmg_gemm);
     }
 
+    // ========================================================================
+    // Phase 5 Channel C Parity Gates:
+    //   1. k8v3_flash_attn_tensor_d{256,512} vs k8v3_attn_streamk
+    //      (incl. staged SWA batch=230, multi-chunk global d=512, SWA wrap)
+    //   2. k8v3_attn_streamk vs FP32 exact reference (verifies Q8 K + TQ3 V + Sparse-V!)
+    //   3. gemv_f16_persist (96 TGs = 8x12 M6 cores) vs gemv_f16 (exact cos=1.0)
+    //   4. mtp_pack_next_xh (Q4_0 target tok_embd + shortlist indirection + h_next)
+    // ========================================================================
+    if (rt.caps().supports_tensor_ops) {
+        auto pk_enc  = rt.create_pipeline("k8v3_kv_encode",               "turboquant_lean_attn", {}, &err);
+        auto pk_sk   = rt.create_pipeline("k8v3_attn_streamk",            "turboquant_lean_attn", {}, &err);
+        auto pk_dec  = rt.create_pipeline("k8v3_kv_decode_half",          "turboquant_lean_attn", {}, &err);
+        auto pk_ounr = rt.create_pipeline("turboquant_o_unrotate",        "turboquant_lean_attn", {}, &err);
+        auto pk_cast = rt.create_pipeline("cast_f32_to_f16",              "gemm_q4_0",            {}, &err);
+        auto pk_f256 = rt.create_pipeline("k8v3_flash_attn_tensor_d256",  "turboquant_lean_attn", {}, &err);
+        auto pk_f512 = rt.create_pipeline("k8v3_flash_attn_tensor_d512",  "turboquant_lean_attn", {}, &err);
+        auto pk_mrg  = rt.create_pipeline("gemma4_lean_attn_merge",       "turboquant_lean_attn", {}, &err);
+        EXPECT_TRUE(pk_enc.valid() && pk_sk.valid() && pk_dec.valid() && pk_ounr.valid() &&
+                    pk_cast.valid() && pk_f256.valid() && pk_f512.valid() && pk_mrg.valid(),
+                    "K8V3 pipelines compiled");
+
+        auto run_k8v3_case = [&](const char* name, uint32_t H, uint32_t HKV, uint32_t HD,
+                                 uint32_t base_pos, uint32_t B, uint32_t swa, bool staged_swa, uint32_t chunk_cap) {
+            const uint32_t blk32  = HD >> 5u;
+            const uint32_t kSlotW = 9u * blk32;
+            const uint32_t vSlotW = 1u + 3u * blk32;
+            const uint32_t cap    = (swa > 0u) ? swa : (base_pos + B);
+            const uint32_t total_kv = base_pos + B;
+            std::vector<float> q(B * H * HD), k_all(total_kv * HKV * HD), v_all(total_kv * HKV * HD);
+            for (uint32_t i = 0; i < q.size(); ++i) q[i] = 0.5f * std::sin(float(i * 13 + 7) * 0.037f);
+            for (uint32_t i = 0; i < k_all.size(); ++i) {
+                k_all[i] = 0.6f * std::cos(float(i * 17 + 3) * 0.029f);
+                v_all[i] = 0.5f * std::sin(float(i * 11 + 5) * 0.041f);
+            }
+            auto bq = rt.alloc_buffer(q.size() * 4); std::memcpy(bq.host_ptr, q.data(), q.size() * 4);
+            auto bkc = rt.alloc_buffer(size_t(cap) * HKV * kSlotW * 4); std::memset(bkc.host_ptr, 0, bkc.size);
+            auto bvc = rt.alloc_buffer(size_t(cap) * HKV * vSlotW * 4); std::memset(bvc.host_ptr, 0, bvc.size);
+            auto bkv = rt.alloc_buffer(size_t(B) * HKV * kSlotW * 4); std::memset(bkv.host_ptr, 0, bkv.size);
+            auto bvv = rt.alloc_buffer(size_t(B) * HKV * vSlotW * 4); std::memset(bvv.host_ptr, 0, bvv.size);
+            auto bk_in = rt.alloc_buffer(k_all.size() * 4); std::memcpy(bk_in.host_ptr, k_all.data(), k_all.size() * 4);
+            auto bv_in = rt.alloc_buffer(v_all.size() * 4); std::memcpy(bv_in.host_ptr, v_all.data(), v_all.size() * 4);
+            auto bout_ref = rt.alloc_buffer(q.size() * 4); std::memset(bout_ref.host_ptr, 0, bout_ref.size);
+            auto bout_new = rt.alloc_buffer(q.size() * 4); std::memset(bout_new.host_ptr, 0, bout_new.size);
+            auto bqh = rt.alloc_buffer(q.size() * 2);
+            auto bkh = rt.alloc_buffer(size_t(chunk_cap) * HKV * HD * 2);
+            auto bvr = rt.alloc_buffer(size_t(chunk_cap) * HKV * HD * 2);
+            auto bm  = rt.alloc_buffer(size_t(B) * H * 4);
+            auto bl  = rt.alloc_buffer(size_t(B) * H * 4);
+            auto bo  = rt.alloc_buffer(q.size() * 4);
+
+            struct { uint32_t n_kv_heads, head_dim, batch, base_pos, swa, flags, p0, p1; } ep{};
+            struct { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, swa, flags, ncta, tile, msp; float scale, softcap; uint32_t p0, p1; } sp{};
+            struct { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, swa, chunk_start, chunk_len, flags; float scale, softcap; uint32_t p0; } pp{};
+            struct { uint32_t K, N, B, flags; } cp{uint32_t(q.size()), 1u, 1u, 0u};
+
+            void* cb = rt.begin_step_command_buffer();
+            void* en = rt.begin_compute_encoder(cb);
+            if (base_pos > 0) {
+                ep = {HKV, HD, base_pos, 0, swa, 0u, 0, 0};
+                rt.encoder_set_pipeline(en, pk_enc);
+                rt.encoder_set_bytes(en, &ep, sizeof(ep), 0, cb);
+                rt.encoder_set_buffer(en, &bk_in, 0, 1); rt.encoder_set_buffer(en, &bv_in, 0, 2);
+                rt.encoder_set_buffer(en, &bkc, 0, 3);   rt.encoder_set_buffer(en, &bvc, 0, 4);
+                rt.encoder_dispatch_threadgroups(en, base_pos, HKV, 1u, 128u, 1u, 1u);
+                rt.encoder_memory_barrier(en);
+            }
+            ep = {HKV, HD, B, base_pos, staged_swa ? 0u : swa, staged_swa ? 1u : 0u, 0, 0};
+            rt.encoder_set_pipeline(en, pk_enc);
+            rt.encoder_set_bytes(en, &ep, sizeof(ep), 0, cb);
+            rt.encoder_set_buffer(en, &bk_in, size_t(base_pos) * HKV * HD * 4, 1);
+            rt.encoder_set_buffer(en, &bv_in, size_t(base_pos) * HKV * HD * 4, 2);
+            rt.encoder_set_buffer(en, staged_swa ? &bkv : &bkc, 0, 3);
+            rt.encoder_set_buffer(en, staged_swa ? &bvv : &bvc, 0, 4);
+            rt.encoder_dispatch_threadgroups(en, B, HKV, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+
+            sp = {H, HKV, HD, base_pos, B, swa, (staged_swa ? 1u : 0u) | 64u, B * H, 256u, 1u, 1.0f, 50.0f, 0, 0};
+            rt.encoder_set_pipeline(en, pk_sk);
+            rt.encoder_set_bytes(en, &sp, sizeof(sp), 0, cb);
+            rt.encoder_set_buffer(en, &bq, 0, 1);
+            rt.encoder_set_buffer(en, &bkc, 0, 2); rt.encoder_set_buffer(en, &bvc, 0, 3);
+            rt.encoder_set_buffer(en, &bkv, 0, 4); rt.encoder_set_buffer(en, &bvv, 0, 5);
+            rt.encoder_set_buffer(en, nullptr, 0, 6); rt.encoder_set_buffer(en, nullptr, 0, 7);
+            rt.encoder_set_buffer(en, &bout_ref, 0, 8);
+            rt.encoder_set_buffer(en, nullptr, 0, 9); rt.encoder_set_buffer(en, nullptr, 0, 10);
+            rt.encoder_set_buffer(en, nullptr, 0, 11); rt.encoder_set_buffer(en, nullptr, 0, 12);
+            rt.encoder_dispatch_threadgroups(en, B * H, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+
+            rt.encoder_set_pipeline(en, pk_cast);
+            rt.encoder_set_bytes(en, &cp, sizeof(cp), 0, cb);
+            rt.encoder_set_buffer(en, &bq, 0, 1); rt.encoder_set_buffer(en, &bqh, 0, 2);
+            rt.encoder_dispatch_threadgroups(en, ((uint32_t(q.size()) + 3u) / 4u + 255u) / 256u, 1u, 1u, 256u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+
+            const uint32_t kv_min = (swa > 0u && (base_pos + 1u) > swa) ? ((base_pos + 1u) - swa) : 0u;
+            const uint32_t kv_max = base_pos + B - 1u;
+            auto& fpipe = (HD == 512u) ? pk_f512 : pk_f256;
+            for (uint32_t cs = kv_min; cs <= kv_max; cs += chunk_cap) {
+                const uint32_t clen = std::min(chunk_cap, kv_max + 1u - cs);
+                const uint32_t cfl  = (staged_swa ? 1u : 0u) | (cs == kv_min ? 2u : 0u) | ((cs + clen > kv_max) ? 4u : 0u);
+                pp = {H, HKV, HD, base_pos, B, swa, cs, clen, cfl, 1.0f, 50.0f, 0u};
+                rt.encoder_set_pipeline(en, pk_dec);
+                rt.encoder_set_bytes(en, &pp, sizeof(pp), 0, cb);
+                rt.encoder_set_buffer(en, &bkc, 0, 1); rt.encoder_set_buffer(en, &bvc, 0, 2);
+                rt.encoder_set_buffer(en, &bkv, 0, 3); rt.encoder_set_buffer(en, &bvv, 0, 4);
+                rt.encoder_set_buffer(en, &bkh, 0, 5); rt.encoder_set_buffer(en, &bvr, 0, 6);
+                rt.encoder_dispatch_threadgroups(en, clen, HKV, 1u, 128u, 1u, 1u);
+                rt.encoder_memory_barrier(en);
+
+                rt.encoder_set_pipeline(en, fpipe);
+                rt.encoder_set_bytes(en, &pp, sizeof(pp), 0, cb);
+                rt.encoder_set_buffer(en, &bqh, 0, 1); rt.encoder_set_buffer(en, &bkh, 0, 2);
+                rt.encoder_set_buffer(en, &bvr, 0, 3);
+                rt.encoder_set_buffer(en, &bm, 0, 4); rt.encoder_set_buffer(en, &bl, 0, 5); rt.encoder_set_buffer(en, &bo, 0, 6);
+                rt.encoder_dispatch_threadgroups(en, (B + 31u) / 32u, H, 1u, 256u, 1u, 1u);
+                rt.encoder_memory_barrier(en);
+            }
+            pp = {H, HKV, HD, base_pos, B, swa, 0u, 0u, 0u, 1.0f, 50.0f, 0u};
+            rt.encoder_set_pipeline(en, pk_ounr);
+            rt.encoder_set_bytes(en, &pp, sizeof(pp), 0, cb);
+            rt.encoder_set_buffer(en, &bo, 0, 1); rt.encoder_set_buffer(en, &bout_new, 0, 2);
+            rt.encoder_dispatch_threadgroups(en, B, H, 1u, 128u, 1u, 1u);
+            rt.end_encoder(en);
+            rt.commit_and_wait(cb);
+
+            const float* pr = static_cast<const float*>(bout_ref.host_ptr);
+            const float* pn = static_cast<const float*>(bout_new.host_ptr);
+            double max_abs = 0.0; size_t worst = 0;
+            for (size_t i = 0; i < q.size(); ++i) {
+                double d = std::fabs(double(pr[i]) - double(pn[i]));
+                if (d > max_abs) { max_abs = d; worst = i; }
+            }
+            double cs_val = cosine_sim(pr, pn, q.size());
+            std::printf("[PARITY] %s: cos=%.8f maxAbs=%.6f (idx=%zu ref=%.5f new=%.5f) finite=%d\n",
+                        name, cs_val, max_abs, worst, pr[worst], pn[worst], all_finite(pn, q.size()) ? 1 : 0);
+            EXPECT_TRUE(all_finite(pn, q.size()) && cs_val >= 0.9999 && max_abs <= 0.02, name);
+
+            rt.free_buffer(bq); rt.free_buffer(bkc); rt.free_buffer(bvc); rt.free_buffer(bkv); rt.free_buffer(bvv);
+            rt.free_buffer(bk_in); rt.free_buffer(bv_in); rt.free_buffer(bout_ref); rt.free_buffer(bout_new);
+            rt.free_buffer(bqh); rt.free_buffer(bkh); rt.free_buffer(bvr);
+            rt.free_buffer(bm); rt.free_buffer(bl); rt.free_buffer(bo);
+        };
+
+        run_k8v3_case("k8v3_flash_swa_d256_b230",   16, 8, 256,   0, 230, 1024, true,  512);
+        run_k8v3_case("k8v3_flash_global_d512_mc",  16, 2, 512, 160,  70,    0, false,  64);
+        run_k8v3_case("k8v3_flash_swa_wrap_d256",   16, 8, 256, 980, 100, 1024, true,  512);
+
+        // Sparse-V needle recall vs exact FP32 reference (strong needle forces >99% keys skipped by score < mVal - 11.5!)
+        {
+            constexpr uint32_t H = 8u, HKV = 4u, HD = 512u, seqLen = 1024u, nCtas = 32u, maxSp = 16u;
+            constexpr uint32_t blk32 = HD >> 5u, kSlotW = 9u * blk32, vSlotW = 1u + 3u * blk32;
+            std::vector<float> q(H * HD), k_all(seqLen * HKV * HD), v_all(seqLen * HKV * HD);
+            for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin(float(i) * 0.031f + 0.4f) * 0.45f;
+            for (uint32_t p = 0; p < seqLen; ++p) {
+                for (uint32_t kvh = 0; kvh < HKV; ++kvh) {
+                    float* kr = &k_all[(size_t(p) * HKV + kvh) * HD];
+                    float* vr = &v_all[(size_t(p) * HKV + kvh) * HD];
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        uint32_t h = (p * 2654435761u) ^ (kvh * 40503u) ^ (d * 2246822519u);
+                        h ^= h >> 15u; h *= 0x2C1B3C6Du; h ^= h >> 12u;
+                        kr[d] = (p == 517u) ? (q[(kvh * 2u) * HD + d] * 2.5f) : ((float(h & 0xFFFFu) / 32768.0f - 1.0f) * 0.15f);
+                        vr[d] = (p == 517u) ? (std::cos(float(d) * 0.05f + float(kvh)) * 1.2f) : ((float((h >> 16u) & 0xFFFFu) / 32768.0f - 1.0f) * 0.35f);
+                    }
+                }
+            }
+            auto bq = rt.alloc_buffer(q.size() * 4); std::memcpy(bq.host_ptr, q.data(), q.size() * 4);
+            auto bkin = rt.alloc_buffer(k_all.size() * 4); std::memcpy(bkin.host_ptr, k_all.data(), k_all.size() * 4);
+            auto bvin = rt.alloc_buffer(v_all.size() * 4); std::memcpy(bvin.host_ptr, v_all.data(), v_all.size() * 4);
+            auto bkc = rt.alloc_buffer(size_t(seqLen) * HKV * kSlotW * 4);
+            auto bvc = rt.alloc_buffer(size_t(seqLen) * HKV * vSlotW * 4);
+            auto bo = rt.alloc_buffer(q.size() * 4); std::memset(bo.host_ptr, 0, bo.size);
+            auto bpm = rt.alloc_buffer(H * maxSp * 4);
+            auto bpl = rt.alloc_buffer(H * maxSp * 4);
+            auto bpo = rt.alloc_buffer(H * maxSp * HD * 4);
+            auto btc = rt.alloc_buffer(H * 4); std::memset(btc.host_ptr, 0, btc.size);
+
+            struct { uint32_t nkvh, hd, batch, base_pos, swa, flags, p0, p1; } ep{HKV, HD, seqLen, 0u, 0u, 0u, 0u, 0u};
+            struct { uint32_t nh, nkvh, hd, base_pos, batch, swa, flags, ncta, tile, msp; float scale, softcap; uint32_t p0, p1; }
+                ap{H, HKV, HD, seqLen - 1u, 1u, 0u, 64u, nCtas, 256u, maxSp, 1.0f, 0.0f, 0u, 0u};
+            void* cb = rt.begin_step_command_buffer();
+            void* en = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(en, pk_enc);
+            rt.encoder_set_bytes(en, &ep, sizeof(ep), 0, cb);
+            rt.encoder_set_buffer(en, &bkin, 0, 1); rt.encoder_set_buffer(en, &bvin, 0, 2);
+            rt.encoder_set_buffer(en, &bkc, 0, 3);  rt.encoder_set_buffer(en, &bvc, 0, 4);
+            rt.encoder_dispatch_threadgroups(en, seqLen, HKV, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+            rt.encoder_set_pipeline(en, pk_sk);
+            rt.encoder_set_bytes(en, &ap, sizeof(ap), 0, cb);
+            rt.encoder_set_buffer(en, &bq, 0, 1);
+            rt.encoder_set_buffer(en, &bkc, 0, 2); rt.encoder_set_buffer(en, &bvc, 0, 3);
+            rt.encoder_set_buffer(en, nullptr, 0, 4); rt.encoder_set_buffer(en, nullptr, 0, 5);
+            rt.encoder_set_buffer(en, nullptr, 0, 6); rt.encoder_set_buffer(en, nullptr, 0, 7);
+            rt.encoder_set_buffer(en, &bo, 0, 8);
+            rt.encoder_set_buffer(en, &bpm, 0, 9); rt.encoder_set_buffer(en, &bpl, 0, 10);
+            rt.encoder_set_buffer(en, &bpo, 0, 11); rt.encoder_set_buffer(en, &btc, 0, 12);
+            rt.encoder_dispatch_threadgroups(en, nCtas, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+            rt.encoder_set_pipeline(en, pk_mrg);
+            rt.encoder_set_bytes(en, &ap, sizeof(ap), 0, cb);
+            rt.encoder_set_buffer(en, &bo, 0, 1);
+            rt.encoder_set_buffer(en, &bpm, 0, 2); rt.encoder_set_buffer(en, &bpl, 0, 3);
+            rt.encoder_set_buffer(en, &bpo, 0, 4); rt.encoder_set_buffer(en, &btc, 0, 5);
+            rt.encoder_dispatch_threadgroups(en, H, 1u, 1u, 128u, 1u, 1u);
+            rt.end_encoder(en);
+            rt.commit_and_wait(cb);
+
+            std::vector<float> ref(H * HD, 0.0f);
+            for (uint32_t qh = 0; qh < H; ++qh) {
+                uint32_t kvh = qh / (H / HKV);
+                std::vector<double> sc(seqLen, 0.0);
+                double mx = -1e30;
+                for (uint32_t p = 0; p < seqLen; ++p) {
+                    double dp = 0.0;
+                    for (uint32_t d = 0; d < HD; ++d) dp += double(q[qh * HD + d]) * double(k_all[(size_t(p) * HKV + kvh) * HD + d]);
+                    sc[p] = dp; mx = std::max(mx, dp);
+                }
+                double sm = 0.0;
+                for (double& v : sc) { v = std::exp(v - mx); sm += v; }
+                for (uint32_t d = 0; d < HD; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t p = 0; p < seqLen; ++p) acc += (sc[p] / sm) * double(v_all[(size_t(p) * HKV + kvh) * HD + d]);
+                    ref[qh * HD + d] = float(acc);
+                }
+            }
+            const float* op = static_cast<const float*>(bo.host_ptr);
+            double cs_val = cosine_sim(op, ref.data(), ref.size());
+            std::printf("[PARITY] k8v3_sparse_v_needle_vs_f32(d=512,seq=1024): cos=%.6f finite=%d\n",
+                        cs_val, all_finite(op, ref.size()) ? 1 : 0);
+            EXPECT_TRUE(all_finite(op, ref.size()) && cs_val >= 0.98, "k8v3 Sparse-V needle vs FP32");
+
+            rt.free_buffer(bq); rt.free_buffer(bkin); rt.free_buffer(bvin); rt.free_buffer(bkc); rt.free_buffer(bvc);
+            rt.free_buffer(bo); rt.free_buffer(bpm); rt.free_buffer(bpl); rt.free_buffer(bpo); rt.free_buffer(btc);
+        }
+
+        rt.destroy_pipeline(pk_enc); rt.destroy_pipeline(pk_sk); rt.destroy_pipeline(pk_dec);
+        rt.destroy_pipeline(pk_ounr); rt.destroy_pipeline(pk_cast); rt.destroy_pipeline(pk_f256);
+        rt.destroy_pipeline(pk_f512); rt.destroy_pipeline(pk_mrg);
+    }
+
+    // 3. gemv_f16_persist (96 TGs, sX TG reuse) vs gemv_f16 (2x unrolled B=1)
+    {
+        auto pf_base = rt.create_pipeline("gemv_f16",         "gemv_f16", {}, &err);
+        auto pf_per  = rt.create_pipeline("gemv_f16_persist", "gemv_f16", {}, &err);
+        auto pp_pack = rt.create_pipeline("mtp_pack_next_xh", "gemv_f16", {}, &err);
+        EXPECT_TRUE(pf_base.valid() && pf_per.valid() && pp_pack.valid(), "gemv_f16_persist + mtp_pack_next_xh compiled");
+        if (pf_base.valid() && pf_per.valid()) {
+            const uint32_t K = 1024u, N = 8192u;
+            auto f32_to_f16 = [](float f) -> uint16_t {
+                uint32_t x = 0; std::memcpy(&x, &f, 4);
+                uint32_t s = (x >> 16) & 0x8000u;
+                int32_t  e = int32_t((x >> 23) & 0xFFu) - 112;
+                uint32_t m = x & 0x7FFFFFu;
+                if (e <= 0) return uint16_t(s);
+                if (e >= 31) return uint16_t(s | 0x7C00u);
+                return uint16_t(s | (uint32_t(e) << 10) | (m >> 13));
+            };
+            auto bw = rt.alloc_buffer(size_t(K) * N * 2);
+            auto bx = rt.alloc_buffer(size_t(K) * 4);
+            auto by0 = rt.alloc_buffer(size_t(N) * 4);
+            auto by1 = rt.alloc_buffer(size_t(N) * 4);
+            uint16_t* wp = static_cast<uint16_t*>(bw.host_ptr);
+            float* xp = static_cast<float*>(bx.host_ptr);
+            for (size_t i = 0; i < size_t(K) * N; ++i) wp[i] = f32_to_f16(0.05f * std::sin(float(i % 997u) * 0.03f));
+            for (uint32_t i = 0; i < K; ++i) xp[i] = 0.2f * std::cos(float(i) * 0.07f);
+            struct { uint32_t K, N, B, flags; } pc{K, N, 1u, 0u};
+            void* cb = rt.begin_step_command_buffer();
+            void* en = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(en, pf_base);
+            rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(en, &bw, 0, 1); rt.encoder_set_buffer(en, &bx, 0, 2); rt.encoder_set_buffer(en, &by0, 0, 3);
+            rt.encoder_dispatch_threadgroups(en, (N + 15u) / 16u, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_set_pipeline(en, pf_per);
+            rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(en, &bw, 0, 1); rt.encoder_set_buffer(en, &bx, 0, 2); rt.encoder_set_buffer(en, &by1, 0, 3);
+            rt.encoder_dispatch_threadgroups(en, 96u, 1u, 1u, 128u, 1u, 1u);
+            rt.end_encoder(en);
+            rt.commit_and_wait(cb);
+            const float* y0 = static_cast<const float*>(by0.host_ptr);
+            const float* y1 = static_cast<const float*>(by1.host_ptr);
+            double ma = 0.0;
+            for (uint32_t i = 0; i < N; ++i) ma = std::max(ma, std::fabs(double(y0[i]) - double(y1[i])));
+            double cs_val = cosine_sim(y0, y1, N);
+            std::printf("[PARITY] gemv_f16_persist_vs_base(1024->8192,gx=96): cos=%.8f maxAbs=%.3e\n", cs_val, ma);
+            EXPECT_TRUE(all_finite(y1, N) && cs_val >= 0.999999 && ma <= 1e-5, "gemv_f16_persist parity");
+            rt.free_buffer(bw); rt.free_buffer(bx); rt.free_buffer(by0); rt.free_buffer(by1);
+        }
+        if (pp_pack.valid()) {
+            // Verify Q4_0 row unpack + shortlist indirection + h_next copy
+            const uint32_t E = 64u, n_rows = 4u, target_row = 2u;
+            const size_t rb = (E / 32u) * 18u;
+            auto bam = rt.alloc_buffer(16); static_cast<uint32_t*>(bam.host_ptr)[0] = 1u;
+            auto bsl = rt.alloc_buffer(16); static_cast<int32_t*>(bsl.host_ptr)[0] = 0; static_cast<int32_t*>(bsl.host_ptr)[1] = int32_t(target_row);
+            auto bpr = rt.alloc_buffer(16); std::memset(bpr.host_ptr, 0, 16);
+            auto bte = rt.alloc_buffer(n_rows * rb); std::memset(bte.host_ptr, 0, bte.size);
+            uint8_t* rp = static_cast<uint8_t*>(bte.host_ptr) + target_row * rb;
+            // Two Q4_0 blocks with d = 0.5f (half = 0x3800)
+            for (uint32_t b = 0; b < 2u; ++b) {
+                uint8_t* bp = rp + b * 18u;
+                bp[0] = 0x00; bp[1] = 0x38;
+                for (uint32_t j = 0; j < 16u; ++j) bp[2 + j] = uint8_t(((j & 0xFu) | (((15u - j) & 0xFu) << 4u)));
+            }
+            auto bhn = rt.alloc_buffer(E * 4);
+            auto bxh = rt.alloc_buffer(2 * E * 4);
+            for (uint32_t i = 0; i < E; ++i) static_cast<float*>(bhn.host_ptr)[i] = float(i) * 0.25f - 3.0f;
+            struct { uint32_t E, use_sl, emb_type, step_idx, n_sl, pack_next; float emb_scale; uint32_t pad; }
+                pc{E, 1u, 2u, 2u, 2u, 1u, 8.0f, 0u};
+            void* cb = rt.begin_step_command_buffer();
+            void* en = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(en, pp_pack);
+            rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(en, &bam, 0, 1); rt.encoder_set_buffer(en, &bsl, 0, 2);
+            rt.encoder_set_buffer(en, &bpr, 0, 3); rt.encoder_set_buffer(en, &bte, 0, 4);
+            rt.encoder_set_buffer(en, &bhn, 0, 5); rt.encoder_set_buffer(en, &bxh, 0, 6);
+            rt.encoder_dispatch_threadgroups(en, 1u, 1u, 1u, 256u, 1u, 1u);
+            rt.end_encoder(en);
+            rt.commit_and_wait(cb);
+            bool ok = (static_cast<int32_t*>(bpr.host_ptr)[2] == int32_t(target_row));
+            const float* xh = static_cast<const float*>(bxh.host_ptr);
+            const float* hn = static_cast<const float*>(bhn.host_ptr);
+            double ma = 0.0;
+            for (uint32_t i = 0; i < E; ++i) {
+                uint32_t r = i & 31u;
+                int nib = (r < 16u) ? int(r) : int(15u - (r - 16u));
+                float exp_e = (0.5f * float(nib - 8)) * 8.0f;
+                ma = std::max(ma, std::fabs(double(xh[i]) - double(exp_e)));
+                ma = std::max(ma, std::fabs(double(xh[E + i]) - double(hn[i])));
+            }
+            std::printf("[PARITY] mtp_pack_next_xh(Q4_0,sl=1): pred_ok=%d maxAbs=%.3e\n", ok ? 1 : 0, ma);
+            EXPECT_TRUE(ok && ma == 0.0, "mtp_pack_next_xh Q4_0 exactness");
+            rt.free_buffer(bam); rt.free_buffer(bsl); rt.free_buffer(bpr); rt.free_buffer(bte); rt.free_buffer(bhn); rt.free_buffer(bxh);
+        }
+        rt.destroy_pipeline(pf_base); rt.destroy_pipeline(pf_per); rt.destroy_pipeline(pp_pack);
+    }
+
     rt.destroy();
     if (g_failures == 0) {
         std::printf("[PASS] test_metal_runtime all checks passed!\n");

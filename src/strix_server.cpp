@@ -4848,6 +4848,7 @@ int main(int argc, char** argv) {
     int32_t     dory2_min_loops      = 2;     // minimum loops before Ouro early-exit check
     bool        kv_force_f32         = false;
     bool        kv_turboquant        = false;
+    bool        kv_k8v3              = false;
     float       modes_top_p          = 0.0f;  // Opt-in MoDES (arXiv:2511.15690) top-p expert skipping
     float       xattention_keep      = 0.0f;  // Opt-in tiled XAttention global prefill keep ratio (0=off, rec 0.20..0.30)
     uint32_t    xattention_stride    = 16u;   // XAttention antidiagonal stride (8 or 16)
@@ -4987,11 +4988,12 @@ int main(int argc, char** argv) {
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
         else if (a == "--kv") {
             std::string kv = next_val();
-            if (kv == "int8" || kv == "q8" || kv == "q8_0") { opts.use_int8_kv = true; kv_force_f32 = false; kv_turboquant = false; }
-            else if (kv == "fp16" || kv == "f16") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = false; }
-            else if (kv == "fp32" || kv == "f32") { opts.use_int8_kv = false; kv_force_f32 = true; kv_turboquant = false; }
-            else if (kv == "tq3" || kv == "turboquant" || kv == "turboquant3") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = true; }
-            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32|tq3|turboquant)\n", kv.c_str()); return 2; }
+            if (kv == "int8" || kv == "q8" || kv == "q8_0") { opts.use_int8_kv = true; kv_force_f32 = false; kv_turboquant = false; kv_k8v3 = false; }
+            else if (kv == "fp16" || kv == "f16") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = false; kv_k8v3 = false; }
+            else if (kv == "fp32" || kv == "f32") { opts.use_int8_kv = false; kv_force_f32 = true; kv_turboquant = false; kv_k8v3 = false; }
+            else if (kv == "tq3" || kv == "turboquant" || kv == "turboquant3") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = true; kv_k8v3 = false; }
+            else if (kv == "k8v3") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = false; kv_k8v3 = true; }
+            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32|tq3|k8v3|turboquant)\n", kv.c_str()); return 2; }
         }
         else if (a == "--no-prefix-cache")        prefix_cache = false;
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
@@ -5111,6 +5113,7 @@ int main(int argc, char** argv) {
         gopts.modes_top_p           = modes_top_p;
         gopts.use_fp16_kv           = !kv_force_f32;
         gopts.use_turboquant_kv     = kv_turboquant;
+        gopts.use_k8v3_kv           = kv_k8v3;
         gopts.xattention_keep       = xattention_keep;
         gopts.xattention_stride     = xattention_stride;
         gopts.force_cpu             = force_cpu;
@@ -5122,7 +5125,7 @@ int main(int argc, char** argv) {
         }
         {
             const auto kvs = srv_ctx.gemma4->kv_memory_stats();
-            const char* kv_label = kvs.kv_turboquant ? "TQ3-SWA" : (kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA");
+            const char* kv_label = kvs.kv_k8v3 ? "K8V3-SWA" : (kvs.kv_turboquant ? "TQ3-SWA" : (kvs.kv_fp16 ? "FP16-SWA" : "F32-SWA"));
             std::printf("[strix-serve] Gemma4 ready: backend=%s direct_moe=%s htq2=%s dp4a=%s moespec=%d modes=%.2f mtp=%s(gpu=%s,depth=%d,sl=%d) "
                         "KV=%s(lean=%s) %.1f MiB (vs %.1f MiB naive F32, -%.1f%%; swa=%d win=%d global=%d shared=%d host_freed=%s)\n",
                         srv_ctx.gemma4->execution_backend(),

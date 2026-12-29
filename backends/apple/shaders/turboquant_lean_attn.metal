@@ -779,6 +779,12 @@ inline void tq_scan_range(
         const float totQjl = simd_sum(dpQjl);
         const float score  = lean_apply_softcap(kNorm * (totMse + qjlScale * rNorm * totQjl), softcap);
 
+        // TurboQuant+ Sparse-V: skip V DRAM load, 3-bit unpack & FMA when exp(score - mVal) < 1e-5f
+        // (strictly simdgroup-uniform because score & mVal are identical across all 32 lanes!).
+        if (mVal > -1e29f && score < mVal - 11.5f) {
+            continue;
+        }
+
         const float mNew  = max(mVal, score);
         const float alpha = exp(mVal - mNew);
         const float w     = exp(score - mNew);
@@ -1653,4 +1659,670 @@ template [[host_name("turboquant_flash_attn_tensor_d64")]]  kernel turboquant_fl
 template [[host_name("turboquant_flash_attn_tensor_d128")]] kernel turboquant_flash_attn_tensor_t turboquant_flash_attn_tensor<128, 32>;
 template [[host_name("turboquant_flash_attn_tensor_d256")]] kernel turboquant_flash_attn_tensor_t turboquant_flash_attn_tensor<256, 32>;
 template [[host_name("turboquant_flash_attn_tensor_d512")]] kernel turboquant_flash_attn_tensor_t turboquant_flash_attn_tensor<512, 32>;
+#endif
+
+// ============================================================================
+// 8. Asymmetric K8V3 KV Cache (TurboQuant+ inspired, arXiv:2504.19874):
+//    - K: Q8_0-style per-32 half scale + 32 signed int8 (9 uint32 words/32 dims = 9.0 bpw!)
+//         Eliminates Q4+TQ3 symmetric attention-score drift (~45 dB SQNR on K!).
+//    - V: Exact 3-bit Beta Lloyd-Max rotated bit-planes (1 + 3*(hd/32) uint32 words = 3.0 bpw!)
+//         with single inverse Pi^T FWHT after merge + Sparse-V unpack skipping!
+//    - Gemma 4 26B @ 32K (swa=25 win=1024, global=5): 236.2 MiB K + 80.8 MiB V = 317.0 MiB
+//      (-97.7% vs F32 14,080 MiB, 2.65x smaller than FP16 840 MiB!).
+//    - Threadgroup memory audit:
+//        * k8v3_kv_encode:           2,064 B (<= 16 KiB)
+//        * k8v3_attn_streamk:        8,228 B (<= 16 KiB, 2x occupancy!)
+//        * k8v3_kv_decode_half:          0 B
+//        * k8v3_flash_attn_tensor:  12,420 B (<= 16 KiB, 2x occupancy!)
+// ============================================================================
+constant uint kK8V3StreamKTgBytes = 4u * 512u * sizeof(float) + 8u * sizeof(float) + sizeof(uint);
+static_assert(kK8V3StreamKTgBytes == 8228u && kK8V3StreamKTgBytes <= 16384u, "k8v3_attn_streamk TG cap");
+
+inline float k8_dot_block32(const device uint* kp, uint b, const thread float* qv, uint lane) {
+    // kp[b * 9u + 0u] = half2(scale, 0), kp[b * 9u + 1..8] = 32 signed int8 packed 4/word
+    const uint base = b * 9u;
+    const float sc  = float(as_type<half2>(kp[base]).x);
+    const uint w    = kp[base + 1u + (lane >> 2u)];
+    const int  iv   = extract_bits(int(w), int((lane & 3u) << 3u), 8);
+    return (sc * float(iv)) * qv[b];
+}
+
+inline void k8_decode_block32_half(const device uint* kp, uint b, device half* dst, uint lane) {
+    const uint base = b * 9u;
+    const float sc  = float(as_type<half2>(kp[base]).x);
+    const uint w    = kp[base + 1u + (lane >> 2u)];
+    const int  iv   = extract_bits(int(w), int((lane & 3u) << 3u), 8);
+    dst[(b << 5u) + lane] = half(sc * float(iv));
+}
+
+kernel void k8v3_kv_encode(
+    constant TurboQuantEncodeParams& pc [[buffer(0)]],
+    const device float* K_in            [[buffer(1)]],
+    const device float* V_in            [[buffer(2)]],
+    device uint*        K_dst           [[buffer(3)]],
+    device uint*        V_dst           [[buffer(4)]],
+    uint3 tgid                          [[threadgroup_position_in_grid]],
+    uint  t                             [[thread_index_in_threadgroup]],
+    uint  sg                            [[simdgroup_index_in_threadgroup]],
+    uint  lane                          [[thread_index_in_simdgroup]])
+{
+    threadgroup float sBuf[512]; // 2,048 B
+    threadgroup float sRed[4];   //    16 B
+
+    const uint tok = tgid.x;
+    const uint kvh = tgid.y;
+    if (tok >= pc.batch || kvh >= pc.n_kv_heads) return;
+
+    const uint hd          = pc.head_dim;
+    const uint blocks32    = hd >> 5u;
+    const uint kSlotWords  = 9u * blocks32;
+    const uint vSlotWords  = 1u + 3u * blocks32;
+    const bool toVerify    = (pc.flags & 1u) != 0u;
+    const uint pos         = pc.base_pos + tok;
+    const uint dstSlot     = toVerify ? tok : ((pc.sliding_window > 0u) ? (pos % pc.sliding_window) : pos);
+    const ulong inOff      = ulong(tok * pc.n_kv_heads + kvh) * ulong(hd);
+    const ulong kDstOff    = ulong(dstSlot * pc.n_kv_heads + kvh) * ulong(kSlotWords);
+    const ulong vDstOff    = ulong(dstSlot * pc.n_kv_heads + kvh) * ulong(vSlotWords);
+    const float sqrtD      = sqrt(float(hd));
+
+    // --- A. Encode K (per-32 FP16 scale + signed int8) ---
+    for (uint b = sg; b < blocks32; b += 4u) {
+        const float kv = K_in[inOff + (b << 5u) + lane];
+        const float amax = simd_max(fabs(kv));
+        const float sc   = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+        const float inv  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        const int   qi   = clamp(int(rint(kv * inv)), -127, 127);
+        const uint  qb   = uint(qi) & 0xFFu;
+        const uint  l0   = (lane & ~3u);
+        const uint  b0   = simd_shuffle(qb, l0 + 0u);
+        const uint  b1   = simd_shuffle(qb, l0 + 1u);
+        const uint  b2   = simd_shuffle(qb, l0 + 2u);
+        const uint  b3   = simd_shuffle(qb, l0 + 3u);
+        if (lane == 0u) {
+            K_dst[kDstOff + b * 9u] = as_type<uint>(half2(half(sc), half(0.0h)));
+        }
+        if ((lane & 3u) == 0u) {
+            K_dst[kDstOff + b * 9u + 1u + (lane >> 2u)] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+    }
+
+    // --- B. Encode V (exact 3-bit Beta Lloyd-Max rotated bit-planes) ---
+    float sumSq = 0.0f;
+    for (uint d = t; d < hd; d += 128u) {
+        float v = V_in[inOff + d];
+        sBuf[d] = v;
+        sumSq += v * v;
+    }
+    sumSq = simd_sum(sumSq);
+    if (lane == 0u) sRed[sg] = sumSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float vNorm    = sqrt(sRed[0] + sRed[1] + sRed[2] + sRed[3]);
+    float invVNorm = (vNorm > 1e-12f) ? (1.0f / vNorm) : 0.0f;
+
+    if (t == 0u) {
+        V_dst[vDstOff] = as_type<uint>(half2(half(vNorm), half(0.0h)));
+    }
+    for (uint d = t; d < hd; d += 128u) {
+        sBuf[d] = (sBuf[d] * invVNorm) * tq_rademacher(d, kSeedPi);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized(sBuf, hd, t);
+
+    for (uint b = t; b < blocks32; b += 128u) {
+        uint b0 = 0u, b1 = 0u, b2 = 0u;
+        uint base = b * 32u;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {
+            uint q = tq_quant3(sBuf[base + i] * sqrtD, hd);
+            b0 |= ((q & 1u) << i);
+            b1 |= (((q >> 1u) & 1u) << i);
+            b2 |= (((q >> 2u) & 1u) << i);
+        }
+        V_dst[vDstOff + 1u + b * 3u + 0u] = b0;
+        V_dst[vDstOff + 1u + b * 3u + 1u] = b1;
+        V_dst[vDstOff + 1u + b * 3u + 2u] = b2;
+    }
+}
+
+kernel void k8v3_kv_commit(
+    constant TurboQuantCommitParams& pc [[buffer(0)]],
+    const device uint* K_src            [[buffer(1)]],
+    const device uint* V_src            [[buffer(2)]],
+    device uint*       K_dst            [[buffer(3)]],
+    device uint*       V_dst            [[buffer(4)]],
+    const device uint* accept_nodes     [[buffer(5)]],
+    uint gid                            [[thread_position_in_grid]])
+{
+    const uint blocks32   = pc.head_dim >> 5u;
+    const uint kSlotWords = 9u * blocks32;
+    const uint vSlotWords = 1u + 3u * blocks32;
+    const uint kRowWords  = pc.n_kv_heads * kSlotWords;
+    const uint vRowWords  = pc.n_kv_heads * vSlotWords;
+    const uint totalK     = pc.count * kRowWords;
+    const uint totalV     = pc.count * vRowWords;
+    const uint maxTotal   = max(totalK, totalV);
+    if (gid >= maxTotal) return;
+
+    if (gid < totalK) {
+        const uint tok    = gid / kRowWords;
+        const uint wOff   = gid - tok * kRowWords;
+        const uint srcTok = ((pc.flags & 1u) != 0u) ? accept_nodes[tok] : tok;
+        const uint dstPos = pc.base_pos + tok;
+        const uint dstRow = (pc.sliding_window > 0u) ? (dstPos % pc.sliding_window) : dstPos;
+        K_dst[ulong(dstRow) * ulong(kRowWords) + ulong(wOff)] = K_src[ulong(srcTok) * ulong(kRowWords) + ulong(wOff)];
+    }
+    if (gid < totalV) {
+        const uint tok    = gid / vRowWords;
+        const uint wOff   = gid - tok * vRowWords;
+        const uint srcTok = ((pc.flags & 1u) != 0u) ? accept_nodes[tok] : tok;
+        const uint dstPos = pc.base_pos + tok;
+        const uint dstRow = (pc.sliding_window > 0u) ? (dstPos % pc.sliding_window) : dstPos;
+        V_dst[ulong(dstRow) * ulong(vRowWords) + ulong(wOff)] = V_src[ulong(srcTok) * ulong(vRowWords) + ulong(wOff)];
+    }
+}
+
+template<uint BLOCKS32>
+inline void k8v3_scan_range(
+    const device uint* K_buf,
+    const device uint* V_buf,
+    const thread float (&qv)[BLOCKS32],
+    uint pLo,
+    uint pHi,
+    uint swa,
+    uint kRowWords,
+    uint vRowWords,
+    uint kvhKOff,
+    uint kvhVOff,
+    uint sg,
+    uint lane,
+    float v0, float v1, float v2, float v3,
+    float softcap,
+    thread float& mVal,
+    thread float& lVal,
+    thread float (&acc)[BLOCKS32])
+{
+    for (uint p = pLo + sg; p < pHi; p += 4u) {
+        const uint slot = (swa > 0u) ? (p % swa) : p;
+        const device uint* kp = K_buf + ulong(slot) * ulong(kRowWords) + ulong(kvhKOff);
+
+        float dp = 0.0f;
+        #pragma unroll
+        for (uint b = 0u; b < BLOCKS32; ++b) {
+            dp += k8_dot_block32(kp, b, qv, lane);
+        }
+        const float score = lean_apply_softcap(simd_sum(dp), softcap);
+
+        // TurboQuant+ Sparse-V: skip V DRAM load, 3-bit unpack & FMA when exp(score - mVal) < 1e-5f
+        if (mVal > -1e29f && score < mVal - 11.5f) {
+            continue;
+        }
+
+        const float mNew  = max(mVal, score);
+        const float alpha = exp(mVal - mNew);
+        const float w     = exp(score - mNew);
+        lVal = lVal * alpha + w;
+        mVal = mNew;
+
+        const device uint* vp = V_buf + ulong(slot) * ulong(vRowWords) + ulong(kvhVOff);
+        const float vNorm = float(as_type<half2>(vp[0]).x);
+        const float wv    = w * vNorm;
+        #pragma unroll
+        for (uint b = 0u; b < BLOCKS32; ++b) {
+            uint b0 = vp[1u + b * 3u + 0u];
+            uint b1 = vp[1u + b * 3u + 1u];
+            uint b2 = vp[1u + b * 3u + 2u];
+            float vVal = tq_decode3_branchless(b0, b1, b2, lane, v0, v1, v2, v3);
+            acc[b] = fma(vVal, wv, acc[b] * alpha);
+        }
+    }
+}
+
+kernel void k8v3_attn_streamk(
+    constant LeanAttnParams& pc     [[buffer(0)]],
+    const device float* Q           [[buffer(1)]],
+    const device uint*  K_cache     [[buffer(2)]],
+    const device uint*  V_cache     [[buffer(3)]],
+    const device uint*  K_verify    [[buffer(4)]],
+    const device uint*  V_verify    [[buffer(5)]],
+    const device uint*  tree_mask   [[buffer(6)]],
+    const device uint*  node_pos    [[buffer(7)]],
+    device float*       Out         [[buffer(8)]],
+    device float*       PartialM    [[buffer(9)]],
+    device float*       PartialL    [[buffer(10)]],
+    device float*       PartialO    [[buffer(11)]],
+    device atomic_uint* TaskCounts  [[buffer(12)]],
+    uint3 tgid                      [[threadgroup_position_in_grid]],
+    uint  t                         [[thread_index_in_threadgroup]],
+    uint  sg                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    threadgroup float sAcc[4 * 512]; // 8,192 B (aliases sRot[512] on fullTask!)
+    threadgroup float sM[4];         //    16 B
+    threadgroup float sL[4];         //    16 B
+    threadgroup uint  sSlot;         //     4 B
+
+    const uint cid     = tgid.x;
+    const uint numCtas = max(1u, pc.num_ctas);
+    if (cid >= numCtas) return;
+
+    const uint nTasks     = pc.batch * pc.n_heads;
+    const uint hd         = pc.head_dim;
+    const uint blocks32   = hd >> 5u;
+    const uint kSlotWords = 9u * blocks32;
+    const uint vSlotWords = 1u + 3u * blocks32;
+    const uint kRowWords  = pc.n_kv_heads * kSlotWords;
+    const uint vRowWords  = pc.n_kv_heads * vSlotWords;
+    const uint swa        = pc.sliding_window;
+    const uint tileSz     = max(64u, pc.kv_tile);
+
+    const bool isTree        = (pc.flags & 1u) != 0u;
+    const bool isSingleNode  = (pc.flags & 2u) != 0u;
+    const bool hasMask       = (pc.flags & 4u) != 0u;
+    const bool hasPos        = (pc.flags & 8u) != 0u;
+    const bool onlyCommitted = (pc.flags & 16u) != 0u;
+
+    const uint maxCommitted = (isTree || onlyCommitted) ? pc.base_pos : (pc.base_pos + pc.batch);
+    const uint maxSpan      = (swa > 0u) ? min(maxCommitted, swa) : maxCommitted;
+    const uint tilesPerTask = max(1u, (maxSpan + tileSz - 1u) / tileSz);
+    const ulong totalTiles  = ulong(nTasks) * ulong(tilesPerTask);
+
+    const uint tStart = uint((ulong(cid) * totalTiles) / ulong(numCtas));
+    const uint tEnd   = uint((ulong(cid + 1u) * totalTiles) / ulong(numCtas));
+    if (tStart >= tEnd) return;
+
+    const uint  groupSize = max(1u, pc.n_heads / pc.n_kv_heads);
+    const float invSqrtD  = rsqrt(float(hd));
+    const float v0        = tq_beta3_centroid(hd, 4u, invSqrtD);
+    const float v1        = tq_beta3_centroid(hd, 5u, invSqrtD);
+    const float v2        = tq_beta3_centroid(hd, 6u, invSqrtD);
+    const float v3        = tq_beta3_centroid(hd, 7u, invSqrtD);
+
+    uint curTile = tStart;
+    while (curTile < tEnd) {
+        const uint taskId   = curTile / tilesPerTask;
+        const uint localLo  = curTile - taskId * tilesPerTask;
+        const uint taskEnd  = (taskId + 1u) * tilesPerTask;
+        const uint runEnd   = min(tEnd, taskEnd);
+        const uint localHi  = runEnd - taskId * tilesPerTask;
+        const bool fullTask = (localLo == 0u && localHi == tilesPerTask);
+
+        const uint tok     = taskId / pc.n_heads;
+        const uint qh      = taskId - tok * pc.n_heads;
+        const uint kvh     = qh / groupSize;
+        const uint kvhKOff = kvh * kSlotWords;
+        const uint kvhVOff = kvh * vSlotWords;
+        const uint maskIdx = isSingleNode ? pc._pad : tok;
+
+        uint qPos = pc.base_pos + maskIdx;
+        if (isTree && hasPos) qPos = node_pos[maskIdx];
+        const uint winStart     = (swa > 0u && (qPos + 1u) > swa) ? ((qPos + 1u) - swa) : 0u;
+        const uint committedEnd = (isTree || onlyCommitted) ? pc.base_pos : (qPos + 1u);
+        const uint pLo = min(winStart + localLo * tileSz, committedEnd);
+        const uint pHi = (localHi == tilesPerTask) ? committedEnd : min(winStart + localHi * tileSz, committedEnd);
+
+        const ulong qBase = ulong(tok * pc.n_heads + qh) * ulong(hd);
+        float mVal = -1e30f;
+        float lVal = 0.0f;
+
+        if (blocks32 == 16u) {
+            float qv[16], acc[16];
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) { qv[b] = Q[qBase + (b << 5u) + lane] * pc.attn_scale; acc[b] = 0.0f; }
+            k8v3_scan_range<16u>(K_cache, V_cache, qv, pLo, pHi, swa, kRowWords, vRowWords, kvhKOff, kvhVOff,
+                                 sg, lane, v0, v1, v2, v3, pc.softcap, mVal, lVal, acc);
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc[b];
+        } else if (blocks32 == 8u) {
+            float qv[8], acc[8];
+            #pragma unroll
+            for (uint b = 0u; b < 8u; ++b) { qv[b] = Q[qBase + (b << 5u) + lane] * pc.attn_scale; acc[b] = 0.0f; }
+            k8v3_scan_range<8u>(K_cache, V_cache, qv, pLo, pHi, swa, kRowWords, vRowWords, kvhKOff, kvhVOff,
+                                sg, lane, v0, v1, v2, v3, pc.softcap, mVal, lVal, acc);
+            #pragma unroll
+            for (uint b = 0u; b < 8u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc[b];
+        } else if (blocks32 == 4u) {
+            float qv[4], acc[4];
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) { qv[b] = Q[qBase + (b << 5u) + lane] * pc.attn_scale; acc[b] = 0.0f; }
+            k8v3_scan_range<4u>(K_cache, V_cache, qv, pLo, pHi, swa, kRowWords, vRowWords, kvhKOff, kvhVOff,
+                                sg, lane, v0, v1, v2, v3, pc.softcap, mVal, lVal, acc);
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc[b];
+        } else {
+            float qv[2], acc[2];
+            qv[0] = Q[qBase + lane] * pc.attn_scale;       acc[0] = 0.0f;
+            qv[1] = Q[qBase + 32u + lane] * pc.attn_scale; acc[1] = 0.0f;
+            k8v3_scan_range<2u>(K_cache, V_cache, qv, pLo, pHi, swa, kRowWords, vRowWords, kvhKOff, kvhVOff,
+                                sg, lane, v0, v1, v2, v3, pc.softcap, mVal, lVal, acc);
+            sAcc[sg * 512u + lane]       = acc[0];
+            sAcc[sg * 512u + 32u + lane] = acc[1];
+        }
+
+        // Active verify / DraftTree nodes
+        if (localHi == tilesPerTask && isTree && !onlyCommitted) {
+            const uint mask   = (hasMask && maskIdx < 16u) ? tree_mask[maskIdx] : 0xFFFFu;
+            const uint nNodes = hasMask ? min(isSingleNode ? (maskIdx + 1u) : pc.batch, 16u) : (tok + 1u);
+            for (uint rel = sg; rel < nNodes; rel += 4u) {
+                if (hasMask && ((mask >> rel) & 1u) == 0u) continue;
+                uint rPos = hasPos ? node_pos[rel] : (pc.base_pos + rel);
+                if (rPos < winStart) continue;
+                const device uint* kp = K_verify + ulong(rel) * ulong(kRowWords) + ulong(kvhKOff);
+                const device uint* vp = V_verify + ulong(rel) * ulong(vRowWords) + ulong(kvhVOff);
+                float dp = 0.0f;
+                for (uint b = 0u; b < blocks32; ++b) {
+                    const uint base = b * 9u;
+                    const float sc  = float(as_type<half2>(kp[base]).x);
+                    const uint  w   = kp[base + 1u + (lane >> 2u)];
+                    const int   iv  = extract_bits(int(w), int((lane & 3u) << 3u), 8);
+                    dp += (sc * float(iv)) * (Q[qBase + (b << 5u) + lane] * pc.attn_scale);
+                }
+                const float score = lean_apply_softcap(simd_sum(dp), pc.softcap);
+                if (mVal > -1e29f && score < mVal - 11.5f) continue;
+                const float mNew  = max(mVal, score);
+                const float alpha = exp(mVal - mNew);
+                const float w     = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                mVal = mNew;
+                const float vNorm = float(as_type<half2>(vp[0]).x);
+                const float wv    = w * vNorm;
+                for (uint b = 0u; b < blocks32; ++b) {
+                    uint b0 = vp[1u + b * 3u + 0u];
+                    uint b1 = vp[1u + b * 3u + 1u];
+                    uint b2 = vp[1u + b * 3u + 2u];
+                    float vVal = tq_decode3_branchless(b0, b1, b2, lane, v0, v1, v2, v3);
+                    uint sIdx = sg * 512u + (b << 5u) + lane;
+                    sAcc[sIdx] = fma(vVal, wv, sAcc[sIdx] * alpha);
+                }
+            }
+        }
+
+        if (lane == 0u) { sM[sg] = mVal; sL[sg] = lVal; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gMax = -1e30f;
+        for (uint k = 0u; k < 4u; ++k) if (sL[k] > 0.0f) gMax = max(gMax, sM[k]);
+        float w0 = (sL[0] > 0.0f) ? exp(sM[0] - gMax) : 0.0f;
+        float w1 = (sL[1] > 0.0f) ? exp(sM[1] - gMax) : 0.0f;
+        float w2 = (sL[2] > 0.0f) ? exp(sM[2] - gMax) : 0.0f;
+        float w3 = (sL[3] > 0.0f) ? exp(sM[3] - gMax) : 0.0f;
+        float gL = sL[0] * w0 + sL[1] * w1 + sL[2] * w2 + sL[3] * w3;
+
+        if (fullTask) {
+            const float invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
+            float merged_reg[4];
+            uint nElem = (hd + 127u) >> 7u;
+            for (uint e = 0u; e < nElem; ++e) {
+                uint d = t + e * 128u;
+                merged_reg[e] = (d < hd) ? ((sAcc[0u * 512u + d] * w0 + sAcc[1u * 512u + d] * w1
+                                           + sAcc[2u * 512u + d] * w2 + sAcc[3u * 512u + d] * w3) * invL) : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Reuse sAcc[0..hd-1] for inverse Pi^T FWHT (0 extra TG bytes!)
+            for (uint e = 0u; e < nElem; ++e) {
+                uint d = t + e * 128u;
+                if (d < hd) sAcc[d] = merged_reg[e];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tg_fwht_normalized(sAcc, hd, t);
+            device float* OutF = Out + qBase;
+            for (uint d = t; d < hd; d += 128u) {
+                OutF[d] = sAcc[d] * tq_rademacher(d, kSeedPi);
+            }
+        } else {
+            if (t == 0u) {
+                sSlot = atomic_fetch_add_explicit(&TaskCounts[taskId], 1u, memory_order_relaxed);
+                if (sSlot < pc.max_splits) {
+                    uint pIdx = taskId * pc.max_splits + sSlot;
+                    PartialM[pIdx] = gMax;
+                    PartialL[pIdx] = gL;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sSlot < pc.max_splits) {
+                device float* dstP = PartialO + ulong(taskId * pc.max_splits + sSlot) * ulong(hd);
+                for (uint d = t; d < hd; d += 128u) {
+                    dstP[d] = sAcc[0u * 512u + d] * w0 + sAcc[1u * 512u + d] * w1
+                            + sAcc[2u * 512u + d] * w2 + sAcc[3u * 512u + d] * w3;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        curTile = runEnd;
+    }
+}
+
+kernel void k8v3_kv_decode_half(
+    constant TurboQuantPrefillParams& pc [[buffer(0)]],
+    const device uint* K_cache           [[buffer(1)]],
+    const device uint* V_cache           [[buffer(2)]],
+    const device uint* K_verify          [[buffer(3)]],
+    const device uint* V_verify          [[buffer(4)]],
+    device half*       K_half_out        [[buffer(5)]], // [chunk_len, n_kv_heads, head_dim]
+    device half*       V_rot_out         [[buffer(6)]], // [chunk_len, n_kv_heads, head_dim]
+    uint3 tgid                           [[threadgroup_position_in_grid]],
+    uint  t                              [[thread_index_in_threadgroup]])
+{
+    const uint i   = tgid.x;
+    const uint kvh = tgid.y;
+    if (i >= pc.chunk_len || kvh >= pc.n_kv_heads) return;
+
+    const uint  hd          = pc.head_dim;
+    const uint  blocks32    = hd >> 5u;
+    const uint  kSlotWords  = 9u * blocks32;
+    const uint  vSlotWords  = 1u + 3u * blocks32;
+    const uint  kRowWords   = pc.n_kv_heads * kSlotWords;
+    const uint  vRowWords   = pc.n_kv_heads * vSlotWords;
+    const bool  isStagedSwa = (pc.flags & 1u) != 0u;
+    const uint  p           = pc.chunk_start + i;
+    const bool  fromVer     = isStagedSwa && (p >= pc.base_pos);
+    const uint  slot        = fromVer ? (p - pc.base_pos) : ((pc.sliding_window > 0u) ? (p % pc.sliding_window) : p);
+    const device uint* kp   = (fromVer ? K_verify : K_cache) + ulong(slot) * ulong(kRowWords) + ulong(kvh * kSlotWords);
+    const device uint* vp   = (fromVer ? V_verify : V_cache) + ulong(slot) * ulong(vRowWords) + ulong(kvh * vSlotWords);
+
+    const float vNorm    = float(as_type<half2>(vp[0]).x);
+    const float invSqrtD = rsqrt(float(hd));
+    const float v0       = tq_beta3_centroid(hd, 4u, invSqrtD);
+    const float v1       = tq_beta3_centroid(hd, 5u, invSqrtD);
+    const float v2       = tq_beta3_centroid(hd, 6u, invSqrtD);
+    const float v3       = tq_beta3_centroid(hd, 7u, invSqrtD);
+
+    const ulong dstOff = ulong(i * pc.n_kv_heads + kvh) * ulong(hd);
+    const uint  lane   = t & 31u;
+    const uint  sg     = t >> 5u;
+    for (uint b = sg; b < blocks32; b += 4u) {
+        k8_decode_block32_half(kp, b, K_half_out + dstOff, lane);
+        uint b0 = vp[1u + b * 3u + 0u];
+        uint b1 = vp[1u + b * 3u + 1u];
+        uint b2 = vp[1u + b * 3u + 2u];
+        V_rot_out[dstOff + (b << 5u) + lane] = half(vNorm * tq_decode3_branchless(b0, b1, b2, lane, v0, v1, v2, v3));
+    }
+}
+
+#ifdef STRIX_METAL_HAS_TENSOR
+template<short DK, short Q = 32, short C = 64, short NSG = 8>
+kernel void k8v3_flash_attn_tensor(
+    constant TurboQuantPrefillParams& pc [[buffer(0)]],
+    const device half*  Q_half           [[buffer(1)]], // [batch, n_heads, DK] (unrotated!)
+    const device half*  K_half           [[buffer(2)]], // [chunk_len, n_kv_heads, DK]
+    const device half*  V_rot            [[buffer(3)]], // [chunk_len, n_kv_heads, DK]
+    device float*       M_buf            [[buffer(4)]],
+    device float*       L_buf            [[buffer(5)]],
+    device float*       O_rot_buf        [[buffer(6)]],
+    uint3  tgid                          [[threadgroup_position_in_grid]],
+    ushort t                             [[thread_index_in_threadgroup]],
+    ushort sg                            [[simdgroup_index_in_threadgroup]],
+    ushort lane                          [[thread_index_in_simdgroup]])
+{
+    constexpr short NW = 32;
+    constexpr short NQ = Q / NSG;
+    constexpr short NC = C / NW;
+    threadgroup float ss[Q * C]; // 8,192 B
+    threadgroup half  sp[Q * C]; // 4,096 B
+    threadgroup float sr[Q];     //   128 B
+    threadgroup int   sf[1];     //     4 B
+
+    const uint q0 = tgid.x * uint(Q);
+    const uint qh = tgid.y;
+    if (q0 >= pc.batch || qh >= pc.n_heads) return;
+
+    const int  tileQ    = int(min(uint(Q), pc.batch - q0));
+    const uint groupSz  = max(1u, pc.n_heads / pc.n_kv_heads);
+    const uint kvh      = qh / groupSz;
+    const uint qStride  = pc.n_heads * uint(DK);
+    const uint kvStride = pc.n_kv_heads * uint(DK);
+    const uint kvhOff   = kvh * uint(DK);
+    const uint swa      = pc.sliding_window;
+    const bool isFirst  = (pc.flags & 2u) != 0u;
+    const bool isLast   = (pc.flags & 4u) != 0u;
+
+    const ulong qOff = ulong(q0 * pc.n_heads + qh) * ulong(DK);
+    device half* Qp = (device half*)Q_half + qOff;
+    device half* Kp = (device half*)K_half + ulong(kvhOff);
+    device half* Vr = (device half*)V_rot + ulong(kvhOff);
+
+    auto tq = tensor(Qp, dextents<int32_t, 2>(DK, tileQ), array<int, 2>({1, int(qStride)}));
+    auto ts = tensor(ss, dextents<int32_t, 2>(C, Q));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            Q, C, DK, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<NSG>> mm_qk;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            Q, DK, static_cast<int>(dynamic_extent), false, false, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<NSG>> mm_pv;
+
+    auto tp_proto = tensor(sp, dextents<int32_t, 2>(C, Q), array<int, 2>({1, C}));
+    auto tv_proto = tensor(Vr, dextents<int32_t, 2>(DK, C), array<int, 2>({1, int(kvStride)}));
+    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp_proto), decltype(tv_proto), float>();
+
+    float M[NQ];
+    float S[NQ];
+    if (isFirst) {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) { M[jj] = -1e30f; S[jj] = 0.0f; }
+        #pragma unroll
+        for (short i = 0; i < co.get_capacity(); ++i) if (co.is_valid_element(i)) co[i] = 0.0f;
+    } else {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const uint qi = q0 + uint(jj * NSG + short(sg));
+            if (qi < pc.batch) {
+                const ulong mlIdx = ulong(qi) * ulong(pc.n_heads) + ulong(qh);
+                M[jj] = M_buf[mlIdx]; S[jj] = L_buf[mlIdx];
+            } else {
+                M[jj] = -1e30f; S[jj] = 0.0f;
+            }
+        }
+        auto tO_in = tensor(O_rot_buf + qOff, dextents<int32_t, 2>(DK, tileQ), array<int, 2>({1, int(qStride)}));
+        co.load(tO_in);
+    }
+    if (t == 0u) sf[0] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint qLastPos = pc.base_pos + min(q0 + uint(Q), pc.batch) - 1u;
+    int iter_id = 0;
+
+    for (uint off = 0u; off < pc.chunk_len; off += uint(C)) {
+        const uint kv0 = pc.chunk_start + off;
+        if (kv0 > qLastPos) break;
+        const uint validC = min(uint(C), pc.chunk_len - off);
+        iter_id++;
+
+        {
+            auto tk = tensor(Kp + ulong(off) * ulong(kvStride),
+                             dextents<int32_t, 2>(DK, int(validC)),
+                             array<int, 2>({1, int(kvStride)}));
+            mm_qk.run(tq, tk, ts);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const short j      = jj * NSG + short(sg);
+            const uint  qi     = q0 + uint(j);
+            const uint  qPos   = pc.base_pos + qi;
+            const uint  winMin = (swa > 0u && (qPos + 1u) > swa) ? ((qPos + 1u) - swa) : 0u;
+            float s[NC];
+            bool  v[NC];
+            float rowMax = -1e30f;
+            #pragma unroll
+            for (short ii = 0; ii < NC; ++ii) {
+                const uint col = uint(ii * NW) + uint(lane);
+                const uint p   = kv0 + col;
+                const bool valid = (col < validC) && (qi < pc.batch) && (p <= qPos) && (p >= winMin);
+                v[ii] = valid;
+                const float val = valid ? lean_apply_softcap(ss[j * C + int(col)] * pc.attn_scale, pc.softcap) : -1e30f;
+                s[ii] = val;
+                rowMax = max(rowMax, val);
+            }
+            rowMax = simd_max(rowMax);
+            float ms = 1.0f;
+            if (rowMax > -1e29f && rowMax > M[jj]) {
+                ms    = (M[jj] > -1e29f) ? exp(M[jj] - rowMax) : 0.0f;
+                M[jj] = rowMax;
+                if (lane == 0u) sf[0] = iter_id;
+            }
+            float sum = 0.0f;
+            #pragma unroll
+            for (short ii = 0; ii < NC; ++ii) {
+                const uint col = uint(ii * NW) + uint(lane);
+                const half pval = (v[ii] && M[jj] > -1e29f) ? half(exp(s[ii] - M[jj])) : half(0.0h);
+                sp[j * C + int(col)] = pval;
+                sum += float(pval);
+            }
+            S[jj] = S[jj] * ms + simd_sum(sum);
+            if (lane == 0u) sr[j] = ms;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sf[0] == iter_id) {
+            #pragma unroll
+            for (short i = 0; i < co.get_capacity(); ++i) {
+                if (co.is_valid_element(i)) co[i] *= sr[co.get_multidimensional_index(i)[1]];
+            }
+        }
+        {
+            auto tp_v = tensor(sp, dextents<int32_t, 2>(int(validC), Q), array<int, 2>({1, C}));
+            auto tv   = tensor(Vr + ulong(off) * ulong(kvStride),
+                               dextents<int32_t, 2>(DK, int(validC)),
+                               array<int, 2>({1, int(kvStride)}));
+            mm_pv.run(tp_v, tv, co);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (isLast) {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const short j = jj * NSG + short(sg);
+            if (lane == 0u) sr[j] = (S[jj] > 0.0f) ? (1.0f / S[jj]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (short i = 0; i < co.get_capacity(); ++i) {
+            if (co.is_valid_element(i)) co[i] *= sr[co.get_multidimensional_index(i)[1]];
+        }
+    } else {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const uint qi = q0 + uint(jj * NSG + short(sg));
+            if (lane == 0u && qi < pc.batch) {
+                const ulong mlIdx = ulong(qi) * ulong(pc.n_heads) + ulong(qh);
+                M_buf[mlIdx] = M[jj]; L_buf[mlIdx] = S[jj];
+            }
+        }
+    }
+    auto tO_out = tensor(O_rot_buf + qOff, dextents<int32_t, 2>(DK, tileQ), array<int, 2>({1, int(qStride)}));
+    co.store(tO_out);
+}
+
+typedef decltype(k8v3_flash_attn_tensor<256, 32>) k8v3_flash_attn_tensor_t;
+template [[host_name("k8v3_flash_attn_tensor_d64")]]  kernel k8v3_flash_attn_tensor_t k8v3_flash_attn_tensor<64,  32>;
+template [[host_name("k8v3_flash_attn_tensor_d128")]] kernel k8v3_flash_attn_tensor_t k8v3_flash_attn_tensor<128, 32>;
+template [[host_name("k8v3_flash_attn_tensor_d256")]] kernel k8v3_flash_attn_tensor_t k8v3_flash_attn_tensor<256, 32>;
+template [[host_name("k8v3_flash_attn_tensor_d512")]] kernel k8v3_flash_attn_tensor_t k8v3_flash_attn_tensor<512, 32>;
 #endif

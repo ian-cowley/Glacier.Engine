@@ -213,6 +213,7 @@ struct Gemma4LoadOptions {
     float       modes_top_p           = 0.0f; // Opt-in MoDES (arXiv:2511.15690) router top-p expert skipping (0=off)
     bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan/Metal (2x smaller than F32 on top of SWA ring)
     bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Vulkan/Metal (~5.1-5.2x smaller than FP16)
+    bool        use_k8v3_kv           = false; // Asymmetric K8V3 KV (per-32 int8 K + 3-bit TQ3 V + Sparse-V) on Apple Metal (~2.65x smaller than FP16, near-lossless K)
     bool        use_tq3_key_centering = false; // Opt-in per-head Key mean centering for TQ3 (exact softmax shift invariance when softcap==0)
     float       xattention_keep       = 0.0f;  // Opt-in tiled XAttention prefill keep ratio (0.0=off, recommended 0.20..0.30)
     uint32_t    xattention_stride     = 16u;   // Antidiagonal stride for XAttention (8 or 16)
@@ -231,6 +232,7 @@ struct Gemma4KvMemoryStats {
     int32_t  max_seq_len               = 0;
     bool     kv_fp16                   = false;
     bool     kv_turboquant             = false;
+    bool     kv_k8v3                   = false;
     bool     lean_attn_streamk         = false;
     bool     host_kv_released          = false;
 
@@ -441,6 +443,8 @@ struct Gemma4MtpState {
     MetalBufferRef mtl_assist_out_norm{};
     MetalBufferRef mtl_assist_h_next{};
     MetalBufferRef mtl_assist_argmax_out{};
+    MetalBufferRef mtl_shortlist_ids{};
+    MetalBufferRef mtl_assist_pred_ids{};
     bool           mtl_ready = false;
 #endif
 
@@ -753,6 +757,7 @@ private:
     bool mtp_assistant_step_cpu(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
     bool mtp_assistant_step_vulkan(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
     bool mtp_assistant_step_metal(int32_t q_pos, int32_t tok_id, const float* prev_h, float* out_h, int32_t* out_tok);
+    bool mtp_assistant_draft_chain_metal(int32_t q_pos, int32_t anchor_tok, const float* prev_h, int32_t n_draft, int32_t* out_preds);
     bool mtp_step_dispatch(int32_t pos, int32_t tok_id, const float* prev_h, float* out_h, bool emit_logits, int32_t* out_tok);
 
     Gemma4LoadOptions            opts_{};
@@ -1177,6 +1182,14 @@ private:
     MetalComputePipeline mp_tq_flash_attn_d128_{};
     MetalComputePipeline mp_tq_flash_attn_d256_{};
     MetalComputePipeline mp_tq_flash_attn_d512_{};
+    MetalComputePipeline mp_k8v3_kv_encode_{};
+    MetalComputePipeline mp_k8v3_kv_commit_{};
+    MetalComputePipeline mp_k8v3_attn_streamk_{};
+    MetalComputePipeline mp_k8v3_kv_decode_half_{};
+    MetalComputePipeline mp_k8v3_flash_attn_d64_{};
+    MetalComputePipeline mp_k8v3_flash_attn_d128_{};
+    MetalComputePipeline mp_k8v3_flash_attn_d256_{};
+    MetalComputePipeline mp_k8v3_flash_attn_d512_{};
     MetalBufferRef       mtl_tq_q_rot_{};
     MetalBufferRef       mtl_tq_q_qjl_{};
     MetalBufferRef       mtl_tq_k_mse_{};
@@ -1189,6 +1202,8 @@ private:
     MetalComputePipeline mp_gemma4_ops_{};
     MetalComputePipeline mp_gemv_f32_{};
     MetalComputePipeline mp_gemv_f16_{};
+    MetalComputePipeline mp_gemv_f16_persist_{};
+    MetalComputePipeline mp_mtp_pack_next_xh_{};
     MetalComputePipeline mp_gemm_f16_64x64_{};
     MetalComputePipeline mp_gemv_bf16_{};
     MetalComputePipeline mp_gemv_q4_0_{};
@@ -1231,6 +1246,7 @@ private:
     MetalBufferRef       mtl_output_norm_{};
     MetalBufferRef       mtl_rope_freqs_{};
     MetalBufferRef       mtl_output_weight_{};
+    MetalBufferRef       mtl_tok_embd_{};
     MetalBufferRef       mtl_ple_model_proj_{};
     MetalBufferRef       mtl_ple_proj_norm_{};
     MetalBufferRef       mtl_ple_tok_staging_{};
@@ -1286,6 +1302,7 @@ private:
     bool              mtl_all_moe_htq2_   = false;
     bool              mtl_kv_fp16_        = false;
     bool              mtl_kv_tq3_         = false;
+    bool              mtl_kv_k8v3_        = false;
 
     int32_t  cur_pos_     = 0;
     uint64_t rng_state_   = 0x9E3779B97F4A7C15ULL;
