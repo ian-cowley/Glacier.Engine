@@ -15,6 +15,10 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#ifdef STRIX_METAL_HAS_TENSOR
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 struct Gemma4MoeCombineParams {
@@ -898,3 +902,152 @@ kernel void gemma4_moe_gemv_f32(
         Y[ulong(slot) * ulong(pc.N) + ulong(row)] = res;
     }
 }
+
+#ifdef STRIX_METAL_HAS_TENSOR
+// ---------------------------------------------------------------------------
+// Metal 4 Neural Accelerator Tiled Q4_0 Grouped MoE GEMM (BM=32, BN=64, BK=64)
+// Eliminates the 32x redundant weight decode & scalar FP32 FMA loop during prefill!
+// Threadgroup memory: sW[64*64]*2 (8 KiB, aliased as sY[32*64]*4 on epilogue)
+//                   + sX[32*64]*2 (4 KiB) = 12,288 B (12 KiB <= 16 KiB, 2x occupancy!).
+// Dispatch: gx = (N + 63) / 64, gy = n_experts, threads = 128.
+// ---------------------------------------------------------------------------
+constant uint kMoeGemmTgBytes = 64u * 64u * sizeof(half) + 32u * 64u * sizeof(half);
+static_assert(kMoeGemmTgBytes == 12288u && kMoeGemmTgBytes <= 16384u,
+              "gemma4_moe_gemm_q4_0_grouped_m32n64 exceeds 16 KiB 2x-occupancy TG target");
+
+inline void moe_dequant_q4_0_block_to_half4(const device ushort* w_blk, threadgroup half4* dst4) {
+    half d = as_type<half>(w_blk[0]);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        ushort h0 = w_blk[1u + j * 2u];
+        ushort h1 = w_blk[2u + j * 2u];
+        half4 lo = half4(
+            half(h0 & 0x0Fu), half((h0 >> 8u) & 0x0Fu),
+            half(h1 & 0x0Fu), half((h1 >> 8u) & 0x0Fu));
+        half4 hi = half4(
+            half((h0 >> 4u) & 0x0Fu), half(h0 >> 12u),
+            half((h1 >> 4u) & 0x0Fu), half(h1 >> 12u));
+        dst4[j]      = (lo - half4(8.0h)) * d;
+        dst4[j + 4u] = (hi - half4(8.0h)) * d;
+    }
+}
+
+kernel void gemma4_moe_gemm_q4_0_grouped_m32n64(
+    constant Gemma4MoeGemvParams& pc [[buffer(0)]],
+    const device ushort*          W  [[buffer(1)]],
+    const device float*           X  [[buffer(2)]],
+    const device uint*    exp_counts [[buffer(3)]],
+    const device uint*    exp_slots  [[buffer(4)]],
+    device float*                 Y  [[buffer(5)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint  t                          [[thread_index_in_threadgroup]])
+{
+    threadgroup half sW[64u * 64u]; // 8,192 B (aliases sY[32*64] float on store!)
+    threadgroup half sX[32u * 64u]; // 4,096 B
+
+    const uint n0  = tgid.x * 64u;
+    const uint eid = tgid.y;
+    if (n0 >= pc.N || eid >= pc.n_experts) return;
+
+    const uint cnt = exp_counts[eid];
+    if (cnt == 0u) return;
+
+    const uint nb32      = pc.K >> 5u;
+    const uint tileN     = min(64u, pc.N - n0);
+    const uint slot_base = eid * pc.max_per_exp;
+    const device ushort* W_exp = W + ulong(eid) * ulong(pc.exp_stride_elems);
+
+    const uint wr_idx = t >> 1u;  // 0..63
+    const uint wb_sub = t & 1u;   // 0..1
+    const uint gn     = n0 + wr_idx;
+    threadgroup half4* sW4 = (threadgroup half4*)(sW + wr_idx * 64u + wb_sub * 32u);
+
+    const uint xr_idx = t >> 2u;  // 0..31
+    const uint xc_sub = t & 3u;   // 0..3 (16 floats = 4 float4s each -> 64 elems/row!)
+    threadgroup half4* sX4 = (threadgroup half4*)(sX + xr_idx * 64u + xc_sub * 16u);
+
+    auto tX_proto = tensor(sX, dextents<int32_t, 2>(64, 32));
+    auto tW_proto = tensor(sW, dextents<int32_t, 2>(64, 64));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            32, 64, static_cast<int>(dynamic_extent), false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    threadgroup float*  sY  = (threadgroup float*)sW;
+    threadgroup float4* sY4 = (threadgroup float4*)sY;
+
+    for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+        const uint tileM = min(32u, cnt - m0);
+        const bool valid_xrow = xr_idx < tileM;
+        const uint x_slot = valid_xrow ? exp_slots[slot_base + m0 + xr_idx] : 0u;
+        const uint x_row  = (pc.x_per_slot != 0u) ? x_slot : (x_slot / pc.top_k);
+        const device float* x_ptr = X + ulong(x_row) * ulong(pc.K);
+
+        auto cT = mm.template get_destination_cooperative_tensor<decltype(tX_proto), decltype(tW_proto), float>();
+        #pragma unroll
+        for (short i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        }
+
+        for (uint blk = 0u; blk < nb32; blk += 2u) {
+            const uint b_cur = blk + wb_sub;
+            if (gn < pc.N && b_cur < nb32) {
+                const device ushort* w_blk = W_exp + (ulong(gn) * ulong(nb32) + ulong(b_cur)) * 9ul;
+                moe_dequant_q4_0_block_to_half4(w_blk, sW4);
+            } else {
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) sW4[j] = half4(0.0h);
+            }
+
+            const uint k_off = blk * 32u + xc_sub * 16u;
+            if (valid_xrow && k_off + 16u <= pc.K) {
+                const device float4* xp = (const device float4*)(x_ptr + k_off);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) sX4[j] = half4(xp[j]);
+            } else if (valid_xrow) {
+                #pragma unroll
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint kk = k_off + j;
+                    sX[xr_idx * 64u + xc_sub * 16u + j] = (kk < pc.K) ? half(x_ptr[kk]) : half(0.0h);
+                }
+            } else {
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) sX4[j] = half4(0.0h);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const int kExt = int(min(64u, pc.K - blk * 32u));
+            auto tXv = tensor(sX, dextents<int32_t, 2>(kExt, int(tileM)), array<int, 2>({1, 64}));
+            auto tWv = tensor(sW, dextents<int32_t, 2>(kExt, 64), array<int, 2>({1, 64}));
+            mm.run(tXv, tWv, cT);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        auto tY = tensor(sY, dextents<int32_t, 2>(64, 32), array<int, 2>({1, 64}));
+        cT.store(tY);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Coalesced float4 scatter: 128 threads = 32 rows x 4 float4-chunks (16 floats/chunk -> 64 floats/row)
+        if (valid_xrow) {
+            device float* y_row = Y + ulong(x_slot) * ulong(pc.N) + ulong(n0);
+            const uint c_off = xc_sub * 16u;
+            if (c_off + 16u <= tileN) {
+                device float4* yp = (device float4*)(y_row + c_off);
+                const uint sy4_base = xr_idx * 16u + xc_sub * 4u;
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) yp[j] = sY4[sy4_base + j];
+            } else {
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint cc = c_off + j;
+                    if (cc < tileN) y_row[cc] = sY[xr_idx * 64u + cc];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
