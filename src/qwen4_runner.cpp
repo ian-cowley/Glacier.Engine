@@ -6403,7 +6403,10 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
                      static_cast<unsigned long long>(os_reserve >> 20),
                      emc.vram_expert_budget_mb);
     } else if (want_strixe2) {
-        emc.vram_expert_budget_mb = static_cast<uint32_t>(std::clamp<uint64_t>(all_mb, 256ULL, 8192ULL));
+        const uint64_t uma_cap_mb = (rt_.caps().is_unified_memory && rt_.caps().device_local_bytes > (4ULL << 30))
+            ? ((rt_.caps().device_local_bytes - (3ULL << 30)) >> 20)
+            : 8192ULL;
+        emc.vram_expert_budget_mb = static_cast<uint32_t>(std::clamp<uint64_t>(all_mb, 256ULL, std::max<uint64_t>(8192ULL, uma_cap_mb)));
     }
     emc.enable_async_prefetch        = opts_.enable_async_prefetch ? 1u : 0u;
 
