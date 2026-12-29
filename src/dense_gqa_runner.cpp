@@ -3091,6 +3091,7 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
     int32_t generated = 0;
 
     auto emit_token = [&](int32_t tok, const float* logits_for_tok) -> bool {
+        if (tokenizer_.is_stop_token(tok)) return false;
         if (want_lp && logits_for_tok) {
             TokenLogprobRecord rec{};
             if (compute_token_logprobs(logits_for_tok, cfg.vocab_size, tok, lp_cfg->top_logprobs, &rec)) {
@@ -3102,10 +3103,11 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
             const std::string piece = tokenizer_.decode_token(tok, false);
             if (callback(tok, piece.c_str(), user_data) != 0) return false;
         }
-        return !tokenizer_.is_stop_token(tok);
+        return true;
     };
 
     const auto t_decode_start = Clock::now();
+    const bool need_decode_logits = want_lp || (gen_params.temperature > 0.0f);
 
     if (max_new > 0) {
         int32_t next_tok = (gen_params.temperature <= 0.0f && vk_active_ && step_logits.empty())
@@ -3113,7 +3115,7 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
             : sample_token_from_logits(step_logits.data(), cfg.vocab_size, gen_params, &rng);
 
         bool keep_going = emit_token(next_tok, step_logits.empty() ? nullptr : step_logits.data());
-        push_drafter_tok(next_tok);
+        if (keep_going) push_drafter_tok(next_tok);
         int32_t pos = n_prompt;
         int32_t cur_tok = next_tok;
 
@@ -3135,14 +3137,19 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
                             used_spec = true;
                             last_spec_accepted_ += path.accepted_draft_count;
                             drafter_->commit_accepted(nullptr, path.path_len, path.path_indices);
+                            // Keep active_tokens_ and pos strictly synchronized with committed KV even on early abort
+                            for (int32_t ci = 0; ci < path.path_len; ++ci) {
+                                active_tokens_.push_back(tree.token_ids[path.path_indices[ci]]);
+                            }
+                            pos += path.path_len;
                             for (int32_t i = 0; i < path.emitted_len; ++i) {
                                 const int32_t node_idx = path.path_indices[i];
                                 const float* nlog = verify_logits_.data() + static_cast<size_t>(node_idx) * cfg.vocab_size;
-                                active_tokens_.push_back(tree.token_ids[node_idx]);
                                 cur_tok = path.emitted_tokens[i];
-                                push_drafter_tok(cur_tok);
-                                ++pos;
                                 keep_going = emit_token(cur_tok, nlog);
+                                if (i == path.emitted_len - 1 && keep_going) {
+                                    push_drafter_tok(cur_tok);
+                                }
                                 if (!keep_going || generated >= max_new) break;
                             }
                         }
@@ -3151,7 +3158,7 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
             }
 
             if (!used_spec) {
-                float* lg_ptr = step_logits.empty() ? nullptr : step_logits.data();
+                float* lg_ptr = (need_decode_logits && !step_logits.empty()) ? step_logits.data() : nullptr;
                 const int32_t greedy_t = forward_single(cur_tok, pos, lg_ptr, true);
                 if (greedy_t < 0) return -1;
                 active_tokens_.push_back(cur_tok);
@@ -3159,8 +3166,8 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
                 cur_tok = (gen_params.temperature <= 0.0f)
                     ? greedy_t
                     : sample_token_from_logits(lg_ptr, cfg.vocab_size, gen_params, &rng);
-                push_drafter_tok(cur_tok);
                 keep_going = emit_token(cur_tok, lg_ptr);
+                if (keep_going) push_drafter_tok(cur_tok);
             }
         }
     }
