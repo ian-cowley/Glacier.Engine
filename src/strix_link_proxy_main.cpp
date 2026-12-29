@@ -37,9 +37,11 @@
 namespace {
 
 std::atomic<bool> g_running{true};
+std::atomic<bool> g_stop_flag{false};
 
 void on_signal(int) {
     g_running.store(false);
+    g_stop_flag.store(true);
 }
 
 bool parse_host_port(const std::string& hp, std::string& out_host, int& out_port) {
@@ -404,7 +406,8 @@ int main(int argc, char** argv) {
                     state->compress,
                     /*handshake_timeout_ms=*/5000,
                     /*idle_timeout_ms=*/state->idle_timeout_sec * 1000,
-                    &sess_err);
+                    &sess_err,
+                    &g_stop_flag);
 
                 if (!ok && !sess_err.empty()) {
                     std::printf("[strix-link-proxy] Rejected/closed session from %s: %s\n",

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -427,7 +428,8 @@ bool strix_link_accept_and_serve_http(NativeSocket                 client_fd,
                                       bool                         compress             = true,
                                       int                          handshake_timeout_ms = 5000,
                                       int                          idle_timeout_ms      = 120000,
-                                      std::string*                 out_err              = nullptr);
+                                      std::string*                 out_err              = nullptr,
+                                      const std::atomic<bool>*     stop_flag            = nullptr);
 
 // Convenience alias matching strix_server.cpp integration naming.
 inline bool serve_http_over_strix_link(NativeSocket                 client_fd,
@@ -436,9 +438,10 @@ inline bool serve_http_over_strix_link(NativeSocket                 client_fd,
                                        bool                         compress             = true,
                                        int                          handshake_timeout_ms = 5000,
                                        int                          idle_timeout_ms      = 120000,
-                                       std::string*                 out_err              = nullptr) {
+                                       std::string*                 out_err              = nullptr,
+                                       const std::atomic<bool>*     stop_flag            = nullptr) {
     return strix_link_accept_and_serve_http(client_fd, psk, handler, compress,
-                                            handshake_timeout_ms, idle_timeout_ms, out_err);
+                                            handshake_timeout_ms, idle_timeout_ms, out_err, stop_flag);
 }
 
 // ---------------------------------------------------------------------------
