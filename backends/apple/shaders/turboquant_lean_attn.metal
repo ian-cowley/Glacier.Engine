@@ -1581,7 +1581,7 @@ kernel void turboquant_flash_attn_tensor(
             rowMax = simd_max(rowMax);
 
             float ms = 1.0f;
-            if (rowMax > -1e29f && rowMax > M[jj] + 8.0f) {
+            if (rowMax > -1e29f && rowMax > M[jj]) {
                 ms    = (M[jj] > -1e29f) ? exp(M[jj] - rowMax) : 0.0f;
                 M[jj] = rowMax;
                 if (lane == 0u) sf[0] = iter_id;
