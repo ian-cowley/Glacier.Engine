@@ -2374,6 +2374,11 @@ bool Gemma4Runner::init_metal_resources(const Gemma4LoadOptions& opts) {
                   mp_tq_kv_encode_.valid() && mp_tq_kv_commit_.valid() &&
                   mp_tq_attn_streamk_.valid() && mp_lean_attn_merge_.valid();
     mtl_kv_fp16_ = !mtl_kv_tq3_ && opts.use_fp16_kv;
+    if (mtl_kv_tq3_ && mtl_.caps().recommended_max_working_set_size >= (16ULL << 30)) {
+        std::fprintf(stderr,
+                     "[gemma4-metal] note: --kv tq3 (3-bit Beta+QJL) trades coding logit precision on Q4 Gemma 4 "
+                     "(meanKL16~1.3-2.6 vs FP16); pass --kv f16 (default, 840 MiB @ 32K) for lossless quality and higher speed.\n");
+    }
     mtl_layer_bufs_.assign(static_cast<size_t>(cfg.n_layers), LayerMtlBufs{});
     for (int32_t l = 0; l < cfg.n_layers && ok; ++l) {
         const Gemma4LayerWeights& lw = weights_.layers[static_cast<size_t>(l)];
