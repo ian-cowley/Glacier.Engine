@@ -25,6 +25,7 @@ using VkBuffer                         = void*;
 using VkDeviceMemory                   = void*;
 using VkFence                          = void*;
 using VkSemaphore                      = void*;
+using VkQueryPool                      = void*;
 using VkDeviceSize                     = uint64_t;
 using VkMemoryPropertyFlags            = uint32_t;
 using VkResult                         = int32_t;
@@ -196,6 +197,7 @@ struct VkCapabilities {
     uint64_t    max_memory_alloc_size     = 0;
     uint64_t    max_buffer_size           = 0;
     uint32_t    max_compute_shared_memory = 32768;
+    float       timestamp_period_ns       = 0.0f;
     uint64_t    device_local_bytes        = 0;
     bool        is_unified_memory         = false;
     bool        has_large_rebar_uma       = false;
@@ -362,6 +364,11 @@ public:
     void            destroy_fence(VkFence fence);
     VkSemaphore     create_timeline_semaphore(uint64_t initial_value = 0);
     void            destroy_semaphore(VkSemaphore sem);
+    VkQueryPool     create_timestamp_query_pool(uint32_t query_count);
+    void            destroy_query_pool(VkQueryPool pool);
+    void            cmd_reset_query_pool(VkCommandBuffer cb, VkQueryPool pool, uint32_t first, uint32_t count);
+    void            cmd_write_timestamp(VkCommandBuffer cb, VkQueryPool pool, uint32_t query);
+    bool            read_timestamp_queries_u64(VkQueryPool pool, uint32_t count, std::vector<uint64_t>& out);
 
     void begin_cmd(VkCommandBuffer cb, bool one_time_submit = true);
     void end_cmd(VkCommandBuffer cb);

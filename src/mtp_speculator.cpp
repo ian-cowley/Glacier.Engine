@@ -595,8 +595,14 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
                 ema_accept_    = 0.45f;
                 ar_low_streak_ = 0;
             } else if (!can_mtp || !hybrid_router_.enabled) {
-                if (ema_accept_ < 0.25f) {
-                    if (++ar_low_streak_ >= 8) {
+                // On discrete PCIe GPU-Direct MoE, multi-token verify costs ~2.5-2.7x B=1 (due to unique Tier-1
+                // expert union), so break-even acceptance is ~42% vs ~25% on UMA. Shift to B=1 AR cooldown
+                // quickly when rolling acceptance drops below break-even and re-probe every 16 tokens.
+                const bool discrete_pcie = runner_->is_gpu_direct_dual_prec();
+                const float ar_thresh = discrete_pcie ? 0.42f : 0.25f;
+                const int32_t ar_streak_lim = discrete_pcie ? 4 : 8;
+                if (ema_accept_ < ar_thresh) {
+                    if (++ar_low_streak_ >= ar_streak_lim) {
                         ar_cooldown_rem_ = 16;
                         ar_low_streak_   = 0;
                     }
