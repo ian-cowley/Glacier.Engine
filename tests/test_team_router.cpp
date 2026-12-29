@@ -1118,6 +1118,121 @@ void test_dispatch_prefer_member_and_sse_events() {
                 "unhealthy prefer_member fell back cleanly to healthy auto member");
 }
 
+void test_lazy_sleeping_probe_warm_preference_and_cold_timeout() {
+    std::printf("[test] 11. Lazy sleeping peer probe, warm preference & cold-start timeout elevation...\n");
+    std::atomic<int> sleeping_health_hits{0};
+    std::atomic<int> sleeping_chat_hits{0};
+    std::atomic<int> warm_chat_hits{0};
+
+    MockHttpServer sleeping_srv([&](SockFd cfd, const std::string& raw_req) {
+        if (raw_req.rfind("GET /health", 0) == 0) {
+            sleeping_health_hits.fetch_add(1);
+            const std::string body = R"({"status":"sleeping","loaded_model":null,"available_models":["gemma4-26b-a4b"]})";
+            const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                     std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            send_bytes(cfd, resp);
+            return;
+        }
+        sleeping_chat_hits.fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        const std::string body = R"({"id":"s1","choices":[{"message":{"role":"assistant","content":"woke-up"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})";
+        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        send_bytes(cfd, resp);
+    });
+
+    MockHttpServer warm_srv([&](SockFd cfd, const std::string& raw_req) {
+        if (raw_req.rfind("GET /health", 0) == 0) {
+            const std::string body = R"({"status":"ok","warm":true,"loaded_model":"qwen4-35b-a3b"})";
+            const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                     std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            send_bytes(cfd, resp);
+            return;
+        }
+        warm_chat_hits.fetch_add(1);
+        const std::string body = R"({"id":"w1","choices":[{"message":{"role":"assistant","content":"already-warm"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})";
+        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        send_bytes(cfd, resp);
+    });
+
+    EXPECT_TRUE(sleeping_srv.start(), "sleeping mock server started");
+    EXPECT_TRUE(warm_srv.start(), "warm mock server started");
+
+    const std::string cfg = R"({
+        "team_name": "lazy-peer-team",
+        "default_strategy": "priority",
+        "members": [
+            {"id":"sleep-177","role":"worker","backend":"http","base_url":")" + sleeping_srv.base_url() +
+            R"(","model":"gemma4-26b-a4b","max_concurrency":1,"timeout_sec":1,"startup_timeout_sec":10,"priority":1},
+            {"id":"warm-200","role":"worker","backend":"http","base_url":")" + warm_srv.base_url() +
+            R"(","model":"qwen4-35b-a3b","max_concurrency":1,"timeout_sec":5,"startup_timeout_sec":10,"priority":2}
+        ]
+    })";
+
+    strix::team::TeamRouter router;
+    std::string err;
+    EXPECT_TRUE(router.load_from_json(cfg, &err), "lazy-peer team config loaded");
+
+    router.probe_all_members(1500, 3000);
+    EXPECT_TRUE(sleeping_health_hits.load() == 1, "probe called GET /health on sleeping peer");
+    EXPECT_TRUE(sleeping_chat_hits.load() == 0, "probe never woke sleeping peer");
+
+    const auto snaps = router.status_snapshot();
+    bool saw_sleep = false, saw_warm = false;
+    for (const auto& s : snaps) {
+        if (s.config.id == "sleep-177") {
+            saw_sleep = true;
+            EXPECT_TRUE(s.healthy, "sleeping peer marked healthy=true");
+            EXPECT_TRUE(!s.warm, "sleeping peer marked warm=false");
+            EXPECT_TRUE(s.health_status == "sleeping", "sleeping peer health_status is sleeping");
+        } else if (s.config.id == "warm-200") {
+            saw_warm = true;
+            EXPECT_TRUE(s.healthy && s.warm, "warm peer marked healthy=true, warm=true");
+        }
+    }
+    EXPECT_TRUE(saw_sleep && saw_warm, "both peers present in snapshot");
+
+    const std::string status_js = router.build_team_status_json();
+    EXPECT_TRUE(status_js.find("\"warm\":false") != std::string::npos, "status JSON exposes warm:false");
+    EXPECT_TRUE(status_js.find("\"startup_timeout_sec\":10") != std::string::npos, "status JSON exposes startup_timeout_sec");
+
+    // Warm preference even though sleep-177 has better priority (1 < 2)
+    {
+        auto l1 = router.acquire_route("auto");
+        EXPECT_TRUE(l1.valid() && l1.member().id == "warm-200", "auto routing prefers warm peer over sleeping peer");
+        EXPECT_TRUE(l1.decision().member_warm, "warm lease reports member_warm=true");
+
+        auto l2 = router.acquire_route("worker");
+        EXPECT_TRUE(l2.valid() && l2.member().id == "sleep-177", "falls back to sleeping peer when warm peer is busy");
+        EXPECT_TRUE(!l2.decision().member_warm, "sleeping lease reports member_warm=false");
+        EXPECT_TRUE(strix::team::TeamRouter::effective_read_timeout_ms(l2.decision()) == 10000,
+                    "cold lease elevates read timeout to startup_timeout_sec (10000 ms)");
+    }
+
+    // Parallel dispatch wakes sleeping peer with cold timeout elevation (delay 1500 ms > timeout_sec 1s, < startup_timeout_sec 10s)
+    const std::string dispatch_req = R"({
+        "tasks": [
+            {"id":"t-warm","member":"warm-200","messages":[{"role":"user","content":"hi"}]},
+            {"id":"t-sleep","member":"sleep-177","messages":[{"role":"user","content":"wake"}]}
+        ]
+    })";
+    const auto [code, djson] = router.dispatch(dispatch_req, nullptr);
+    EXPECT_TRUE(code == 200, "parallel dispatch with sleeping peer returned 200");
+    EXPECT_TRUE(djson.find("woke-up") != std::string::npos, "sleeping peer responded after 1.5s cold wake");
+    EXPECT_TRUE(djson.find("already-warm") != std::string::npos, "warm peer responded normally");
+
+    // Sleeping peer should now be marked warm=true after successful completion
+    for (const auto& s : router.status_snapshot()) {
+        if (s.config.id == "sleep-177") {
+            EXPECT_TRUE(s.warm, "sleeping peer promoted to warm=true after successful request");
+        }
+    }
+
+    sleeping_srv.stop();
+    warm_srv.stop();
+}
+
 } // namespace
 
 int main() {
@@ -1131,6 +1246,7 @@ int main() {
     test_straggler_hedging();
     test_strix_link_encrypted_dispatch_and_neuralese();
     test_dispatch_prefer_member_and_sse_events();
+    test_lazy_sleeping_probe_warm_preference_and_cold_timeout();
 
     if (g_failures == 0) {
         std::printf("[PASS] All team_router unit tests passed!\n");

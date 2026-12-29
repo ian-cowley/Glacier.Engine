@@ -1935,10 +1935,11 @@ bool parse_team_config_json(const std::string& json_text, TeamConfig& out_cfg, s
         m.model           = trim_ws(get_json_str(item, "model"));
         m.api_key         = expand_env_secret(trim_ws(get_json_str(item, "api_key")));
         m.description     = get_json_str(item, "description");
-        m.max_concurrency = std::max(1, static_cast<int>(get_json_num(item, "max_concurrency", 1.0)));
-        m.timeout_sec     = std::max(1, static_cast<int>(get_json_num(item, "timeout_sec", 300.0)));
-        m.priority        = static_cast<int>(get_json_num(item, "priority", 10.0));
-        m.enabled         = get_json_bool(item, "enabled", true);
+        m.max_concurrency     = std::max(1, static_cast<int>(get_json_num(item, "max_concurrency", 1.0)));
+        m.timeout_sec         = std::max(1, static_cast<int>(get_json_num(item, "timeout_sec", 300.0)));
+        m.startup_timeout_sec = std::max(1, static_cast<int>(get_json_num(item, "startup_timeout_sec", 60.0)));
+        m.priority            = static_cast<int>(get_json_num(item, "priority", 10.0));
+        m.enabled             = get_json_bool(item, "enabled", true);
         m.compress        = cfg.security.compress;
 
         // Per-member optional security override (direct fields or nested "security" object)
@@ -2029,6 +2030,9 @@ struct TeamRouter::MemberState {
     uint64_t                              raw_bytes_rx            = 0;
     uint64_t                              wire_bytes_rx           = 0;
     std::chrono::steady_clock::time_point unhealthy_until{};
+    bool                                  warm                    = true;
+    std::string                           health_status;
+    std::string                           loaded_model;
     std::string                           last_error;
 };
 
@@ -2287,11 +2291,20 @@ std::shared_ptr<TeamRouter::MemberState> TeamRouter::select_best_candidate_locke
     }
 
     // 1. Sticky agent / prefix affinity: reuse last member if healthy AND idle/available
+    // (prefer warm peers over sleeping peers when another healthy idle warm peer exists).
+    bool any_warm_idle = false;
+    for (const auto& st : healthy) {
+        if (st->warm && st->in_flight < st->config.max_concurrency) {
+            any_warm_idle = true;
+            break;
+        }
+    }
     if (!affinity_key.empty()) {
         auto it = sticky_map_.find(affinity_key);
         if (it != sticky_map_.end()) {
             for (const auto& st : healthy) {
-                if (st->config.id == it->second && st->in_flight < st->config.max_concurrency) {
+                if (st->config.id == it->second && st->in_flight < st->config.max_concurrency &&
+                    (st->warm || !any_warm_idle)) {
                     out_matched_by = "sticky";
                     return st;
                 }
@@ -2299,16 +2312,20 @@ std::shared_ptr<TeamRouter::MemberState> TeamRouter::select_best_candidate_locke
         }
     }
 
-    // 2. Prefer healthy members with available capacity (in_flight < max_concurrency)
+    // 2. Prefer healthy members with available capacity (in_flight < max_concurrency),
+    // preferring already-warm peers over sleeping lazy-load peers.
     std::vector<std::shared_ptr<MemberState>> avail;
+    std::vector<std::shared_ptr<MemberState>> warm_avail;
     avail.reserve(healthy.size());
+    warm_avail.reserve(healthy.size());
     for (const auto& st : healthy) {
         if (st->in_flight < st->config.max_concurrency) {
             avail.push_back(st);
+            if (st->warm) warm_avail.push_back(st);
         }
     }
 
-    const auto& pool = !avail.empty() ? avail : healthy;
+    const auto& pool = !warm_avail.empty() ? warm_avail : (!avail.empty() ? avail : healthy);
 
     if (force_fastest || config_.default_strategy == RoutingStrategy::Fastest) {
         return *std::min_element(pool.begin(), pool.end(), fastest_better);
@@ -2366,6 +2383,7 @@ TeamRouter::Lease TeamRouter::acquire_route(const std::string&                  
         RouteDecision d;
         d.found          = true;
         d.allow_failover = allow_failover;
+        d.member_warm    = st->warm;
         d.member         = st->config;
         d.matched_by     = matched_by;
         return Lease(this, st, std::move(d), affinity_key);
@@ -2457,22 +2475,27 @@ TeamRouter::Lease TeamRouter::acquire_idle_fastest_route(const std::unordered_se
 
     const auto now = std::chrono::steady_clock::now();
     std::vector<std::shared_ptr<MemberState>> idle_healthy;
+    std::vector<std::shared_ptr<MemberState>> idle_warm;
     idle_healthy.reserve(states_.size());
+    idle_warm.reserve(states_.size());
     for (const auto& st : states_) {
         if (!st->config.enabled) continue;
         if (excluded_ids.count(st->config.id) > 0) continue;
         if (now < st->unhealthy_until) continue;
         if (st->in_flight >= st->config.max_concurrency) continue;
         idle_healthy.push_back(st);
+        if (st->warm) idle_warm.push_back(st);
     }
     if (idle_healthy.empty()) return Lease{};
 
-    auto best = *std::min_element(idle_healthy.begin(), idle_healthy.end(), fastest_better);
+    const auto& pool = !idle_warm.empty() ? idle_warm : idle_healthy;
+    auto best = *std::min_element(pool.begin(), pool.end(), fastest_better);
     best->in_flight++;
     best->total_requests++;
     RouteDecision d;
     d.found          = true;
     d.allow_failover = false;
+    d.member_warm    = best->warm;
     d.member         = best->config;
     d.matched_by     = "hedge";
     return Lease(this, best, std::move(d), "");
@@ -2501,6 +2524,7 @@ TeamRouter::Lease TeamRouter::acquire_preferred_idle_route(const std::string& pr
         RouteDecision d;
         d.found          = true;
         d.allow_failover = true;
+        d.member_warm    = st->warm;
         d.member         = st->config;
         d.matched_by     = "preferred";
         return Lease(this, st, std::move(d), affinity_key);
@@ -2532,6 +2556,8 @@ void TeamRouter::release_lease(const std::shared_ptr<MemberState>& state,
     const auto now = std::chrono::steady_clock::now();
     if (ok) {
         state->unhealthy_until = std::chrono::steady_clock::time_point{};
+        state->warm            = true;
+        state->health_status   = "ok";
         state->last_error.clear();
         state->last_latency_ms = latency_ms;
         state->total_latency_ms += latency_ms;
@@ -2595,6 +2621,29 @@ void TeamRouter::mark_member_health(const std::string& member_id,
     }
 }
 
+void TeamRouter::mark_member_warm(const std::string& member_id,
+                                  bool               warm,
+                                  const std::string& loaded_model) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& st : states_) {
+        if (iequals(st->config.id, member_id)) {
+            st->warm          = warm;
+            st->health_status = warm ? "ok" : "sleeping";
+            st->loaded_model  = warm ? loaded_model : "";
+            break;
+        }
+    }
+}
+
+int TeamRouter::effective_read_timeout_ms(const RouteDecision& decision) {
+    const int base_sec = std::max(1, decision.member.timeout_sec);
+    if (!decision.member_warm) {
+        const int cold_sec = std::max(base_sec, std::max(1, decision.member.startup_timeout_sec));
+        return cold_sec * 1000;
+    }
+    return base_sec * 1000;
+}
+
 void TeamRouter::probe_all_members(int connect_timeout_ms, int read_timeout_ms) {
     std::vector<std::shared_ptr<MemberState>> to_probe;
     {
@@ -2633,10 +2682,25 @@ void TeamRouter::probe_all_members(int connect_timeout_ms, int read_timeout_ms) 
                 hres = http_request(hreq);
             }
             if (hres.transport_ok && hres.status_code >= 200 && hres.status_code < 400) {
+                const std::string status_low = to_lower(trim_ws(get_json_str(hres.body, "status", "")));
+                bool warm_found = false;
+                const bool warm_val = get_json_bool(hres.body, "warm", true, &warm_found);
+                const bool is_sleeping_or_loading =
+                    (status_low == "sleeping" || status_low == "loading" || (warm_found && !warm_val));
+                const std::string loaded_model = is_sleeping_or_loading
+                    ? ""
+                    : get_json_str(hres.body, "loaded_model", "");
+                const std::string hstatus = status_low.empty()
+                    ? (is_sleeping_or_loading ? "sleeping" : "ok")
+                    : status_low;
+
                 std::lock_guard<std::mutex> lock(mu_);
                 for (const auto& s : states_) {
                     if (iequals(s->config.id, cfg.id)) {
                         s->unhealthy_until = std::chrono::steady_clock::time_point{};
+                        s->warm            = !is_sleeping_or_loading;
+                        s->health_status   = hstatus;
+                        s->loaded_model    = loaded_model;
                         s->last_error.clear();
                         if (s->completed_requests == 0) {
                             s->last_latency_ms = hres.latency_ms;
@@ -2671,6 +2735,9 @@ std::vector<MemberStatusSnapshot> TeamRouter::status_snapshot() const {
         snap.config          = st->config;
         snap.transport       = member_transport_label(st->config);
         snap.healthy         = (now >= st->unhealthy_until);
+        snap.warm            = st->warm;
+        snap.health_status   = st->health_status;
+        snap.loaded_model    = st->loaded_model;
         snap.in_flight       = st->in_flight;
         snap.total_requests  = st->total_requests;
         snap.errors          = st->errors;
@@ -2748,9 +2815,13 @@ std::string TeamRouter::build_team_status_json() const {
             << ",\"enabled\":" << (st->config.enabled ? "true" : "false")
             << ",\"priority\":" << st->config.priority
             << ",\"healthy\":" << (healthy ? "true" : "false")
+            << ",\"warm\":" << (st->warm ? "true" : "false")
+            << ",\"health_status\":\"" << json_escape(st->health_status) << "\""
+            << ",\"loaded_model\":\"" << json_escape(st->loaded_model) << "\""
             << ",\"in_flight\":" << st->in_flight
             << ",\"max_concurrency\":" << st->config.max_concurrency
             << ",\"timeout_sec\":" << st->config.timeout_sec
+            << ",\"startup_timeout_sec\":" << st->config.startup_timeout_sec
             << ",\"total_requests\":" << st->total_requests
             << ",\"errors\":" << st->errors
             << ",\"last_latency_ms\":" << format_fixed(st->last_latency_ms, 2)
@@ -3051,7 +3122,7 @@ std::pair<int, std::string> TeamRouter::dispatch(const std::string&           re
                 hreq.body               = fwd_body;
                 hreq.bearer_token       = member.api_key;
                 hreq.connect_timeout_ms = 2000;
-                hreq.read_timeout_ms    = std::max(1, member.timeout_sec) * 1000;
+                hreq.read_timeout_ms    = effective_read_timeout_ms(lease.decision());
                 hreq.link_psk           = psk.valid ? &psk : nullptr;
                 hreq.link_compress      = member.compress;
                 hreq.cancel_flag        = cancel_flag;

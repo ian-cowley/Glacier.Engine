@@ -4094,7 +4094,7 @@ void handle_routed_chat_http(ServerContext&           ctx,
         hreq.body               = fwd_body;
         hreq.bearer_token       = member.api_key;
         hreq.connect_timeout_ms = 2000;
-        hreq.read_timeout_ms    = std::max(1, member.timeout_sec) * 1000;
+        hreq.read_timeout_ms    = strix::team::TeamRouter::effective_read_timeout_ms(lease.decision());
         hreq.link_psk           = psk.valid ? &psk : nullptr;
         hreq.link_compress      = member.compress;
         if (!x_agent_id.empty()) {
@@ -4798,6 +4798,9 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::signal(SIGINT, on_sigint);
     std::signal(SIGTERM, on_sigint);
+#ifdef SIGBREAK
+    std::signal(SIGBREAK, on_sigint);
+#endif
     WsaGuard wsa_guard;
     if (!wsa_guard.ok) {
         std::fprintf(stderr, "[strix-serve] WSAStartup failed\n");

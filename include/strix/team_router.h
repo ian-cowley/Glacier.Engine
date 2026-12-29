@@ -153,10 +153,11 @@ struct TeamMemberConfig {
     std::string              model;
     std::string              api_key;
     std::string              description;
-    int                      max_concurrency = 1;
-    int                      timeout_sec     = 300;
-    int                      priority        = 10;
-    bool                     enabled         = true;
+    int                      max_concurrency     = 1;
+    int                      timeout_sec         = 300;
+    int                      startup_timeout_sec = 60;
+    int                      priority            = 10;
+    bool                     enabled             = true;
 
     // Optional per-member StrixLink-PQ v1 security override
     std::string              psk_file;
@@ -186,6 +187,9 @@ struct MemberStatusSnapshot {
     TeamMemberConfig config;
     std::string      transport; // "local", "http", or "strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)"
     bool             healthy         = true;
+    bool             warm            = true;
+    std::string      health_status;
+    std::string      loaded_model;
     int              in_flight       = 0;
     uint64_t         total_requests  = 0;
     uint64_t         errors          = 0;
@@ -205,6 +209,7 @@ struct MemberStatusSnapshot {
 struct RouteDecision {
     bool             found          = false;
     bool             allow_failover = false;
+    bool             member_warm    = true;
     TeamMemberConfig member;
     std::string      matched_by; // "direct", "alias", "role", "sticky", "pool", "fastest", "local_fallback"
 };
@@ -296,6 +301,14 @@ public:
                             bool               healthy,
                             const std::string& error_msg = "",
                             int                cooldown_sec_override = -1);
+
+    // Explicitly mark a member warm (weights loaded) or sleeping (lazy proxy idle).
+    void mark_member_warm(const std::string& member_id,
+                          bool               warm,
+                          const std::string& loaded_model = "");
+
+    // Computes effective first-byte / read timeout in ms, elevating to startup_timeout_sec when waking a sleeping peer.
+    static int effective_read_timeout_ms(const RouteDecision& decision);
 
     // Actively probe all enabled remote HTTP / StrixLink-PQ members in parallel (/health -> /v1/models fallback).
     void probe_all_members(int connect_timeout_ms = 1500, int read_timeout_ms = 3000);

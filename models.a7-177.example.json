@@ -1,0 +1,40 @@
+{
+  "models": [
+    {
+      "id": "gemma4-26b-a4b",
+      "aliases": ["gemma4", "default"],
+      "cmd": [
+        "C:\\Glacier\\bin\\strix-serve.exe",
+        "--model", "C:\\GlacierModels\\gemma4_qat\\gemma-4-26b-a4b.gguf",
+        "--host", "127.0.0.1",
+        "--port", "18085",
+        "--ctx", "32768",
+        "--kv", "tq3",
+        "--cache-disk", "C:\\GlacierCache\\prefix",
+        "--cache-disk-gb", "16"
+      ],
+      "health_url": "http://127.0.0.1:18085/health",
+      "vram_gb": 14,
+      "idle_unload_sec": 300,
+      "pinned": false
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "aliases": ["qwen4"],
+      "cmd": [
+        "C:\\Glacier\\bin\\strix-serve.exe",
+        "--model", "C:\\GlacierModels\\qwen4\\qwen4-35b-a3b.gguf",
+        "--host", "127.0.0.1",
+        "--port", "18085",
+        "--ctx", "32768",
+        "--kv", "tq3",
+        "--cache-disk", "C:\\GlacierCache\\prefix",
+        "--cache-disk-gb", "16"
+      ],
+      "health_url": "http://127.0.0.1:18085/health",
+      "vram_gb": 18,
+      "idle_unload_sec": 300,
+      "pinned": false
+    }
+  ]
+}

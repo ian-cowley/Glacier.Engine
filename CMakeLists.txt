@@ -346,9 +346,15 @@ if(STRIX_ENGINE_SOURCES AND (STRIX_HAS_AVX512 OR STRIX_HAS_NEON))
     endif()
 endif()
 
-# Standalone StrixLink-PQ v1 sidecar reverse proxy (zero Vulkan/engine deps)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link_proxy_main.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link.cpp")
-    add_executable(strix-link-proxy src/strix_link_proxy_main.cpp src/strix_link.cpp)
+# Standalone StrixLink-PQ v1 sidecar reverse proxy + lazy model supervisor (zero Vulkan/engine deps)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link_proxy_main.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/lazy_model_supervisor.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link.cpp")
+    add_executable(strix-link-proxy
+        src/strix_link_proxy_main.cpp
+        src/lazy_model_supervisor.cpp
+        src/strix_link.cpp
+    )
     target_include_directories(strix-link-proxy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_options(strix-link-proxy PRIVATE ${STRIX_CXX_FLAGS})
     if(WIN32)
@@ -356,6 +362,42 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link_proxy_main.cpp" AND EXISTS
         target_link_libraries(strix-link-proxy PRIVATE ws2_32 bcrypt)
     endif()
     target_link_libraries(strix-link-proxy PRIVATE Threads::Threads)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lazy_model_supervisor.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lazy_mock_child.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/lazy_model_supervisor.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link.cpp")
+    enable_testing()
+    add_executable(test_lazy_mock_child tests/test_lazy_mock_child.cpp)
+    target_compile_options(test_lazy_mock_child PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_lazy_mock_child PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+        target_link_libraries(test_lazy_mock_child PRIVATE ws2_32)
+    endif()
+    target_link_libraries(test_lazy_mock_child PRIVATE Threads::Threads)
+
+    add_executable(test_lazy_model_supervisor
+        tests/test_lazy_model_supervisor.cpp
+        src/lazy_model_supervisor.cpp
+        src/strix_link.cpp
+    )
+    target_include_directories(test_lazy_model_supervisor PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_lazy_model_supervisor PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_lazy_model_supervisor PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+        target_link_libraries(test_lazy_model_supervisor PRIVATE ws2_32 bcrypt)
+    endif()
+    target_link_libraries(test_lazy_model_supervisor PRIVATE Threads::Threads)
+    if(TARGET strix-link-proxy)
+        add_dependencies(test_lazy_model_supervisor test_lazy_mock_child strix-link-proxy)
+        add_test(NAME test_lazy_model_supervisor
+                 COMMAND test_lazy_model_supervisor $<TARGET_FILE:test_lazy_mock_child> $<TARGET_FILE:strix-link-proxy>)
+    else()
+        add_dependencies(test_lazy_model_supervisor test_lazy_mock_child)
+        add_test(NAME test_lazy_model_supervisor
+                 COMMAND test_lazy_model_supervisor $<TARGET_FILE:test_lazy_mock_child>)
+    endif()
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_strix_link.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link.cpp")
