@@ -3,14 +3,15 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 // Unified Generic Dense GQA Compute Operations Shader:
 //   Supports llama, qwen2, qwen3, olmo2, mistral3, and muse-glimmer.
-//   Mode  0: RMSNorm (optional weight, optional += residual accumulate for post-norm)
+//   Mode  0: RMSNorm (optional weight, optional += residual accumulate, optional fused Q8_1 quant)
 //   Mode  1: QK-Norm (PerHead [head_dim] or FullDim [n_heads*head_dim] for olmo2)
-//   Mode  2: RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional Mistral3 Q temp scale
+//   Mode  2: RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional Q/K bias + optional Mistral3 Q temp scale
 //   Mode  3: Bias Add (y[b, d] += bias[d])
-//   Mode  4: SwiGLU (out = silu(gate) * up)
+//   Mode  4: SwiGLU (out = silu(gate) * up, in-place safe, optional fused Q8_1 quant)
 //   Mode  5: Residual Add (x += delta)
 //   Mode  6: Attention Output Sigmoid Gate (attn_out *= sigmoid(gate), muse-glimmer)
 //   Mode  7: KV Cache Write (F32 or FP16, SWA ring or linear verify staging)
@@ -18,10 +19,14 @@
 //   Mode  9: Logit Post-Processing (scale + optional tanh softcap, muse-glimmer)
 //   Mode 10: Per-Head Symmetric INT8 KV Write (packed [hd/4 u32 | f32 scale] per (slot, kv_head))
 //   Mode 11: Per-Head Symmetric INT8 KV GQA Attention (causal, SWA ring, speculative tree verify)
+//   Mode 12: Fused Residual Add + RMSNorm + optional Q8_1 Quantize (x += delta; out = RMSNorm(x, w))
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4ROBuf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Vec2Buf { vec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
@@ -81,8 +86,9 @@ uint16_t f32ToF16(float v) {
 void main() {
     uint t = gl_LocalInvocationID.x;
 
-    // Mode 0: RMSNorm (optional weight, optional += residual accumulate)
-    //   a=x [batch, dim], b=w [dim] (0 => parameter-free), c=out [batch, dim]
+    // Mode 0: RMSNorm (optional weight, optional += residual accumulate, optional fused Q8_1 quant)
+    //   a=x [batch, dim], b=w [dim] (0 => parameter-free), c=out [batch, dim],
+    //   d=q8_q (optional), e=q8_ds (optional)
     //   p0=dim, p1=batch, flags bit0=accumulate (+= out), f0=eps
     if (pc.mode == 0u) {
         uint b = gl_WorkGroupID.x;
@@ -100,11 +106,53 @@ void main() {
         float invRms = inversesqrt(wgSum(ss) / float(dim) + pc.f0);
         bool hasW = (pc.b_addr != 0ul);
         bool acc  = (pc.flags & 1u) != 0u;
-        for (uint i = t; i < dim; i += 256u) {
-            float v = X.d[base + i] * invRms;
-            if (hasW) v *= F32ROBuf(pc.b_addr).d[i];
-            if (acc) Y.d[base + i] += v;
-            else     Y.d[base + i]  = v;
+        bool doQ8 = (!acc) && (pc.d_addr != 0ul) && (pc.e_addr != 0ul) && ((dim & 31u) == 0u);
+        if (doQ8) {
+            Vec4ROBuf X4  = Vec4ROBuf(pc.a_addr);
+            Vec4Buf   Y4  = Vec4Buf(pc.c_addr);
+            U32Buf    XQ  = U32Buf(pc.d_addr);
+            Vec2Buf   XDS = Vec2Buf(pc.e_addr);
+            uint dim4 = dim >> 2u;
+            uint base4 = b * dim4;
+            uint baseBlk = b * (dim >> 5u);
+            uint lane8 = t & 7u;
+            for (uint off4 = 0u; off4 < dim4; off4 += 256u) {
+                uint idx4 = off4 + t;
+                vec4 v = vec4(0.0);
+                if (idx4 < dim4) {
+                    v = X4.d[base4 + idx4] * invRms;
+                    if (hasW) v *= Vec4ROBuf(pc.b_addr).d[idx4];
+                    Y4.d[base4 + idx4] = v;
+                }
+                float m = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+                float s = (v.x + v.y) + (v.z + v.w);
+                m = max(m, subgroupShuffleXor(m, 1u));
+                m = max(m, subgroupShuffleXor(m, 2u));
+                m = max(m, subgroupShuffleXor(m, 4u));
+                s += subgroupShuffleXor(s, 1u);
+                s += subgroupShuffleXor(s, 2u);
+                s += subgroupShuffleXor(s, 4u);
+                if (idx4 < dim4) {
+                    float d = m * (1.0 / 127.0);
+                    float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+                    int q0 = clamp(int(roundEven(v.x * invD)), -127, 127);
+                    int q1 = clamp(int(roundEven(v.y * invD)), -127, 127);
+                    int q2 = clamp(int(roundEven(v.z * invD)), -127, 127);
+                    int q3 = clamp(int(roundEven(v.w * invD)), -127, 127);
+                    XQ.d[base4 + idx4] = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8)
+                                       | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+                    if (lane8 == 0u) {
+                        XDS.d[baseBlk + (idx4 >> 3u)] = vec2(d, s);
+                    }
+                }
+            }
+        } else {
+            for (uint i = t; i < dim; i += 256u) {
+                float v = X.d[base + i] * invRms;
+                if (hasW) v *= F32ROBuf(pc.b_addr).d[i];
+                if (acc) Y.d[base + i] += v;
+                else     Y.d[base + i]  = v;
+            }
         }
         return;
     }
@@ -131,9 +179,9 @@ void main() {
         return;
     }
 
-    // Mode 2: RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional Mistral3 Q temp scale
+    // Mode 2: RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional Q/K bias + optional Mistral3 Q temp scale
     //   a=qk [batch, n_heads, head_dim] (in-place), b=inv_freq [rope_dim/2] (0 => skip RoPE),
-    //   c=node_pos [batch] uint32 (0 => start_pos + b)
+    //   c=node_pos [batch] uint32 (0 => start_pos + b), d=bias [n_heads * head_dim] (0 => no bias)
     //   p0=n_heads, p1=head_dim, p2=rope_dim, p3=start_pos
     //   flags: bit0=is_neox, bit1=has_rope, bit2=apply_temp_scale
     //   f0=mscale, f1=attn_temp_scale, f2=float(attn_temp_floor_scale)
@@ -145,9 +193,11 @@ void main() {
         uint rd = pc.p2;
         uint halfRd = rd >> 1u;
         uint base = (b * pc.p0 + h) * hd;
+        uint hBiasBase = h * hd;
         uint pos = (pc.c_addr != 0ul) ? U32ROBuf(pc.c_addr).d[b] : (pc.p3 + b);
 
         F32Buf QK = F32Buf(pc.a_addr);
+        bool hasBias = (pc.d_addr != 0ul);
         bool doRope = ((pc.flags & 2u) != 0u) && (pc.b_addr != 0ul) && (halfRd > 0u);
         bool isNeox = (pc.flags & 1u) != 0u;
 
@@ -167,17 +217,26 @@ void main() {
                 uint i1 = isNeox ? (i + halfRd) : (2u * i + 1u);
                 float x0 = QK.d[base + i0];
                 float x1 = QK.d[base + i1];
+                if (hasBias) {
+                    F32ROBuf BIAS = F32ROBuf(pc.d_addr);
+                    x0 += BIAS.d[hBiasBase + i0];
+                    x1 += BIAS.d[hBiasBase + i1];
+                }
                 QK.d[base + i0] = x0 * ct - x1 * st;
                 QK.d[base + i1] = x0 * st + x1 * ct;
             }
-            if (qScale != 1.0 && rd < hd) {
+            if ((qScale != 1.0 || hasBias) && rd < hd) {
                 for (uint d = rd + t; d < hd; d += 256u) {
-                    QK.d[base + d] *= qScale;
+                    float v = QK.d[base + d];
+                    if (hasBias) v += F32ROBuf(pc.d_addr).d[hBiasBase + d];
+                    QK.d[base + d] = v * qScale;
                 }
             }
-        } else if (qScale != 1.0) {
+        } else if (qScale != 1.0 || hasBias) {
             for (uint d = t; d < hd; d += 256u) {
-                QK.d[base + d] *= qScale;
+                float v = QK.d[base + d];
+                if (hasBias) v += F32ROBuf(pc.d_addr).d[hBiasBase + d];
+                QK.d[base + d] = v * qScale;
             }
         }
         return;
@@ -193,8 +252,45 @@ void main() {
         return;
     }
 
-    // Mode 4: SwiGLU (out = silu(gate) * up)
+    // Mode 4: SwiGLU (out = silu(gate) * up, in-place safe, optional fused Q8_1 quant)
+    //   a=gate, b=up, c=out (may alias a), d=q8_q (optional), e=q8_ds (optional)
+    //   p0=total_elems; when d!=0 && e!=0: dispatch gx = ((p0>>5) + 31) / 32, else (p0 + 255) / 256
     if (pc.mode == 4u) {
+        if (pc.d_addr != 0ul && pc.e_addr != 0ul) {
+            uint blk = gl_WorkGroupID.x * 32u + (t >> 3u);
+            uint lane8 = t & 7u;
+            uint totalBlk = pc.p0 >> 5u;
+            uint idx4 = blk * 8u + lane8;
+            vec4 v = vec4(0.0);
+            if (blk < totalBlk) {
+                vec4 g = Vec4ROBuf(pc.a_addr).d[idx4];
+                vec4 u = Vec4ROBuf(pc.b_addr).d[idx4];
+                v = (g / (vec4(1.0) + exp(-g))) * u;
+                Vec4Buf(pc.c_addr).d[idx4] = v;
+            }
+            float m = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+            float s = (v.x + v.y) + (v.z + v.w);
+            m = max(m, subgroupShuffleXor(m, 1u));
+            m = max(m, subgroupShuffleXor(m, 2u));
+            m = max(m, subgroupShuffleXor(m, 4u));
+            s += subgroupShuffleXor(s, 1u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 4u);
+            if (blk < totalBlk) {
+                float d = m * (1.0 / 127.0);
+                float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+                int q0 = clamp(int(roundEven(v.x * invD)), -127, 127);
+                int q1 = clamp(int(roundEven(v.y * invD)), -127, 127);
+                int q2 = clamp(int(roundEven(v.z * invD)), -127, 127);
+                int q3 = clamp(int(roundEven(v.w * invD)), -127, 127);
+                U32Buf(pc.d_addr).d[idx4] = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8)
+                                          | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+                if (lane8 == 0u) {
+                    Vec2Buf(pc.e_addr).d[blk] = vec2(d, s);
+                }
+            }
+            return;
+        }
         uint idx = gl_WorkGroupID.x * 256u + t;
         if (idx >= pc.p0) return;
         float g = F32ROBuf(pc.a_addr).d[idx];
@@ -494,6 +590,77 @@ void main() {
         F32Buf OUT = F32Buf(pc.d_addr);
         for (uint d = t; d < hd; d += 256u) {
             OUT.d[qBase + d] = sO[d];
+        }
+        return;
+    }
+
+    // Mode 12: Fused Residual Add + RMSNorm + optional Q8_1 Quantize (PreNorm fast path)
+    //   a=x [batch, dim] (in-place: x += b), b=delta [batch, dim], c=w_norm [dim],
+    //   d=norm_out [batch, dim], e=q8_q (optional), f=q8_ds (optional)
+    //   p0=dim, p1=batch, f0=eps
+    if (pc.mode == 12u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p1) return;
+        uint dim = pc.p0;
+        uint base = b * dim;
+        F32Buf   X = F32Buf(pc.a_addr);
+        F32ROBuf D = F32ROBuf(pc.b_addr);
+
+        float ss = 0.0;
+        for (uint i = t; i < dim; i += 256u) {
+            float v = X.d[base + i] + D.d[base + i];
+            X.d[base + i] = v;
+            ss += v * v;
+        }
+        float invRms = inversesqrt(wgSum(ss) / float(dim) + pc.f0);
+        bool hasW = (pc.c_addr != 0ul);
+        bool doQ8 = (pc.e_addr != 0ul) && (pc.f_addr != 0ul) && ((dim & 31u) == 0u);
+        if (doQ8) {
+            Vec4ROBuf X4  = Vec4ROBuf(pc.a_addr);
+            Vec4Buf   Y4  = Vec4Buf(pc.d_addr);
+            U32Buf    XQ  = U32Buf(pc.e_addr);
+            Vec2Buf   XDS = Vec2Buf(pc.f_addr);
+            uint dim4 = dim >> 2u;
+            uint base4 = b * dim4;
+            uint baseBlk = b * (dim >> 5u);
+            uint lane8 = t & 7u;
+            for (uint off4 = 0u; off4 < dim4; off4 += 256u) {
+                uint idx4 = off4 + t;
+                vec4 v = vec4(0.0);
+                if (idx4 < dim4) {
+                    v = X4.d[base4 + idx4] * invRms;
+                    if (hasW) v *= Vec4ROBuf(pc.c_addr).d[idx4];
+                    Y4.d[base4 + idx4] = v;
+                }
+                float m = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+                float s = (v.x + v.y) + (v.z + v.w);
+                m = max(m, subgroupShuffleXor(m, 1u));
+                m = max(m, subgroupShuffleXor(m, 2u));
+                m = max(m, subgroupShuffleXor(m, 4u));
+                s += subgroupShuffleXor(s, 1u);
+                s += subgroupShuffleXor(s, 2u);
+                s += subgroupShuffleXor(s, 4u);
+                if (idx4 < dim4) {
+                    float d = m * (1.0 / 127.0);
+                    float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+                    int q0 = clamp(int(roundEven(v.x * invD)), -127, 127);
+                    int q1 = clamp(int(roundEven(v.y * invD)), -127, 127);
+                    int q2 = clamp(int(roundEven(v.z * invD)), -127, 127);
+                    int q3 = clamp(int(roundEven(v.w * invD)), -127, 127);
+                    XQ.d[base4 + idx4] = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8)
+                                       | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+                    if (lane8 == 0u) {
+                        XDS.d[baseBlk + (idx4 >> 3u)] = vec2(d, s);
+                    }
+                }
+            }
+        } else {
+            F32Buf Y = F32Buf(pc.d_addr);
+            for (uint i = t; i < dim; i += 256u) {
+                float v = X.d[base + i] * invRms;
+                if (hasW) v *= F32ROBuf(pc.c_addr).d[i];
+                Y.d[base + i] = v;
+            }
         }
         return;
     }

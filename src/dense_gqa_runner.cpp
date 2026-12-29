@@ -1036,9 +1036,8 @@ struct DenseGqaRunner::VkImpl {
     VkBufferRef gate_buf;        // [max_batch, q_dim] F32 (only allocated if has_attn_gate)
     VkBufferRef attn_out;        // [max_batch, q_dim] F32
     VkBufferRef proj_out;        // [max_batch, d_model] F32
-    VkBufferRef ffn_gate;        // [max_batch, ffn_dim] F32
+    VkBufferRef ffn_gate;        // [max_batch, ffn_dim] F32 (also holds in-place SwiGLU output!)
     VkBufferRef ffn_up;          // [max_batch, ffn_dim] F32
-    VkBufferRef ffn_mid;         // [max_batch, ffn_dim] F32
     VkBufferRef q8_act_q;        // [max_batch, max(d_model, q_dim, ffn_dim)] int8
     VkBufferRef q8_act_ds;       // [max_batch, max_dim / 32] vec2 F32
     VkBufferRef lean_partial_o;  // [max_verify_k * n_heads * lean_max_splits, head_dim] F32
@@ -1762,10 +1761,13 @@ bool DenseGqaRunner::init_vulkan_backend(std::string* err) {
     }
 
     const bool device_only = !impl->rt.caps().has_large_rebar_uma;
-    const size_t max_slab = std::min<size_t>(512ULL * 1024ULL * 1024ULL,
+    const bool tight_vram  = device_only && impl->rt.caps().device_local_bytes > 0 &&
+                             impl->rt.caps().device_local_bytes <= (16ULL << 30);
+    const size_t max_slab = std::min<size_t>(tight_vram ? (256ULL * 1024ULL * 1024ULL) : (512ULL * 1024ULL * 1024ULL),
                                              static_cast<size_t>(impl->rt.max_buffer_alloc_bytes()));
     impl->w_arena.init(&impl->rt, std::max<size_t>(64ULL * 1024ULL * 1024ULL, max_slab), false, device_only);
-    impl->kv_arena.init(&impl->rt, std::max<size_t>(32ULL * 1024ULL * 1024ULL, max_slab / 2), false, device_only);
+    const size_t kv_slab = tight_vram ? (64ULL * 1024ULL * 1024ULL) : std::max<size_t>(32ULL * 1024ULL * 1024ULL, max_slab / 2);
+    impl->kv_arena.init(&impl->rt, kv_slab, false, device_only);
 
     auto upload_vec = [&](const std::vector<float>& vec) -> uint64_t {
         if (vec.empty()) return 0ul;
@@ -1874,7 +1876,6 @@ bool DenseGqaRunner::init_vulkan_backend(std::string* err) {
     impl->proj_out = impl->kv_arena.alloc_zeroed(Bmax * D * sizeof(float));
     impl->ffn_gate = impl->kv_arena.alloc_zeroed(Bmax * FF * sizeof(float));
     impl->ffn_up   = impl->kv_arena.alloc_zeroed(Bmax * FF * sizeof(float));
-    impl->ffn_mid  = impl->kv_arena.alloc_zeroed(Bmax * FF * sizeof(float));
     impl->q8_act_q  = impl->kv_arena.alloc_zeroed(Bmax * maxK);
     impl->q8_act_ds = impl->kv_arena.alloc_zeroed(Bmax * ((maxK + 31) / 32) * 8);
 
@@ -2013,6 +2014,25 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
         rt.cmd_dispatch(cb, vk_->p_ops, &pc, sizeof(pc), gx);
     };
 
+    const bool has_dp4a = rt.caps().has_dp4a;
+    const bool allow_fused_q8_d = has_dp4a && (B <= 5u) && ((D & 31u) == 0u);
+    auto can_consume_fused_q8 = [&](const DenseGqaTensorView& w) -> bool {
+        if (!has_dp4a || B > 5u) return false;
+        const uint32_t K = w.in_dim();
+        switch (w.vk_dispatch_type()) {
+            case GgmlType::Q4_K:
+            case GgmlType::Q5_K:
+            case GgmlType::Q6_K:
+            case GgmlType::Q3_K:
+            case GgmlType::Q2_K:
+                return (K & 255u) == 0u;
+            case GgmlType::Q8_0:
+                return (K & 31u) == 0u;
+            default:
+                return false;
+        }
+    };
+
     // Muse-Glimmer parameter-free embedding RMSNorm before Layer 0
     if (cfg.embd_rms_norm) {
         PcDenseGqaOps pc{};
@@ -2029,36 +2049,58 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
     }
 
     // 2. Transformer layers (1 single command buffer, ZERO per-layer CPU syncs!)
+    bool attn_norm_ready  = false;
+    bool attn_q8_ready    = false;
+    bool final_norm_ready = false;
+
     for (int32_t il = 0; il < cfg.n_layers; ++il) {
         const auto& lw  = weights_.layers[static_cast<size_t>(il)];
         const auto& lkv = vk_->layers_kv[static_cast<size_t>(il)];
 
         uint64_t attn_in_bda = vk_->x_dev.bda;
         if (cfg.norm_placement != DenseGqaNormPlacement::PostNorm) {
-            PcDenseGqaOps pc{};
-            pc.a_addr = vk_->x_dev.bda;
-            pc.b_addr = lw.vk_attn_norm_bda;
-            pc.c_addr = vk_->norm_buf.bda;
-            pc.mode   = 0u;
-            pc.p0     = D;
-            pc.p1     = B;
-            pc.f0     = cfg.rms_eps;
-            dispatch_ops(pc, B);
-            rt.cmd_barrier_compute(cb);
+            if (!attn_norm_ready) {
+                const bool want_q8 = allow_fused_q8_d &&
+                    (can_consume_fused_q8(lw.attn_q) || can_consume_fused_q8(lw.attn_k) || can_consume_fused_q8(lw.attn_v));
+                PcDenseGqaOps pc{};
+                pc.a_addr = vk_->x_dev.bda;
+                pc.b_addr = lw.vk_attn_norm_bda;
+                pc.c_addr = vk_->norm_buf.bda;
+                pc.d_addr = want_q8 ? vk_->q8_act_q.bda : 0ul;
+                pc.e_addr = want_q8 ? vk_->q8_act_ds.bda : 0ul;
+                pc.mode   = 0u;
+                pc.p0     = D;
+                pc.p1     = B;
+                pc.f0     = cfg.rms_eps;
+                dispatch_ops(pc, B);
+                rt.cmd_barrier_compute(cb);
+                attn_q8_ready = want_q8;
+            }
             attn_in_bda = vk_->norm_buf.bda;
+        } else {
+            attn_q8_ready = false;
         }
+        attn_norm_ready = false;
 
-        // Q, K, V (+ optional muse-glimmer attn_gate) share identical input activations -> quantize Q8_1 ONCE!
+        // Q, K, V (+ optional muse-glimmer attn_gate) share identical input activations.
+        // On PostNorm (olmo2), un-normalized residual stream has large outliers: use Direct FP32 for B==1!
+        const bool direct_fp32_attn = (cfg.norm_placement == DenseGqaNormPlacement::PostNorm) && (B == 1u);
+        const uint64_t aq_q  = direct_fp32_attn ? 0ul : vk_->q8_act_q.bda;
+        const uint64_t aq_ds = direct_fp32_attn ? 0ul : vk_->q8_act_ds.bda;
         kd.invalidate_q8();
-        kd.cmd_linear(cb, make_tensor_ref(lw.attn_q), attn_in_bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->q_buf.bda, B, false);
-        kd.cmd_linear(cb, make_tensor_ref(lw.attn_k), attn_in_bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->k_cur.bda, B, true);
-        kd.cmd_linear(cb, make_tensor_ref(lw.attn_v), attn_in_bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->v_cur.bda, B, true);
+        auto disp_attn_lin = [&](const DenseGqaTensorView& w, uint64_t y_bda, bool reuse) {
+            const uint64_t x_f32 = (attn_q8_ready && can_consume_fused_q8(w)) ? 0ul : attn_in_bda;
+            kd.cmd_linear(cb, make_tensor_ref(w), x_f32, aq_q, aq_ds, y_bda, B, reuse || (x_f32 == 0ul));
+        };
+        disp_attn_lin(lw.attn_q, vk_->q_buf.bda, false);
+        disp_attn_lin(lw.attn_k, vk_->k_cur.bda, true);
+        disp_attn_lin(lw.attn_v, vk_->v_cur.bda, true);
         if (cfg.has_attn_gate) {
-            kd.cmd_linear(cb, make_tensor_ref(lw.attn_gate), attn_in_bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->gate_buf.bda, B, true);
+            disp_attn_lin(lw.attn_gate, vk_->gate_buf.bda, true);
         }
         rt.cmd_barrier_compute(cb);
 
-        // Optional Q/K/V biases (Qwen2)
+        // Optional Q/K/V biases (Qwen2): when qk_norm_mode == None, fuse Q/K biases directly into Mode 2 RoPE!
         auto cmd_bias = [&](uint64_t y_bda, uint64_t b_bda, uint32_t dim) -> bool {
             if (b_bda == 0ul) return false;
             PcDenseGqaOps pc{};
@@ -2070,11 +2112,15 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
             dispatch_ops(pc, (B * dim + 255u) / 256u);
             return true;
         };
-        bool any_bias = false;
-        any_bias |= cmd_bias(vk_->q_buf.bda, lw.vk_attn_q_bias_bda, Q);
-        any_bias |= cmd_bias(vk_->k_cur.bda, lw.vk_attn_k_bias_bda, KV);
-        any_bias |= cmd_bias(vk_->v_cur.bda, lw.vk_attn_v_bias_bda, KV);
-        if (any_bias) rt.cmd_barrier_compute(cb);
+        const bool fuse_qk_bias_into_rope = (cfg.qk_norm_mode == DenseGqaQkNormMode::None) &&
+                                            (lw.vk_attn_q_bias_bda != 0ul || lw.vk_attn_k_bias_bda != 0ul);
+        if (!fuse_qk_bias_into_rope) {
+            bool any_bias = false;
+            any_bias |= cmd_bias(vk_->q_buf.bda, lw.vk_attn_q_bias_bda, Q);
+            any_bias |= cmd_bias(vk_->k_cur.bda, lw.vk_attn_k_bias_bda, KV);
+            any_bias |= cmd_bias(vk_->v_cur.bda, lw.vk_attn_v_bias_bda, KV);
+            if (any_bias) rt.cmd_barrier_compute(cb);
+        }
 
         // QK-Norm BEFORE RoPE
         if (cfg.qk_norm_mode == DenseGqaQkNormMode::PerHead) {
@@ -2111,38 +2157,58 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
             rt.cmd_barrier_compute(cb);
         }
 
-        // RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional Mistral3 Q temp scale
+        // RoPE (NORM or NEOX via precomputed inv_freq + mscale) + optional fused Q/K bias + Mistral3 Q temp scale
         const bool do_rope = lw.has_rope && (lw.vk_rope_inv_freq_bda != 0ul);
         const bool do_temp = (cfg.attn_temp_scale != 0.0f && cfg.attn_temp_floor_scale > 0);
-        if (do_rope || do_temp) {
+        const uint64_t q_bias_fused = fuse_qk_bias_into_rope ? lw.vk_attn_q_bias_bda : 0ul;
+        const uint64_t k_bias_fused = fuse_qk_bias_into_rope ? lw.vk_attn_k_bias_bda : 0ul;
+        bool dispatched_rope_stage = false;
+        if (do_rope || do_temp || q_bias_fused != 0ul || k_bias_fused != 0ul) {
             const uint32_t neox_bit = (cfg.rope_type == DenseGqaRopeType::Neox) ? 1u : 0u;
             const uint32_t rope_bit = do_rope ? 2u : 0u;
             const uint32_t temp_bit = do_temp ? 4u : 0u;
 
-            PcDenseGqaOps pcq{};
-            pcq.a_addr = vk_->q_buf.bda;
-            pcq.b_addr = lw.vk_rope_inv_freq_bda;
-            pcq.c_addr = is_verify ? vk_->node_pos_buf.bda : 0ul;
-            pcq.mode   = 2u;
-            pcq.p0     = nh;
-            pcq.p1     = hd;
-            pcq.p2     = rd;
-            pcq.p3     = static_cast<uint32_t>(start_pos);
-            pcq.flags  = neox_bit | rope_bit | temp_bit;
-            pcq.f0     = cfg.layer_rope_mscale[static_cast<size_t>(il)];
-            pcq.f1     = cfg.attn_temp_scale;
-            pcq.f2     = static_cast<float>(cfg.attn_temp_floor_scale);
-            dispatch_ops(pcq, B * nh);
-
-            if (do_rope) {
-                PcDenseGqaOps pck = pcq;
-                pck.a_addr = vk_->k_cur.bda;
-                pck.p0     = nkv;
-                pck.flags  = neox_bit | rope_bit;
-                dispatch_ops(pck, B * nkv);
+            if (do_rope || do_temp || q_bias_fused != 0ul) {
+                PcDenseGqaOps pcq{};
+                pcq.a_addr = vk_->q_buf.bda;
+                pcq.b_addr = lw.vk_rope_inv_freq_bda;
+                pcq.c_addr = is_verify ? vk_->node_pos_buf.bda : 0ul;
+                pcq.d_addr = q_bias_fused;
+                pcq.mode   = 2u;
+                pcq.p0     = nh;
+                pcq.p1     = hd;
+                pcq.p2     = rd;
+                pcq.p3     = static_cast<uint32_t>(start_pos);
+                pcq.flags  = neox_bit | rope_bit | temp_bit;
+                pcq.f0     = cfg.layer_rope_mscale[static_cast<size_t>(il)];
+                pcq.f1     = cfg.attn_temp_scale;
+                pcq.f2     = static_cast<float>(cfg.attn_temp_floor_scale);
+                dispatch_ops(pcq, B * nh);
+                dispatched_rope_stage = true;
             }
-            rt.cmd_barrier_compute(cb);
+
+            if (do_rope || k_bias_fused != 0ul) {
+                PcDenseGqaOps pck{};
+                pck.a_addr = vk_->k_cur.bda;
+                pck.b_addr = lw.vk_rope_inv_freq_bda;
+                pck.c_addr = is_verify ? vk_->node_pos_buf.bda : 0ul;
+                pck.d_addr = k_bias_fused;
+                pck.mode   = 2u;
+                pck.p0     = nkv;
+                pck.p1     = hd;
+                pck.p2     = rd;
+                pck.p3     = static_cast<uint32_t>(start_pos);
+                pck.flags  = neox_bit | rope_bit;
+                pck.f0     = cfg.layer_rope_mscale[static_cast<size_t>(il)];
+                dispatch_ops(pck, B * nkv);
+                dispatched_rope_stage = true;
+            }
         }
+        // Run V bias concurrently with RoPE before the single barrier!
+        if (fuse_qk_bias_into_rope && lw.vk_attn_v_bias_bda != 0ul) {
+            dispatched_rope_stage |= cmd_bias(vk_->v_cur.bda, lw.vk_attn_v_bias_bda, KV);
+        }
+        if (dispatched_rope_stage) rt.cmd_barrier_compute(cb);
 
         // KV Write / Verify Staging + GQA Attention
         const uint32_t swa_win = lw.is_swa ? static_cast<uint32_t>(cfg.sliding_window) : 0u;
@@ -2371,19 +2437,32 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
             rt.cmd_barrier_compute(cb);
         }
 
-        // O projection + optional bias + residual (with optional post-attention norm)
+        // O projection + optional bias + residual + fused FFN RMSNorm + Q8_1 (PreNorm fast path)
         kd.invalidate_q8();
         kd.cmd_linear(cb, make_tensor_ref(lw.attn_output), vk_->attn_out.bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->proj_out.bda, B, false);
         rt.cmd_barrier_compute(cb);
         if (cmd_bias(vk_->proj_out.bda, lw.vk_attn_output_bias_bda, D)) rt.cmd_barrier_compute(cb);
 
+        uint64_t ffn_in_bda = vk_->x_dev.bda;
+        bool ffn_q8_ready = false;
         if (cfg.norm_placement == DenseGqaNormPlacement::PreNorm) {
+            const bool want_q8 = allow_fused_q8_d &&
+                (can_consume_fused_q8(lw.ffn_gate) || can_consume_fused_q8(lw.ffn_up));
             PcDenseGqaOps pc{};
             pc.a_addr = vk_->x_dev.bda;
             pc.b_addr = vk_->proj_out.bda;
-            pc.mode   = 5u;
-            pc.p0     = B * D;
-            dispatch_ops(pc, (B * D + 255u) / 256u);
+            pc.c_addr = lw.vk_ffn_norm_bda;
+            pc.d_addr = vk_->norm_buf.bda;
+            pc.e_addr = want_q8 ? vk_->q8_act_q.bda : 0ul;
+            pc.f_addr = want_q8 ? vk_->q8_act_ds.bda : 0ul;
+            pc.mode   = 12u;
+            pc.p0     = D;
+            pc.p1     = B;
+            pc.f0     = cfg.rms_eps;
+            dispatch_ops(pc, B);
+            rt.cmd_barrier_compute(cb);
+            ffn_in_bda   = vk_->norm_buf.bda;
+            ffn_q8_ready = want_q8;
         } else {
             PcDenseGqaOps pc{};
             pc.a_addr = vk_->proj_out.bda;
@@ -2395,28 +2474,39 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
             pc.flags  = 1u; // += residual
             pc.f0     = cfg.post_norm_eps;
             dispatch_ops(pc, B);
-        }
-        rt.cmd_barrier_compute(cb);
-
-        // FFN block (SwiGLU)
-        uint64_t ffn_in_bda = vk_->x_dev.bda;
-        if (cfg.norm_placement != DenseGqaNormPlacement::PostNorm) {
-            PcDenseGqaOps pc{};
-            pc.a_addr = vk_->x_dev.bda;
-            pc.b_addr = lw.vk_ffn_norm_bda;
-            pc.c_addr = vk_->norm_buf.bda;
-            pc.mode   = 0u;
-            pc.p0     = D;
-            pc.p1     = B;
-            pc.f0     = cfg.rms_eps;
-            dispatch_ops(pc, B);
             rt.cmd_barrier_compute(cb);
-            ffn_in_bda = vk_->norm_buf.bda;
+
+            if (cfg.norm_placement == DenseGqaNormPlacement::PreAndPostNorm) {
+                const bool want_q8 = allow_fused_q8_d &&
+                    (can_consume_fused_q8(lw.ffn_gate) || can_consume_fused_q8(lw.ffn_up));
+                PcDenseGqaOps pcn{};
+                pcn.a_addr = vk_->x_dev.bda;
+                pcn.b_addr = lw.vk_ffn_norm_bda;
+                pcn.c_addr = vk_->norm_buf.bda;
+                pcn.d_addr = want_q8 ? vk_->q8_act_q.bda : 0ul;
+                pcn.e_addr = want_q8 ? vk_->q8_act_ds.bda : 0ul;
+                pcn.mode   = 0u;
+                pcn.p0     = D;
+                pcn.p1     = B;
+                pcn.f0     = cfg.rms_eps;
+                dispatch_ops(pcn, B);
+                rt.cmd_barrier_compute(cb);
+                ffn_in_bda   = vk_->norm_buf.bda;
+                ffn_q8_ready = want_q8;
+            }
         }
 
+        // FFN Gate + Up (Direct FP32 on PostNorm B==1 for outlier safety; fused Q8_1 otherwise)
+        const bool direct_fp32_ffn = (cfg.norm_placement == DenseGqaNormPlacement::PostNorm) && (B == 1u);
+        const uint64_t fq_q  = direct_fp32_ffn ? 0ul : vk_->q8_act_q.bda;
+        const uint64_t fq_ds = direct_fp32_ffn ? 0ul : vk_->q8_act_ds.bda;
         kd.invalidate_q8();
-        kd.cmd_linear(cb, make_tensor_ref(lw.ffn_gate), ffn_in_bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->ffn_gate.bda, B, false);
-        kd.cmd_linear(cb, make_tensor_ref(lw.ffn_up),   ffn_in_bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->ffn_up.bda,   B, true);
+        {
+            const uint64_t xg_f32 = (ffn_q8_ready && can_consume_fused_q8(lw.ffn_gate)) ? 0ul : ffn_in_bda;
+            const uint64_t xu_f32 = (ffn_q8_ready && can_consume_fused_q8(lw.ffn_up))   ? 0ul : ffn_in_bda;
+            kd.cmd_linear(cb, make_tensor_ref(lw.ffn_gate), xg_f32, fq_q, fq_ds, vk_->ffn_gate.bda, B, xg_f32 == 0ul);
+            kd.cmd_linear(cb, make_tensor_ref(lw.ffn_up),   xu_f32, fq_q, fq_ds, vk_->ffn_up.bda,   B, true);
+        }
         rt.cmd_barrier_compute(cb);
 
         bool any_ff_bias = false;
@@ -2424,29 +2514,69 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
         any_ff_bias |= cmd_bias(vk_->ffn_up.bda,   lw.vk_ffn_up_bias_bda,   FF);
         if (any_ff_bias) rt.cmd_barrier_compute(cb);
 
+        // In-place SwiGLU into ffn_gate (+ fused Q8_1 quantize for ffn_down when B <= 5!)
+        const uint32_t total_ff = B * FF;
+        const bool fuse_swiglu_q8 = has_dp4a && (B <= 5u) && ((total_ff & 31u) == 0u) && can_consume_fused_q8(lw.ffn_down);
         {
             PcDenseGqaOps pc{};
             pc.a_addr = vk_->ffn_gate.bda;
             pc.b_addr = vk_->ffn_up.bda;
-            pc.c_addr = vk_->ffn_mid.bda;
+            pc.c_addr = vk_->ffn_gate.bda; // in-place!
+            pc.d_addr = fuse_swiglu_q8 ? vk_->q8_act_q.bda : 0ul;
+            pc.e_addr = fuse_swiglu_q8 ? vk_->q8_act_ds.bda : 0ul;
             pc.mode   = 4u;
-            pc.p0     = B * FF;
-            dispatch_ops(pc, (B * FF + 255u) / 256u);
+            pc.p0     = total_ff;
+            const uint32_t gx = fuse_swiglu_q8 ? (((total_ff >> 5u) + 31u) >> 5u) : ((total_ff + 255u) / 256u);
+            dispatch_ops(pc, gx);
             rt.cmd_barrier_compute(cb);
         }
 
         kd.invalidate_q8();
-        kd.cmd_linear(cb, make_tensor_ref(lw.ffn_down), vk_->ffn_mid.bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->proj_out.bda, B, false);
+        kd.cmd_linear(cb, make_tensor_ref(lw.ffn_down),
+                      fuse_swiglu_q8 ? 0ul : vk_->ffn_gate.bda,
+                      vk_->q8_act_q.bda, vk_->q8_act_ds.bda, vk_->proj_out.bda, B, fuse_swiglu_q8);
         rt.cmd_barrier_compute(cb);
         if (cmd_bias(vk_->proj_out.bda, lw.vk_ffn_down_bias_bda, D)) rt.cmd_barrier_compute(cb);
 
         if (cfg.norm_placement == DenseGqaNormPlacement::PreNorm) {
-            PcDenseGqaOps pc{};
-            pc.a_addr = vk_->x_dev.bda;
-            pc.b_addr = vk_->proj_out.bda;
-            pc.mode   = 5u;
-            pc.p0     = B * D;
-            dispatch_ops(pc, (B * D + 255u) / 256u);
+            if (il + 1 < cfg.n_layers) {
+                const auto& next_lw = weights_.layers[static_cast<size_t>(il + 1)];
+                const bool want_q8 = allow_fused_q8_d &&
+                    (can_consume_fused_q8(next_lw.attn_q) || can_consume_fused_q8(next_lw.attn_k) || can_consume_fused_q8(next_lw.attn_v));
+                PcDenseGqaOps pc{};
+                pc.a_addr = vk_->x_dev.bda;
+                pc.b_addr = vk_->proj_out.bda;
+                pc.c_addr = next_lw.vk_attn_norm_bda;
+                pc.d_addr = vk_->norm_buf.bda;
+                pc.e_addr = want_q8 ? vk_->q8_act_q.bda : 0ul;
+                pc.f_addr = want_q8 ? vk_->q8_act_ds.bda : 0ul;
+                pc.mode   = 12u;
+                pc.p0     = D;
+                pc.p1     = B;
+                pc.f0     = cfg.rms_eps;
+                dispatch_ops(pc, B);
+                attn_norm_ready = true;
+                attn_q8_ready   = want_q8;
+            } else if (compute_logits && (is_verify || B == 1u)) {
+                PcDenseGqaOps pc{};
+                pc.a_addr = vk_->x_dev.bda;
+                pc.b_addr = vk_->proj_out.bda;
+                pc.c_addr = weights_.vk_output_norm_bda;
+                pc.d_addr = vk_->norm_buf.bda;
+                pc.mode   = 12u;
+                pc.p0     = D;
+                pc.p1     = B;
+                pc.f0     = cfg.rms_eps;
+                dispatch_ops(pc, B);
+                final_norm_ready = true;
+            } else {
+                PcDenseGqaOps pc{};
+                pc.a_addr = vk_->x_dev.bda;
+                pc.b_addr = vk_->proj_out.bda;
+                pc.mode   = 5u;
+                pc.p0     = B * D;
+                dispatch_ops(pc, (B * D + 255u) / 256u);
+            }
         } else {
             PcDenseGqaOps pc{};
             pc.a_addr = vk_->proj_out.bda;
@@ -2460,13 +2590,26 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
             dispatch_ops(pc, B);
         }
         rt.cmd_barrier_compute(cb);
+
+        // Flush command buffer periodically during large prefills (B >= 64) so 24B-32B models
+        // never trigger Linux RADV (10s) or Windows WDDM (2s) GPU TDR timeouts.
+        // Decode (B == 1) and speculative verify (B <= 16) stay strictly 1-CB with zero extra submits.
+        if (B >= 64u && (il + 1 < cfg.n_layers)) {
+            const int32_t chunk_layers = (B >= 256u) ? 4 : 8;
+            if (((il + 1) % chunk_layers) == 0) {
+                rt.end_cmd(cb);
+                rt.submit_and_wait(cb, vk_->fence);
+                if (rt.is_device_lost()) return false;
+                rt.begin_cmd(cb, true);
+            }
+        }
     }
 
     // 3. Final output_norm + LM head + logit scale/softcap + GPU ArgMax
     const uint32_t n_logit_rows = is_verify ? B : 1u;
     if (compute_logits) {
-        const uint64_t x_last_bda = vk_->x_dev.bda + (is_verify ? 0ULL : (static_cast<uint64_t>(B - 1u) * D * sizeof(float)));
-        {
+        if (!final_norm_ready) {
+            const uint64_t x_last_bda = vk_->x_dev.bda + (is_verify ? 0ULL : (static_cast<uint64_t>(B - 1u) * D * sizeof(float)));
             PcDenseGqaOps pc{};
             pc.a_addr = x_last_bda;
             pc.b_addr = weights_.vk_output_norm_bda;
@@ -2479,9 +2622,13 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
             rt.cmd_barrier_compute(cb);
         }
 
+        // Use Direct FP32 on PostNorm B==1 LM head (olmo2 large norm scales); PreNorm/PreAndPostNorm use fast DP4A
+        const bool direct_fp32_lm = (cfg.norm_placement == DenseGqaNormPlacement::PostNorm) && (n_logit_rows == 1u);
         kd.invalidate_q8();
         kd.cmd_linear(cb, make_tensor_ref(weights_.output),
-                      vk_->norm_buf.bda, vk_->q8_act_q.bda, vk_->q8_act_ds.bda,
+                      vk_->norm_buf.bda,
+                      direct_fp32_lm ? 0ul : vk_->q8_act_q.bda,
+                      direct_fp32_lm ? 0ul : vk_->q8_act_ds.bda,
                       vk_->logits_dev.bda, n_logit_rows, false);
         rt.cmd_barrier_compute(cb);
 
