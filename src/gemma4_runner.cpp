@@ -5503,7 +5503,10 @@ Gemma4KvMemoryStats Gemma4Runner::kv_memory_stats() const noexcept {
     st.max_seq_len       = cfg.max_seq_len;
     st.kv_fp16           = cfg.kv_fp16;
     st.kv_turboquant     = (mtl_active_ && mtl_kv_tq3_) || cfg.kv_turboquant;
-    st.lean_attn_streamk = vk_lean_attn_active_ || (mtl_active_ && mtl_kv_tq3_ && mp_tq_attn_streamk_.valid());
+    st.lean_attn_streamk = vk_lean_attn_active_;
+#if STRIX_HAS_METAL && defined(__APPLE__)
+    st.lean_attn_streamk = st.lean_attn_streamk || (mtl_active_ && mtl_kv_tq3_ && mp_tq_attn_streamk_.valid());
+#endif
     const uint64_t elem_bytes = cfg.kv_fp16 ? sizeof(uint16_t) : sizeof(float);
     bool any_host = false;
     for (int32_t l = 0; l < cfg.n_layers && l < static_cast<int32_t>(kv_states_.size()); ++l) {
