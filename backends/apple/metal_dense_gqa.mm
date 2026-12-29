@@ -330,8 +330,8 @@ public:
             return false;
         }
 
-        // Allocate scratch buffers
-        max_batch_ = std::max<int32_t>(1, std::min<int32_t>(cfg.max_batch, kMtlDenseMaxBatch));
+        // Allocate scratch buffers (clamp >= DraftTree::kMaxNodes so forward_verify_tree never overflows)
+        max_batch_ = std::clamp<int32_t>(cfg.max_batch, DraftTree::kMaxNodes, kMtlDenseMaxBatch);
         const size_t mb = static_cast<size_t>(max_batch_);
         const size_t dm = static_cast<size_t>(cfg.d_model);
         const size_t qd = static_cast<size_t>(cfg.q_dim());
@@ -620,6 +620,13 @@ public:
         }
         const auto& slot = prefix_slots_[static_cast<size_t>(slot_idx)];
         if (slot.seq_len < seq_len || slot.k_snap.size() != kv_layers_.size()) return false;
+        // Refuse partial prefix restore when any SWA ring buffer has already wrapped (would expose future tokens).
+        for (size_t il = 0; il < kv_layers_.size(); ++il) {
+            const auto& kv = kv_layers_[il];
+            if (kv.kv_cap < weights_->cfg.max_seq_len && slot.seq_len > kv.kv_cap && seq_len != slot.seq_len) {
+                return false;
+            }
+        }
         for (size_t il = 0; il < kv_layers_.size(); ++il) {
             auto& kv = kv_layers_[il];
             const size_t rows = static_cast<size_t>(std::min<int32_t>(seq_len, kv.kv_cap));
@@ -769,8 +776,8 @@ private:
             case GgmlType::F32:  pipe = &mp_gemv_f32_;  rows_per_tg = 2u;  break;
             case GgmlType::F16:  pipe = &mp_gemv_f16_;  rows_per_tg = 16u; use_2d = true; break;
             case GgmlType::BF16: pipe = &mp_gemv_bf16_; rows_per_tg = 4u;  break;
-            case GgmlType::Q4_0: pipe = &mp_gemv_q4_0_; rows_per_tg = 8u;  use_2d = true; break;
-            case GgmlType::Q5_0: pipe = &mp_gemv_q5_0_; rows_per_tg = 4u;  break;
+            case GgmlType::Q4_0: pipe = &mp_gemv_q4_0_; rows_per_tg = 16u; use_2d = true; break;
+            case GgmlType::Q5_0: pipe = &mp_gemv_q5_0_; rows_per_tg = 16u; use_2d = true; break;
             case GgmlType::Q5_1: pipe = &mp_gemv_q5_1_; rows_per_tg = 4u;  use_2d = true; break;
             case GgmlType::Q8_0: pipe = &mp_gemv_q8_0_; rows_per_tg = 4u;  has_xds = true; break;
             case GgmlType::Q2_K: pipe = &mp_gemv_q2_k_; rows_per_tg = 4u;  has_xds = true; break;
@@ -800,8 +807,9 @@ private:
             const uint32_t n_wg = (un + rows_per_tg - 1u) / rows_per_tg;
             const uint32_t gx   = use_2d ? std::min<uint32_t>(n_wg, 32768u) : n_wg;
             const uint32_t gy   = use_2d ? ((n_wg + 32767u) / 32768u) : 1u;
+            const uint32_t gz   = (t == GgmlType::Q4_0 || t == GgmlType::Q5_0) ? static_cast<uint32_t>(cur) : 1u;
             const uint32_t tx   = (t == GgmlType::F32) ? 64u : 128u;
-            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, 1u, tx, 1u, 1u);
+            mtl_.encoder_dispatch_threadgroups(enc, gx, gy, gz, tx, 1u, 1u);
             done += cur;
         }
     }
@@ -1002,8 +1010,8 @@ private:
                 mtl_.encoder_memory_barrier(enc);
             }
 
-            // Write K/V to cache (or verify staging buffer; stage whenever batch > swa to prevent ring-slot races!)
-            const bool staged_swa = (!is_verify && swa > 0u && (batch >= 8 || uB > swa));
+            // Write K/V to cache (or verify staging buffer; stage whenever batch > 1 on SWA to prevent wrap races!)
+            const bool staged_swa = (!is_verify && swa > 0u && batch > 1);
             const bool write_to_ver = (is_verify || staged_swa);
             if (kv_k8v3_) {
                 TqEncodePc ep{uKv, uHd, uB, static_cast<uint32_t>(start_pos), write_to_ver ? 0u : swa, write_to_ver ? 1u : 0u, 0u, 0u};
