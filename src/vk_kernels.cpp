@@ -944,10 +944,12 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
     if (qt < 5u) {
         const bool k_ok_wmma = (qt == 3u) ? ((K & 31u) == 0u) : ((K & 255u) == 0u);
         const bool discrete_dp4a = (!rt->caps().is_unified_memory && rt->caps().has_dp4a);
-        // On discrete NVIDIA GPUs with hardware IDP4A, gemv_q_dp4a[Q8_0] reads Q8_0 directly in registers
-        // without BM=64 zero-padding or LDS FP16 dequant, beating 64x128 WMMA by 2-3x for B=2..8!
+        const bool q8_dp4a_ok = rt->caps().has_dp4a &&
+                                (discrete_dp4a || batch >= 2u);
+        // On discrete NVIDIA GPUs with hardware IDP4A (and RADV Wave32 for B>=2 verify), gemv_q_dp4a[Q8_0] reads Q8_0
+        // directly in registers without BM=64 zero-padding or LDS FP16 dequant!
         const bool use_wmma_small_b = (x_f32_bda != 0ul) && (batch >= 6u) && (N >= 1024u) && (qt != 2u) &&
-                                      !(discrete_dp4a && qt == 3u && x_q8_q_bda != 0ul && x_q8_ds_bda != 0ul);
+                                      !(q8_dp4a_ok && qt == 3u && x_q8_q_bda != 0ul && x_q8_ds_bda != 0ul);
         if ((x_f32_bda != 0ul) && (batch >= 16u || use_wmma_small_b) &&
             impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
             // Direct FP32 -> FP16 Cooperative Matrix GEMM: 64x128x32 (8 waves) for all Q4K/Q5K/Q6K/Q8_0/Q3K
@@ -959,11 +961,11 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
         }
 
         // Phase 5A Hybrid Precision: Wave32 INT8 DP4A for Q3_K/Q4_K/Q5_K/Q6_K (and on discrete NVIDIA GPUs
-        // also Q8_0 B=1..8 when Q8_1 scratch is provided -> 2x faster GDN/QSA decode & verify!).
+        // B=1..8 or RADV UMA B=2..8 Q8_0 when Q8_1 scratch is provided -> faster GDN/QSA!).
         // Outlier-sensitive hc_down_inject, ffn_gate_inp (router), and B=1 output.weight pass x_q8_q_bda == 0ul -> strictly Direct FP32!
         const bool use_dp4a = should_use_dp4a_linear(rt->caps().has_dp4a, qt, K, batch,
                                                      x_f32_bda, x_q8_q_bda, x_q8_ds_bda) ||
-                              (discrete_dp4a && qt == 3u && x_q8_q_bda != 0ul && x_q8_ds_bda != 0ul && ((K & 31u) == 0u));
+                              (q8_dp4a_ok && qt == 3u && x_q8_q_bda != 0ul && x_q8_ds_bda != 0ul && ((K & 31u) == 0u));
         if (use_dp4a && x_f32_bda != 0ul) {
             impl_->ensure_q8(cb, x_f32_bda, x_q8_q_bda, x_q8_ds_bda, K, batch);
         }

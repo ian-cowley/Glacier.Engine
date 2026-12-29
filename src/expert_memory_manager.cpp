@@ -3292,7 +3292,7 @@ bool ExpertMemoryManager::build_gpu_direct_bda_table(uint32_t n_layers, uint32_t
                 t1_needed.push_back(key);
             }
         }
-        if (t1_needed.size() > tier1_slots_.size() || tier1_vk_slabs_.empty()) {
+        if (!t1_needed.empty() && (t1_needed.size() > tier1_slots_.size() || tier1_vk_slabs_.empty())) {
             out_table.clear();
             return false;
         }
