@@ -57,15 +57,17 @@ layout(push_constant) uniform PC {
     float    softcap;          // >0 = logit softcap, 0 = disabled
     uint     verify_node_idx;  // unused
     uint     _pad;
+    uint64_t k_mean_addr;      // optional [n_kv_heads, head_dim] F32 per-head Key mean for TQ3 centering (0 = off)
 } pc;
 
-// Total LDS = 16640 + 8192 + 1536 + 384 + 4096 = 30,848 B (<= 32 KiB RDNA 3.5 LDS!)
+// Total LDS = 16640 + 8192 + 1536 + 512 + 4096 = 30,976 B (<= 32 KiB RDNA 3.5 LDS!)
 shared float16_t sKV[16 * KVPITCH];
 shared float     sScore[8][256];
 shared float16_t sP[32 * PPITCH];
 shared float     sRowM[32];
 shared float     sRowL[32];
 shared float     sAlpha[32];
+shared float     sQDotMu[32];
 shared float     sFwht[2][512];
 
 const float C2[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
@@ -174,13 +176,30 @@ void main() {
     uint wgCommEnd  = isCausalStage ? pc.base_pos : (qPosMax + 1u);
 
     if (t < BR) {
-        sRowM[t]  = -1e30;
-        sRowL[t]  = 0.0;
-        sAlpha[t] = 1.0;
+        sRowM[t]   = -1e30;
+        sRowL[t]   = 0.0;
+        sAlpha[t]  = 1.0;
+        sQDotMu[t] = 0.0;
     }
 
     F32ROBuf Q  = F32ROBuf(pc.q_addr);
     F32Buf   YO = F32Buf(pc.out_addr);
+
+    if (KV_MODE == 2u && pc.k_mean_addr != 0ul) {
+        F32ROBuf KM = F32ROBuf(pc.k_mean_addr);
+        uint kmOff = kvh * hd;
+        for (uint r = sg; r < BR; r += 8u) {
+            float dm = 0.0;
+            if (r < brLen) {
+                uint qOff = ((tokMin + r) * pc.n_heads + qh) * hd;
+                for (uint d = lane; d < hd; d += 32u) {
+                    dm = fma(Q.d[qOff + d] * pc.attn_scale, KM.d[kmOff + d], dm);
+                }
+            }
+            float tot = subgroupAdd(dm);
+            if (lane == 0u) sQDotMu[r] = tot;
+        }
+    }
 
     uint seedK1 = 0x9E3779B9u ^ (kvh * 0x85EBCA6Bu);
     uint seedK2 = 0x517CC1B7u ^ (kvh * 0xC2B2AE35u);
@@ -436,6 +455,7 @@ void main() {
                 if (p >= myWinStart && p < myCommEnd) {
                     uint b0 = h * 4u;
                     float raw = sScore[b0 + 0u][i] + sScore[b0 + 1u][i] + sScore[b0 + 2u][i] + sScore[b0 + 3u][i];
+                    if (KV_MODE == 2u) raw += sQDotMu[r];
                     val = applySoftcap(raw);
                 }
             }

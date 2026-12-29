@@ -183,6 +183,7 @@ struct Gemma4LayerKvState {
     VkBufferRef        vk_v_cache{};
     VkBufferRef        vk_k_verify{};
     VkBufferRef        vk_v_verify{};
+    VkBufferRef        vk_k_mean{};      // optional [n_kv_heads, head_dim] F32 per-head Key mean for TQ3 centering
 #if STRIX_HAS_METAL
     MetalBufferRef     mtl_k_cache{};
     MetalBufferRef     mtl_v_cache{};
@@ -214,7 +215,7 @@ struct Gemma4LoadOptions {
     bool        use_fp16_kv           = false; // Compact FP16 KV cache on Vulkan/Metal (2x smaller than F32 on top of SWA ring)
     bool        use_turboquant_kv     = false; // True 3-bit TurboQuant (2-bit Beta Lloyd-Max + 1-bit QJL) KV on Vulkan/Metal (~5.1-5.2x smaller than FP16)
     bool        use_k8v3_kv           = false; // Asymmetric K8V3 KV (per-32 int8 K + 3-bit TQ3 V + Sparse-V) on Apple Metal (~2.65x smaller than FP16, near-lossless K)
-    bool        use_tq3_key_centering = false; // Opt-in per-head Key mean centering for TQ3 (exact softmax shift invariance when softcap==0)
+    bool        use_tq3_key_centering = true;  // Per-head Key mean centering for TQ3 (-20..-33% ScoreMSE, 0 extra KV bytes; exact w/ softcap via +dot(q,mu))
     float       xattention_keep       = 0.0f;  // Opt-in tiled XAttention prefill keep ratio (0.0=off, recommended 0.20..0.30)
     uint32_t    xattention_stride     = 16u;   // Antidiagonal stride for XAttention (8 or 16)
     bool        force_cpu             = false;
@@ -1010,6 +1011,7 @@ private:
     uint32_t          vk_xattn_max_n_blk_ = 0u;
     bool              vk_xattn_ready_    = false;
     uint64_t          vk_xattn_dispatches_ = 0u;
+    bool              vk_tq3_key_centering_ = false;
 
     void dispatch_gemma4_attn_vk(uint64_t q_bda,
                                  uint64_t k_cache_bda,
@@ -1028,7 +1030,8 @@ private:
                                  uint32_t flags,
                                  float    attn_scale,
                                  float    softcap,
-                                 uint32_t verify_node_idx = 0u);
+                                 uint32_t verify_node_idx = 0u,
+                                 uint64_t k_mean_bda = 0ULL);
 
     bool init_metal_resources(const Gemma4LoadOptions& opts);
     void destroy_metal_resources();

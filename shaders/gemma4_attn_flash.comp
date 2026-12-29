@@ -50,6 +50,7 @@ layout(push_constant) uniform PC {
     float    softcap;          // >0 = logit softcap, 0 = disabled
     uint     verify_node_idx;  // unused
     uint     _pad;
+    uint64_t k_mean_addr;      // optional [n_kv_heads, head_dim] F32 per-head Key mean for TQ3 centering (0 = off)
 } pc;
 
 // 16 KiB shared tile buffer (also serves as 8 independent 512-float FWHT lanes during TQ3 Q/V rotation!)
@@ -161,7 +162,19 @@ void main() {
     uint seedV1 = 0x243F6A88u ^ (kvh * 0x9E3779B9u);
 
     // Pre-rotate all 8 query vectors in parallel using each subgroup's own 512-float slice of sKV!
+    float qDotMu = 0.0;
     if (KV_MODE == 2u) {
+        if (isAct && pc.k_mean_addr != 0ul) {
+            F32ROBuf KM = F32ROBuf(pc.k_mean_addr);
+            uint kmOff = kvh * hd;
+            float dm = 0.0;
+            [[unroll]] for (uint s = 0u; s < 16u; ++s) {
+                if (HD_256 != 0u && s >= 8u) break;
+                uint d = lane + s * 32u;
+                if (d < hd) dm = fma(qv[s], KM.d[kmOff + d], dm);
+            }
+            qDotMu = subgroupAdd(dm);
+        }
         uint fwBase = sg * 512u;
         if (isAct) {
             [[unroll]] for (uint s = 0u; s < 16u; ++s) {
@@ -259,7 +272,7 @@ void main() {
                     }
                     float sumMse   = subgroupAdd(dotMse);
                     float sumQjl   = subgroupAdd(dotQjl);
-                    float rawScore = sigK * sumMse + (qjlConst * rNormK) * sumQjl;
+                    float rawScore = sigK * sumMse + (qjlConst * rNormK) * sumQjl + qDotMu;
                     float score    = applySoftcap(rawScore);
 
                     float mNew  = max(mVal, score);

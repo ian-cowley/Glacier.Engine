@@ -814,6 +814,339 @@ void run_vulkan_htq2_slab_parity_suite() {
         darena.destroy();
     }
 
+    // 8c. Phase 5 M1B (HTQ3-down + HTQ2-gate/up + MiLo Q4_0 EoRA(16/16/0), COLD_FMT=3u):
+    //     1) Fail-closed STRIXE2 header validation (conflict, unknown flag, v1 rejection, truncated stride)
+    //     2) Full Vulkan vs CPU parity across htq2_eora_moe (B=3), moe_dual_prec_direct (B=1), and
+    //        indirect moe_dual_prec_grouped (B=10) with eora_a_down_bda == 0ul (skipping down EoRA completely!)
+    {
+        constexpr uint32_t M_D = 2048u, M_F = 512u, M_R = 16u;
+        const size_t min_m1b = strix::strixe2_soa_expert_stride_bytes(M_D, M_F, /*htq3_down=*/true, /*inline_eora16=*/false, /*milo=*/true, M_R);
+        const size_t stride_m1b = (min_m1b + 4095u) & ~size_t(4095u);
+        CHECK(min_m1b == 1026048u && stride_m1b == 1028096u, "M1B + MiLo Q4_0 exact payload (1,026,048 B) and 4K stride (1,028,096 B)");
+
+        auto make_hdr = [&](uint64_t flags, uint32_t ver, uint32_t stride) {
+            strix::StrixExpertFileHeader h{};
+            std::memcpy(h.magic, (ver == 2u) ? strix::kStrixeMagicV2 : strix::kStrixeMagicV1, 8);
+            h.version = ver; h.layer_id = 0u; h.dim = M_D; h.inter_dim = M_F;
+            h.n_total_experts = 256u; h.n_hot_experts = 254u; h.n_cold_experts = 2u;
+            h.expert_stride_bytes = stride;
+            h.cold_data_offset = strix::kStrixeHeaderPageBytes;
+            h.reserved = flags;
+            return h;
+        };
+        uint8_t page[strix::kStrixeHeaderPageBytes]{};
+        const uint32_t cids[2] = {7u, 199u};
+        strix::Strixe2HeaderInfo info{};
+        std::string herr;
+
+        // Valid M1B + MiLo Q4_0 header
+        auto h_ok = make_hdr(strix::kStrixeFlagHtq3Down | strix::kStrixeFlagMiloQ4Eora16Gu, 2u, static_cast<uint32_t>(stride_m1b));
+        CHECK(strix::write_strixe2_header_page(h_ok, cids, 2u, page, &herr), "write valid M1B+MiLo header");
+        CHECK(strix::parse_strixe2_header(page, sizeof(page), info, &herr) &&
+              info.is_v2_soa && info.htq3_down && info.milo_q4_eora16_gu && !info.inline_eora16,
+              "parse valid M1B+MiLo header");
+
+        // Reject conflicting FP16 EoRA16 + MiLo Q4 EoRA16
+        auto h_conf = make_hdr(strix::kStrixeFlagInlineEora16 | strix::kStrixeFlagMiloQ4Eora16Gu, 2u, static_cast<uint32_t>(stride_m1b + 131072u));
+        std::memcpy(page, &h_conf, sizeof(h_conf));
+        CHECK(!strix::parse_strixe2_header(page, sizeof(page), info, &herr), "fail-closed reject InlineEora16 | MiloQ4Eora16Gu");
+
+        // Reject unknown reserved flag bit
+        auto h_unk = make_hdr(strix::kStrixeFlagHtq3Down | (1ULL << 15), 2u, static_cast<uint32_t>(stride_m1b));
+        std::memcpy(page, &h_unk, sizeof(h_unk));
+        CHECK(!strix::parse_strixe2_header(page, sizeof(page), info, &herr), "fail-closed reject unknown reserved flag");
+
+        // Reject v1 + HTQ3-down / MiLo flags
+        auto h_v1 = make_hdr(strix::kStrixeFlagHtq3Down, 1u, static_cast<uint32_t>(stride_m1b));
+        std::memcpy(page, &h_v1, sizeof(h_v1));
+        CHECK(!strix::parse_strixe2_header(page, sizeof(page), info, &herr), "fail-closed reject STRIXE1 v1 + HTQ3-down");
+
+        // Reject truncated expert_stride_bytes
+        auto h_trunc = make_hdr(strix::kStrixeFlagHtq3Down | strix::kStrixeFlagMiloQ4Eora16Gu, 2u, static_cast<uint32_t>(min_m1b - 1u));
+        std::memcpy(page, &h_trunc, sizeof(h_trunc));
+        CHECK(!strix::parse_strixe2_header(page, sizeof(page), info, &herr), "fail-closed reject truncated M1B+MiLo stride");
+    }
+
+    if (can_run_wave32_dp4a) {
+        constexpr uint32_t Q_D = 2048u, Q_F = 512u, Q_R = 16u, Q_TOPK = 8u, Q_BMAX = 10u;
+        const size_t base_m1b  = strix::strixe2_soa_base_stride_bytes(Q_D, Q_F, /*htq3_down=*/true);
+        const size_t cold_stride = (strix::strixe2_soa_expert_stride_bytes(Q_D, Q_F, true, false, true, Q_R) + 4095u) & ~size_t(4095u);
+
+        const size_t q4k_gate_bytes = static_cast<size_t>(Q_F) * (Q_D / 256u) * 144u;
+        const size_t q4k_down_bytes = static_cast<size_t>(Q_D) * (Q_F / 256u) * 144u;
+        const uint32_t slab_up_off   = static_cast<uint32_t>((q4k_gate_bytes + 255u) & ~size_t(255u));
+        const uint32_t slab_down_off = static_cast<uint32_t>((slab_up_off + q4k_gate_bytes + 255u) & ~size_t(255u));
+        const size_t hot_stride      = (slab_down_off + q4k_down_bytes + 255u) & ~size_t(255u);
+
+        uint32_t mrng = 0x51A5E51Bu;
+        auto rand_sym = [](uint32_t& s) -> float {
+            s = s * 1664525u + 1013904223u;
+            return (static_cast<float>(s & 0xFFFFu) / 32767.5f) - 1.0f;
+        };
+        auto fill_q4k = [&](uint8_t* dst, uint32_t rows, uint32_t cols, std::vector<float>& f32_out, float sc_val) {
+            f32_out.assign(static_cast<size_t>(rows) * cols, 0.0f);
+            const uint32_t nb = cols / 256u;
+            const uint16_t d_fp16 = strix::f32_to_fp16(sc_val);
+            const float d_real = strix::fp16_to_f32(d_fp16);
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = dst + (static_cast<size_t>(r) * nb + b) * 144u;
+                    std::memset(blk, 0, 144u);
+                    std::memcpy(blk, &d_fp16, 2u);
+                    blk[4] = 1; blk[5] = 1; blk[6] = 1; blk[7] = 1;
+                    blk[12] = 1; blk[13] = 1; blk[14] = 1; blk[15] = 1;
+                    for (uint32_t g = 0; g < 4u; ++g) {
+                        for (uint32_t i = 0; i < 32u; ++i) {
+                            mrng = mrng * 1664525u + 1013904223u;
+                            uint8_t ql = static_cast<uint8_t>((mrng >> 16) & 7u);
+                            uint8_t qh = static_cast<uint8_t>((mrng >> 20) & 7u);
+                            blk[16u + g * 32u + i] = static_cast<uint8_t>((qh << 4) | ql);
+                            f32_out[static_cast<size_t>(r) * cols + b * 256u + g * 64u + i]      = d_real * float(ql);
+                            f32_out[static_cast<size_t>(r) * cols + b * 256u + g * 64u + 32u + i] = d_real * float(qh);
+                        }
+                    }
+                }
+            }
+        };
+
+        std::vector<uint8_t> hot_slab(hot_stride, 0u), sh_down_q4k(q4k_down_bytes, 0u);
+        std::vector<float> hg_f32, hu_f32, hd_f32, shd_f32;
+        fill_q4k(hot_slab.data(),                 Q_F, Q_D, hg_f32, 0.011f);
+        fill_q4k(hot_slab.data() + slab_up_off,   Q_F, Q_D, hu_f32, 0.011f);
+        fill_q4k(hot_slab.data() + slab_down_off, Q_D, Q_F, hd_f32, 0.014f);
+        fill_q4k(sh_down_q4k.data(),              Q_D, Q_F, shd_f32, 0.009f);
+
+        // Build M1B + MiLo Q4_0 cold expert: HTQ2 gate/up + HTQ3 down + SoA MiLo Q4_0 B_gate/B_up (NO B_down!)
+        std::vector<uint8_t> cold_slab(cold_stride, 0u);
+        {
+            std::vector<float> row_d(Q_D), row_f(Q_F);
+            const size_t g_q2  = strix::htq2_soa_q2_bytes(Q_F, Q_D);
+            const size_t g_mat = strix::htq2_soa_mat_bytes(Q_F, Q_D);
+            const size_t d_q3  = strix::htq3_soa_q3_bytes(Q_D, Q_F);
+            for (uint32_t r = 0; r < Q_F; ++r) {
+                for (uint32_t c = 0; c < Q_D; ++c) row_d[c] = rand_sym(mrng) * 0.14f;
+                strix::encode_htq2_soa_row(row_d.data(), Q_D, cold_slab.data() + r * (Q_D / 4u),
+                                           reinterpret_cast<uint16_t*>(cold_slab.data() + g_q2) + r * (Q_D / 64u));
+                for (uint32_t c = 0; c < Q_D; ++c) row_d[c] = rand_sym(mrng) * 0.14f;
+                strix::encode_htq2_soa_row(row_d.data(), Q_D, cold_slab.data() + g_mat + r * (Q_D / 4u),
+                                           reinterpret_cast<uint16_t*>(cold_slab.data() + g_mat + g_q2) + r * (Q_D / 64u));
+            }
+            for (uint32_t r = 0; r < Q_D; ++r) {
+                for (uint32_t c = 0; c < Q_F; ++c) row_f[c] = rand_sym(mrng) * 0.16f;
+                strix::encode_htq3_soa_row(row_f.data(), Q_F, cold_slab.data() + 2u * g_mat + r * (Q_F / 64u) * 24u,
+                                           reinterpret_cast<uint16_t*>(cold_slab.data() + 2u * g_mat + d_q3) + r * (Q_F / 64u));
+            }
+            uint8_t*  bg_q4 = cold_slab.data() + base_m1b;
+            uint16_t* bg_sc = reinterpret_cast<uint16_t*>(bg_q4 + static_cast<size_t>(Q_F) * 8u);
+            uint8_t*  bu_q4 = reinterpret_cast<uint8_t*>(bg_sc + Q_F);
+            uint16_t* bu_sc = reinterpret_cast<uint16_t*>(bu_q4 + static_cast<size_t>(Q_F) * 8u);
+            float tmp16[16];
+            for (uint32_t r = 0; r < Q_F; ++r) {
+                for (uint32_t k = 0; k < 16u; ++k) tmp16[k] = rand_sym(mrng) * 0.08f;
+                strix::encode_milo_q4_row16(tmp16, bg_q4 + r * 8u, bg_sc[r]);
+                for (uint32_t k = 0; k < 16u; ++k) tmp16[k] = rand_sym(mrng) * 0.08f;
+                strix::encode_milo_q4_row16(tmp16, bu_q4 + r * 8u, bu_sc[r]);
+            }
+        }
+
+        std::vector<float> a_in(Q_R * Q_D), x_in(Q_BMAX * Q_D), sh_act(Q_BMAX * Q_F), sh_gate(Q_BMAX);
+        for (float& v : a_in)    v = rand_sym(mrng) * 0.05f;
+        for (float& v : x_in)    v = rand_sym(mrng) * 0.5f;
+        for (float& v : sh_act)  v = rand_sym(mrng) * 0.4f;
+        for (float& v : sh_gate) v = 0.6f;
+
+        strix::VkMegaArena marena;
+        marena.init(&rt, 64ULL << 20, /*host_cached=*/true, /*device_only=*/false);
+        auto b_hot  = marena.alloc_host_zeroed(hot_slab.size());
+        auto b_cold = marena.alloc_host_zeroed(cold_slab.size());
+        auto b_shd  = marena.alloc_host_zeroed(sh_down_q4k.size());
+        auto b_ain  = marena.alloc_host_zeroed(a_in.size() * sizeof(float));
+        auto b_tbl  = marena.alloc_host_zeroed(256u * sizeof(uint64_t));
+        std::memcpy(b_hot.host_ptr, hot_slab.data(), hot_slab.size());
+        std::memcpy(b_cold.host_ptr, cold_slab.data(), cold_slab.size());
+        std::memcpy(b_shd.host_ptr, sh_down_q4k.data(), sh_down_q4k.size());
+        std::memcpy(b_ain.host_ptr, a_in.data(), a_in.size() * sizeof(float));
+        auto* tbl = static_cast<uint64_t*>(b_tbl.host_ptr);
+        tbl[0] = b_hot.bda;
+        tbl[1] = b_cold.bda | 1ULL;
+
+        strix::Qwen4Config mcfg{};
+        mcfg.d_model = static_cast<int32_t>(Q_D); mcfg.moe_ffn = static_cast<int32_t>(Q_F);
+        mcfg.shared_ffn = static_cast<int32_t>(Q_F); mcfg.n_experts = 256; mcfg.top_k = static_cast<int32_t>(Q_TOPK);
+        mcfg.max_batch = static_cast<int32_t>(Q_BMAX);
+
+        strix::Qwen4Scratch msc{};
+        msc.mixed            = marena.alloc_host_zeroed(Q_BMAX * Q_D * sizeof(float));
+        msc.proj_out         = marena.alloc_host_zeroed(Q_BMAX * Q_D * sizeof(float));
+        msc.q8_act_q         = marena.alloc_host_zeroed(Q_BMAX * Q_D);
+        msc.q8_act_ds        = marena.alloc_host_zeroed(Q_BMAX * (Q_D / 32u) * 8u);
+        msc.moe_act_q8_q     = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * Q_F);
+        msc.moe_act_q8_ds    = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * (Q_F / 32u) * 8u);
+        msc.moe_down         = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * Q_D * sizeof(float));
+        msc.sh_act_f32       = marena.alloc_host_zeroed(Q_BMAX * Q_F * sizeof(float));
+        msc.sh_act_q8_q      = marena.alloc_host_zeroed(Q_BMAX * Q_F);
+        msc.sh_act_q8_ds     = marena.alloc_host_zeroed(Q_BMAX * (Q_F / 32u) * 8u);
+        msc.sh_down          = marena.alloc_host_zeroed(Q_BMAX * Q_D * sizeof(float));
+        msc.shared_gate      = marena.alloc_host_zeroed(Q_BMAX * sizeof(float));
+        msc.topk_ids         = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * sizeof(uint32_t));
+        msc.topk_weights     = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * sizeof(float));
+        msc.topk_active_k    = marena.alloc_host_zeroed(Q_BMAX * sizeof(uint32_t));
+        msc.moe_group_expert = marena.alloc_host_zeroed(256u * sizeof(uint32_t));
+        msc.moe_group_start  = marena.alloc_host_zeroed(256u * sizeof(uint32_t));
+        msc.moe_group_count  = marena.alloc_host_zeroed(256u * sizeof(uint32_t));
+        msc.moe_sorted_pairs = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * sizeof(uint32_t));
+        msc.moe_sorted_toks  = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * sizeof(uint32_t));
+        msc.moe_indirect_cmd = marena.alloc_host_zeroed(64u);
+        msc.htq2_x_rot       = marena.alloc_host_zeroed(Q_BMAX * Q_D * sizeof(float));
+        msc.htq2_mid         = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * Q_F * sizeof(float));
+        msc.htq2_partial     = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * Q_D * sizeof(float));
+        msc.htq2_groups      = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * sizeof(strix::StrixExpertGroup));
+        const size_t q8_max  = std::max<size_t>(Q_BMAX * Q_D, Q_BMAX * Q_TOPK * Q_F);
+        const size_t q8_sc_o = (q8_max + 255u) & ~size_t(255u);
+        msc.htq2_x_q8        = marena.alloc_host_zeroed(q8_sc_o + ((q8_max / 64u) * sizeof(float) + 255u));
+        msc.htq2_eora_z      = marena.alloc_host_zeroed(Q_BMAX * Q_TOPK * Q_R * sizeof(float));
+
+        std::memcpy(msc.mixed.host_ptr, x_in.data(), x_in.size() * sizeof(float));
+        std::memcpy(msc.sh_act_f32.host_ptr, sh_act.data(), sh_act.size() * sizeof(float));
+        std::memcpy(msc.shared_gate.host_ptr, sh_gate.data(), sh_gate.size() * sizeof(float));
+
+        auto* tids = static_cast<uint32_t*>(msc.topk_ids.host_ptr);
+        auto* twts = static_cast<float*>(msc.topk_weights.host_ptr);
+        auto* tak  = static_cast<uint32_t*>(msc.topk_active_k.host_ptr);
+        for (uint32_t b = 0; b < Q_BMAX; ++b) {
+            tids[b * Q_TOPK + 0u] = 0u; twts[b * Q_TOPK + 0u] = 0.55f;
+            tids[b * Q_TOPK + 1u] = 1u; twts[b * Q_TOPK + 1u] = 0.45f;
+            tak[b] = 2u;
+        }
+        auto* gexp = static_cast<uint32_t*>(msc.moe_group_expert.host_ptr);
+        auto* gsta = static_cast<uint32_t*>(msc.moe_group_start.host_ptr);
+        auto* gcnt = static_cast<uint32_t*>(msc.moe_group_count.host_ptr);
+        auto* spai = static_cast<uint32_t*>(msc.moe_sorted_pairs.host_ptr);
+        auto* stok = static_cast<uint32_t*>(msc.moe_sorted_toks.host_ptr);
+        auto* icmd = static_cast<uint32_t*>(msc.moe_indirect_cmd.host_ptr);
+        gexp[0] = 0u; gsta[0] = 0u; gcnt[0] = Q_BMAX;
+        gexp[1] = 1u; gsta[1] = Q_BMAX; gcnt[1] = Q_BMAX;
+        for (uint32_t b = 0; b < Q_BMAX; ++b) {
+            spai[b]          = b * Q_TOPK + 0u; stok[b]          = b;
+            spai[Q_BMAX + b] = b * Q_TOPK + 1u; stok[Q_BMAX + b] = b;
+        }
+        icmd[0] = Q_F >> 5;        icmd[1] = 2u; icmd[2] = 1u; icmd[3] = 0u;
+        icmd[4] = (Q_D + 3u) >> 2; icmd[5] = 2u; icmd[6] = 1u; icmd[7] = 0u;
+
+        strix::Qwen4LayerWeights mlw{};
+        mlw.ffn_gate_exps.type   = strix::GgmlType::Q4_K;
+        mlw.ffn_up_exps.type     = strix::GgmlType::Q4_K;
+        mlw.ffn_down_exps.type   = strix::GgmlType::Q4_K;
+        mlw.ffn_gate_shexp.type  = strix::GgmlType::Q4_K;
+        mlw.ffn_up_shexp.type    = strix::GgmlType::Q4_K;
+        mlw.ffn_down_shexp.type  = strix::GgmlType::Q4_K;
+        mlw.ffn_down_shexp.bda   = b_shd.bda;
+        mlw.ffn_down_shexp.ne[0] = Q_F;
+        mlw.ffn_down_shexp.ne[1] = Q_D;
+        mlw.slab_up_off              = slab_up_off;
+        mlw.slab_down_off            = slab_down_off;
+        mlw.dual_prec_bda_table      = b_tbl.bda;
+        mlw.strixe2_expert_stride    = cold_stride;
+        mlw.strixe2_htq3_down        = true;
+        mlw.strixe2_milo_q4_eora16_gu = true;
+        mlw.eora_a_in_bda            = b_ain.bda;
+        mlw.eora_a_down_bda          = 0ul; // Explicitly 0ul — proves down EoRA is completely skipped!
+
+        std::vector<float> ref_dp(Q_BMAX * Q_D, 0.0f), ref_cold_only(3u * Q_D, 0.0f), mid_tmp;
+        for (uint32_t b = 0; b < Q_BMAX; ++b) {
+            const float* xb = x_in.data() + b * Q_D;
+            float* yb = ref_dp.data() + b * Q_D;
+            const float* sb = sh_act.data() + b * Q_F;
+            for (uint32_t r = 0; r < Q_D; ++r) {
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < Q_F; ++c) acc += shd_f32[static_cast<size_t>(r) * Q_F + c] * sb[c];
+                yb[r] += sh_gate[b] * acc;
+            }
+            std::vector<float> hmid(Q_F, 0.0f);
+            for (uint32_t r = 0; r < Q_F; ++r) {
+                float g = 0.0f, u = 0.0f;
+                for (uint32_t c = 0; c < Q_D; ++c) {
+                    g += hg_f32[static_cast<size_t>(r) * Q_D + c] * xb[c];
+                    u += hu_f32[static_cast<size_t>(r) * Q_D + c] * xb[c];
+                }
+                hmid[r] = (g / (1.0f + std::exp(-g))) * u;
+            }
+            for (uint32_t r = 0; r < Q_D; ++r) {
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < Q_F; ++c) acc += hd_f32[static_cast<size_t>(r) * Q_F + c] * hmid[c];
+                yb[r] += 0.55f * acc;
+            }
+            std::vector<float> xw(Q_D);
+            strix::wht64_vector(xb, xw.data(), Q_D);
+            strix::strixe2_soa_m1b_expert_forward_cpu(cold_slab.data(), Q_D, Q_F, true, false, true,
+                                                      xb, xw.data(), a_in.data(), nullptr, 0.45f, 1e30f, yb, mid_tmp);
+            if (b < 3u) {
+                strix::strixe2_soa_m1b_expert_forward_cpu(cold_slab.data(), Q_D, Q_F, true, false, true,
+                                                          xb, xw.data(), a_in.data(), nullptr, 0.45f, 1e30f,
+                                                          ref_cold_only.data() + b * Q_D, mid_tmp);
+            }
+        }
+
+        auto check_m1b_cos = [&](const char* label, const float* ref, uint32_t B_run) {
+            const float* gpu = static_cast<const float*>(msc.proj_out.host_ptr);
+            double dot = 0.0, na = 0.0, nb2 = 0.0;
+            bool fin = true;
+            for (size_t i = 0; i < static_cast<size_t>(B_run) * Q_D; ++i) {
+                if (!std::isfinite(gpu[i])) fin = false;
+                dot += static_cast<double>(gpu[i]) * static_cast<double>(ref[i]);
+                na  += static_cast<double>(gpu[i]) * static_cast<double>(gpu[i]);
+                nb2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double cs = dot / (std::sqrt(na) * std::sqrt(nb2) + 1e-18);
+            std::printf("  [parity] %s Vulkan vs CPU: cos=%.6f finite=%d\n", label, cs, fin ? 1 : 0);
+            CHECK(fin && cs >= 0.9990, label);
+        };
+
+        // 1) Direct slab path (htq2_eora_moe.spv COLD_FMT=3u, B=3)
+        auto* hgrps = static_cast<strix::StrixExpertGroup*>(msc.htq2_groups.host_ptr);
+        std::memset(hgrps, 0, sizeof(strix::StrixExpertGroup));
+        hgrps[0].expert_id = 1u; hgrps[0].count = 3u;
+        hgrps[0]._pad0 = static_cast<uint32_t>(b_cold.bda & 0xFFFFFFFFull);
+        hgrps[0]._pad1 = static_cast<uint32_t>(b_cold.bda >> 32);
+        for (uint32_t b = 0; b < 3u; ++b) {
+            hgrps[0].pair_idx[b] = b * Q_TOPK + 1u;
+            hgrps[0].tok_idx[b]  = b;
+            hgrps[0].weight[b]   = 0.45f;
+        }
+        std::memset(msc.proj_out.host_ptr, 0, 3u * Q_D * sizeof(float));
+        rt.begin_cmd(cb, true);
+        rt.cmd_barrier_transfer_to_compute(cb);
+        vk.cmd_htq2_slab_dispatch(cb, mlw, msc, mcfg, 3u, 1u, 3u, /*accumulate_into_proj_out=*/false, 1e30f);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+        check_m1b_cos("M1B+MiLo Q4_0 Slab (htq2_eora_moe COLD_FMT=3, B=3, HTQ3-down)", ref_cold_only.data(), 3u);
+
+        // 2) GPU-Direct B=1 (moe_dual_prec_direct.spv COLD_FMT=3u)
+        std::memset(msc.proj_out.host_ptr, 0, Q_BMAX * Q_D * sizeof(float));
+        rt.begin_cmd(cb, true);
+        rt.cmd_barrier_transfer_to_compute(cb);
+        vk.cmd_moe_dual_prec_direct(cb, mlw, msc, mcfg, /*batch=*/1u, /*router_already_q8=*/false);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+        check_m1b_cos("GPU-Direct M1B+MiLo B=1 (Hot Q4K + Cold HTQ3-down + MiLo Q4_0 EoRA)", ref_dp.data(), 1u);
+
+        // 3) GPU-Direct Indirect Grouped B=10 (moe_dual_prec_grouped.spv COLD_FMT=3u)
+        std::memset(msc.proj_out.host_ptr, 0, Q_BMAX * Q_D * sizeof(float));
+        rt.begin_cmd(cb, true);
+        rt.cmd_barrier_transfer_to_compute(cb);
+        vk.cmd_linear(cb, mlw.ffn_down_shexp, msc.sh_act_f32.bda, msc.sh_act_q8_q.bda, msc.sh_act_q8_ds.bda, msc.sh_down.bda, Q_BMAX, false);
+        rt.cmd_barrier_compute(cb);
+        vk.cmd_moe_dual_prec_direct(cb, mlw, msc, mcfg, /*batch=*/Q_BMAX, /*router_already_q8=*/false);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+        check_m1b_cos("GPU-Direct M1B+MiLo B=10 (Indirect-Grouped HTQ3-down + MiLo Q4_0 EoRA)", ref_dp.data(), Q_BMAX);
+
+        marena.destroy();
+    }
+
     // 9. Phase 4 Fused HC Combine+RMSNorm & Small-N Q8_0 Split-K WMMA (16x16x128) Parity
     {
         constexpr uint32_t HC_B = 5u, HC_C = 4u, HC_D = 2048u, HC_STRIDE = 260u, HC_INJ_OFF = 256u;

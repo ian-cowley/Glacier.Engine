@@ -22,6 +22,7 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
 
@@ -36,7 +37,7 @@ layout(push_constant) uniform PC {
     uint     count;           // batch or n_accept
     uint     swa_cap;         // 0 = linear, >0 = ring capacity
     uint     base_pos;        // starting sequence position
-    uint     sub_op;          // 0 = scatter, 1 = commit
+    uint     sub_op;          // 0 = scatter, 1 = commit, 2 = compute per-head Key mean into k_mean_addr (gx = n_kv_heads)
     uint64_t k_mean_addr;     // optional [n_kv_heads, head_dim] F32 per-head Key mean for centering (0 = disabled)
 } pc;
 
@@ -114,11 +115,50 @@ void main() {
     uint wg = gl_WorkGroupID.x;
     uint t  = gl_LocalInvocationID.x;
     uint nKvH = pc.n_kv_heads;
+    uint hd = pc.head_dim;
+
+    // sub_op == 2: Online per-head Key mean capture into k_mean_addr [n_kv_heads, head_dim] F32 (gx = n_kv_heads).
+    // Applies exact bias-ratio gate (count >= 16 AND ||mu|| / rms >= 0.15) so tiny or zero-mean prompts
+    // write 0.0 (never inflating decode variance with finite-sample mean noise!).
+    if (pc.sub_op == 2u) {
+        if (wg >= nKvH || pc.k_mean_addr == 0ul) return;
+        F32ROBuf KS = F32ROBuf(pc.k_src_addr);
+        F32Buf   KM = F32Buf(pc.k_mean_addr);
+        uint dstOff = wg * hd;
+        if (pc.count < 16u) {
+            for (uint d = t; d < hd; d += 128u) {
+                KM.d[dstOff + d] = 0.0;
+            }
+            return;
+        }
+        float invCnt = 1.0 / float(pc.count);
+        float locMeanSq = 0.0;
+        float locRmsSq  = 0.0;
+        for (uint d = t; d < hd; d += 128u) {
+            float acc = 0.0;
+            float sq  = 0.0;
+            for (uint tok = 0u; tok < pc.count; ++tok) {
+                float v = KS.d[(tok * nKvH + wg) * hd + d];
+                acc += v;
+                sq  += v * v;
+            }
+            float m = acc * invCnt;
+            sBuf[d] = m;
+            locMeanSq += m * m;
+            locRmsSq  += sq * invCnt;
+        }
+        float totMeanSq = wgSum(locMeanSq, t);
+        float totRmsSq  = wgSum(locRmsSq, t);
+        bool enableCenter = (totRmsSq > 1e-12) && (totMeanSq >= 0.0225 * totRmsSq);
+        for (uint d = t; d < hd; d += 128u) {
+            KM.d[dstOff + d] = enableCenter ? sBuf[d] : 0.0;
+        }
+        return;
+    }
+
     uint tok  = wg / nKvH;
     uint kvh  = wg - tok * nKvH;
     if (tok >= pc.count) return;
-
-    uint hd = pc.head_dim;
     uint srcTok = (pc.sub_op == 1u) ? U32ROBuf(pc.aux_idx_addr).d[tok] : tok;
     uint dstPos = (pc.sub_op == 0u && pc.aux_idx_addr != 0ul)
         ? U32ROBuf(pc.aux_idx_addr).d[tok]
