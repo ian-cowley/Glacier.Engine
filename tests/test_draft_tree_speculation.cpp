@@ -750,10 +750,237 @@ void test_vulkan_16node_tree_verify_parity() {
         rt.destroy_pipeline(p_gdn);
     }
 
+    // 3d. gdn_conv_silu_l2.spv Mode 0 non-mutating 16-node branching tree verify (checks nodes 8..15!)
+    {
+        #pragma pack(push, 1)
+        struct PcGdnConv {
+            uint64_t qkvz_addr, conv_w_addr, conv_st_addr, conv_out_addr;
+            uint64_t ba_addr, ssm_a_addr, ssm_dt_addr, conv_snap_addr, tree_parents_addr;
+            uint32_t mode, batch, flags;
+            float    eps;
+        };
+        #pragma pack(pop)
+        static_assert(sizeof(PcGdnConv) == 88);
+
+        auto p_conv = rt.create_pipeline_from_file(sdir + "/gdn_conv_silu_l2.spv", sizeof(PcGdnConv), 32, {}, &err);
+        EXPECT_TRUE(p_conv.valid(), "load gdn_conv_silu_l2.spv");
+
+        constexpr uint32_t K = 16u;
+        constexpr uint32_t C = 8192u;
+        constexpr uint32_t QKVZ_STRIDE = 12288u;
+        auto b_qkvz = arena.alloc(size_t(K) * QKVZ_STRIDE * 4u);
+        auto b_cw   = arena.alloc(size_t(C) * 4u * 4u);
+        auto b_st   = arena.alloc(3u * C * 4u);
+        auto b_out  = arena.alloc(size_t(K) * C * 4u);
+        auto b_snap = arena.alloc(size_t(K) * 3u * C * 4u);
+        auto b_par  = arena.alloc(size_t(K) * 4u);
+
+        auto* p_qkvz = static_cast<float*>(b_qkvz.host_ptr);
+        auto* p_cw   = static_cast<float*>(b_cw.host_ptr);
+        auto* p_st   = static_cast<float*>(b_st.host_ptr);
+        for (size_t i = 0; i < b_qkvz.size / 4u; ++i) p_qkvz[i] = next_f(0.5f);
+        for (size_t i = 0; i < b_cw.size / 4u; ++i)   p_cw[i]   = next_f(0.4f);
+        for (size_t i = 0; i < b_st.size / 4u; ++i)   p_st[i]   = next_f(0.5f);
+        std::memcpy(b_par.host_ptr, tree.parent_idx, K * 4u);
+        std::vector<float> st_orig(p_st, p_st + 3u * C);
+
+        PcGdnConv pc{};
+        pc.qkvz_addr         = b_qkvz.bda;
+        pc.conv_w_addr       = b_cw.bda;
+        pc.conv_st_addr      = b_st.bda;
+        pc.conv_out_addr     = b_out.bda;
+        pc.conv_snap_addr    = b_snap.bda;
+        pc.tree_parents_addr = b_par.bda;
+        pc.mode              = 0u;
+        pc.batch             = K;
+        pc.flags             = 0u; // non-mutating tree verify!
+        pc.eps               = 1e-6f;
+
+        rt.begin_cmd(cb, true);
+        rt.cmd_dispatch(cb, p_conv, &pc, sizeof(pc), (C + 255u) / 256u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        EXPECT_TRUE(std::memcmp(p_st, st_orig.data(), b_st.size) == 0,
+                    "gdn_conv_silu_l2 tree verify leaves conv_state untouched");
+
+        const int32_t branch[] = {0, 1, 3, 6, 10, 14};
+        const auto* got_out  = static_cast<const float*>(b_out.host_ptr);
+        const auto* got_snap = static_cast<const float*>(b_snap.host_ptr);
+        float max_out_diff = 0.0f, max_snap_diff = 0.0f;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (uint32_t ch = 0; ch < C; ch += 17u) {
+            float h0 = st_orig[0u * C + ch], h1 = st_orig[1u * C + ch], h2 = st_orig[2u * C + ch];
+            const float w0 = p_cw[ch * 4u + 0u], w1 = p_cw[ch * 4u + 1u];
+            const float w2 = p_cw[ch * 4u + 2u], w3 = p_cw[ch * 4u + 3u];
+            for (int32_t node : branch) {
+                const float cur = p_qkvz[static_cast<size_t>(node) * QKVZ_STRIDE + ch];
+                const float cv  = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+                const float ref = cv / (1.0f + std::exp(-cv));
+                const float g   = got_out[static_cast<size_t>(node) * C + ch];
+                max_out_diff = std::max(max_out_diff, std::fabs(g - ref));
+                dot += double(g) * double(ref); na += double(g) * double(g); nb += double(ref) * double(ref);
+                h0 = h1; h1 = h2; h2 = cur;
+                const size_t sb = static_cast<size_t>(node) * 3u * C;
+                max_snap_diff = std::max(max_snap_diff, std::fabs(got_snap[sb + 0u * C + ch] - h0));
+                max_snap_diff = std::max(max_snap_diff, std::fabs(got_snap[sb + 1u * C + ch] - h1));
+                max_snap_diff = std::max(max_snap_diff, std::fabs(got_snap[sb + 2u * C + ch] - h2));
+            }
+        }
+        const double cs = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-18);
+        std::printf("       gdn_conv_silu_l2.spv 16-node branch [0,1,3,6,10,14] max_out=%.2e max_snap=%.2e cos=%.6f\n",
+                    max_out_diff, max_snap_diff, cs);
+        EXPECT_TRUE(max_out_diff <= 1e-5f && max_snap_diff <= 1e-6f && cs >= 0.999999,
+                    "gdn_conv_silu_l2.spv 16-node non-contiguous branch exact FP32 parity");
+        rt.destroy_pipeline(p_conv);
+    }
+
+    // 3e. ple_inject.spv Mode 1 non-mutating 16-node branching tree verify (checks nodes 8..15!)
+    {
+        #pragma pack(push, 1)
+        struct PcPle {
+            uint64_t a_addr, b_addr, c_addr, d_addr, e_addr, f_addr, g_addr, h_addr;
+            uint32_t mode, d_model, hc, batch, flags;
+            float    eps;
+        };
+        #pragma pack(pop)
+        static_assert(sizeof(PcPle) == 88);
+
+        auto p_ple = rt.create_pipeline_from_file(sdir + "/ple_inject.spv", sizeof(PcPle), 32, {}, &err);
+        EXPECT_TRUE(p_ple.valid(), "load ple_inject.spv");
+
+        constexpr uint32_t K = 16u;
+        constexpr uint32_t C = 8192u;
+        auto b_nrm  = arena.alloc(size_t(K) * C * 4u);
+        auto b_gat  = arena.alloc(size_t(K) * C * 4u);
+        auto b_res  = arena.alloc(size_t(K) * C * 4u);
+        auto b_cw   = arena.alloc(size_t(C) * 4u * 4u);
+        auto b_hist = arena.alloc(9u * C * 4u);
+        auto b_snap = arena.alloc(size_t(K) * 9u * C * 4u);
+        auto b_par  = arena.alloc(size_t(K) * 4u);
+
+        auto* p_nrm  = static_cast<float*>(b_nrm.host_ptr);
+        auto* p_gat  = static_cast<float*>(b_gat.host_ptr);
+        auto* p_res  = static_cast<float*>(b_res.host_ptr);
+        auto* p_cw   = static_cast<float*>(b_cw.host_ptr);
+        auto* p_hist = static_cast<float*>(b_hist.host_ptr);
+        for (size_t i = 0; i < b_nrm.size / 4u; ++i)  p_nrm[i]  = next_f(0.4f);
+        for (size_t i = 0; i < b_gat.size / 4u; ++i)  p_gat[i]  = next_f(0.4f);
+        for (size_t i = 0; i < b_res.size / 4u; ++i)  p_res[i]  = next_f(0.5f);
+        for (size_t i = 0; i < b_cw.size / 4u; ++i)   p_cw[i]   = next_f(0.3f);
+        for (size_t i = 0; i < b_hist.size / 4u; ++i) p_hist[i] = next_f(0.4f);
+        std::memcpy(b_par.host_ptr, tree.parent_idx, K * 4u);
+        std::vector<float> res_orig(p_res, p_res + size_t(K) * C);
+        std::vector<float> hist_orig(p_hist, p_hist + 9u * C);
+
+        PcPle pc{};
+        pc.a_addr  = b_nrm.bda;
+        pc.b_addr  = b_gat.bda;
+        pc.c_addr  = b_res.bda;
+        pc.d_addr  = b_cw.bda;
+        pc.e_addr  = b_hist.bda;
+        pc.f_addr  = b_snap.bda;
+        pc.g_addr  = b_par.bda;
+        pc.mode    = 1u;
+        pc.d_model = 2048u;
+        pc.hc      = 4u;
+        pc.batch   = K;
+        pc.flags   = 2u; // bit 0 = 0 (non-mutating tree verify), bit 1 = 1 (F32 conv weights)
+        pc.eps     = 1e-6f;
+
+        rt.begin_cmd(cb, true);
+        rt.cmd_dispatch(cb, p_ple, &pc, sizeof(pc), (C + 255u) / 256u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        EXPECT_TRUE(std::memcmp(p_hist, hist_orig.data(), b_hist.size) == 0,
+                    "ple_inject tree verify leaves ple_conv_hist untouched");
+
+        const int32_t branch[] = {0, 1, 3, 6, 10, 14};
+        float max_res_diff = 0.0f;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (uint32_t ch = 0; ch < C; ch += 19u) {
+            float h[9];
+            for (uint32_t j = 0; j < 9u; ++j) h[j] = hist_orig[j * C + ch];
+            const float w0 = p_cw[ch * 4u + 0u], w1 = p_cw[ch * 4u + 1u];
+            const float w2 = p_cw[ch * 4u + 2u], w3 = p_cw[ch * 4u + 3u];
+            for (int32_t node : branch) {
+                const size_t idx = static_cast<size_t>(node) * C + ch;
+                const float cur  = p_nrm[idx];
+                const float cv   = w0 * h[0] + w1 * h[3] + w2 * h[6] + w3 * cur;
+                const float ref  = res_orig[idx] + p_gat[idx] + (cv / (1.0f + std::exp(-cv)));
+                const float g    = p_res[idx];
+                max_res_diff = std::max(max_res_diff, std::fabs(g - ref));
+                dot += double(g) * double(ref); na += double(g) * double(g); nb += double(ref) * double(ref);
+                for (uint32_t j = 0; j < 8u; ++j) h[j] = h[j + 1u];
+                h[8] = cur;
+            }
+        }
+        const double cs = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-18);
+        std::printf("       ple_inject.spv 16-node branch [0,1,3,6,10,14] max_res=%.2e cos=%.6f\n",
+                    max_res_diff, cs);
+        EXPECT_TRUE(max_res_diff <= 1e-5f && cs >= 0.999999,
+                    "ple_inject.spv 16-node non-contiguous branch exact FP32 parity");
+        rt.destroy_pipeline(p_ple);
+    }
+
     arena.destroy();
     rt.free_command_buffer(cb);
     rt.destroy();
 #endif
+}
+
+// ============================================================================
+// 4. CaDDTree (arXiv:2606.01813) Dynamic Node Budget & Online EWMA Cost Model
+// ============================================================================
+void test_caddtree_budget_and_ewma() {
+    std::printf("[test] 4. CaDDTree dynamic budget selection (N*=1 bailout, N*=4..5 knee, N*=8 expansion) & EWMA...\n");
+
+    // Measured Beast-108 convex MoE round cost curve (T_draft=4.45 + T_verify(N) + T_commit=1.05)
+    const double cost[17] = {
+        0.0, 22.79, 34.44, 40.05, 39.94, 43.71, 50.02, 55.63, 58.79,
+        66.11, 73.43, 80.70, 87.96, 92.82, 97.67, 102.53, 107.38
+    };
+
+    // 4a. High-entropy uncertain step -> CaDDTree must bail out to N* = 1!
+    {
+        const float hi_ent[8] = {1.0f, 0.25f, 0.18f, 0.12f, 0.08f, 0.05f, 0.03f, 0.02f};
+        const int32_t n_star = strix::select_caddtree_budget(hi_ent, 8, cost, 1, 8, 1.40f);
+        EXPECT_TRUE(n_star == 1, "high-entropy step selects N*=1 bailout");
+    }
+
+    // 4b. Medium-entropy step -> CaDDTree selects N* = 4 or 5 (knee of convex curve)
+    {
+        const float med_ent[8] = {1.0f, 0.90f, 0.78f, 0.65f, 0.22f, 0.10f, 0.06f, 0.03f};
+        const int32_t n_star = strix::select_caddtree_budget(med_ent, 8, cost, 1, 8, 1.40f);
+        EXPECT_TRUE(n_star == 4 || n_star == 5, "medium-entropy step selects N*=4..5 sweet spot");
+    }
+
+    // 4c. Low-entropy boilerplate run -> CaDDTree expands all the way to N* = 8!
+    {
+        const float lo_ent[8] = {1.0f, 0.98f, 0.96f, 0.94f, 0.92f, 0.90f, 0.88f, 0.86f};
+        const int32_t n_star = strix::select_caddtree_budget(lo_ent, 8, cost, 1, 8, 1.40f);
+        EXPECT_TRUE(n_star == 8, "low-entropy confident run expands to N*=8");
+    }
+
+    // 4d. Online EWMA convergence on DFlash2Drafter
+    {
+        strix::DFlash2Drafter df;
+        df.configure_caddtree(true, 8, 1.40f);
+        for (int i = 0; i < 20; ++i) {
+            df.observe_single_ms(18.0);
+            df.observe_verify_ms(4, 35.0);
+            df.observe_verify_ms(8, 54.0);
+        }
+        const double c1 = df.estimate_round_cost_ms(1);
+        const double c4 = df.estimate_round_cost_ms(4);
+        const double c6 = df.estimate_round_cost_ms(6); // interpolated between 4 and 8!
+        const double c8 = df.estimate_round_cost_ms(8);
+        EXPECT_TRUE(c1 < c4 && c4 < c6 && c6 < c8, "online EWMA cost curve monotonic & interpolated");
+        EXPECT_NEAR(static_cast<float>(c6 - (c4 + c8) * 0.5), 0.0f, 0.2f, "EWMA midpoint interpolation accurate");
+    }
 }
 
 } // namespace
@@ -763,6 +990,7 @@ int main() {
     test_draft_tree_topology_and_masks();
     test_drafters_and_greedy_equivalence();
     test_vulkan_16node_tree_verify_parity();
+    test_caddtree_budget_and_ewma();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_draft_tree_speculation all checks passed!\n");

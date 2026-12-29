@@ -296,7 +296,12 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             ar_low_streak_ = 0;
         }
         const bool full_lm = force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+        const double ts0 = now_ms();
         int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
+        const double ts1 = now_ms();
+        if (runner_->dflash2().valid()) {
+            runner_->dflash2().observe_single_ms(ts1 - ts0);
+        }
         if (gen.temperature > 0.0f && full_lm) {
             next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                           runner_->config().vocab_size, gen, rng_state);
@@ -307,6 +312,8 @@ int32_t MtpSpeculator::step(int32_t cur_token,
     }
 
     // 3. DFlash2 parallel block-diffusion drafter (B=8 -> up to 7 parallel draft tokens in ONE pass!)
+    //    When CaDDTree is enabled (default), drafts all 7 masked positions and dynamically picks
+    //    throughput-optimal N* in {1..caddtree_max_nodes} via conditional best-first heap + online EWMA cost!
     //    When --hybrid-router is enabled:
     //      - pos >= drafter_long_ctx routes directly to blk.40 MTP
     //      - pos <  drafter_long_ctx monitors rolling EMA acceptance and switches DFlash2 <-> blk.40 MTP dynamically
@@ -314,13 +321,14 @@ int32_t MtpSpeculator::step(int32_t cur_token,
     const bool try_dflash2 = hybrid_router_.should_use_dflash2(pos, runner_->dflash2().valid(), can_mtp);
     if (try_dflash2 && max_out > 1) {
         const int32_t seq_cap = std::max<int32_t>(0, cfg.max_seq_len - pos - 1);
+        const bool use_cadd   = runner_->dflash2().caddtree_enabled();
         const int32_t max_d   = std::min<int32_t>({runner_->dflash2().n_draft_tokens(),
-                                                   opts.dflash2_depth,
+                                                   use_cadd ? (runner_->dflash2().caddtree_max_nodes() - 1) : opts.dflash2_depth,
                                                    cfg.max_verify_k - 1,
                                                    max_out - 1,
                                                    seq_cap});
         int32_t depth = max_d;
-        if (adaptive_depth_) {
+        if (adaptive_depth_ && !use_cadd) {
             if (cur_dflash_depth_ <= 0) cur_dflash_depth_ = std::min<int32_t>(max_d, 3);
             if (hybrid_router_.enabled && hybrid_router_.state == HybridDrafterRouter::State::Probation) {
                 // Keep probation at >= 3 draft tokens so adaptive dips cannot starve pass yield before locking.
@@ -334,18 +342,50 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             ISpeculativeDrafter& drafter = runner_->dflash2();
             const SpeculativeTargetView target_view = runner_->target_view(
                 !opts.dflash2_full_lmhead && opts.use_shortlist_lmhead);
+            const int32_t req_nodes = use_cadd
+                ? std::min<int32_t>({runner_->dflash2().caddtree_max_nodes(), cfg.max_verify_k, DraftTree::kMaxNodes, max_out, seq_cap + 1})
+                : (depth + 1);
             const double t0 = now_ms();
             const bool ok = drafter.draft_tree(
                 runner_->work_cb(),
                 target_view,
                 cur_token,
                 pos,
-                depth + 1,
+                req_nodes,
                 &tree);
             const double t1 = now_ms();
+            if (ok && use_cadd && tree.num_nodes == 1) {
+                // CaDDTree dynamic bailout (N* = 1) on high-entropy step: skip verify_draft_tree and run fast B=1!
+                const bool full_lm = force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+                const double ts0 = now_ms();
+                int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
+                const double ts1 = now_ms();
+                runner_->dflash2().observe_single_ms(ts1 - ts0);
+                if (next_tok < 0) return -1;
+                if (gen.temperature > 0.0f && full_lm) {
+                    next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
+                                                  cfg.vocab_size, gen, rng_state);
+                }
+                out_tokens[0]            = next_tok;
+                last_step_logit_rows_[0] = 0;
+                stats_.rounds          += 1;
+                stats_.emitted_tokens  += 1;
+                stats_.draft_ms        += (t1 - t0);
+                stats_.verify_ms       += (ts1 - ts0);
+                stats_.dflash_rounds   += 1;
+                stats_.dflash_emitted  += 1;
+                ema_accept_ = 0.85f * ema_accept_;
+                if ((!can_mtp || !hybrid_router_.enabled) && ema_accept_ < 0.18f) {
+                    if (++ar_low_streak_ >= 6) {
+                        ar_cooldown_rem_ = 16;
+                        ar_low_streak_   = 0;
+                    }
+                }
+                return 1;
+            }
             if (ok && tree.num_nodes > 1) {
                 int32_t draft_toks[DraftTree::kMaxNodes] = {};
-                const int32_t n_draft = std::min<int32_t>(depth, tree.num_nodes - 1);
+                const int32_t n_draft = tree.num_nodes - 1;
                 bool is_linear = true;
                 for (int32_t j = 0; j < n_draft; ++j) {
                     if (tree.parent_idx[j + 1] != j) {
@@ -391,6 +431,7 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                     return -1;
                 }
                 const double tv2 = now_ms();
+                runner_->dflash2().observe_verify_ms(tree.num_nodes, tv2 - tv0);
 
                 runner_->set_mtp_kv_pos(pos + path_res.path_len);
                 for (int32_t i = 0; i < path_res.emitted_len; ++i) {
@@ -399,6 +440,8 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                 }
 
                 const int32_t n_acc_draft = path_res.accepted_draft_count;
+                const float round_acc = static_cast<float>(n_acc_draft) / static_cast<float>(std::max<int32_t>(1, n_draft));
+                ema_accept_ = 0.75f * ema_accept_ + 0.25f * round_acc;
                 stats_.rounds          += 1;
                 stats_.drafted_tokens  += n_draft;
                 stats_.accepted_tokens += n_acc_draft;
@@ -414,6 +457,18 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                 stats_.dflash_accepted += n_acc_draft;
                 stats_.dflash_emitted  += path_res.emitted_len;
                 hybrid_router_.record_dflash2_pass(path_res.emitted_len, can_mtp, n_acc_draft, n_draft);
+                if (!can_mtp || !hybrid_router_.enabled) {
+                    const float ar_thresh = use_cadd ? 0.18f : (runner_->is_gpu_direct_dual_prec() ? 0.36f : 0.25f);
+                    const int32_t ar_lim  = use_cadd ? 6 : (runner_->is_gpu_direct_dual_prec() ? 4 : 8);
+                    if (ema_accept_ < ar_thresh) {
+                        if (++ar_low_streak_ >= ar_lim) {
+                            ar_cooldown_rem_ = 16;
+                            ar_low_streak_   = 0;
+                        }
+                    } else {
+                        ar_low_streak_ = 0;
+                    }
+                }
                 return path_res.emitted_len;
             }
         }
@@ -583,6 +638,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
         ema_accept_ = 0.75f * ema_accept_ + 0.25f * round_acc;
 
         if (is_dflash2) {
+            runner_->dflash2().observe_verify_ms(k_verify, t3 - t1);
             stats_.dflash_rounds   += 1;
             stats_.dflash_drafted  += depth;
             stats_.dflash_accepted += n_draft_accepted;
@@ -595,12 +651,12 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
                 ema_accept_    = 0.45f;
                 ar_low_streak_ = 0;
             } else if (!can_mtp || !hybrid_router_.enabled) {
-                // On discrete PCIe GPU-Direct MoE (Phase 4: B=5 verify ~40 ms vs B=1 ~18 ms), break-even
-                // acceptance is ~36% vs ~25% on UMA. Shift to B=1 AR cooldown quickly when rolling acceptance
-                // drops below break-even and re-probe every 16 tokens.
+                // When CaDDTree is active, per-step N*=1 bailout handles medium-entropy tokens dynamically,
+                // so only trigger 16-token AR cooldown on sustained low acceptance (<0.18).
+                const bool use_cadd      = runner_->dflash2().caddtree_enabled();
                 const bool discrete_pcie = runner_->is_gpu_direct_dual_prec();
-                const float ar_thresh = discrete_pcie ? 0.36f : 0.25f;
-                const int32_t ar_streak_lim = discrete_pcie ? 4 : 8;
+                const float ar_thresh    = use_cadd ? 0.18f : (discrete_pcie ? 0.36f : 0.25f);
+                const int32_t ar_streak_lim = use_cadd ? 6 : (discrete_pcie ? 4 : 8);
                 if (ema_accept_ < ar_thresh) {
                     if (++ar_low_streak_ >= ar_streak_lim) {
                         ar_cooldown_rem_ = 16;

@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <queue>
 #include <thread>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -544,14 +546,104 @@ void DFlash2Drafter::commit_accepted(void* cmd_buf, int32_t accepted_len, const 
             }
         }
     }
-    if (cmd_buf && contiguous && last_draft_start_pos_ >= 0) {
-        cmd_inject_context(static_cast<VkCommandBuffer>(cmd_buf),
+    if (cmd_buf && last_draft_start_pos_ >= 0) {
+        auto* vk_cb = static_cast<VkCommandBuffer>(cmd_buf);
+        if (!contiguous && path_indices) {
+            cmd_compact_taps(vk_cb, accepted_len, path_indices);
+        }
+        cmd_inject_context(vk_cb,
                            static_cast<uint32_t>(last_draft_start_pos_),
                            static_cast<uint32_t>(accepted_len));
     }
     if (last_draft_start_pos_ >= 0) {
         last_draft_start_pos_ += accepted_len;
     }
+}
+
+void DFlash2Drafter::configure_caddtree(bool enabled, int32_t max_nodes, float alpha) noexcept {
+    caddtree_enabled_   = enabled;
+    caddtree_max_nodes_ = std::clamp<int32_t>(max_nodes, 2, DraftTree::kMaxNodes);
+    caddtree_alpha_     = std::clamp<float>(alpha, 0.25f, 4.0f);
+    const char* env_en = std::getenv("STRIX_CADDTREE");
+    if (env_en && env_en[0] != '\0') {
+        if (env_en[0] == '0' || env_en[0] == 'f' || env_en[0] == 'F' || env_en[0] == 'n' || env_en[0] == 'N') {
+            caddtree_enabled_ = false;
+        } else if (env_en[0] == '1' || env_en[0] == 't' || env_en[0] == 'T' || env_en[0] == 'y' || env_en[0] == 'Y') {
+            caddtree_enabled_ = true;
+        }
+    }
+    const char* env_a = std::getenv("STRIX_CADDTREE_ALPHA");
+    if (env_a && env_a[0] != '\0') {
+        const float parsed = std::strtof(env_a, nullptr);
+        if (std::isfinite(parsed) && parsed >= 0.25f && parsed <= 4.0f) {
+            caddtree_alpha_ = parsed;
+        }
+    }
+    const char* env_m = std::getenv("STRIX_CADDTREE_MAX_NODES");
+    if (env_m && env_m[0] != '\0') {
+        const int parsed = std::atoi(env_m);
+        if (parsed >= 2 && parsed <= DraftTree::kMaxNodes) {
+            caddtree_max_nodes_ = parsed;
+        }
+    }
+}
+
+void DFlash2Drafter::observe_single_ms(double single_ms) noexcept {
+    if (!std::isfinite(single_ms) || single_ms < 0.5 || single_ms > 5000.0) return;
+    if (!ewma_single_init_) {
+        ewma_single_ms_   = single_ms;
+        ewma_single_init_ = true;
+    } else {
+        ewma_single_ms_ = 0.80 * ewma_single_ms_ + 0.20 * single_ms;
+    }
+}
+
+void DFlash2Drafter::observe_verify_ms(int32_t n_nodes, double verify_plus_commit_ms) noexcept {
+    if (n_nodes < 2 || n_nodes > DraftTree::kMaxNodes) return;
+    if (!std::isfinite(verify_plus_commit_ms) || verify_plus_commit_ms < 0.5 || verify_plus_commit_ms > 5000.0) return;
+    const size_t idx = static_cast<size_t>(n_nodes);
+    if (ewma_verify_cnt_[idx] == 0u) {
+        ewma_verify_ms_[idx] = verify_plus_commit_ms;
+    } else {
+        const double w = (ewma_verify_cnt_[idx] < 8u) ? 0.30 : 0.15;
+        ewma_verify_ms_[idx] = (1.0 - w) * ewma_verify_ms_[idx] + w * verify_plus_commit_ms;
+    }
+    ++ewma_verify_cnt_[idx];
+    // Anchor single_ms_ewma_ gently from verify(N) prior until a real B=1 step is observed
+    if (!ewma_single_init_) {
+        static constexpr double kPriorRatio[17] = {
+            0.0, 1.00, 1.60, 1.85, 1.92, 2.28, 2.58, 2.85, 3.10,
+            3.45, 3.85, 4.25, 4.65, 4.95, 5.25, 5.55, 5.85
+        };
+        ewma_single_ms_ = std::max(2.0, verify_plus_commit_ms / kPriorRatio[idx]);
+    }
+}
+
+double DFlash2Drafter::estimate_round_cost_ms(int32_t n_nodes) const noexcept {
+    static constexpr double kPriorRatio[17] = {
+        0.0, 1.00, 1.60, 1.85, 1.92, 2.28, 2.58, 2.85, 3.10,
+        3.45, 3.85, 4.25, 4.65, 4.95, 5.25, 5.55, 5.85
+    };
+    const int32_t n = std::clamp<int32_t>(n_nodes, 1, DraftTree::kMaxNodes);
+    const double t_draft = std::max(0.5, ewma_draft_ms_);
+    if (n == 1) {
+        return t_draft + std::max(2.0, ewma_single_ms_);
+    }
+    const size_t idx = static_cast<size_t>(n);
+    if (ewma_verify_cnt_[idx] > 0u && ewma_verify_ms_[idx] > 0.5) {
+        return t_draft + ewma_verify_ms_[idx];
+    }
+    // Smoothly interpolate from nearest observed verify_ms[lo..hi] or fall back to hardware-scaled prior
+    int32_t lo = n - 1, hi = n + 1;
+    while (lo >= 2 && ewma_verify_cnt_[static_cast<size_t>(lo)] == 0u) --lo;
+    while (hi <= DraftTree::kMaxNodes && ewma_verify_cnt_[static_cast<size_t>(hi)] == 0u) ++hi;
+    if (lo >= 2 && hi <= DraftTree::kMaxNodes) {
+        const double frac = static_cast<double>(n - lo) / static_cast<double>(hi - lo);
+        const double v = ewma_verify_ms_[static_cast<size_t>(lo)] +
+                         frac * (ewma_verify_ms_[static_cast<size_t>(hi)] - ewma_verify_ms_[static_cast<size_t>(lo)]);
+        return t_draft + v;
+    }
+    return t_draft + std::max(2.0, ewma_single_ms_) * kPriorRatio[idx];
 }
 
 void DFlash2Drafter::rollback_state(uint32_t new_pos) {
@@ -866,6 +958,47 @@ void DFlash2Drafter::cmd_record_tap(VkCommandBuffer cb, uint64_t mixed_bda, int3
     pc.f0     = static_cast<float>(batch);
     const uint32_t total = batch * static_cast<uint32_t>(d_model_);
     rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (total + 255u) / 256u);
+#endif
+}
+
+void DFlash2Drafter::cmd_compact_taps(VkCommandBuffer cb, int32_t n_accept, const int32_t* accept_nodes) {
+#if !STRIX_HAS_VULKAN
+    (void)cb; (void)n_accept; (void)accept_nodes;
+#else
+    if (!loaded_ || !taps_.valid() || n_accept <= 0 || !accept_nodes) return;
+    const size_t row_bytes = target_layers_.size() * static_cast<size_t>(d_model_) * sizeof(float);
+    if (row_bytes == 0u) return;
+    // Topological DraftTree order guarantees accept_nodes[i] >= i and strictly increasing,
+    // so ascending i copies with transfer barriers never clobber future source rows.
+    bool did_copy = false;
+    for (int32_t i = 0; i < n_accept; ++i) {
+        const int32_t src = accept_nodes[i];
+        if (src < 0 || src >= max_target_batch_ || src == i) continue;
+        if (src < i) return; // defensive guard against non-topological caller
+        if (!did_copy) {
+            VkMemoryBarrier c2t{};
+            c2t.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            c2t.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            c2t.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &c2t, 0, nullptr, 0, nullptr);
+        }
+        VkBufferCopy region{};
+        region.srcOffset = taps_.offset + static_cast<VkDeviceSize>(src) * row_bytes;
+        region.dstOffset = taps_.offset + static_cast<VkDeviceSize>(i)   * row_bytes;
+        region.size      = row_bytes;
+        vkCmdCopyBuffer(cb, taps_.buffer, taps_.buffer, 1, &region);
+        VkMemoryBarrier t2t{};
+        t2t.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        t2t.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        t2t.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &t2t, 0, nullptr, 0, nullptr);
+        did_copy = true;
+    }
+    if (did_copy) {
+        rt_->cmd_barrier_transfer_to_compute(cb);
+    }
 #endif
 }
 
@@ -1444,6 +1577,7 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
         rt_->end_cmd(rec_cb);
     };
 
+    const auto draft_t0 = std::chrono::steady_clock::now();
     if (use_prerecorded) {
         auto& slot = draft_cb_cache_[n_draft][vocab_mode];
         if (!slot.valid || slot.n_draft != n_draft || slot.vocab_mode != vocab_mode ||
@@ -1568,56 +1702,142 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
 
     if (out_tree) {
         const int32_t cap_nodes = std::clamp<int32_t>(max_tree_nodes, 1, DraftTree::kMaxNodes);
-        out_tree->num_nodes      = 1;
-        out_tree->token_ids[0]   = anchor_tok;
-        out_tree->parent_idx[0]  = -1;
-        out_tree->draft_probs[0] = 1.0f;
 
-        // Emit primary chain [1..n_draft]
-        for (uint32_t i = 0; i < n_draft && out_tree->num_nodes < cap_nodes; ++i) {
-            const int32_t idx = out_tree->num_nodes++;
-            out_tree->token_ids[idx]   = primary_toks[i];
-            out_tree->parent_idx[idx]  = static_cast<int32_t>(i); // node 0..n_draft-1
-            out_tree->draft_probs[idx] = primary_probs[i];
-        }
-
-        // Expand multi-branch Top-K alternatives when cap_nodes > n_draft + 1 (up to 16 nodes)
-        if (cap_nodes > static_cast<int32_t>(n_draft) + 1) {
-            struct BranchSeed {
-                int32_t node_idx;
-                uint32_t depth_pos; // index into cand_ids (0..n_draft-1)
+        if (caddtree_enabled_ && cap_nodes >= 2) {
+            // Conditional-Bilinear Best-First Max-Heap (DDTree + DFlash2 Rank-256 Selector)
+            // + Cost-Aware Dynamic Node Budget (CaDDTree, arXiv:2606.01813):
+            // Pops nodes in non-increasing order of cumulative conditional path probability P(path to v),
+            // producing nested optimal trees for every N = 1..cap_nodes, then picks N* maximizing
+            // calibrated expected accepted tokens / online EWMA round cost!
+            struct HeapNode {
+                float    path_prob;
+                float    edge_prob;
+                int32_t  parent;
+                uint32_t depth_pos;
+                int32_t  tok;
+                bool operator<(const HeapNode& o) const noexcept { return path_prob < o.path_prob; }
             };
-            std::vector<BranchSeed> added_branches;
 
-            // Pass 1: Add runner-up alternatives along the primary path (depth 0..n_draft-1)
-            for (uint32_t i = 0; i < n_draft && out_tree->num_nodes < cap_nodes; ++i) {
-                for (int32_t r_idx = 1; r_idx < ranked_cnt[i] && r_idx <= 2 && out_tree->num_nodes < cap_nodes; ++r_idx) {
-                    if (ranked[i][r_idx].second < 0.05f && r_idx > 1) break;
-                    const int32_t b_idx = out_tree->num_nodes++;
-                    out_tree->token_ids[b_idx]   = ranked[i][r_idx].first;
-                    out_tree->parent_idx[b_idx]  = static_cast<int32_t>(i);
-                    out_tree->draft_probs[b_idx] = ranked[i][r_idx].second;
-                    if (i + 1u < n_draft) {
-                        added_branches.push_back({b_idx, i + 1u});
+            DraftTree ct{};
+            float path_probs[DraftTree::kMaxNodes] = {};
+            ct.num_nodes      = 1;
+            ct.token_ids[0]   = anchor_tok;
+            ct.parent_idx[0]  = -1;
+            ct.draft_probs[0] = 1.0f;
+            path_probs[0]     = 1.0f;
+
+            // Default to linear dynamic-depth CaDDTree (N* in {1..cap_nodes} along the conditional-bilinear
+            // primary chain): on 256E MoE, linear dynamic N* beats branching trees on both throughput (zero
+            // sibling node stealing from depths 5..7, zero non-contiguous KV compaction overhead) and
+            // long-horizon quality stability. Set STRIX_CADDTREE_BRANCH=1 to opt into multi-branch heap trees.
+            const char* env_br = std::getenv("STRIX_CADDTREE_BRANCH");
+            const bool allow_branch = (env_br && (env_br[0] == '1' || env_br[0] == 't' || env_br[0] == 'T' ||
+                                                  env_br[0] == 'y' || env_br[0] == 'Y'));
+
+            if (!allow_branch) {
+                float cp = 1.0f;
+                for (uint32_t i = 0; i < n_draft && ct.num_nodes < cap_nodes; ++i) {
+                    const int32_t idx = ct.num_nodes++;
+                    ct.token_ids[idx]   = primary_toks[i];
+                    ct.parent_idx[idx]  = static_cast<int32_t>(i);
+                    ct.draft_probs[idx] = primary_probs[i];
+                    cp *= primary_probs[i];
+                    path_probs[idx]     = cp;
+                }
+            } else {
+                std::priority_queue<HeapNode> pq;
+                for (int32_t r = 0; r < ranked_cnt[0]; ++r) {
+                    const float ep = ranked[0][r].second;
+                    pq.push({ep, ep, 0, 0u, ranked[0][r].first});
+                }
+                std::pair<int32_t, float> sub[32];
+                int32_t sub_cnt = 0;
+                while (ct.num_nodes < cap_nodes && !pq.empty()) {
+                    const HeapNode cur = pq.top();
+                    pq.pop();
+                    const int32_t idx = ct.num_nodes++;
+                    ct.token_ids[idx]   = cur.tok;
+                    ct.parent_idx[idx]  = cur.parent;
+                    ct.draft_probs[idx] = cur.edge_prob;
+                    path_probs[idx]     = cur.path_prob;
+                    if (cur.depth_pos + 1u < n_draft) {
+                        const uint32_t nd = cur.depth_pos + 1u;
+                        score_step(nd, cur.tok, sub, sub_cnt);
+                        for (int32_t r = 0; r < sub_cnt; ++r) {
+                            const float ep = sub[r].second;
+                            pq.push({cur.path_prob * ep, ep, idx, nd, sub[r].first});
+                        }
                     }
                 }
             }
 
-            // Pass 2: Extend promising secondary branches using already-computed gate_cache_
-            std::pair<int32_t, float> sub_ranked[32];
-            int32_t sub_cnt = 0;
-            for (size_t bi = 0; bi < added_branches.size() && out_tree->num_nodes < cap_nodes; ++bi) {
-                int32_t cur_node = added_branches[bi].node_idx;
-                uint32_t d_pos   = added_branches[bi].depth_pos;
-                for (int32_t ext = 0; ext < 2 && d_pos < n_draft && out_tree->num_nodes < cap_nodes; ++ext, ++d_pos) {
-                    score_step(d_pos, out_tree->token_ids[cur_node], sub_ranked, sub_cnt);
-                    if (sub_cnt <= 0) break;
-                    const int32_t c_idx = out_tree->num_nodes++;
-                    out_tree->token_ids[c_idx]   = sub_ranked[0].first;
-                    out_tree->parent_idx[c_idx]  = cur_node;
-                    out_tree->draft_probs[c_idx] = sub_ranked[0].second;
-                    cur_node = c_idx;
+            const double draft_ms_now = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - draft_t0).count();
+            if (std::isfinite(draft_ms_now) && draft_ms_now >= 0.2 && draft_ms_now <= 500.0) {
+                ewma_draft_ms_ = 0.80 * ewma_draft_ms_ + 0.20 * draft_ms_now;
+            }
+
+            double round_costs[DraftTree::kMaxNodes + 1] = {};
+            for (int32_t n = 1; n <= ct.num_nodes; ++n) {
+                round_costs[n] = estimate_round_cost_ms(n);
+            }
+            const int32_t best_n = select_caddtree_budget(
+                path_probs, ct.num_nodes, round_costs, /*min_nodes=*/1, ct.num_nodes, caddtree_alpha_);
+            *out_tree = ct;
+            out_tree->num_nodes = best_n;
+        } else {
+            out_tree->num_nodes      = 1;
+            out_tree->token_ids[0]   = anchor_tok;
+            out_tree->parent_idx[0]  = -1;
+            out_tree->draft_probs[0] = 1.0f;
+
+            // Emit primary chain [1..n_draft] when linear (--no-caddtree)
+            for (uint32_t i = 0; i < n_draft && out_tree->num_nodes < cap_nodes; ++i) {
+                const int32_t idx = out_tree->num_nodes++;
+                out_tree->token_ids[idx]   = primary_toks[i];
+                out_tree->parent_idx[idx]  = static_cast<int32_t>(i);
+                out_tree->draft_probs[idx] = primary_probs[i];
+            }
+
+            // Expand multi-branch Top-K alternatives via Conditional-Bilinear best-first heap when cap_nodes > n_draft + 1
+            if (cap_nodes > static_cast<int32_t>(n_draft) + 1) {
+                struct HeapNode {
+                    float    path_prob;
+                    float    edge_prob;
+                    int32_t  parent;
+                    uint32_t depth_pos;
+                    int32_t  tok;
+                    bool operator<(const HeapNode& o) const noexcept { return path_prob < o.path_prob; }
+                };
+                DraftTree ct{};
+                ct.num_nodes      = 1;
+                ct.token_ids[0]   = anchor_tok;
+                ct.parent_idx[0]  = -1;
+                ct.draft_probs[0] = 1.0f;
+                std::priority_queue<HeapNode> pq;
+                for (int32_t r = 0; r < ranked_cnt[0]; ++r) {
+                    const float ep = ranked[0][r].second;
+                    pq.push({ep, ep, 0, 0u, ranked[0][r].first});
                 }
+                std::pair<int32_t, float> sub[32];
+                int32_t sub_cnt = 0;
+                while (ct.num_nodes < cap_nodes && !pq.empty()) {
+                    const HeapNode cur = pq.top();
+                    pq.pop();
+                    const int32_t idx = ct.num_nodes++;
+                    ct.token_ids[idx]   = cur.tok;
+                    ct.parent_idx[idx]  = cur.parent;
+                    ct.draft_probs[idx] = cur.edge_prob;
+                    if (cur.depth_pos + 1u < n_draft) {
+                        const uint32_t nd = cur.depth_pos + 1u;
+                        score_step(nd, cur.tok, sub, sub_cnt);
+                        for (int32_t r = 0; r < sub_cnt; ++r) {
+                            const float ep = sub[r].second;
+                            pq.push({cur.path_prob * ep, ep, idx, nd, sub[r].first});
+                        }
+                    }
+                }
+                *out_tree = ct;
             }
         }
 

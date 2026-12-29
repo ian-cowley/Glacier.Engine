@@ -141,13 +141,14 @@ void main() {
             }
             for (uint j = 0u; j < 9u; j++) HIST.d[j * C + ch] = h[j];
         } else {
-            // Tree-aware non-mutating verify: read parent's 9-slot history and save post-conv snapshot into ple_conv_snap[b]
-            uint K = min(pc.batch, 8u);
+            // Tree-aware non-mutating verify (supports DraftTree::kMaxNodes = 16):
+            // read parent's 9-slot history and save post-conv snapshot into ple_conv_snap[b]
+            uint K = min(pc.batch, 16u);
             F32Buf SNAP = F32Buf(pc.f_addr);
             for (uint b = 0u; b < K; b++) {
                 int p = (pc.g_addr != 0ul) ? I32Buf(pc.g_addr).d[b] : (int(b) - 1);
                 float h[9];
-                if (p < 0) {
+                if (p < 0 || uint(p) >= b || pc.f_addr == 0ul) {
                     for (uint j = 0u; j < 9u; j++) h[j] = HIST.d[j * C + ch];
                 } else {
                     uint pBase = uint(p) * 9u * C;
