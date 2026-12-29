@@ -3314,7 +3314,161 @@ bool ExpertMemoryManager::build_gpu_direct_bda_table(uint32_t n_layers, uint32_t
 
     if (out_tier0_count) *out_tier0_count = t0_cnt;
     if (out_tier1_count) *out_tier1_count = t1_cnt;
-    return (t0_cnt + t1_cnt) == total;
+    if ((t0_cnt + t1_cnt) == total) {
+        std::lock_guard<std::mutex> lk(mu_);
+        direct_ema_hits_.assign(total, 0.0f);
+        for (size_t flat = 0; flat < total; ++flat) {
+            const uint32_t l = static_cast<uint32_t>(flat / n_experts);
+            const uint32_t e = static_cast<uint32_t>(flat % n_experts);
+            const ExpertKey key = ExpertKey::make(l, e);
+            // Give pre-seeded Tier-0 experts a gentle initial heat prior so transient noise does not thrash them
+            direct_ema_hits_[flat] = (key_to_tier0_.find(key) != key_to_tier0_.end()) ? 4.0f : 0.0f;
+        }
+        return true;
+    }
+    return false;
+}
+
+uint32_t ExpertMemoryManager::hotswap_gpu_direct_experts(uint32_t n_layers, uint32_t n_experts,
+                                                         uint32_t* hit_counts_host,
+                                                         uint64_t* bda_table_host,
+                                                         uint32_t max_swaps) {
+    if (!initialized_ || !vk_ || !hit_counts_host || !bda_table_host ||
+        n_layers == 0u || n_experts == 0u || max_swaps == 0u) {
+        return 0u;
+    }
+    const size_t total = static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts);
+    const uint64_t kHtq2Tag = static_cast<uint64_t>(ExpertSlabQuantTag::Strixe2Htq2);
+
+    struct SwapCand {
+        ExpertKey key;
+        size_t    flat;
+        uint32_t  slot_idx;
+        float     ema;
+    };
+    std::vector<SwapCand> hot_t1;
+    std::vector<SwapCand> cold_t0;
+    uint64_t total_delta = 0ULL;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (direct_ema_hits_.size() != total) {
+            direct_ema_hits_.assign(total, 0.0f);
+        }
+        for (size_t flat = 0; flat < total; ++flat) {
+            const uint32_t delta = hit_counts_host[flat];
+            hit_counts_host[flat] = 0u;
+            total_delta += delta;
+            direct_ema_hits_[flat] = direct_ema_hits_[flat] * 0.85f + static_cast<float>(delta);
+        }
+        if (total_delta == 0ULL) {
+            return 0u;
+        }
+        hot_t1.reserve(512);
+        cold_t0.reserve(512);
+        for (size_t flat = 0; flat < total; ++flat) {
+            const uint32_t l = static_cast<uint32_t>(flat / n_experts);
+            const uint32_t e = static_cast<uint32_t>(flat % n_experts);
+            const ExpertKey key = ExpertKey::make(l, e);
+            const float ema = direct_ema_hits_[flat];
+
+            auto it0 = key_to_tier0_.find(key);
+            if (it0 != key_to_tier0_.end()) {
+                const Tier0Slot& s = tier0_slots_[it0->second];
+                // Strictly swap ONLY cold HTQ2 slabs (size class 0, identical byte size) — NEVER evict hot Q4/5/6K!
+                if (s.occupied && s.tier == ExpertResidencyTier::Tier0Device &&
+                    !s.seeded_pending_load && s.aux_tag == kHtq2Tag && s.pin_count == 0u && s.bda != 0ULL) {
+                    cold_t0.push_back({key, flat, it0->second, ema});
+                }
+                continue;
+            }
+            if (ema < 6.0f) continue;
+            auto it1 = key_to_tier1_.find(key);
+            if (it1 != key_to_tier1_.end()) {
+                const Tier1Entry& e1 = tier1_slots_[it1->second];
+                auto sit = sources_.find(key);
+                if (e1.occupied && e1.host_ptr != nullptr && e1.bda != 0ULL &&
+                    sit != sources_.end() && sit->second.aux_tag == kHtq2Tag) {
+                    hot_t1.push_back({key, flat, it1->second, ema});
+                }
+            }
+        }
+    }
+
+    if (hot_t1.empty() || cold_t0.empty()) return 0u;
+    const size_t k = std::min<size_t>({max_swaps, hot_t1.size(), cold_t0.size()});
+    std::partial_sort(hot_t1.begin(), hot_t1.begin() + static_cast<ptrdiff_t>(k), hot_t1.end(),
+                      [](const SwapCand& a, const SwapCand& b) { return a.ema > b.ema; });
+    std::partial_sort(cold_t0.begin(), cold_t0.begin() + static_cast<ptrdiff_t>(k), cold_t0.end(),
+                      [](const SwapCand& a, const SwapCand& b) { return a.ema < b.ema; });
+
+    std::vector<uint8_t> cold_tmp(tier1_slot_size_bytes_);
+    uint32_t swapped = 0u;
+    for (size_t i = 0; i < k; ++i) {
+        const SwapCand& h = hot_t1[i];
+        const SwapCand& c = cold_t0[i];
+        if (h.ema <= std::max(c.ema * 1.5f, 6.0f)) break;
+
+        Tier0Slot t0_copy{};
+        ExpertSliceSource cold_src{};
+        uint8_t* t1_ptr = nullptr;
+        uint64_t t1_bda = 0ULL;
+        size_t   hot_bytes = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it0 = key_to_tier0_.find(c.key);
+            auto it1 = key_to_tier1_.find(h.key);
+            auto sc  = sources_.find(c.key);
+            if (it0 == key_to_tier0_.end() || it1 == key_to_tier1_.end() || sc == sources_.end()) continue;
+            const Tier0Slot& s0 = tier0_slots_[it0->second];
+            const Tier1Entry& s1 = tier1_slots_[it1->second];
+            if (!s0.occupied || !s1.occupied || !s1.host_ptr || s1.byte_size == 0 ||
+                s1.byte_size > s0.slot_capacity_bytes || sc->second.byte_size > tier1_slot_size_bytes_) {
+                continue;
+            }
+            t0_copy   = s0;
+            cold_src  = sc->second;
+            t1_ptr    = s1.host_ptr;
+            t1_bda    = s1.bda;
+            hot_bytes = s1.byte_size;
+        }
+
+        // 1. Read evicted cold Tier-0 expert FIRST into staging buffer (fail-closed before modifying VRAM/Tier-1!)
+        size_t cold_bytes = 0u;
+        if (!load_source_bytes_unlocked(cold_src, cold_tmp.data(), cold_tmp.size(), &cold_bytes) || cold_bytes == 0u) {
+            continue;
+        }
+        // 2. DMA hot Tier-1 expert from pinned t1_ptr -> Tier-0 VRAM slot
+        if (!upload_tier0_slot_sync(t0_copy, t1_ptr, hot_bytes)) {
+            continue;
+        }
+        // 3. Infallible copy of evicted cold expert into the freed pinned t1_ptr (0-alloc reuse!)
+        std::memcpy(t1_ptr, cold_tmp.data(), cold_bytes);
+
+        // 3. Commit slot map & 2-entry GPU BDA table swap atomically
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it0 = key_to_tier0_.find(c.key);
+            auto it1 = key_to_tier1_.find(h.key);
+            if (it0 == key_to_tier0_.end() || it1 == key_to_tier1_.end()) continue;
+            const uint32_t t0_idx = it0->second;
+            const uint32_t t1_idx = it1->second;
+            key_to_tier0_.erase(it0);
+            key_to_tier1_.erase(it1);
+            tier0_slots_[t0_idx].key      = h.key;
+            tier0_slots_[t0_idx].aux_tag  = kHtq2Tag;
+            tier1_slots_[t1_idx].key      = c.key;
+            tier1_slots_[t1_idx].byte_size = cold_bytes;
+            key_to_tier0_[h.key]          = t0_idx;
+            key_to_tier1_[c.key]          = t1_idx;
+            bda_table_host[h.flat]        = t0_copy.bda | 1ULL;
+            bda_table_host[c.flat]        = t1_bda | 1ULL;
+            ++telemetry_.dma_promotions;
+            ++telemetry_.evictions;
+            ++swapped;
+        }
+    }
+    return swapped;
 }
 
 bool ExpertMemoryManager::is_layer_forced_cpu(uint32_t layer) const noexcept {

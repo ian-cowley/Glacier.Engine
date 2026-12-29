@@ -19,6 +19,7 @@ layout(constant_id = 1) const uint USE_DP4A = 0u;
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
@@ -71,7 +72,7 @@ void main() {
         uint safeRow = min(row, pc.N - 1u);
         uint64_t rowAddr = pc.w_addr + uint64_t(safeRow) * uint64_t(nb32) * 34ul;
         U16Buf W = U16Buf(rowAddr);
-        U32Buf XQ = U32Buf(pc.x_addr);
+        Uvec4Buf XQ4 = Uvec4Buf(pc.x_addr);
         Vec2Buf XDS = Vec2Buf(pc.xds_addr);
 
         uint bo = lane8 * 17u;
@@ -81,20 +82,23 @@ void main() {
         loadI32x2(rowAddr, bo + 5u,  w2, w3);
         loadI32x2(rowAddr, bo + 9u,  w4, w5);
         loadI32x2(rowAddr, bo + 13u, w6, w7);
-        uint xqOff = lane8 * 8u;
+        uint k16 = pc.K >> 4;
+        uint xq4Off = lane8 * 2u;
 
         F32Buf Y = F32Buf(pc.y_addr);
         [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
             if (bi < pc.B) {
-                uint xb = bi * k4 + xqOff;
-                int isum = dotPacked4x8EXT(w0, int(XQ.d[xb + 0u]))
-                         + dotPacked4x8EXT(w1, int(XQ.d[xb + 1u]))
-                         + dotPacked4x8EXT(w2, int(XQ.d[xb + 2u]))
-                         + dotPacked4x8EXT(w3, int(XQ.d[xb + 3u]))
-                         + dotPacked4x8EXT(w4, int(XQ.d[xb + 4u]))
-                         + dotPacked4x8EXT(w5, int(XQ.d[xb + 5u]))
-                         + dotPacked4x8EXT(w6, int(XQ.d[xb + 6u]))
-                         + dotPacked4x8EXT(w7, int(XQ.d[xb + 7u]));
+                uint xb4 = bi * k16 + xq4Off;
+                uvec4 xv0 = XQ4.d[xb4 + 0u];
+                uvec4 xv1 = XQ4.d[xb4 + 1u];
+                int isum = dotPacked4x8EXT(w0, int(xv0.x))
+                         + dotPacked4x8EXT(w1, int(xv0.y))
+                         + dotPacked4x8EXT(w2, int(xv0.z))
+                         + dotPacked4x8EXT(w3, int(xv0.w))
+                         + dotPacked4x8EXT(w4, int(xv1.x))
+                         + dotPacked4x8EXT(w5, int(xv1.y))
+                         + dotPacked4x8EXT(w6, int(xv1.z))
+                         + dotPacked4x8EXT(w7, int(xv1.w));
                 float s = wd * XDS.d[bi * nb32 + lane8].x * float(isum);
                 s += subgroupShuffleXor(s, 4u);
                 s += subgroupShuffleXor(s, 2u);
@@ -121,7 +125,9 @@ void main() {
 
     if (USE_DP4A != 0u) {
         U32Buf XQ = U32Buf(pc.x_addr);
+        Uvec4Buf XQ4 = Uvec4Buf(pc.x_addr);
         Vec2Buf XDS = Vec2Buf(pc.xds_addr);
+        uint k16 = pc.K >> 4;
         if (nb32 >= 32u) {
             if (!splitK || warp == 0u) {
             for (uint blk = lane; blk < nb32; blk += 32u) {
@@ -132,18 +138,20 @@ void main() {
                 loadI32x2(rowAddr, bo + 5u,  w2, w3);
                 loadI32x2(rowAddr, bo + 9u,  w4, w5);
                 loadI32x2(rowAddr, bo + 13u, w6, w7);
-                uint xqOff = blk * 8u;
+                uint xq4Off = blk * 2u;
                 [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
                     if (bi < pc.B) {
-                        uint xb = bi * k4 + xqOff;
-                        int isum = dotPacked4x8EXT(w0, int(XQ.d[xb + 0u]))
-                                 + dotPacked4x8EXT(w1, int(XQ.d[xb + 1u]))
-                                 + dotPacked4x8EXT(w2, int(XQ.d[xb + 2u]))
-                                 + dotPacked4x8EXT(w3, int(XQ.d[xb + 3u]))
-                                 + dotPacked4x8EXT(w4, int(XQ.d[xb + 4u]))
-                                 + dotPacked4x8EXT(w5, int(XQ.d[xb + 5u]))
-                                 + dotPacked4x8EXT(w6, int(XQ.d[xb + 6u]))
-                                 + dotPacked4x8EXT(w7, int(XQ.d[xb + 7u]));
+                        uint xb4 = bi * k16 + xq4Off;
+                        uvec4 xv0 = XQ4.d[xb4 + 0u];
+                        uvec4 xv1 = XQ4.d[xb4 + 1u];
+                        int isum = dotPacked4x8EXT(w0, int(xv0.x))
+                                 + dotPacked4x8EXT(w1, int(xv0.y))
+                                 + dotPacked4x8EXT(w2, int(xv0.z))
+                                 + dotPacked4x8EXT(w3, int(xv0.w))
+                                 + dotPacked4x8EXT(w4, int(xv1.x))
+                                 + dotPacked4x8EXT(w5, int(xv1.y))
+                                 + dotPacked4x8EXT(w6, int(xv1.z))
+                                 + dotPacked4x8EXT(w7, int(xv1.w));
                         acc[bi] = fma(wd * XDS.d[bi * nb32 + blk].x, float(isum), acc[bi]);
                     }
                 }

@@ -1,11 +1,16 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Hyper-Connection residual write / combine:
-//   res_hc[b, c, d] += (2.0 * sigmoid(lo_inj[b * stride + inj_off + c])) * block_out[b, d]
-// Note: lo_inj already contains the 1/hc scaling applied in hc_mix mode 1!
-// Dispatch: gx = (batch * hc * d_model + 255) / 256, local_size_x = 256.
+// Hyper-Connection residual write / combine (+ optional fused next-block per-stream RMSNorm):
+//   Standard (xn_addr == 0):
+//     res_hc[b, c, d] += (2.0 * sigmoid(lo_inj[b * stride + inj_off + c])) * block_out[b, d]
+//     Dispatch: gx = (batch * hc * d_model + 255) / 256, local_size_x = 256.
+//   Fused Combine+RMSNorm (xn_addr != 0 && w_norm_addr != 0):
+//     Updates res_hc[b, c, d] in registers AND computes xn[b, c, d] = RMSNorm(res_hc[b, c, d], w_norm[c, d], eps)
+//     in ONE pass without reloading res_hc from VRAM (eliminates 78 dispatches + 78 compute barriers/pass!).
+//     Dispatch: gx = batch * hc, local_size_x = 256.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
@@ -14,14 +19,82 @@ layout(push_constant) uniform PC {
     uint64_t res_hc_addr;
     uint64_t block_out_addr;
     uint64_t lo_inj_addr;
+    uint64_t w_norm_addr;  // optional fused next-stage RMSNorm weight [hc, d_model]
+    uint64_t xn_addr;      // optional fused next-stage RMSNorm output [B, hc, d_model]
     uint inj_offset;
     uint lo_inj_stride;
     uint d_model;
     uint hc;
     uint batch;
+    float eps;
+    uint _pad;
 } pc;
 
+shared float sRed[8];
+
+float wgSumSq(float v, uint t) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    if (t < 8u) tot = sRed[t];
+    tot = subgroupAdd(tot);
+    if (t == 0u) sRed[0] = tot;
+    barrier();
+    return sRed[0];
+}
+
 void main() {
+    F32Buf RES = F32Buf(pc.res_hc_addr);
+    F32Buf OUT = F32Buf(pc.block_out_addr);
+    F32Buf INJ = F32Buf(pc.lo_inj_addr);
+
+    if (pc.xn_addr != 0ul && pc.w_norm_addr != 0ul) {
+        uint t = gl_LocalInvocationID.x;
+        uint b = gl_WorkGroupID.x / pc.hc;
+        uint c = gl_WorkGroupID.x % pc.hc;
+        if (b >= pc.batch) return;
+        uint D = pc.d_model;
+        uint base  = (b * pc.hc + c) * D;
+        uint obase = b * D;
+        uint wbase = c * D;
+
+        float inj   = INJ.d[b * pc.lo_inj_stride + pc.inj_offset + c];
+        float scale = 2.0 / (1.0 + exp(-inj));
+
+        F32Buf W  = F32Buf(pc.w_norm_addr);
+        F32Buf XN = F32Buf(pc.xn_addr);
+
+        if (D <= 2048u) {
+            float vreg[8];
+            float ss = 0.0;
+            uint k = 0u;
+            for (uint i = t; i < D; i += 256u) {
+                float val = fma(scale, OUT.d[obase + i], RES.d[base + i]);
+                RES.d[base + i] = val;
+                vreg[k++] = val;
+                ss = fma(val, val, ss);
+            }
+            float invRms = inversesqrt(wgSumSq(ss, t) / float(D) + pc.eps);
+            k = 0u;
+            for (uint i = t; i < D; i += 256u) {
+                XN.d[base + i] = vreg[k++] * invRms * W.d[wbase + i];
+            }
+        } else {
+            float ss = 0.0;
+            for (uint i = t; i < D; i += 256u) {
+                float val = fma(scale, OUT.d[obase + i], RES.d[base + i]);
+                RES.d[base + i] = val;
+                ss = fma(val, val, ss);
+            }
+            float invRms = inversesqrt(wgSumSq(ss, t) / float(D) + pc.eps);
+            for (uint i = t; i < D; i += 256u) {
+                XN.d[base + i] = RES.d[base + i] * invRms * W.d[wbase + i];
+            }
+        }
+        return;
+    }
+
     uint gid = gl_GlobalInvocationID.x;
     uint total = pc.batch * pc.hc * pc.d_model;
     if (gid >= total) return;
@@ -30,10 +103,6 @@ void main() {
     uint tmp = gid / pc.d_model;
     uint c = tmp % pc.hc;
     uint b = tmp / pc.hc;
-
-    F32Buf RES = F32Buf(pc.res_hc_addr);
-    F32Buf OUT = F32Buf(pc.block_out_addr);
-    F32Buf INJ = F32Buf(pc.lo_inj_addr);
 
     float inj = INJ.d[b * pc.lo_inj_stride + pc.inj_offset + c];
     float scale = 2.0 / (1.0 + exp(-inj));

@@ -1,0 +1,144 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// High-Occupancy Small-N Split-K Cooperative Matrix GEMM (16x16x128) for Q8_0 weights x Direct FP32 X.
+// Targets narrow/tall projections like hc_down_inject [K=8192 -> N=260] at B=4..512 where 64x128 WMMA
+// only launches 3-12 workgroups (11-43% SM occupancy on RTX 3060 28 SMs).
+// 4 Wave32 subgroups (128 threads): each subgroup owns its own independent K-slice of 32 inside BK=128
+// with private sX[sg]/sW[sg] tiles -> ZERO workgroup barrier() inside the K-loop, 17-272 WGs!
+// Dispatch: gx = (B + 15) / 16, gy = (N + 15) / 16, gz = 1, local_size_x = 128 (requiredSubgroupSize = 32).
+#define BM 16u
+#define BN 16u
+#define BK 128u
+#define HPITCH 40u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;   // Direct FP32 activations [B, K]
+    uint64_t _unused;
+    uint64_t y_addr;
+    uint K;            // multiple of 128
+    uint N;
+    uint B;
+    uint flags;        // bit 0: accumulate (+=)
+} pc;
+
+shared float16_t sX[4][BM * HPITCH]; // 5,120 B (per-subgroup private tile)
+shared float16_t sW[4][BN * HPITCH]; // 5,120 B (per-subgroup private tile)
+shared float     sOut[4][256];       // 4,096 B (final 4-warp split-K reduction)
+
+void main() {
+    uint bBase   = gl_WorkGroupID.x * BM;
+    uint rowBase = gl_WorkGroupID.y * BN;
+    if (bBase >= pc.B || rowBase >= pc.N) return;
+
+    uint t    = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;           // 0..3 (K-slice 0, 32, 64, 96)
+    uint lane = gl_SubgroupInvocationID; // 0..31
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint k4   = pc.K >> 2;
+    uint nb32 = pc.K >> 5;
+
+    // Within each subgroup (32 lanes):
+    //   X load: 16 rows x 8 vec4 = 128 vec4 -> 4 rows per lane-group (8 lanes/row)
+    uint xCol4 = lane & 7u;  // 0..7 (32 floats)
+    uint xRow0 = lane >> 3;  // 0..3 (iterates +0, +4, +8, +12)
+
+    //   W load: 16 rows x 2 half-blocks = 32 half-blocks -> 1 half-block per lane!
+    uint wRowLoc = lane >> 1; // 0..15
+    uint wHalfK  = lane & 1u; // 0..1 (16 weights)
+    uint wRow    = rowBase + wRowLoc;
+    uint64_t rowAddr = pc.w_addr + uint64_t(min(wRow, pc.N - 1u)) * uint64_t(nb32) * 34ul;
+    U16Buf WRow = U16Buf(rowAddr);
+    uint wDst = wRowLoc * HPITCH + wHalfK * 16u;
+
+    Vec4Buf X4 = Vec4Buf(pc.x_addr);
+
+    for (uint kBase = 0u; kBase < pc.K; kBase += BK) {
+        uint kSlice = kBase + sg * 32u;
+        uint k4Off  = (kSlice >> 2) + xCol4;
+
+        // 1. Load 16x32 X slice into private sX[sg]
+        [[unroll]] for (uint ri = 0u; ri < 4u; ++ri) {
+            uint rLoc = xRow0 + ri * 4u;
+            uint xDst = rLoc * HPITCH + xCol4 * 4u;
+            uint tok  = bBase + rLoc;
+            if (tok < pc.B) {
+                vec4 v = X4.d[tok * k4 + k4Off];
+                sX[sg][xDst + 0u] = float16_t(v.x);
+                sX[sg][xDst + 1u] = float16_t(v.y);
+                sX[sg][xDst + 2u] = float16_t(v.z);
+                sX[sg][xDst + 3u] = float16_t(v.w);
+            } else {
+                sX[sg][xDst + 0u] = float16_t(0.0);
+                sX[sg][xDst + 1u] = float16_t(0.0);
+                sX[sg][xDst + 2u] = float16_t(0.0);
+                sX[sg][xDst + 3u] = float16_t(0.0);
+            }
+        }
+
+        // 2. Load 16x32 Q8_0 W slice into private sW[sg]
+        if (wRow < pc.N) {
+            uint bo    = (kSlice >> 5) * 17u;
+            float wd   = unpackHalf2x16(uint(WRow.d[bo])).x;
+            uint qBase = bo + 1u + wHalfK * 8u;
+            u16vec4 qv0 = U16x4Buf(rowAddr + uint64_t(qBase + 0u) * 2ul).d[0];
+            u16vec4 qv1 = U16x4Buf(rowAddr + uint64_t(qBase + 4u) * 2ul).d[0];
+            uint16_t qa[8] = {qv0.x, qv0.y, qv0.z, qv0.w, qv1.x, qv1.y, qv1.z, qv1.w};
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                int u = int(uint(qa[j]));
+                sW[sg][wDst + j * 2u + 0u] = float16_t(float(bitfieldExtract(u, 0, 8)) * wd);
+                sW[sg][wDst + j * 2u + 1u] = float16_t(float(bitfieldExtract(u, 8, 8)) * wd);
+            }
+        } else {
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) sW[sg][wDst + j] = float16_t(0.0);
+        }
+        subgroupMemoryBarrierShared();
+
+        // 3. 2x 16x16x16 Tensor Core WMMA along this subgroup's K=32 slice (NO workgroup barrier!)
+        [[unroll]] for (uint ks = 0u; ks < 32u; ks += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, sX[sg], ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, sW[sg], ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        subgroupMemoryBarrierShared();
+    }
+
+    // 4. Reduce 4 subgroup K-slices in LDS and write Y[16, 16]
+    coopMatStore(acc, sOut[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    bool addOut = (pc.flags & 1u) != 0u;
+    [[unroll]] for (uint it = 0u; it < 2u; ++it) {
+        uint idx = t + it * 128u;
+        uint r   = idx >> 4;
+        uint col = idx & 15u;
+        uint tok = bBase + r;
+        uint row = rowBase + col;
+        if (tok < pc.B && row < pc.N) {
+            float s = (sOut[0][idx] + sOut[1][idx]) + (sOut[2][idx] + sOut[3][idx]);
+            uint yidx = tok * pc.N + row;
+            if (addOut) Y.d[yidx] += s;
+            else        Y.d[yidx]  = s;
+        }
+    }
+}

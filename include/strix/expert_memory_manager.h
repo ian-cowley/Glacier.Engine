@@ -399,6 +399,15 @@ public:
                                     uint32_t* out_tier0_count = nullptr,
                                     uint32_t* out_tier1_count = nullptr);
 
+    // Between-request zero-sync GPU-Direct Tier-0/Tier-1 hot-swap (strictly HTQ2 cold class-0 experts,
+    // preserving top-10% native Q4/5/6K hot experts untouched and zero per-layer syncs!).
+    // Reads & resets `hit_counts_host[n_layers * n_experts]`, updates EMA heat scores, swaps up to
+    // `max_swaps` hottest Tier-1 cold experts into coldest Tier-0 cold slots, and updates `bda_table_host` in-place.
+    uint32_t hotswap_gpu_direct_experts(uint32_t n_layers, uint32_t n_experts,
+                                        uint32_t* hit_counts_host,
+                                        uint64_t* bda_table_host,
+                                        uint32_t max_swaps = 48u);
+
     // Low-level 4 KiB sector-aligned enclosing-span bounce read from a registered Tier 2 shard.
     bool read_shard_aligned(int32_t shard_id, uint64_t abs_offset, size_t byte_size, void* dst, std::string* err = nullptr);
 
@@ -558,6 +567,7 @@ private:
     uint32_t tier1_evict_cursor_ = 0;
     std::vector<Tier1Entry> tier1_slots_;
     std::unordered_map<ExpertKey, uint32_t, ExpertKeyHash> key_to_tier1_;
+    std::vector<float> direct_ema_hits_;
 
     // Async DMA staging ring
     std::vector<StagingRingSlot> staging_ring_;
