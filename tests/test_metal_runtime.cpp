@@ -2454,6 +2454,232 @@ int main() {
         rt.destroy_pipeline(ptq_enc_c); rt.destroy_pipeline(ptq_enc_u); rt.destroy_pipeline(ptq_sc);
     }
 
+    // ========================================================================
+    // Channel 3 Parity Gates:
+    //   1. turboquant_flash_attn_tensor_d{256,512} vs turboquant_attn_streamk
+    //      (exact same packed TQ3 KV, incl. staged SWA batch=230 and multi-chunk!)
+    //   2. gemma4_moe_gemm_q4_0_grouped_m32n64 vs gemma4_moe_gemv_q4_0_grouped
+    // ========================================================================
+    if (rt.caps().supports_tensor_ops) {
+        auto ptq_enc   = rt.create_pipeline("turboquant_kv_encode",             "turboquant_lean_attn", {}, &err);
+        auto ptq_sk    = rt.create_pipeline("turboquant_attn_streamk",          "turboquant_lean_attn", {}, &err);
+        auto ptq_qrot  = rt.create_pipeline("turboquant_q_rotate",              "turboquant_lean_attn", {}, &err);
+        auto ptq_dec   = rt.create_pipeline("turboquant_kv_decode_half",        "turboquant_lean_attn", {}, &err);
+        auto ptq_ounr  = rt.create_pipeline("turboquant_o_unrotate",            "turboquant_lean_attn", {}, &err);
+        auto ptq_f256  = rt.create_pipeline("turboquant_flash_attn_tensor_d256","turboquant_lean_attn", {}, &err);
+        auto ptq_f512  = rt.create_pipeline("turboquant_flash_attn_tensor_d512","turboquant_lean_attn", {}, &err);
+        EXPECT_TRUE(ptq_enc.valid() && ptq_sk.valid() && ptq_qrot.valid() && ptq_dec.valid() &&
+                    ptq_ounr.valid() && ptq_f256.valid() && ptq_f512.valid(),
+                    "TQ3 flash tensor pipelines compiled");
+
+        auto run_tq_case = [&](const char* name, uint32_t H, uint32_t HKV, uint32_t HD,
+                               uint32_t base_pos, uint32_t B, uint32_t swa, bool staged_swa, uint32_t chunk_cap) {
+            const uint32_t slotW = 1u + 3u * (HD >> 5u);
+            const uint32_t cap   = (swa > 0u) ? swa : (base_pos + B);
+            const uint32_t total_kv = base_pos + B;
+            std::vector<float> q(B * H * HD), k_all(total_kv * HKV * HD), v_all(total_kv * HKV * HD);
+            for (uint32_t i = 0; i < q.size(); ++i) q[i] = 0.5f * std::sin(float(i * 13 + 7) * 0.037f);
+            for (uint32_t i = 0; i < k_all.size(); ++i) {
+                k_all[i] = 0.6f * std::cos(float(i * 17 + 3) * 0.029f);
+                v_all[i] = 0.5f * std::sin(float(i * 11 + 5) * 0.041f);
+            }
+            auto bq = rt.alloc_buffer(q.size() * 4); std::memcpy(bq.host_ptr, q.data(), q.size() * 4);
+            auto bkc = rt.alloc_buffer(size_t(cap) * HKV * slotW * 4); std::memset(bkc.host_ptr, 0, bkc.size);
+            auto bvc = rt.alloc_buffer(size_t(cap) * HKV * slotW * 4); std::memset(bvc.host_ptr, 0, bvc.size);
+            auto bkv = rt.alloc_buffer(size_t(B) * HKV * slotW * 4); std::memset(bkv.host_ptr, 0, bkv.size);
+            auto bvv = rt.alloc_buffer(size_t(B) * HKV * slotW * 4); std::memset(bvv.host_ptr, 0, bvv.size);
+            auto bk_in = rt.alloc_buffer(k_all.size() * 4); std::memcpy(bk_in.host_ptr, k_all.data(), k_all.size() * 4);
+            auto bv_in = rt.alloc_buffer(v_all.size() * 4); std::memcpy(bv_in.host_ptr, v_all.data(), v_all.size() * 4);
+            auto bout_ref = rt.alloc_buffer(q.size() * 4); std::memset(bout_ref.host_ptr, 0, bout_ref.size);
+            auto bout_new = rt.alloc_buffer(q.size() * 4); std::memset(bout_new.host_ptr, 0, bout_new.size);
+            auto bqr = rt.alloc_buffer(q.size() * 2), bqj = rt.alloc_buffer(q.size() * 2);
+            auto bkm = rt.alloc_buffer(size_t(chunk_cap) * HKV * HD * 2);
+            auto bkj = rt.alloc_buffer(size_t(chunk_cap) * HKV * HD * 2);
+            auto bvr = rt.alloc_buffer(size_t(chunk_cap) * HKV * HD * 2);
+            auto bm  = rt.alloc_buffer(size_t(B) * H * 4);
+            auto bl  = rt.alloc_buffer(size_t(B) * H * 4);
+            auto bo  = rt.alloc_buffer(q.size() * 4);
+
+            struct { uint32_t n_kv_heads, head_dim, batch, base_pos, swa, flags, p0, p1; } ep{};
+            struct { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, swa, flags, ncta, tile, msp; float scale, softcap; uint32_t p0, p1; } sp{};
+            struct { uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, swa, chunk_start, chunk_len, flags; float scale, softcap; uint32_t p0; } pp{};
+
+            void* cb = rt.begin_step_command_buffer();
+            void* en = rt.begin_compute_encoder(cb);
+            if (base_pos > 0) {
+                ep = {HKV, HD, base_pos, 0, swa, 0u, 0, 0};
+                rt.encoder_set_pipeline(en, ptq_enc);
+                rt.encoder_set_bytes(en, &ep, sizeof(ep), 0, cb);
+                rt.encoder_set_buffer(en, &bk_in, 0, 1); rt.encoder_set_buffer(en, &bv_in, 0, 2);
+                rt.encoder_set_buffer(en, &bkc, 0, 3);   rt.encoder_set_buffer(en, &bvc, 0, 4);
+                rt.encoder_dispatch_threadgroups(en, base_pos, HKV, 1u, 128u, 1u, 1u);
+                rt.encoder_memory_barrier(en);
+            }
+            ep = {HKV, HD, B, base_pos, staged_swa ? 0u : swa, staged_swa ? 1u : 0u, 0, 0};
+            rt.encoder_set_pipeline(en, ptq_enc);
+            rt.encoder_set_bytes(en, &ep, sizeof(ep), 0, cb);
+            rt.encoder_set_buffer(en, &bk_in, size_t(base_pos) * HKV * HD * 4, 1);
+            rt.encoder_set_buffer(en, &bv_in, size_t(base_pos) * HKV * HD * 4, 2);
+            rt.encoder_set_buffer(en, staged_swa ? &bkv : &bkc, 0, 3);
+            rt.encoder_set_buffer(en, staged_swa ? &bvv : &bvc, 0, 4);
+            rt.encoder_dispatch_threadgroups(en, B, HKV, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+
+            // Reference: turboquant_attn_streamk
+            sp = {H, HKV, HD, base_pos, B, swa, (staged_swa ? 1u : 0u) | 64u, B * H, 256u, 1u, 1.0f, 50.0f, 0, 0};
+            rt.encoder_set_pipeline(en, ptq_sk);
+            rt.encoder_set_bytes(en, &sp, sizeof(sp), 0, cb);
+            rt.encoder_set_buffer(en, &bq, 0, 1);
+            rt.encoder_set_buffer(en, &bkc, 0, 2); rt.encoder_set_buffer(en, &bvc, 0, 3);
+            rt.encoder_set_buffer(en, &bkv, 0, 4); rt.encoder_set_buffer(en, &bvv, 0, 5);
+            rt.encoder_set_buffer(en, nullptr, 0, 6); rt.encoder_set_buffer(en, nullptr, 0, 7);
+            rt.encoder_set_buffer(en, &bout_ref, 0, 8);
+            rt.encoder_set_buffer(en, nullptr, 0, 9); rt.encoder_set_buffer(en, nullptr, 0, 10);
+            rt.encoder_set_buffer(en, nullptr, 0, 11); rt.encoder_set_buffer(en, nullptr, 0, 12);
+            rt.encoder_dispatch_threadgroups(en, B * H, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+
+            // Candidate: q_rotate -> chunked (kv_decode_half + flash_attn_tensor) -> o_unrotate
+            pp = {H, HKV, HD, base_pos, B, swa, 0u, 0u, 0u, 1.0f, 50.0f, 0u};
+            rt.encoder_set_pipeline(en, ptq_qrot);
+            rt.encoder_set_bytes(en, &pp, sizeof(pp), 0, cb);
+            rt.encoder_set_buffer(en, &bq, 0, 1);
+            rt.encoder_set_buffer(en, &bqr, 0, 2); rt.encoder_set_buffer(en, &bqj, 0, 3);
+            rt.encoder_dispatch_threadgroups(en, B, H, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+
+            const uint32_t kv_min = (swa > 0u && (base_pos + 1u) > swa) ? ((base_pos + 1u) - swa) : 0u;
+            const uint32_t kv_max = base_pos + B - 1u;
+            auto& fpipe = (HD == 512u) ? ptq_f512 : ptq_f256;
+            for (uint32_t cs = kv_min; cs <= kv_max; cs += chunk_cap) {
+                const uint32_t clen = std::min(chunk_cap, kv_max + 1u - cs);
+                const uint32_t cfl  = (staged_swa ? 1u : 0u) | (cs == kv_min ? 2u : 0u) | ((cs + clen > kv_max) ? 4u : 0u);
+                pp = {H, HKV, HD, base_pos, B, swa, cs, clen, cfl, 1.0f, 50.0f, 0u};
+                rt.encoder_set_pipeline(en, ptq_dec);
+                rt.encoder_set_bytes(en, &pp, sizeof(pp), 0, cb);
+                rt.encoder_set_buffer(en, &bkc, 0, 1); rt.encoder_set_buffer(en, &bvc, 0, 2);
+                rt.encoder_set_buffer(en, &bkv, 0, 3); rt.encoder_set_buffer(en, &bvv, 0, 4);
+                rt.encoder_set_buffer(en, &bkm, 0, 5); rt.encoder_set_buffer(en, &bkj, 0, 6); rt.encoder_set_buffer(en, &bvr, 0, 7);
+                rt.encoder_dispatch_threadgroups(en, clen, HKV, 1u, 128u, 1u, 1u);
+                rt.encoder_memory_barrier(en);
+
+                rt.encoder_set_pipeline(en, fpipe);
+                rt.encoder_set_bytes(en, &pp, sizeof(pp), 0, cb);
+                rt.encoder_set_buffer(en, &bqr, 0, 1); rt.encoder_set_buffer(en, &bqj, 0, 2);
+                rt.encoder_set_buffer(en, &bkm, 0, 3); rt.encoder_set_buffer(en, &bkj, 0, 4); rt.encoder_set_buffer(en, &bvr, 0, 5);
+                rt.encoder_set_buffer(en, &bm, 0, 6);  rt.encoder_set_buffer(en, &bl, 0, 7);  rt.encoder_set_buffer(en, &bo, 0, 8);
+                rt.encoder_dispatch_threadgroups(en, (B + 31u) / 32u, H, 1u, 256u, 1u, 1u);
+                rt.encoder_memory_barrier(en);
+            }
+            pp = {H, HKV, HD, base_pos, B, swa, 0u, 0u, 0u, 1.0f, 50.0f, 0u};
+            rt.encoder_set_pipeline(en, ptq_ounr);
+            rt.encoder_set_bytes(en, &pp, sizeof(pp), 0, cb);
+            rt.encoder_set_buffer(en, &bo, 0, 1); rt.encoder_set_buffer(en, &bout_new, 0, 2);
+            rt.encoder_dispatch_threadgroups(en, B, H, 1u, 128u, 1u, 1u);
+            rt.end_encoder(en);
+            rt.commit_and_wait(cb);
+
+            const float* pr = static_cast<const float*>(bout_ref.host_ptr);
+            const float* pn = static_cast<const float*>(bout_new.host_ptr);
+            double max_abs = 0.0; size_t worst = 0;
+            for (size_t i = 0; i < q.size(); ++i) {
+                double d = std::fabs(double(pr[i]) - double(pn[i]));
+                if (d > max_abs) { max_abs = d; worst = i; }
+            }
+            double cs_val = cosine_sim(pr, pn, q.size());
+            std::printf("[PARITY] %s: cos=%.8f maxAbs=%.6f (idx=%zu ref=%.5f new=%.5f) finite=%d\n",
+                        name, cs_val, max_abs, worst, pr[worst], pn[worst], all_finite(pn, q.size()) ? 1 : 0);
+            EXPECT_TRUE(all_finite(pn, q.size()) && cs_val >= 0.9999 && max_abs <= 0.02, name);
+
+            rt.free_buffer(bq); rt.free_buffer(bkc); rt.free_buffer(bvc); rt.free_buffer(bkv); rt.free_buffer(bvv);
+            rt.free_buffer(bk_in); rt.free_buffer(bv_in); rt.free_buffer(bout_ref); rt.free_buffer(bout_new);
+            rt.free_buffer(bqr); rt.free_buffer(bqj); rt.free_buffer(bkm); rt.free_buffer(bkj); rt.free_buffer(bvr);
+            rt.free_buffer(bm); rt.free_buffer(bl); rt.free_buffer(bo);
+        };
+
+        run_tq_case("tq3_flash_swa_d256_b230",    16, 8, 256,   0, 230, 1024, true,  512);
+        run_tq_case("tq3_flash_global_d512_mc",   16, 2, 512, 160,  70,    0, false,  64);
+        run_tq_case("tq3_flash_swa_wrap_d256",    16, 8, 256, 980, 100, 1024, true,  512);
+
+        rt.destroy_pipeline(ptq_enc); rt.destroy_pipeline(ptq_sk); rt.destroy_pipeline(ptq_qrot);
+        rt.destroy_pipeline(ptq_dec); rt.destroy_pipeline(ptq_ounr); rt.destroy_pipeline(ptq_f256); rt.destroy_pipeline(ptq_f512);
+
+        // 2. gemma4_moe_gemm_q4_0_grouped_m32n64 vs gemma4_moe_gemv_q4_0_grouped
+        auto pmg_grp  = rt.create_pipeline("gemma4_moe_group_experts",          "gemma4_moe", {}, &err);
+        auto pmg_gemv = rt.create_pipeline("gemma4_moe_gemv_q4_0_grouped",      "gemma4_moe", {}, &err);
+        auto pmg_gemm = rt.create_pipeline("gemma4_moe_gemm_q4_0_grouped_m32n64","gemma4_moe", {}, &err);
+        EXPECT_TRUE(pmg_grp.valid() && pmg_gemv.valid() && pmg_gemm.valid(), "MoE Q4_0 grouped GEMM compiled");
+        {
+            const uint32_t K = 128, N = 192, B = 160, TK = 2, NE = 8, max_pe = B;
+            const uint32_t nb32 = K / 32;
+            const size_t exp_u16 = size_t(N) * nb32 * 9;
+            std::vector<uint16_t> W(size_t(NE) * exp_u16);
+            for (size_t e = 0; e < NE; ++e) {
+                for (size_t r = 0; r < N; ++r) {
+                    for (size_t b = 0; b < nb32; ++b) {
+                        uint16_t* blk = &W[e * exp_u16 + (r * nb32 + b) * 9];
+                        // scale = 0.0625f in half = 0x2C00
+                        blk[0] = 0x2C00u;
+                        for (int j = 1; j < 9; ++j) blk[j] = uint16_t(((e * 131 + r * 37 + b * 17 + j * 53) & 0xFFFF));
+                    }
+                }
+            }
+            std::vector<float> X(B * K);
+            for (size_t i = 0; i < X.size(); ++i) X[i] = 0.4f * std::sin(float(i * 7 + 3) * 0.05f);
+            std::vector<uint32_t> T(B * TK);
+            for (uint32_t b = 0; b < B; ++b) {
+                // Force expert 0 to have cnt > 32, expert 7 to have cnt == 0!
+                T[b * 2 + 0] = (b < 45) ? 0u : ((b % 6u) + 1u);
+                T[b * 2 + 1] = ((b + 2u) % 6u) + 1u;
+            }
+            auto bw = rt.alloc_buffer(W.size() * 2); std::memcpy(bw.host_ptr, W.data(), W.size() * 2);
+            auto bx = rt.alloc_buffer(X.size() * 4); std::memcpy(bx.host_ptr, X.data(), X.size() * 4);
+            auto bt = rt.alloc_buffer(T.size() * 4); std::memcpy(bt.host_ptr, T.data(), T.size() * 4);
+            auto bc = rt.alloc_buffer(NE * 4);
+            auto bs = rt.alloc_buffer(NE * max_pe * 4);
+            auto by_ref = rt.alloc_buffer(B * TK * N * 4); std::memset(by_ref.host_ptr, 0, by_ref.size);
+            auto by_new = rt.alloc_buffer(B * TK * N * 4); std::memset(by_new.host_ptr, 0, by_new.size);
+
+            struct { uint32_t K, N, batch, top_k, exp_stride_elems, x_per_slot, n_experts, max_per_exp; }
+                pc{K, N, B, TK, uint32_t(exp_u16), 0u, NE, max_pe};
+            void* cb = rt.begin_step_command_buffer();
+            void* en = rt.begin_compute_encoder(cb);
+            rt.encoder_set_pipeline(en, pmg_grp);
+            rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(en, &bt, 0, 1); rt.encoder_set_buffer(en, &bc, 0, 2); rt.encoder_set_buffer(en, &bs, 0, 3);
+            rt.encoder_dispatch_threads(en, NE, 1u, 1u, 128u, 1u, 1u);
+            rt.encoder_memory_barrier(en);
+            rt.encoder_set_pipeline(en, pmg_gemv);
+            rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(en, &bw, 0, 1); rt.encoder_set_buffer(en, &bx, 0, 2);
+            rt.encoder_set_buffer(en, &bc, 0, 3); rt.encoder_set_buffer(en, &bs, 0, 4); rt.encoder_set_buffer(en, &by_ref, 0, 5);
+            rt.encoder_dispatch_threadgroups(en, (N + 15u) / 16u, NE, 1u, 128u, 1u, 1u);
+            rt.encoder_set_pipeline(en, pmg_gemm);
+            rt.encoder_set_bytes(en, &pc, sizeof(pc), 0, cb);
+            rt.encoder_set_buffer(en, &bw, 0, 1); rt.encoder_set_buffer(en, &bx, 0, 2);
+            rt.encoder_set_buffer(en, &bc, 0, 3); rt.encoder_set_buffer(en, &bs, 0, 4); rt.encoder_set_buffer(en, &by_new, 0, 5);
+            rt.encoder_dispatch_threadgroups(en, (N + 63u) / 64u, NE, 1u, 128u, 1u, 1u);
+            rt.end_encoder(en);
+            rt.commit_and_wait(cb);
+
+            const float* pr = static_cast<const float*>(by_ref.host_ptr);
+            const float* pn = static_cast<const float*>(by_new.host_ptr);
+            const size_t elems = size_t(B) * TK * N;
+            double max_abs = 0.0; size_t worst = 0;
+            for (size_t i = 0; i < elems; ++i) {
+                double d = std::fabs(double(pr[i]) - double(pn[i]));
+                if (d > max_abs) { max_abs = d; worst = i; }
+            }
+            double cs_val = cosine_sim(pr, pn, elems);
+            std::printf("[PARITY] moe_q4_0_gemm_grouped_m32n64: cos=%.8f maxAbs=%.6f (idx=%zu ref=%.5f new=%.5f) finite=%d\n",
+                        cs_val, max_abs, worst, pr[worst], pn[worst], all_finite(pn, elems) ? 1 : 0);
+            EXPECT_TRUE(all_finite(pn, elems) && cs_val >= 0.99999 && max_abs <= 0.01, "MoE Q4_0 GEMM parity");
+            rt.free_buffer(bw); rt.free_buffer(bx); rt.free_buffer(bt); rt.free_buffer(bc); rt.free_buffer(bs);
+            rt.free_buffer(by_ref); rt.free_buffer(by_new);
+        }
+        rt.destroy_pipeline(pmg_grp); rt.destroy_pipeline(pmg_gemv); rt.destroy_pipeline(pmg_gemm);
+    }
+
     rt.destroy();
     if (g_failures == 0) {
         std::printf("[PASS] test_metal_runtime all checks passed!\n");

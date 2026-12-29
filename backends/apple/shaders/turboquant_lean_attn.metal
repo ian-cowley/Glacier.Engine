@@ -17,6 +17,10 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <metal_atomic>
+#ifdef STRIX_METAL_HAS_TENSOR
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 struct LeanAttnParams {
@@ -1262,3 +1266,391 @@ kernel void turboquant_attn_score_bias_probe(
         }
     }
 }
+
+// ============================================================================
+// 7. Batched Metal 4 Tensor-Ops 3-Bit TurboQuant Prefill Pipeline
+//    Reuses decoded K_mse, K_qjl, V_rot across ALL (Q tokens x GQA heads) via
+//    mpp::tensor_ops::matmul2d while preserving EXACT 2-bit Beta Lloyd-Max +
+//    1-bit QJL residual correction + 3-bit rotated V math (single Pi^T FWHT).
+//    Threadgroup memory audit:
+//      - turboquant_q_rotate:          4,096 B ( 4.0 KiB <= 16 KiB)
+//      - turboquant_kv_decode_half:        0 B
+//      - turboquant_flash_attn_tensor: 12,420 B (12.1 KiB <= 16 KiB, 2x occupancy!)
+//      - turboquant_o_unrotate:        2,048 B ( 2.0 KiB <= 16 KiB)
+// ============================================================================
+struct TurboQuantPrefillParams {
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;       // 64, 128, 256, or 512
+    uint  base_pos;
+    uint  batch;
+    uint  sliding_window; // 0 = global linear KV, >0 = SWA ring capacity
+    uint  chunk_start;    // logical start position of decoded K/V chunk
+    uint  chunk_len;      // valid decoded positions in chunk
+    uint  flags;          // bit0: is_staged_swa, bit1: is_first_chunk, bit2: is_last_chunk
+    float attn_scale;     // 1.0f for Gemma 4
+    float softcap;        // >0 = logit softcap, 0 = disabled
+    uint  _pad;
+};
+
+constant uint kTqQRotTgBytes  = 2u * 512u * sizeof(float);
+constant uint kTqOUnrotTgBytes = 512u * sizeof(float);
+static_assert(kTqQRotTgBytes   == 4096u && kTqQRotTgBytes   <= 16384u, "turboquant_q_rotate TG cap");
+static_assert(kTqOUnrotTgBytes == 2048u && kTqOUnrotTgBytes <= 16384u, "turboquant_o_unrotate TG cap");
+
+kernel void turboquant_q_rotate(
+    constant TurboQuantPrefillParams& pc [[buffer(0)]],
+    const device float* Q_in             [[buffer(1)]], // [batch, n_heads, head_dim]
+    device half*        Q_rot_out        [[buffer(2)]], // [batch, n_heads, head_dim]
+    device half*        Q_qjl_out        [[buffer(3)]], // [batch, n_heads, head_dim]
+    uint3 tgid                           [[threadgroup_position_in_grid]],
+    uint  t                              [[thread_index_in_threadgroup]])
+{
+    threadgroup float sQrot[512];
+    threadgroup float sQqjl[512];
+
+    const uint tok = tgid.x;
+    const uint qh  = tgid.y;
+    if (tok >= pc.batch || qh >= pc.n_heads) return;
+
+    const uint  hd    = pc.head_dim;
+    const ulong qBase = ulong(tok * pc.n_heads + qh) * ulong(hd);
+
+    for (uint d = t; d < hd; d += 128u) {
+        sQrot[d] = (Q_in[qBase + d] * pc.attn_scale) * tq_rademacher(d, kSeedPi);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized(sQrot, hd, t);
+
+    for (uint d = t; d < hd; d += 128u) {
+        float qr = sQrot[d];
+        Q_rot_out[qBase + d] = half(qr);
+        sQqjl[d] = qr * tq_rademacher(d, kSeedQjl);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized(sQqjl, hd, t);
+
+    for (uint d = t; d < hd; d += 128u) {
+        Q_qjl_out[qBase + d] = half(sQqjl[d]);
+    }
+}
+
+kernel void turboquant_kv_decode_half(
+    constant TurboQuantPrefillParams& pc [[buffer(0)]],
+    const device uint* K_cache           [[buffer(1)]],
+    const device uint* V_cache           [[buffer(2)]],
+    const device uint* K_verify          [[buffer(3)]],
+    const device uint* V_verify          [[buffer(4)]],
+    device half*       K_mse_out         [[buffer(5)]], // [chunk_len, n_kv_heads, head_dim]
+    device half*       K_qjl_out         [[buffer(6)]], // [chunk_len, n_kv_heads, head_dim]
+    device half*       V_rot_out         [[buffer(7)]], // [chunk_len, n_kv_heads, head_dim]
+    uint3 tgid                           [[threadgroup_position_in_grid]],
+    uint  t                              [[thread_index_in_threadgroup]])
+{
+    const uint i   = tgid.x;
+    const uint kvh = tgid.y;
+    if (i >= pc.chunk_len || kvh >= pc.n_kv_heads) return;
+
+    const uint  hd          = pc.head_dim;
+    const uint  blocks32    = hd >> 5u;
+    const uint  nMseWords   = hd >> 4u;
+    const uint  slotWords   = 1u + 3u * blocks32;
+    const uint  rowWords    = pc.n_kv_heads * slotWords;
+    const bool  isStagedSwa = (pc.flags & 1u) != 0u;
+    const uint  p           = pc.chunk_start + i;
+    const bool  fromVer     = isStagedSwa && (p >= pc.base_pos);
+    const uint  slot        = fromVer ? (p - pc.base_pos) : ((pc.sliding_window > 0u) ? (p % pc.sliding_window) : p);
+    const ulong srcOff      = ulong(slot) * ulong(rowWords) + ulong(kvh * slotWords);
+    const device uint* kp   = (fromVer ? K_verify : K_cache) + srcOff;
+    const device uint* vp   = (fromVer ? V_verify : V_cache) + srcOff;
+
+    const half2 kn       = as_type<half2>(kp[0]);
+    const float kNorm    = float(kn.x);
+    const float rNorm    = float(kn.y);
+    const float vNorm    = float(as_type<half2>(vp[0]).x);
+    const float invSqrtD = rsqrt(float(hd));
+    const float qjlScale = sqrt(1.5707963268f / float(hd));
+    const float qjlCoeff = kNorm * qjlScale * rNorm;
+
+    const float c2_lo = tq_beta2_centroid(hd, 2u, invSqrtD);
+    const float c2_hi = tq_beta2_centroid(hd, 3u, invSqrtD);
+    const float v0    = tq_beta3_centroid(hd, 4u, invSqrtD);
+    const float v1    = tq_beta3_centroid(hd, 5u, invSqrtD);
+    const float v2    = tq_beta3_centroid(hd, 6u, invSqrtD);
+    const float v3    = tq_beta3_centroid(hd, 7u, invSqrtD);
+
+    const ulong dstOff = ulong(i * pc.n_kv_heads + kvh) * ulong(hd);
+    const uint  lane   = t & 31u;
+    const uint  sg     = t >> 5u;
+
+    for (uint b = sg; b < blocks32; b += 4u) {
+        uint d    = (b << 5u) + lane;
+        uint wMse = kp[1u + (b << 1u) + (lane >> 4u)];
+        uint q2   = (wMse >> ((lane & 15u) << 1u)) & 3u;
+        K_mse_out[dstOff + d] = half(kNorm * tq_decode2_branchless(q2, c2_lo, c2_hi));
+
+        uint wQjl = kp[1u + nMseWords + b];
+        float sgn = ((wQjl >> lane) & 1u) ? 1.0f : -1.0f;
+        K_qjl_out[dstOff + d] = half(qjlCoeff * sgn);
+
+        uint b0 = vp[1u + b * 3u + 0u];
+        uint b1 = vp[1u + b * 3u + 1u];
+        uint b2 = vp[1u + b * 3u + 2u];
+        V_rot_out[dstOff + d] = half(vNorm * tq_decode3_branchless(b0, b1, b2, lane, v0, v1, v2, v3));
+    }
+}
+
+kernel void turboquant_o_unrotate(
+    constant TurboQuantPrefillParams& pc [[buffer(0)]],
+    const device float* O_rot_in         [[buffer(1)]], // [batch, n_heads, head_dim] (normalized)
+    device float*       Out              [[buffer(2)]], // [batch, n_heads, head_dim]
+    uint3 tgid                           [[threadgroup_position_in_grid]],
+    uint  t                              [[thread_index_in_threadgroup]])
+{
+    threadgroup float sRot[512];
+    const uint tok = tgid.x;
+    const uint qh  = tgid.y;
+    if (tok >= pc.batch || qh >= pc.n_heads) return;
+
+    const uint  hd    = pc.head_dim;
+    const ulong qBase = ulong(tok * pc.n_heads + qh) * ulong(hd);
+    for (uint d = t; d < hd; d += 128u) {
+        sRot[d] = O_rot_in[qBase + d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized(sRot, hd, t);
+    for (uint d = t; d < hd; d += 128u) {
+        Out[qBase + d] = sRot[d] * tq_rademacher(d, kSeedPi);
+    }
+}
+
+#ifdef STRIX_METAL_HAS_TENSOR
+template<short DK, short Q = 32, short C = 64, short NSG = 8>
+kernel void turboquant_flash_attn_tensor(
+    constant TurboQuantPrefillParams& pc [[buffer(0)]],
+    const device half*  Q_rot            [[buffer(1)]], // [batch, n_heads, DK]
+    const device half*  Q_qjl            [[buffer(2)]], // [batch, n_heads, DK]
+    const device half*  K_mse            [[buffer(3)]], // [chunk_len, n_kv_heads, DK]
+    const device half*  K_qjl            [[buffer(4)]], // [chunk_len, n_kv_heads, DK]
+    const device half*  V_rot            [[buffer(5)]], // [chunk_len, n_kv_heads, DK]
+    device float*       M_buf            [[buffer(6)]], // [batch, n_heads]
+    device float*       L_buf            [[buffer(7)]], // [batch, n_heads]
+    device float*       O_rot_buf        [[buffer(8)]], // [batch, n_heads, DK]
+    uint3  tgid                          [[threadgroup_position_in_grid]],
+    ushort t                             [[thread_index_in_threadgroup]],
+    ushort sg                            [[simdgroup_index_in_threadgroup]],
+    ushort lane                          [[thread_index_in_simdgroup]])
+{
+    constexpr short NW = 32;
+    constexpr short NQ = Q / NSG;
+    constexpr short NC = C / NW;
+    static_assert((uint(Q) * uint(C) * sizeof(float) +
+                   uint(Q) * uint(C) * sizeof(half) +
+                   uint(Q) * sizeof(float) + sizeof(int)) <= 16384u,
+                  "turboquant_flash_attn_tensor exceeds 16 KiB 2x-occupancy TG target");
+
+    threadgroup float ss[Q * C]; // 8,192 B
+    threadgroup half  sp[Q * C]; // 4,096 B
+    threadgroup float sr[Q];     //   128 B
+    threadgroup int   sf[1];     //     4 B
+
+    const uint q0 = tgid.x * uint(Q);
+    const uint qh = tgid.y;
+    if (q0 >= pc.batch || qh >= pc.n_heads) return;
+
+    const int  tileQ    = int(min(uint(Q), pc.batch - q0));
+    const uint groupSz  = max(1u, pc.n_heads / pc.n_kv_heads);
+    const uint kvh      = qh / groupSz;
+    const uint qStride  = pc.n_heads * uint(DK);
+    const uint kvStride = pc.n_kv_heads * uint(DK);
+    const uint kvhOff   = kvh * uint(DK);
+    const uint swa      = pc.sliding_window;
+    const bool isFirst  = (pc.flags & 2u) != 0u;
+    const bool isLast   = (pc.flags & 4u) != 0u;
+
+    const ulong qOff = ulong(q0 * pc.n_heads + qh) * ulong(DK);
+    device half* Qr = (device half*)Q_rot + qOff;
+    device half* Qj = (device half*)Q_qjl + qOff;
+    device half* Km = (device half*)K_mse + ulong(kvhOff);
+    device half* Kj = (device half*)K_qjl + ulong(kvhOff);
+    device half* Vr = (device half*)V_rot + ulong(kvhOff);
+
+    auto tq_rot = tensor(Qr, dextents<int32_t, 2>(DK, tileQ), array<int, 2>({1, int(qStride)}));
+    auto tq_qjl = tensor(Qj, dextents<int32_t, 2>(DK, tileQ), array<int, 2>({1, int(qStride)}));
+    auto ts     = tensor(ss, dextents<int32_t, 2>(C, Q));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            Q, C, DK, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<NSG>> mm_qk;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            Q, DK, static_cast<int>(dynamic_extent), false, false, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<NSG>> mm_pv;
+
+    auto tk_proto = tensor(Km, dextents<int32_t, 2>(DK, C), array<int, 2>({1, int(kvStride)}));
+    auto cS = mm_qk.template get_destination_cooperative_tensor<decltype(tq_rot), decltype(tk_proto), float>();
+
+    auto tp_proto = tensor(sp, dextents<int32_t, 2>(C, Q), array<int, 2>({1, C}));
+    auto tv_proto = tensor(Vr, dextents<int32_t, 2>(DK, C), array<int, 2>({1, int(kvStride)}));
+    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp_proto), decltype(tv_proto), float>();
+
+    float M[NQ];
+    float S[NQ];
+    if (isFirst) {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            M[jj] = -1e30f;
+            S[jj] = 0.0f;
+        }
+        #pragma unroll
+        for (short i = 0; i < co.get_capacity(); ++i) {
+            if (co.is_valid_element(i)) co[i] = 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const uint qi = q0 + uint(jj * NSG + short(sg));
+            if (qi < pc.batch) {
+                const ulong mlIdx = ulong(qi) * ulong(pc.n_heads) + ulong(qh);
+                M[jj] = M_buf[mlIdx];
+                S[jj] = L_buf[mlIdx];
+            } else {
+                M[jj] = -1e30f;
+                S[jj] = 0.0f;
+            }
+        }
+        auto tO_in = tensor(O_rot_buf + qOff, dextents<int32_t, 2>(DK, tileQ), array<int, 2>({1, int(qStride)}));
+        co.load(tO_in);
+    }
+    if (t == 0u) sf[0] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint qLastIdx = min(q0 + uint(Q), pc.batch) - 1u;
+    const uint qLastPos = pc.base_pos + qLastIdx;
+    int iter_id = 0;
+
+    for (uint off = 0u; off < pc.chunk_len; off += uint(C)) {
+        const uint kv0 = pc.chunk_start + off;
+        if (kv0 > qLastPos) break;
+        const uint validC = min(uint(C), pc.chunk_len - off);
+        iter_id++;
+
+        // 1a. Exact rotated Q_rot * K_mse^T + Q_qjl * K_qjl^T -> ss[Q, C]
+        #pragma unroll
+        for (short i = 0; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) cS[i] = 0.0f;
+        }
+        {
+            auto tk_m = tensor(Km + ulong(off) * ulong(kvStride),
+                               dextents<int32_t, 2>(DK, int(validC)),
+                               array<int, 2>({1, int(kvStride)}));
+            auto tk_j = tensor(Kj + ulong(off) * ulong(kvStride),
+                               dextents<int32_t, 2>(DK, int(validC)),
+                               array<int, 2>({1, int(kvStride)}));
+            mm_qk.run(tq_rot, tk_m, cS);
+            mm_qk.run(tq_qjl, tk_j, cS);
+            cS.store(ts);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 1b. Causal + SWA masked online softmax with lazy rescaling (+8.0f fits half!)
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const short j      = jj * NSG + short(sg);
+            const uint  qi     = q0 + uint(j);
+            const uint  qPos   = pc.base_pos + qi;
+            const uint  winMin = (swa > 0u && (qPos + 1u) > swa) ? ((qPos + 1u) - swa) : 0u;
+
+            float s[NC];
+            bool  v[NC];
+            float rowMax = -1e30f;
+            #pragma unroll
+            for (short ii = 0; ii < NC; ++ii) {
+                const uint col = uint(ii * NW) + uint(lane);
+                const uint p   = kv0 + col;
+                const bool valid = (col < validC) && (qi < pc.batch) && (p <= qPos) && (p >= winMin);
+                v[ii] = valid;
+                const float val = valid ? lean_apply_softcap(ss[j * C + int(col)], pc.softcap) : -1e30f;
+                s[ii] = val;
+                rowMax = max(rowMax, val);
+            }
+            rowMax = simd_max(rowMax);
+
+            float ms = 1.0f;
+            if (rowMax > -1e29f && rowMax > M[jj] + 8.0f) {
+                ms    = (M[jj] > -1e29f) ? exp(M[jj] - rowMax) : 0.0f;
+                M[jj] = rowMax;
+                if (lane == 0u) sf[0] = iter_id;
+            }
+
+            float sum = 0.0f;
+            #pragma unroll
+            for (short ii = 0; ii < NC; ++ii) {
+                const uint col = uint(ii * NW) + uint(lane);
+                const half pval = (v[ii] && M[jj] > -1e29f) ? half(exp(s[ii] - M[jj])) : half(0.0h);
+                sp[j * C + int(col)] = pval;
+                sum += float(pval);
+            }
+            S[jj] = S[jj] * ms + simd_sum(sum);
+            if (lane == 0u) sr[j] = ms;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 1c. Lazy O_acc rescale + P[Q, validC] * V_rot[validC, DK] -> co
+        if (sf[0] == iter_id) {
+            #pragma unroll
+            for (short i = 0; i < co.get_capacity(); ++i) {
+                if (co.is_valid_element(i)) {
+                    co[i] *= sr[co.get_multidimensional_index(i)[1]];
+                }
+            }
+        }
+        {
+            auto tp_v = tensor(sp, dextents<int32_t, 2>(int(validC), Q), array<int, 2>({1, C}));
+            auto tv   = tensor(Vr + ulong(off) * ulong(kvStride),
+                               dextents<int32_t, 2>(DK, int(validC)),
+                               array<int, 2>({1, int(kvStride)}));
+            mm_pv.run(tp_v, tv, co);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (isLast) {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const short j = jj * NSG + short(sg);
+            if (lane == 0u) sr[j] = (S[jj] > 0.0f) ? (1.0f / S[jj]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (short i = 0; i < co.get_capacity(); ++i) {
+            if (co.is_valid_element(i)) {
+                co[i] *= sr[co.get_multidimensional_index(i)[1]];
+            }
+        }
+    } else {
+        #pragma unroll
+        for (short jj = 0; jj < NQ; ++jj) {
+            const uint qi = q0 + uint(jj * NSG + short(sg));
+            if (lane == 0u && qi < pc.batch) {
+                const ulong mlIdx = ulong(qi) * ulong(pc.n_heads) + ulong(qh);
+                M_buf[mlIdx] = M[jj];
+                L_buf[mlIdx] = S[jj];
+            }
+        }
+    }
+
+    auto tO_out = tensor(O_rot_buf + qOff, dextents<int32_t, 2>(DK, tileQ), array<int, 2>({1, int(qStride)}));
+    co.store(tO_out);
+}
+
+typedef decltype(turboquant_flash_attn_tensor<256, 32>) turboquant_flash_attn_tensor_t;
+template [[host_name("turboquant_flash_attn_tensor_d64")]]  kernel turboquant_flash_attn_tensor_t turboquant_flash_attn_tensor<64,  32>;
+template [[host_name("turboquant_flash_attn_tensor_d128")]] kernel turboquant_flash_attn_tensor_t turboquant_flash_attn_tensor<128, 32>;
+template [[host_name("turboquant_flash_attn_tensor_d256")]] kernel turboquant_flash_attn_tensor_t turboquant_flash_attn_tensor<256, 32>;
+template [[host_name("turboquant_flash_attn_tensor_d512")]] kernel turboquant_flash_attn_tensor_t turboquant_flash_attn_tensor<512, 32>;
+#endif
