@@ -504,6 +504,7 @@ struct VkKernelDispatch::Impl {
     VkComputePipeline htq2_eora_proj_a;
     VkComputePipeline htq2_eora_swiglu;
     VkComputePipeline htq2_eora_down;
+    std::unordered_map<uint32_t, VkComputePipeline> htq2_eora_pipes; // keyed by (cold_fmt << 4) | mode
     uint32_t          htq2_rows_per_wg = 4u;
 
     bool load_pipe(VkComputePipeline& dst, const char* name, uint32_t pc_bytes,
@@ -634,15 +635,37 @@ struct VkKernelDispatch::Impl {
     };
     static_assert(sizeof(PcMoeDualPrecGrouped) == 120, "PcMoeDualPrecGrouped must match GLSL std430 layout (120 B)");
 
-    const VkComputePipeline& get_moe_dual_prec_grp(uint32_t qg, uint32_t qu, uint32_t qd, uint32_t mode) {
+    const VkComputePipeline& get_htq2_eora_pipe(uint32_t mode, uint32_t cold_fmt = 0u) {
+        if (cold_fmt == 0u) {
+            if (mode == 0u) return htq2_eora_proj_a;
+            if (mode == 1u) return htq2_eora_swiglu;
+            if (mode == 2u) return htq2_eora_down;
+        }
         std::lock_guard<std::mutex> lk(pipe_cache_mu);
-        const uint32_t key = (mode << 12) | (qd << 8) | (qu << 4) | qg;
+        const uint32_t key = (cold_fmt << 4) | mode;
+        auto it = htq2_eora_pipes.find(key);
+        if (it != htq2_eora_pipes.end()) return it->second;
+        VkComputePipeline p;
+        std::string err;
+        if (!load_pipe(p, "htq2_eora_moe", sizeof(PcHtq2EoraMoe), 32u,
+                       {{0, mode}, {1, cold_fmt}}, &err) ||
+            p.pipeline == VK_NULL_HANDLE) {
+            static const VkComputePipeline kNull{};
+            return kNull;
+        }
+        auto [ins, _] = htq2_eora_pipes.emplace(key, std::move(p));
+        return ins->second;
+    }
+
+    const VkComputePipeline& get_moe_dual_prec_grp(uint32_t qg, uint32_t qu, uint32_t qd, uint32_t mode, uint32_t cold_fmt = 0u) {
+        std::lock_guard<std::mutex> lk(pipe_cache_mu);
+        const uint32_t key = (cold_fmt << 16) | (mode << 12) | (qd << 8) | (qu << 4) | qg;
         auto it = moe_dual_prec_grp_pipes.find(key);
         if (it != moe_dual_prec_grp_pipes.end()) return it->second;
         VkComputePipeline p;
         std::string err;
         if (!load_pipe(p, "moe_dual_prec_grouped", sizeof(PcMoeDualPrecGrouped), sg32,
-                       {{0, qg}, {1, qu}, {2, qd}, {3, mode}}, &err) ||
+                       {{0, qg}, {1, qu}, {2, qd}, {3, mode}, {4, cold_fmt}}, &err) ||
             p.pipeline == VK_NULL_HANDLE) {
             static const VkComputePipeline kNull{};
             return kNull;
@@ -651,15 +674,15 @@ struct VkKernelDispatch::Impl {
         return ins->second;
     }
 
-    const VkComputePipeline& get_moe_dual_prec(uint32_t qg, uint32_t qu, uint32_t qd, uint32_t qshd, uint32_t mode) {
+    const VkComputePipeline& get_moe_dual_prec(uint32_t qg, uint32_t qu, uint32_t qd, uint32_t qshd, uint32_t mode, uint32_t cold_fmt = 0u) {
         std::lock_guard<std::mutex> lk(pipe_cache_mu);
-        const uint32_t key = (mode << 16) | (qshd << 12) | (qd << 8) | (qu << 4) | qg;
+        const uint32_t key = (cold_fmt << 20) | (mode << 16) | (qshd << 12) | (qd << 8) | (qu << 4) | qg;
         auto it = moe_dual_prec_pipes.find(key);
         if (it != moe_dual_prec_pipes.end()) return it->second;
         VkComputePipeline p;
         std::string err;
         if (!load_pipe(p, "moe_dual_prec_direct", sizeof(PcMoeDualPrecDirect), sg32,
-                       {{0, qg}, {1, qu}, {2, qd}, {3, qshd}, {4, mode}}, &err) ||
+                       {{0, qg}, {1, qu}, {2, qd}, {3, qshd}, {4, mode}, {5, cold_fmt}}, &err) ||
             p.pipeline == VK_NULL_HANDLE) {
             static const VkComputePipeline kNull{};
             return kNull;
@@ -738,6 +761,8 @@ struct VkKernelDispatch::Impl {
         d(flatquant_kronecker); d(htq2_moe_swiglu); d(htq2_moe_swiglu_dp4a);
         d(htq2_moe_down); d(htq2_moe_down_dp4a); d(htq2_moe_combine);
         d(htq2_eora_proj_a); d(htq2_eora_swiglu); d(htq2_eora_down);
+        for (auto& kv : htq2_eora_pipes) d(kv.second);
+        htq2_eora_pipes.clear();
     }
 };
 
@@ -2320,9 +2345,10 @@ bool VkKernelDispatch::supports_dual_prec_direct(const Qwen4Config& cfg,
         const uint32_t qu  = ggml_to_qtype(lw.ffn_up_exps.type);
         const uint32_t qd  = ggml_to_qtype(lw.ffn_down_exps.type);
         const uint32_t qsd = ggml_to_qtype(lw.ffn_down_shexp.type);
+        const uint32_t cold_fmt = (lw.strixe2_htq3_down ? 1u : 0u) | (lw.strixe2_milo_q4_eora16_gu ? 2u : 0u);
         if (qg > 2u || qu > 2u || qd > 2u) return false;
-        if (!impl_->get_moe_dual_prec(qg, qu, qd, qsd, 0u).valid() ||
-            !impl_->get_moe_dual_prec(qg, qu, qd, qsd, 1u).valid()) {
+        if (!impl_->get_moe_dual_prec(qg, qu, qd, qsd, 0u, cold_fmt).valid() ||
+            !impl_->get_moe_dual_prec(qg, qu, qd, qsd, 1u, cold_fmt).valid()) {
             return false;
         }
     }
@@ -2345,8 +2371,9 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
     const uint32_t qsg  = ggml_to_qtype(lw.ffn_gate_shexp.type);
     const uint32_t qsu  = ggml_to_qtype(lw.ffn_up_shexp.type);
     const uint32_t qsd  = ggml_to_qtype(lw.ffn_down_shexp.type);
-    const auto& dp_pipe0 = impl_->get_moe_dual_prec(qg, qu, qd, qsd, 0u);
-    const auto& dp_pipe1 = impl_->get_moe_dual_prec(qg, qu, qd, qsd, 1u);
+    const uint32_t cold_fmt = (lw.strixe2_htq3_down ? 1u : 0u) | (lw.strixe2_milo_q4_eora16_gu ? 2u : 0u);
+    const auto& dp_pipe0 = impl_->get_moe_dual_prec(qg, qu, qd, qsd, 0u, cold_fmt);
+    const auto& dp_pipe1 = impl_->get_moe_dual_prec(qg, qu, qd, qsd, 1u, cold_fmt);
     if (!dp_pipe0.valid() || !dp_pipe1.valid()) return;
 
     const bool use_wmma_moe   = (batch >= 32u) && rt->caps().has_coop_matrix_f16;
@@ -2356,9 +2383,12 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
         D, F, SF, batch, qg, qu, qd, qsg, qsu, qsd);
     const bool sh_down_already = impl_->use_shared_overlap && (batch > 1u) && (use_wmma_moe || router_fused_q8);
     const bool inline_b1_sh = (batch == 1u) && (SF == F);
-    const bool use_inline_eora16 = lw.strixe2_inline_eora16 && lw.eora_a_in_bda != 0ul &&
-                                   lw.eora_a_down_bda != 0ul && sc.htq2_eora_z.valid() &&
-                                   impl_->htq2_eora_proj_a.valid();
+    const bool use_gu_eora16   = (lw.strixe2_inline_eora16 || lw.strixe2_milo_q4_eora16_gu) &&
+                                 lw.eora_a_in_bda != 0ul && sc.htq2_eora_z.valid() &&
+                                 impl_->htq2_eora_proj_a.valid();
+    const bool use_down_eora16 = lw.strixe2_inline_eora16 && (cold_fmt == 0u) &&
+                                 lw.eora_a_down_bda != 0ul && sc.htq2_eora_z.valid() &&
+                                 impl_->htq2_eora_proj_a.valid();
 
     impl_->invalidate_q8();
 
@@ -2373,7 +2403,7 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
         PcWht64Q8 pw{sc.mixed.bda, sc.htq2_x_q8.bda, x_blks, x_sc_off};
         rt->cmd_dispatch(cb, impl_->wht64_q8_64, &pw, sizeof(pw), (x_blks + 3u) / 4u, 1u, 1u);
     }
-    if (use_inline_eora16) {
+    if (use_gu_eora16) {
         PcHtq2EoraMoe pa{};
         pa.a_or_w_addr = lw.eora_a_in_bda;
         pa.x_addr      = sc.mixed.bda;
@@ -2401,8 +2431,8 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
     }
     const bool use_indirect_grp = (batch > 1u) && (topk == 8u) &&
                                   (qg <= 2u) && (qu <= 2u) && (qd <= 2u) &&
-                                  impl_->get_moe_dual_prec_grp(qg, qu, qd, 0u).valid() &&
-                                  impl_->get_moe_dual_prec_grp(qg, qu, qd, 1u).valid();
+                                  impl_->get_moe_dual_prec_grp(qg, qu, qd, 0u, cold_fmt).valid() &&
+                                  impl_->get_moe_dual_prec_grp(qg, qu, qd, 1u, cold_fmt).valid();
     if (use_indirect_grp) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                            VK_ACCESS_SHADER_WRITE_BIT,
@@ -2415,7 +2445,7 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
         rt->cmd_barrier_compute(cb);
     }
 
-    // 2. Dual-Precision Gate + Up + SwiGLU (+ Native Q8_1 / Cold HTQ2+EoRA16 FP32)
+    // 2. Dual-Precision Gate + Up + SwiGLU (+ Native Q8_1 / Cold HTQ2+EoRA16/MiLo FP32)
     if (use_indirect_grp) {
         VkKernelDispatch::Impl::PcMoeDualPrecGrouped pg{};
         pg.bda_table_addr    = lw.dual_prec_bda_table;
@@ -2430,12 +2460,12 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
         pg.aux0_addr         = sc.moe_act_q8_ds.bda;
         pg.htq2_x_addr       = sc.htq2_x_q8.bda;
         pg.htq2_mid_addr     = sc.htq2_mid.bda;
-        pg.eora_z_addr       = use_inline_eora16 ? sc.htq2_eora_z.bda : 0ul;
+        pg.eora_z_addr       = use_gu_eora16 ? sc.htq2_eora_z.bda : 0ul;
         pg.K                 = D;
         pg.N                 = F;
         pg.q8_sc_off         = x_sc_off;
         pg.slab_off0         = lw.slab_up_off;
-        rt->cmd_dispatch_indirect(cb, impl_->get_moe_dual_prec_grp(qg, qu, qd, 0u), &pg, sizeof(pg),
+        rt->cmd_dispatch_indirect(cb, impl_->get_moe_dual_prec_grp(qg, qu, qd, 0u, cold_fmt), &pg, sizeof(pg),
                                   sc.moe_indirect_cmd.buffer, sc.moe_indirect_cmd.offset + 0u);
     } else {
         VkKernelDispatch::Impl::PcMoeDualPrecDirect p0{};
@@ -2448,7 +2478,7 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
         p0.out_addr       = sc.moe_act_q8_q.bda;
         p0.aux0_addr      = sc.moe_act_q8_ds.bda;
         p0.aux1_addr      = sc.htq2_mid.bda;
-        p0.aux2_addr      = use_inline_eora16 ? sc.htq2_eora_z.bda : 0ul;
+        p0.aux2_addr      = use_gu_eora16 ? sc.htq2_eora_z.bda : 0ul;
         p0.K              = D;
         p0.N              = F;
         p0.B              = batch;
@@ -2462,14 +2492,14 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
     }
     rt->cmd_barrier_compute(cb);
 
-    // 3. WHT64+Q8_64(htq2_mid) + Z_mid = A_down @ htq2_mid (+ shared down if B>1 and not already done) in parallel!
+    // 3. WHT64+Q8_64(htq2_mid) + optional Z_mid = A_down @ htq2_mid (SKIPPED for HTQ3-down / MiLo!)
     const uint32_t m_sc_off = (total_pairs * F + 255u) & ~255u;
     {
         const uint32_t m_blks = (total_pairs * F) / 64u;
         PcWht64Q8 pw{sc.htq2_mid.bda, sc.htq2_x_q8.bda, m_blks, m_sc_off};
         rt->cmd_dispatch(cb, impl_->wht64_q8_64, &pw, sizeof(pw), (m_blks + 3u) / 4u, 1u, 1u);
     }
-    if (use_inline_eora16) {
+    if (use_down_eora16) {
         PcHtq2EoraMoe pa{};
         pa.a_or_w_addr = lw.eora_a_down_bda;
         pa.x_addr      = sc.htq2_mid.bda;
@@ -2496,12 +2526,12 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
         pg.xds_addr          = sc.moe_act_q8_ds.bda;
         pg.out_addr          = sc.moe_down.bda;
         pg.htq2_x_addr       = sc.htq2_x_q8.bda;
-        pg.eora_z_addr       = use_inline_eora16 ? sc.htq2_eora_z.bda : 0ul;
+        pg.eora_z_addr       = use_down_eora16 ? sc.htq2_eora_z.bda : 0ul;
         pg.K                 = F;
         pg.N                 = D;
         pg.q8_sc_off         = m_sc_off;
         pg.slab_off0         = lw.slab_down_off;
-        rt->cmd_dispatch_indirect(cb, impl_->get_moe_dual_prec_grp(qg, qu, qd, 1u), &pg, sizeof(pg),
+        rt->cmd_dispatch_indirect(cb, impl_->get_moe_dual_prec_grp(qg, qu, qd, 1u, cold_fmt), &pg, sizeof(pg),
                                   sc.moe_indirect_cmd.buffer, sc.moe_indirect_cmd.offset + 16u);
         rt->cmd_barrier_compute(cb);
         PcMoeDown pc{};
@@ -2526,7 +2556,7 @@ void VkKernelDispatch::cmd_moe_dual_prec_direct(VkCommandBuffer cb, const Qwen4L
         p1.out_addr       = sc.proj_out.bda;
         p1.aux0_addr      = lw.ffn_down_shexp.bda;
         p1.aux1_addr      = sc.htq2_x_q8.bda;
-        p1.aux2_addr      = use_inline_eora16 ? sc.htq2_eora_z.bda : 0ul;
+        p1.aux2_addr      = use_down_eora16 ? sc.htq2_eora_z.bda : 0ul;
         p1.sh_act_q_addr  = inline_b1_sh ? sc.sh_act_q8_q.bda : sc.sh_down.bda;
         p1.sh_act_ds_addr = inline_b1_sh ? sc.sh_act_q8_ds.bda : 0ul;
         p1.sh_gate_addr   = sc.shared_gate.bda;
@@ -2701,6 +2731,15 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
                                impl_->htq2_moe_down_dp4a.valid() &&
                                sc.htq2_x_q8.valid() &&
                                ((D & 63u) == 0u) && ((F & 63u) == 0u);
+    const uint32_t cold_fmt = (lw.strixe2_htq3_down ? 1u : 0u) | (lw.strixe2_milo_q4_eora16_gu ? 2u : 0u);
+    const auto& eora_swiglu_pipe = impl_->get_htq2_eora_pipe(1u, cold_fmt);
+    const auto& eora_down_pipe   = impl_->get_htq2_eora_pipe(2u, cold_fmt);
+    const bool use_eora_fast_pipe = use_htq2_dp4a &&
+                                    impl_->htq2_eora_proj_a.valid() &&
+                                    eora_swiglu_pipe.valid() &&
+                                    eora_down_pipe.valid();
+    // Fail closed: never fall back to plain 2-bit htq2_moe_down on 3-bit HTQ3-down or MiLo Q4_0 slabs.
+    if (cold_fmt != 0u && !use_eora_fast_pipe) return;
     struct PcWht64Q8 { uint64_t src_addr; uint64_t dst_addr; uint32_t total_blocks; uint32_t sc_offset_bytes; };
 
     // 1. Prepare rotated activation buffer without mutating sc.mixed:
@@ -2740,19 +2779,18 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
         rt->cmd_barrier_compute(cb);
     }
 
-    const bool use_eora_fast_pipe = use_htq2_dp4a &&
-                                    impl_->htq2_eora_proj_a.valid() &&
-                                    impl_->htq2_eora_swiglu.valid() &&
-                                    impl_->htq2_eora_down.valid();
-    const bool use_inline_eora16 = use_eora_fast_pipe &&
-                                   lw.strixe2_inline_eora16 &&
-                                   lw.eora_a_in_bda != 0ul &&
-                                   lw.eora_a_down_bda != 0ul &&
-                                   sc.htq2_eora_z.valid();
-    const uint32_t eora_b_off = static_cast<uint32_t>(htq2_soa_expert_stride_bytes(D, F));
+    const bool use_gu_eora16 = use_eora_fast_pipe &&
+                               (lw.strixe2_inline_eora16 || lw.strixe2_milo_q4_eora16_gu) &&
+                               lw.eora_a_in_bda != 0ul &&
+                               sc.htq2_eora_z.valid();
+    const bool use_down_eora16 = use_eora_fast_pipe &&
+                                 lw.strixe2_inline_eora16 && (cold_fmt == 0u) &&
+                                 lw.eora_a_down_bda != 0ul &&
+                                 sc.htq2_eora_z.valid();
+    const uint32_t eora_b_off = static_cast<uint32_t>(strixe2_soa_base_stride_bytes(D, F, lw.strixe2_htq3_down));
 
     // 2. WHT-64 (+ fused Q8_64 when HTQ2-DP4A is active) on [batch, D],
-    //    overlapped with Shared-A projection Z_in = A_in @ x_orig when inline EoRA-16 is active!
+    //    overlapped with Shared-A projection Z_in = A_in @ x_orig when inline EoRA-16/MiLo is active!
     const uint32_t x_sc_off = (batch * D + 255u) & ~255u;
     if (use_htq2_dp4a) {
         const uint32_t x_blks = (batch * D) / 64u;
@@ -2761,7 +2799,7 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     } else {
         cmd_fwht(cb, sc.htq2_x_rot.bda, 64u, batch * D);
     }
-    if (use_inline_eora16) {
+    if (use_gu_eora16) {
         PcHtq2EoraMoe pa{};
         pa.a_or_w_addr = lw.eora_a_in_bda;
         pa.x_addr      = sc.mixed.bda;
@@ -2772,14 +2810,14 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     }
     rt->cmd_barrier_compute(cb);
 
-    // 3. Fused STRIXE2 SoA HTQ2 Gate + Up (+ optional Inline EoRA-16) + SwiGLU -> sc.htq2_mid [total_pairs, F]
+    // 3. Fused STRIXE2 SoA HTQ2 Gate + Up (+ optional Inline EoRA-16 / MiLo Q4_0) + SwiGLU -> sc.htq2_mid [total_pairs, F]
     const uint32_t rpw = std::max(1u, impl_->htq2_rows_per_wg);
     if (use_eora_fast_pipe) {
         PcHtq2EoraMoe pe{};
         pe.x_addr             = sc.htq2_x_q8.bda;
         pe.groups_addr        = sc.htq2_groups.bda;
         pe.out_addr           = sc.htq2_mid.bda;
-        pe.eora_z_addr        = use_inline_eora16 ? sc.htq2_eora_z.bda : 0ul;
+        pe.eora_z_addr        = use_gu_eora16 ? sc.htq2_eora_z.bda : 0ul;
         pe.expert_stride      = static_cast<uint64_t>(lw.strixe2_expert_stride);
         pe.K                  = D;
         pe.N                  = F;
@@ -2787,7 +2825,7 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
         pe.q8_sc_offset_bytes = x_sc_off;
         pe.swiglu_limit       = swiglu_limit;
         pe.eora_b_offset      = eora_b_off;
-        rt->cmd_dispatch(cb, impl_->htq2_eora_swiglu, &pe, sizeof(pe), (F + 3u) / 4u, num_groups, 1u);
+        rt->cmd_dispatch(cb, eora_swiglu_pipe, &pe, sizeof(pe), (F + 3u) / 4u, num_groups, 1u);
     } else {
         PcHtq2Swiglu ps{};
         ps.w_experts_addr     = 0ul;
@@ -2806,7 +2844,7 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     rt->cmd_barrier_compute(cb);
 
     // 4. WHT-64 (+ fused Q8_64 when HTQ2-DP4A is active) on sc.htq2_mid [total_pairs, F],
-    //    overlapped with Shared-A projection Z_mid = A_down @ mid when inline EoRA-16 is active!
+    //    overlapped with Shared-A projection Z_mid = A_down @ mid ONLY when legacy FP16 down EoRA is active!
     const uint32_t m_sc_off = (total_pairs * F + 255u) & ~255u;
     if (use_htq2_dp4a) {
         const uint32_t m_blks = (total_pairs * F) / 64u;
@@ -2815,7 +2853,7 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     } else {
         cmd_fwht(cb, sc.htq2_mid.bda, 64u, total_pairs * F);
     }
-    if (use_inline_eora16) {
+    if (use_down_eora16) {
         PcHtq2EoraMoe pa{};
         pa.a_or_w_addr = lw.eora_a_down_bda;
         pa.x_addr      = sc.htq2_mid.bda;
@@ -2829,13 +2867,13 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
     }
     rt->cmd_barrier_compute(cb);
 
-    // 5. Grouped STRIXE2 SoA HTQ2 Down Projection (+ optional Inline EoRA-16, 4-row/warp fast path for N==512)
+    // 5. Grouped STRIXE2 SoA HTQ2/HTQ3 Down Projection (+ optional legacy FP16 EoRA-16, 4-row/warp fast path for N==512)
     if (use_eora_fast_pipe) {
         PcHtq2EoraMoe pe{};
         pe.x_addr             = sc.htq2_x_q8.bda;
         pe.groups_addr        = sc.htq2_groups.bda;
         pe.out_addr           = sc.htq2_partial.bda;
-        pe.eora_z_addr        = use_inline_eora16 ? sc.htq2_eora_z.bda : 0ul;
+        pe.eora_z_addr        = use_down_eora16 ? sc.htq2_eora_z.bda : 0ul;
         pe.expert_stride      = static_cast<uint64_t>(lw.strixe2_expert_stride);
         pe.K                  = D;
         pe.N                  = F;
@@ -2843,7 +2881,7 @@ void VkKernelDispatch::cmd_htq2_slab_dispatch(VkCommandBuffer cb, const Qwen4Lay
         pe.q8_sc_offset_bytes = m_sc_off;
         pe.eora_b_offset      = eora_b_off;
         const uint32_t down_rows_per_wg = (F == 512u) ? 16u : 4u;
-        rt->cmd_dispatch(cb, impl_->htq2_eora_down, &pe, sizeof(pe),
+        rt->cmd_dispatch(cb, eora_down_pipe, &pe, sizeof(pe),
                          (D + down_rows_per_wg - 1u) / down_rows_per_wg, num_groups, 1u);
     } else {
         PcHtq2Down pd{};

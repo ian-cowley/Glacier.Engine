@@ -4024,15 +4024,19 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                     const uint8_t* exp_blob = expert_mgr_.acquire_host_slice(
                         ExpertKey::make(u_layer, item.expert_id), htq2_cpu_slice_scratch_);
                     if (exp_blob) {
-                        if (lw.strixe2_inline_eora16 && eora_shared_a_.valid()) {
-                            htq2_soa_eora16_expert_forward_cpu(
+                        if (lw.strixe2_htq3_down || lw.strixe2_milo_q4_eora16_gu ||
+                            (lw.strixe2_inline_eora16 && eora_shared_a_.valid())) {
+                            strixe2_soa_m1b_expert_forward_cpu(
                                 exp_blob,
                                 static_cast<uint32_t>(cfg.d_model),
                                 static_cast<uint32_t>(cfg.moe_ffn),
+                                lw.strixe2_htq3_down,
+                                lw.strixe2_inline_eora16 && eora_shared_a_.valid(),
+                                lw.strixe2_milo_q4_eora16_gu && eora_shared_a_.valid(),
                                 mixed_ptr + static_cast<size_t>(tb) * D,
                                 x_rot_b,
-                                eora_shared_a_.layer_a_in(u_layer),
-                                eora_shared_a_.layer_a_down(u_layer),
+                                eora_shared_a_.valid() ? eora_shared_a_.layer_a_in(u_layer) : nullptr,
+                                eora_shared_a_.valid() ? eora_shared_a_.layer_a_down(u_layer) : nullptr,
                                 item.weight,
                                 /*swiglu_limit=*/1e30f,
                                 cpu_out + static_cast<size_t>(tb) * D,
@@ -6221,11 +6225,15 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         size_t                stride_bytes       = 0u;
         bool                  flatquant_absorbed = false;
         bool                  inline_eora16      = false;
+        bool                  htq3_down          = false;
+        bool                  milo_q4_eora16_gu  = false;
         std::vector<uint32_t> cold_expert_ids;
     };
     std::vector<Strixe2LayerPlan> strixe2_plans;
     bool any_flatquant_absorbed = false;
     bool any_inline_eora16 = false;
+    bool any_htq3_down = false;
+    bool any_milo_q4_eora16_gu = false;
     if (want_strixe2) {
         if ((weights_.cfg.d_model % 64) != 0 || (weights_.cfg.moe_ffn % 64) != 0) {
             if (err) *err = "STRIXE2 HTQ2 requires d_model and moe_ffn to be multiples of 64";
@@ -6277,14 +6285,23 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             max_exp_bytes = std::max<size_t>(max_exp_bytes, static_cast<size_t>(probe.header.expert_stride_bytes));
             any_flatquant_absorbed = any_flatquant_absorbed || probe.flatquant_absorbed;
             any_inline_eora16 = any_inline_eora16 || probe.inline_eora16;
+            any_htq3_down = any_htq3_down || probe.htq3_down;
+            any_milo_q4_eora16_gu = any_milo_q4_eora16_gu || probe.milo_q4_eora16_gu;
             strixe2_plans.push_back(Strixe2LayerPlan{
                 il, found.string(), probe.header.n_cold_experts,
-                static_cast<size_t>(probe.header.expert_stride_bytes), probe.flatquant_absorbed, probe.inline_eora16,
+                static_cast<size_t>(probe.header.expert_stride_bytes), probe.flatquant_absorbed,
+                probe.inline_eora16, probe.htq3_down, probe.milo_q4_eora16_gu,
                 std::move(probe.cold_expert_ids)
             });
         }
         if (strixe2_plans.empty()) {
             if (err) *err = "No layer_XX_cold.strixe files found in --strixe2-dir: " + opts_.strixe2_cold_dir;
+            return false;
+        }
+        if ((any_htq3_down || any_milo_q4_eora16_gu) && !rt_.caps().has_dp4a) {
+            if (err) {
+                *err = "STRIXE2 M1B (HTQ3-down / MiLo Q4_0 EoRA) requires Vulkan DP4A (VK_KHR_shader_integer_dot_product)";
+            }
             return false;
         }
 
@@ -6308,9 +6325,9 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
                                                    flatquant_factors_, nullptr);
         }
 
-        // Fail fast if any STRIXE2 layer has kStrixeFlagInlineEora16 set without valid eora_shared_a.bin!
+        // Fail fast if any STRIXE2 layer has EoRA-16 (FP16 or MiLo Q4_0) set without valid eora_shared_a.bin!
         eora_shared_a_ = {};
-        if (any_inline_eora16) {
+        if (any_inline_eora16 || any_milo_q4_eora16_gu) {
             const auto eora_a_path = dir / "eora_shared_a.bin";
             if (!load_eora_shared_a(eora_a_path.string(),
                                     static_cast<uint32_t>(n_layers),
@@ -6662,16 +6679,16 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             }
         }
 
-        // Upload Shared-A EoRA-Eig r=16 factors (6.25 MiB across all 40 layers) to DEVICE_LOCAL VRAM
+        // Upload Shared-A EoRA-Eig r=16 factors (5.00 MiB A_in only for MiLo/HTQ3-down, or 6.25 MiB with A_down) to VRAM
         size_t eora_a_in_layer_bytes = 0u;
         size_t eora_a_down_base_off = 0u;
         size_t eora_a_down_layer_bytes = 0u;
-        if (any_inline_eora16 && eora_shared_a_.valid()) {
+        if ((any_inline_eora16 || any_milo_q4_eora16_gu) && eora_shared_a_.valid()) {
             eora_a_in_layer_bytes   = static_cast<size_t>(eora_shared_a_.rank) * eora_shared_a_.dim * sizeof(float);
             eora_a_down_layer_bytes = static_cast<size_t>(eora_shared_a_.rank) * eora_shared_a_.inter_dim * sizeof(float);
             const size_t total_in_b = align256(static_cast<size_t>(n_layers) * eora_a_in_layer_bytes);
             eora_a_down_base_off    = total_in_b;
-            const size_t total_dn_b = align256(static_cast<size_t>(n_layers) * eora_a_down_layer_bytes);
+            const size_t total_dn_b = any_inline_eora16 ? align256(static_cast<size_t>(n_layers) * eora_a_down_layer_bytes) : 0u;
             eora_shared_a_buf_ = rt_.alloc_buffer(total_in_b + total_dn_b, /*host_cached=*/false, /*device_only=*/false);
             if (!eora_shared_a_buf_.valid() || !eora_shared_a_buf_.host_ptr) {
                 if (err) *err = "Failed to allocate GPU buffer for EoRA-Eig Shared-A factors";
@@ -6680,12 +6697,16 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             auto* dst_a = static_cast<uint8_t*>(eora_shared_a_buf_.host_ptr);
             std::memset(dst_a, 0, total_in_b + total_dn_b);
             std::memcpy(dst_a, eora_shared_a_.a_in.data(), eora_shared_a_.a_in.size() * sizeof(float));
-            std::memcpy(dst_a + eora_a_down_base_off, eora_shared_a_.a_down.data(), eora_shared_a_.a_down.size() * sizeof(float));
+            if (any_inline_eora16 && total_dn_b > 0u) {
+                std::memcpy(dst_a + eora_a_down_base_off, eora_shared_a_.a_down.data(), eora_shared_a_.a_down.size() * sizeof(float));
+            }
         }
 
         uint32_t total_cold_registered = 0u;
         uint32_t fq_absorbed_layers = 0u;
         uint32_t eora16_layers = 0u;
+        uint32_t htq3_down_layers = 0u;
+        uint32_t milo_q4_layers = 0u;
         uint32_t sample_m = 0u, sample_n = 0u;
         for (const auto& plan : strixe2_plans) {
             uint32_t reg_cnt = 0u;
@@ -6700,10 +6721,16 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
             lw.strixe2_expert_stride      = plan.stride_bytes;
             lw.strixe2_flatquant_absorbed = fq_abs;
             lw.strixe2_inline_eora16      = plan.inline_eora16;
-            if (plan.inline_eora16 && eora_shared_a_buf_.valid()) {
+            lw.strixe2_htq3_down          = plan.htq3_down;
+            lw.strixe2_milo_q4_eora16_gu  = plan.milo_q4_eora16_gu;
+            if (plan.htq3_down) ++htq3_down_layers;
+            if (plan.milo_q4_eora16_gu) ++milo_q4_layers;
+            if ((plan.inline_eora16 || plan.milo_q4_eora16_gu) && eora_shared_a_buf_.valid()) {
                 const size_t ul = static_cast<size_t>(plan.layer_idx);
                 lw.eora_a_in_bda   = eora_shared_a_buf_.bda + ul * eora_a_in_layer_bytes;
-                lw.eora_a_down_bda = eora_shared_a_buf_.bda + eora_a_down_base_off + ul * eora_a_down_layer_bytes;
+                lw.eora_a_down_bda = (plan.inline_eora16 && !plan.htq3_down)
+                    ? (eora_shared_a_buf_.bda + eora_a_down_base_off + ul * eora_a_down_layer_bytes)
+                    : 0ul;
                 ++eora16_layers;
             }
             if (fq_abs) {
@@ -6752,10 +6779,12 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         has_strixe2_cold_    = true;
         strixe2_cold_layers_ = static_cast<uint32_t>(strixe2_plans.size());
         std::fprintf(stderr,
-                     "[strix-strixe2] Mixed-bit cold-expert HTQ2 active: layers=%u/%d, cold_experts=%u, "
-                     "inline_eora16=%u (shared_a=%.2f MiB), flatquant_absorbed=%u (kron=%ux%u, factors_buf=%.1f KiB)\n",
+                     "[strix-strixe2] Mixed-bit cold-expert active: layers=%u/%d, cold_experts=%u, "
+                     "htq3_down=%u, milo_q4_eora16=%u, inline_eora16=%u (shared_a=%.2f MiB), "
+                     "flatquant_absorbed=%u (kron=%ux%u, factors_buf=%.1f KiB)\n",
                      strixe2_cold_layers_, n_layers, total_cold_registered,
-                     eora16_layers, static_cast<double>(eora_shared_a_buf_.size) / (1024.0 * 1024.0),
+                     htq3_down_layers, milo_q4_layers, eora16_layers,
+                     static_cast<double>(eora_shared_a_buf_.size) / (1024.0 * 1024.0),
                      fq_absorbed_layers, sample_m, sample_n,
                      static_cast<double>(fq_buf_bytes) / 1024.0);
     }
@@ -6805,7 +6834,8 @@ bool Qwen4Runner::init_expert_memory(std::string* err) {
         }();
         const bool any_inline_eora16 = [&]() {
             for (int32_t il = 0; il < n_layers; ++il) {
-                if (weights_.layers[static_cast<size_t>(il)].strixe2_inline_eora16) return true;
+                const auto& lw = weights_.layers[static_cast<size_t>(il)];
+                if (lw.strixe2_inline_eora16 || lw.strixe2_milo_q4_eora16_gu) return true;
             }
             return false;
         }();

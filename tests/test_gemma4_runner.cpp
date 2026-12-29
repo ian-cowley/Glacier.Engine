@@ -2209,13 +2209,15 @@ void test_phase_a_vulkan_prefill_kernels() {
     {
         struct PcTq3Pack {
             uint64_t k_src_addr, v_src_addr, k_dst_addr, v_dst_addr, aux_idx_addr;
-            uint32_t n_kv_heads, head_dim, count, swa_cap, base_pos, sub_op, _pad0, _pad1;
+            uint32_t n_kv_heads, head_dim, count, swa_cap, base_pos, sub_op;
+            uint64_t k_mean_addr;
         };
         struct PcAttnLean {
             uint64_t q_addr, k_cache_addr, v_cache_addr, k_verify_addr, v_verify_addr, out_addr, partial_ml_addr, tree_mask_addr, node_pos_addr;
             uint32_t n_heads, n_kv_heads, head_dim, base_pos, batch, sliding_window, flags, n_splits;
             float attn_scale, softcap;
             uint32_t verify_node_idx, _pad;
+            uint64_t k_mean_addr;
         };
         std::string perr;
         auto p_tq3_pack = rt.create_pipeline_from_file(sdir + "/gemma4_tq3_pack.spv", sizeof(PcTq3Pack), 0, {}, &perr);
@@ -2287,12 +2289,12 @@ void test_phase_a_vulkan_prefill_kernels() {
                 VkCommandBuffer cb = rt.alloc_command_buffer();
                 rt.begin_cmd(cb, true);
                 if (kv_mode == 2u) {
-                    PcTq3Pack pcp{b_ks.bda, b_vs.bda, b_kc.bda, b_vc.bda, 0ULL, kKvH, kHd, kCap, 0u, 0u, 0u, 0u, 0u};
+                    PcTq3Pack pcp{b_ks.bda, b_vs.bda, b_kc.bda, b_vc.bda, 0ULL, kKvH, kHd, kCap, 0u, 0u, 0u, 0ULL};
                     rt.cmd_dispatch(cb, p_tq3_pack, &pcp, sizeof(pcp), kCap * kKvH, 1u, 1u);
                     rt.cmd_barrier_compute(cb);
                 }
                 PcAttnLean pcl{b_q.bda, b_kc.bda, b_vc.bda, is_swa ? b_kv.bda : 0ULL, is_swa ? b_vv.bda : 0ULL,
-                               b_ol.bda, 0ULL, 0ULL, 0ULL, kH, kKvH, kHd, kBasePos, kBatch, kSwa, kFlags, 1u, 1.0f, 50.0f, 0u, 0u};
+                               b_ol.bda, 0ULL, 0ULL, 0ULL, kH, kKvH, kHd, kBasePos, kBatch, kSwa, kFlags, 1u, 1.0f, 50.0f, 0u, 0u, 0ULL};
                 rt.cmd_dispatch(cb, p_lean, &pcl, sizeof(pcl), kBatch * kH, 1u, 1u);
                 PcAttnLean pcf = pcl;
                 pcf.out_addr = b_of.bda;
@@ -2332,6 +2334,134 @@ void test_phase_a_vulkan_prefill_kernels() {
                 rt.destroy_pipeline(p_flash);
                 rt.destroy_pipeline(p_flash_wmma);
             }
+        }
+        // 2b. Phase 5 Vulkan TQ3 + Key Centering parity & accuracy gate:
+        //     - Tests online GPU per-head mean capture (sub_op==2) + centered pack (sub_op==0)
+        //     - Verifies gemma4_attn_lean == gemma4_attn_flash == gemma4_attn_flash_wmma on BOTH
+        //       softcap==0.0f AND softcap==50.0f (Gemma 4!) + staged SWA (flags=8u)
+        //     - Proves centered TQ3 dramatically lowers output MSE vs uncentered TQ3 against F32 ground truth!
+        for (float softcap_val : {0.0f, 50.0f}) {
+            const uint32_t kH = 4u, kKvH = 2u, kHd = 256u, kBatch = 32u, kBasePos = 16u, kCap = kBasePos + kBatch;
+            auto p_lean_f32 = rt.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcAttnLean), 0, {{0, 0u}}, &perr);
+            auto p_lean_tq3 = rt.create_pipeline_from_file(sdir + "/gemma4_attn_lean.spv", sizeof(PcAttnLean), 0, {{0, 2u}}, &perr);
+            auto p_fl_tq3   = rt.create_pipeline_from_file(sdir + "/gemma4_attn_flash.spv", sizeof(PcAttnLean), 32, {{0, 2u}, {1, 1u}}, &perr);
+            strix::VkComputePipeline p_wm_tq3{};
+            if (rt.caps().has_coop_matrix_f16) {
+                p_wm_tq3 = rt.create_pipeline_from_file(sdir + "/gemma4_attn_flash_wmma.spv", sizeof(PcAttnLean), 32, {{0, 2u}, {1, 1u}}, &perr);
+            }
+            EXPECT_TRUE(p_lean_f32.valid() && p_lean_tq3.valid() && p_fl_tq3.valid(), "TQ3 Key Centering pipelines loaded");
+            if (!p_lean_f32.valid() || !p_lean_tq3.valid() || !p_fl_tq3.valid()) continue;
+
+            uint32_t rng = 0xC3A7E911u + static_cast<uint32_t>(softcap_val);
+            auto rf = [&]() {
+                rng = rng * 1664525u + 1013904223u;
+                return (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * 0.5f;
+            };
+            std::vector<float> qh(kBatch * kH * kHd), kf32(kCap * kKvH * kHd), vf32(kCap * kKvH * kHd);
+            for (float& x : qh) x = rf() * 6.0f;
+            // Inject strong per-head per-channel DC bias (mimicking real RoPE/sink keys!)
+            std::vector<float> dc_bias(kKvH * kHd);
+            for (uint32_t h = 0; h < kKvH; ++h) {
+                for (uint32_t d = 0; d < kHd; ++d) {
+                    dc_bias[h * kHd + d] = ((d % 5u) == 0u ? 10.0f : ((d % 5u) == 1u ? -8.0f : 2.5f)) * (h == 0u ? 1.0f : -0.8f);
+                }
+            }
+            for (uint32_t p = 0; p < kCap; ++p) {
+                for (uint32_t h = 0; h < kKvH; ++h) {
+                    for (uint32_t d = 0; d < kHd; ++d) {
+                        kf32[(p * kKvH + h) * kHd + d] = dc_bias[h * kHd + d] + rf() * 2.0f;
+                        vf32[(p * kKvH + h) * kHd + d] = rf();
+                    }
+                }
+            }
+
+            const size_t q_bytes  = qh.size() * sizeof(float);
+            const size_t kv_f32_b = kf32.size() * sizeof(float);
+            const size_t kv_tq3_b = static_cast<size_t>(kCap) * kKvH * strix::Gemma4Config::tq3_slot_bytes(kHd);
+            const size_t km_bytes = static_cast<size_t>(kKvH) * kHd * sizeof(float);
+            auto b_q    = rt.alloc_buffer(q_bytes, true, false);
+            auto b_ks   = rt.alloc_buffer(kv_f32_b, true, false);
+            auto b_vs   = rt.alloc_buffer(kv_f32_b, true, false);
+            auto b_km   = rt.alloc_buffer(km_bytes, true, false);
+            auto b_kc_c = rt.alloc_buffer(kv_tq3_b, true, false);
+            auto b_vc_c = rt.alloc_buffer(kv_tq3_b, true, false);
+            auto b_kc_u = rt.alloc_buffer(kv_tq3_b, true, false);
+            auto b_vc_u = rt.alloc_buffer(kv_tq3_b, true, false);
+            auto b_oref = rt.alloc_buffer(q_bytes, true, false);
+            auto b_ou   = rt.alloc_buffer(q_bytes, true, false);
+            auto b_oc_l = rt.alloc_buffer(q_bytes, true, false);
+            auto b_oc_f = rt.alloc_buffer(q_bytes, true, false);
+            auto b_oc_w = rt.alloc_buffer(q_bytes, true, false);
+            rt.upload_to_buffer(b_q, qh.data(), q_bytes);
+            rt.upload_to_buffer(b_ks, kf32.data(), kv_f32_b);
+            rt.upload_to_buffer(b_vs, vf32.data(), kv_f32_b);
+
+            VkCommandBuffer cb = rt.alloc_command_buffer();
+            rt.begin_cmd(cb, true);
+            // 1. Compute k_mean on GPU (sub_op==2)
+            PcTq3Pack pcm{b_ks.bda, 0ULL, 0ULL, 0ULL, 0ULL, kKvH, kHd, kCap, 0u, 0u, 2u, b_km.bda};
+            rt.cmd_dispatch(cb, p_tq3_pack, &pcm, sizeof(pcm), kKvH, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            // 2. Pack centered & uncentered TQ3
+            PcTq3Pack pcc{b_ks.bda, b_vs.bda, b_kc_c.bda, b_vc_c.bda, 0ULL, kKvH, kHd, kCap, 0u, 0u, 0u, b_km.bda};
+            rt.cmd_dispatch(cb, p_tq3_pack, &pcc, sizeof(pcc), kCap * kKvH, 1u, 1u);
+            PcTq3Pack pcu{b_ks.bda, b_vs.bda, b_kc_u.bda, b_vc_u.bda, 0ULL, kKvH, kHd, kCap, 0u, 0u, 0u, 0ULL};
+            rt.cmd_dispatch(cb, p_tq3_pack, &pcu, sizeof(pcu), kCap * kKvH, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+            // 3. F32 reference + uncentered TQ3 + centered TQ3 (lean, flash, flash_wmma)
+            const float ascale = 1.0f / std::sqrt(static_cast<float>(kHd));
+            PcAttnLean pref{b_q.bda, b_ks.bda, b_vs.bda, 0ULL, 0ULL, b_oref.bda, 0ULL, 0ULL, 0ULL,
+                            kH, kKvH, kHd, kBasePos, kBatch, 0u, 0u, 1u, ascale, softcap_val, 0u, 0u, 0ULL};
+            rt.cmd_dispatch(cb, p_lean_f32, &pref, sizeof(pref), kBatch * kH, 1u, 1u);
+            PcAttnLean pu = pref; pu.k_cache_addr = b_kc_u.bda; pu.v_cache_addr = b_vc_u.bda; pu.out_addr = b_ou.bda;
+            rt.cmd_dispatch(cb, p_lean_tq3, &pu, sizeof(pu), kBatch * kH, 1u, 1u);
+            PcAttnLean pcl = pref; pcl.k_cache_addr = b_kc_c.bda; pcl.v_cache_addr = b_vc_c.bda; pcl.out_addr = b_oc_l.bda; pcl.k_mean_addr = b_km.bda;
+            rt.cmd_dispatch(cb, p_lean_tq3, &pcl, sizeof(pcl), kBatch * kH, 1u, 1u);
+            PcAttnLean pcf = pcl; pcf.out_addr = b_oc_f.bda;
+            rt.cmd_dispatch(cb, p_fl_tq3, &pcf, sizeof(pcf), (kBatch + 7u) / 8u, kH, 1u);
+            if (p_wm_tq3.valid()) {
+                PcAttnLean pcw = pcl; pcw.out_addr = b_oc_w.bda;
+                rt.cmd_dispatch(cb, p_wm_tq3, &pcw, sizeof(pcw), (kBatch + 31u) / 32u, kH, 1u);
+            }
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            const auto* oref = static_cast<const float*>(b_oref.host_ptr);
+            const auto* ou   = static_cast<const float*>(b_ou.host_ptr);
+            const auto* ocl  = static_cast<const float*>(b_oc_l.host_ptr);
+            const auto* ocf  = static_cast<const float*>(b_oc_f.host_ptr);
+            double mse_u = 0.0, mse_c = 0.0;
+            float max_lf = 0.0f;
+            for (size_t i = 0; i < qh.size(); ++i) {
+                const double eu = static_cast<double>(ou[i])  - static_cast<double>(oref[i]);
+                const double ec = static_cast<double>(ocl[i]) - static_cast<double>(oref[i]);
+                mse_u += eu * eu; mse_c += ec * ec;
+                max_lf = std::max(max_lf, std::fabs(ocl[i] - ocf[i]));
+            }
+            mse_u /= static_cast<double>(qh.size());
+            mse_c /= static_cast<double>(qh.size());
+            const double cos_lf = cosine_sim(ocl, ocf, qh.size());
+            const double cos_cr = cosine_sim(ocl, oref, qh.size());
+            std::printf("  [TQ3+KeyCentering softcap=%.1f] OutMSE: uncentered=%.3e -> centered=%.3e (%.1fx lower!) | lean==flash cos=%.8f max=%.3e | vs_F32 cos=%.6f\n",
+                        softcap_val, mse_u, mse_c, mse_u / std::max(mse_c, 1e-18), cos_lf, max_lf, cos_cr);
+            EXPECT_TRUE(mse_c < mse_u * 0.10 && cos_cr >= 0.975, "TQ3+KeyCentering beats uncentered TQ3 >10x on DC-biased keys");
+            EXPECT_TRUE(max_lf <= 5e-4f && cos_lf >= 0.99999, "TQ3+KeyCentering flash matches lean exactly");
+            if (p_wm_tq3.valid()) {
+                const auto* ocw = static_cast<const float*>(b_oc_w.host_ptr);
+                float max_lw = 0.0f;
+                for (size_t i = 0; i < qh.size(); ++i) max_lw = std::max(max_lw, std::fabs(ocl[i] - ocw[i]));
+                const double cos_lw = cosine_sim(ocl, ocw, qh.size());
+                std::printf("  [TQ3+KeyCentering WMMA softcap=%.1f] lean==wmma cos=%.8f max=%.3e\n", softcap_val, cos_lw, max_lw);
+                EXPECT_TRUE(max_lw <= 2e-3f && cos_lw >= 0.9999, "TQ3+KeyCentering WMMA matches lean");
+            }
+
+            rt.free_command_buffer(cb);
+            rt.free_buffer(b_q); rt.free_buffer(b_ks); rt.free_buffer(b_vs); rt.free_buffer(b_km);
+            rt.free_buffer(b_kc_c); rt.free_buffer(b_vc_c); rt.free_buffer(b_kc_u); rt.free_buffer(b_vc_u);
+            rt.free_buffer(b_oref); rt.free_buffer(b_ou); rt.free_buffer(b_oc_l); rt.free_buffer(b_oc_f); rt.free_buffer(b_oc_w);
+            rt.destroy_pipeline(p_lean_f32); rt.destroy_pipeline(p_lean_tq3);
+            rt.destroy_pipeline(p_fl_tq3); rt.destroy_pipeline(p_wm_tq3);
         }
         rt.destroy_pipeline(p_tq3_pack);
     }

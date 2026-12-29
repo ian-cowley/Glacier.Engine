@@ -226,6 +226,7 @@ struct PcGemma4AttnLean {
     float    softcap;
     uint32_t verify_node_idx;
     uint32_t _pad;
+    uint64_t k_mean_addr; // optional [n_kv_heads, head_dim] F32 per-head Key mean for TQ3 centering (0 = off)
 };
 struct PcGemma4AttnReduce {
     uint64_t partial_o_addr;
@@ -241,7 +242,7 @@ struct PcGemma4AttnReduce {
 static_assert(sizeof(PcGemma4Ops)        == 72,  "PcGemma4Ops must match gemma4_ops.comp");
 static_assert(sizeof(PcGemma4Attn)       == 104, "PcGemma4Attn must match gemma4_attn.comp");
 static_assert(sizeof(PcGemma4Tq3Pack)    == 72,  "PcGemma4Tq3Pack must match gemma4_tq3_pack.comp");
-static_assert(sizeof(PcGemma4AttnLean)   == 120, "PcGemma4AttnLean must match gemma4_attn_lean.comp");
+static_assert(sizeof(PcGemma4AttnLean)   == 128, "PcGemma4AttnLean must match gemma4_attn_lean.comp");
 static_assert(sizeof(PcGemma4AttnReduce) == 40,  "PcGemma4AttnReduce must match gemma4_attn_reduce.comp");
 static_assert(sizeof(PcGeglu)         == 40,  "PcGeglu must match geglu.comp");
 static_assert(sizeof(PcPleDirect)     == 64,  "PcPleDirect must match ple_direct_inject.comp");
@@ -1420,6 +1421,8 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
             }
         }
         cfg.kv_turboquant     = (kv_mode == 2u) && p_gemma4_attn_lean_.valid();
+    vk_tq3_key_centering_ = cfg.kv_turboquant && opts.use_tq3_key_centering &&
+                            (std::getenv("STRIX_NO_TQ3_KEY_CENTERING") == nullptr);
         if (cfg.kv_turboquant) {
             cfg.kv_fp16 = false;
         }
@@ -1814,6 +1817,11 @@ bool Gemma4Runner::init_vulkan_resources(const Gemma4LoadOptions& opts) {
             kv.vk_v_cache  = vk_scratch_arena_.alloc_zeroed(cache_bytes, 256);
             kv.vk_k_verify = vk_scratch_arena_.alloc_zeroed(ver_bytes, 256);
             kv.vk_v_verify = vk_scratch_arena_.alloc_zeroed(ver_bytes, 256);
+            if (vk_tq3_key_centering_) {
+                const size_t kmean_bytes = static_cast<size_t>(kv.n_kv_heads) * static_cast<size_t>(kv.head_dim) * sizeof(float);
+                kv.vk_k_mean = vk_scratch_arena_.alloc_zeroed(kmean_bytes, 256);
+                upload_ok = upload_ok && kv.vk_k_mean.valid();
+            }
             upload_ok = upload_ok && kv.vk_k_cache.valid() && kv.vk_v_cache.valid() &&
                         kv.vk_k_verify.valid() && kv.vk_v_verify.valid();
         }
@@ -5749,7 +5757,8 @@ void Gemma4Runner::dispatch_gemma4_attn_vk(uint64_t q_bda,
                                            uint32_t flags,
                                            float    attn_scale,
                                            float    softcap,
-                                           uint32_t verify_node_idx) {
+                                           uint32_t verify_node_idx,
+                                           uint64_t k_mean_bda) {
 #if STRIX_HAS_VULKAN
     const uint32_t total_heads = batch * n_heads;
     if (total_heads == 0u) return;
@@ -5783,6 +5792,7 @@ void Gemma4Runner::dispatch_gemma4_attn_vk(uint64_t q_bda,
             pcf.softcap         = softcap;
             pcf.verify_node_idx = 0u;
             pcf._pad            = 0u;
+            pcf.k_mean_addr     = k_mean_bda;
             rt_.cmd_dispatch(vk_cb_, fw, &pcf, sizeof(pcf), (batch + 31u) / 32u, n_heads, 1u);
             return;
         }
@@ -5814,6 +5824,7 @@ void Gemma4Runner::dispatch_gemma4_attn_vk(uint64_t q_bda,
             pcf.softcap         = softcap;
             pcf.verify_node_idx = 0u;
             pcf._pad            = 0u;
+            pcf.k_mean_addr     = k_mean_bda;
             rt_.cmd_dispatch(vk_cb_, fp, &pcf, sizeof(pcf), (batch + 7u) / 8u, n_heads, 1u);
             return;
         }
@@ -5858,6 +5869,7 @@ void Gemma4Runner::dispatch_gemma4_attn_vk(uint64_t q_bda,
         pcl.softcap         = softcap;
         pcl.verify_node_idx = verify_node_idx;
         pcl._pad            = 0u;
+        pcl.k_mean_addr     = k_mean_bda;
         rt_.cmd_dispatch(vk_cb_, lean_pipe, &pcl, sizeof(pcl), total_heads * n_splits, 1u, 1u);
 
         if (n_splits > 1u) {
@@ -6143,6 +6155,7 @@ void Gemma4Runner::reset_vulkan_kv() {
         zero_buf(kv.vk_v_cache);
         zero_buf(kv.vk_k_verify);
         zero_buf(kv.vk_v_verify);
+        zero_buf(kv.vk_k_mean);
     }
     rt_.cmd_barrier_compute(vk_cb_);
     rt_.end_cmd(vk_cb_);
@@ -6167,6 +6180,7 @@ bool Gemma4Runner::commit_verify_path_vulkan(const int32_t* accept_nodes,
         const uint32_t kv_dim  = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
         const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
         if (weights_.cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
+            const uint64_t km_bda = (vk_tq3_key_centering_ && kv.vk_k_mean.valid()) ? kv.vk_k_mean.bda : 0ULL;
             PcGemma4Tq3Pack pcq{
                 kv.vk_k_verify.bda, kv.vk_v_verify.bda,
                 kv.vk_k_cache.bda,  kv.vk_v_cache.bda,
@@ -6176,7 +6190,7 @@ bool Gemma4Runner::commit_verify_path_vulkan(const int32_t* accept_nodes,
                 static_cast<uint32_t>(n_accept),
                 swa_cap,
                 static_cast<uint32_t>(start_pos),
-                1u, 0ULL
+                1u, km_bda
             };
             rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
                              static_cast<uint32_t>(n_accept) * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
@@ -6322,10 +6336,21 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             const uint32_t total_kv_dim = static_cast<uint32_t>(kv.n_kv_heads * kv.head_dim);
             const uint32_t swa_cap = static_cast<uint32_t>(kv.kv_capacity);
             if (cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
+                const uint64_t km_bda = (vk_tq3_key_centering_ && kv.vk_k_mean.valid()) ? kv.vk_k_mean.bda : 0ULL;
+                if (km_bda != 0ULL && base_pos == 0) {
+                    PcGemma4Tq3Pack pcm{
+                        kv.vk_k_verify.bda, 0ULL, 0ULL, 0ULL, 0ULL,
+                        static_cast<uint32_t>(kv.n_kv_heads), static_cast<uint32_t>(kv.head_dim),
+                        u_batch, swa_cap, 0u, 2u, km_bda
+                    };
+                    rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcm, sizeof(pcm),
+                                     static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
+                    rt_.cmd_barrier_compute(vk_cb_);
+                }
                 PcGemma4Tq3Pack pcq{
                     kv.vk_k_verify.bda, kv.vk_v_verify.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
                     static_cast<uint32_t>(kv.n_kv_heads), static_cast<uint32_t>(kv.head_dim),
-                    u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0u, 0ULL
+                    u_batch, swa_cap, static_cast<uint32_t>(base_pos), 0u, km_bda
                 };
                 rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq),
                                  u_batch * static_cast<uint32_t>(kv.n_kv_heads), 1u, 1u);
@@ -6474,10 +6499,19 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
             } else {
                 const uint32_t swa_cap = (lw.is_swa && kv.kv_capacity > 0) ? static_cast<uint32_t>(kv.kv_capacity) : 0u;
                 if (cfg.kv_turboquant && p_gemma4_tq3_pack_.valid()) {
+                    const uint64_t km_bda = (vk_tq3_key_centering_ && kv.vk_k_mean.valid()) ? kv.vk_k_mean.bda : 0ULL;
+                    if (km_bda != 0ULL && cur_base_pos == 0) {
+                        PcGemma4Tq3Pack pcm{
+                            vk_k_.bda, 0ULL, 0ULL, 0ULL, 0ULL,
+                            n_kv_heads, head_dim, cur_u_batch, swa_cap, 0u, 2u, km_bda
+                        };
+                        rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcm, sizeof(pcm), n_kv_heads, 1u, 1u);
+                        rt_.cmd_barrier_compute(vk_cb_);
+                    }
                     PcGemma4Tq3Pack pcq{
                         vk_k_.bda, vk_v_.bda, kv.vk_k_cache.bda, kv.vk_v_cache.bda, 0ULL,
                         n_kv_heads, head_dim, cur_u_batch, swa_cap, static_cast<uint32_t>(cur_base_pos),
-                        0u, 0ULL
+                        0u, km_bda
                     };
                     rt_.cmd_dispatch(vk_cb_, p_gemma4_tq3_pack_, &pcq, sizeof(pcq), cur_u_batch * n_kv_heads, 1u, 1u);
                 } else {
@@ -6564,7 +6598,8 @@ bool Gemma4Runner::forward_batch_vulkan(const int32_t* token_ids,
                 attn_flags,
                 1.0f,
                 cfg.attn_logit_softcapping,
-                0u);
+                0u,
+                (vk_tq3_key_centering_ && kv_src.vk_k_mean.valid()) ? kv_src.vk_k_mean.bda : 0ULL);
         }
         rt_.cmd_barrier_compute(vk_cb_);
 
@@ -9783,7 +9818,8 @@ bool Gemma4Runner::mtp_assistant_step_vulkan(int32_t q_pos, int32_t tok_id, cons
             16u, // onlyCommitted: [winStart .. q_pos - 1]
             mtp_.attn_scale,
             0.0f,
-            0u);
+            0u,
+            (vk_tq3_key_centering_ && src_kv.vk_k_mean.valid()) ? src_kv.vk_k_mean.bda : 0ULL);
         rt_.cmd_barrier_compute(vk_cb_);
 
         dispatch_gemv_vk(vk_cb_, al.attn_output.vk_dispatch_type(), al.attn_output.bda,

@@ -174,6 +174,8 @@ struct Qwen4LayerWeights {
     bool    routed_moe_dynamic_slab = false; // true for Strata per-expert dynamic VRAM slab cache (ffn_*_exps host-mmap, GPU-hits in Tier 0 slabs)
     bool     strixe2_flatquant_absorbed = false; // true iff this layer's STRIXE2 cold experts were encoded with kStrixeFlagFlatQuantAbsorbed
     bool     strixe2_inline_eora16      = false; // true iff this layer's STRIXE2 cold experts carry inline FP16 EoRA-Eig r=16 B matrices
+    bool     strixe2_htq3_down          = false; // true iff this layer's STRIXE2 down_exps is SoA HTQ3 (3.25 bpw; skips B_down)
+    bool     strixe2_milo_q4_eora16_gu  = false; // true iff this layer's STRIXE2 carries SoA MiLo Q4_0 B_gate/B_up (r=16, 10 B/row, NO B_down)
     uint32_t strixe2_cold_count        = 0;     // number of STRIXE2 cold experts registered for this layer
     size_t   strixe2_expert_stride     = 0;     // byte stride per STRIXE2 cold expert
     uint32_t flatquant_kron_m          = 0;     // FlatQuant P_L dimension (kron_m * kron_n == d_model)

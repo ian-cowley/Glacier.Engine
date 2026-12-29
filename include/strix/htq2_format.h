@@ -621,6 +621,13 @@ inline void encode_htq3_block64(const float* src64, uint16_t& out_scale, uint8_t
     }
 }
 
+inline void encode_htq3_soa_row(const float* src, size_t K, uint8_t* dst_q3_row, uint16_t* dst_sc_row) noexcept {
+    const size_t nb = K / 64u;
+    for (size_t b = 0; b < nb; ++b) {
+        encode_htq3_block64(src + b * 64u, dst_sc_row[b], dst_q3_row + b * 24u);
+    }
+}
+
 inline float decode_htq3_soa_dot_f32(const uint8_t* q3_row, const uint16_t* sc_row, const float* x_rot, size_t K) noexcept {
     const size_t nb = K / 64u;
     float total = 0.0f;
@@ -783,7 +790,12 @@ inline constexpr char     kStrixeMagicV2[8]             = {'S', 'T', 'R', 'I', '
 inline constexpr size_t   kStrixeHeaderPageBytes        = 4096u;
 inline constexpr uint64_t kStrixeFlagHasExpertIdMap     = 1ULL << 0; // uint32_t expert_ids[n_cold] at byte offset 64
 inline constexpr uint64_t kStrixeFlagFlatQuantAbsorbed  = 1ULL << 1; // gate/up rows pre-rotated by (P_L (x) P_R)
-inline constexpr uint64_t kStrixeFlagInlineEora16       = 1ULL << 2; // inline FP16 B_gate/B_up/B_down (r=16) at tail of slab
+inline constexpr uint64_t kStrixeFlagInlineEora16       = 1ULL << 2; // inline FP16 B_gate/B_up[/B_down] (r=16) at tail of slab
+inline constexpr uint64_t kStrixeFlagHtq3Down           = 1ULL << 3; // down_exps is SoA HTQ3 (3.25 bpw) instead of HTQ2; skips B_down
+inline constexpr uint64_t kStrixeFlagMiloQ4Eora16Gu     = 1ULL << 4; // inline SoA MiLo Q4_0 B_gate/B_up (r=16, 10 B/row, NO B_down)
+inline constexpr uint64_t kStrixeKnownFlagsMask         =
+    kStrixeFlagHasExpertIdMap | kStrixeFlagFlatQuantAbsorbed | kStrixeFlagInlineEora16 |
+    kStrixeFlagHtq3Down | kStrixeFlagMiloQ4Eora16Gu;
 inline constexpr uint32_t kStrixeMaxInlineExpertIds     =
     static_cast<uint32_t>((kStrixeHeaderPageBytes - sizeof(StrixExpertFileHeader)) / sizeof(uint32_t)); // 1008
 
@@ -792,8 +804,74 @@ inline constexpr size_t htq2_inline_eora_b_bytes(uint32_t dim, uint32_t inter_di
     return (2u * static_cast<size_t>(inter_dim) + static_cast<size_t>(dim)) * static_cast<size_t>(rank) * sizeof(uint16_t);
 }
 
+inline constexpr size_t htq2_inline_eora_gu_fp16_bytes(uint32_t inter_dim, uint32_t rank = 16u) noexcept {
+    // [B_gate: inter_dim x rank FP16][B_up: inter_dim x rank FP16] (when down skips EoRA)
+    return 2u * static_cast<size_t>(inter_dim) * static_cast<size_t>(rank) * sizeof(uint16_t);
+}
+
+inline constexpr size_t htq2_milo_q4_eora_gu_bytes(uint32_t inter_dim, uint32_t rank = 16u) noexcept {
+    // SoA MiLo Q4_0 per-row-16 symmetric int4 [-7..+7] (stored as nibble q+8 in [1..15]):
+    //   [B_gate_q4: inter_dim x (rank/2) B][B_gate_sc: inter_dim x 2 B FP16]
+    //   [B_up_q4:   inter_dim x (rank/2) B][B_up_sc:   inter_dim x 2 B FP16]
+    return 2u * static_cast<size_t>(inter_dim) * (static_cast<size_t>(rank) / 2u + sizeof(uint16_t));
+}
+
+inline constexpr size_t strixe2_soa_base_stride_bytes(uint32_t dim, uint32_t inter_dim, bool htq3_down) noexcept {
+    return 2u * htq2_soa_mat_bytes(inter_dim, dim)
+         + (htq3_down ? htq3_soa_mat_bytes(dim, inter_dim) : htq2_soa_mat_bytes(dim, inter_dim));
+}
+
+inline constexpr size_t strixe2_soa_expert_stride_bytes(uint32_t dim,
+                                                        uint32_t inter_dim,
+                                                        bool htq3_down,
+                                                        bool inline_eora16,
+                                                        bool milo_q4_eora16_gu,
+                                                        uint32_t rank = 16u) noexcept {
+    const size_t base = strixe2_soa_base_stride_bytes(dim, inter_dim, htq3_down);
+    if (milo_q4_eora16_gu) {
+        return base + htq2_milo_q4_eora_gu_bytes(inter_dim, rank);
+    }
+    if (inline_eora16) {
+        return base + (htq3_down ? htq2_inline_eora_gu_fp16_bytes(inter_dim, rank)
+                                 : htq2_inline_eora_b_bytes(dim, inter_dim, rank));
+    }
+    return base;
+}
+
 inline constexpr size_t htq2_soa_eora_expert_stride_bytes(uint32_t dim, uint32_t inter_dim, uint32_t rank = 16u) noexcept {
     return htq2_soa_expert_stride_bytes(dim, inter_dim) + htq2_inline_eora_b_bytes(dim, inter_dim, rank);
+}
+
+// Symmetric per-row-16 MiLo Q4_0 encoder/decoder (q in [-7..+7] stored as nibble q + 8 in [1..15]).
+inline void encode_milo_q4_row16(const float src[16], uint8_t out_q4[8], uint16_t& out_sc) noexcept {
+    float amax = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float a = std::fabs(src[i]);
+        if (a > amax) amax = a;
+    }
+    const float sc = amax / 7.0f;
+    out_sc = f32_to_fp16(sc);
+    const float sc_q = fp16_to_f32(out_sc);
+    const float inv = (sc_q > 1e-12f) ? (1.0f / sc_q) : 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        int q0 = static_cast<int>(std::lrintf(src[2 * i + 0] * inv));
+        int q1 = static_cast<int>(std::lrintf(src[2 * i + 1] * inv));
+        if (q0 < -7) q0 = -7; else if (q0 > 7) q0 = 7;
+        if (q1 < -7) q1 = -7; else if (q1 > 7) q1 = 7;
+        out_q4[i] = static_cast<uint8_t>(((q0 + 8) & 0xFu) | (((q1 + 8) & 0xFu) << 4u));
+    }
+}
+
+inline float decode_milo_q4_dot16_f32(const uint8_t q4[8], uint16_t fp16_sc, const float z[16]) noexcept {
+    const float sc = fp16_to_f32(fp16_sc);
+    float acc = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t pk = q4[i];
+        const float b0 = static_cast<float>(static_cast<int>(pk & 0xFu) - 8);
+        const float b1 = static_cast<float>(static_cast<int>(pk >> 4u) - 8);
+        acc = std::fma(b0, z[2 * i + 0], std::fma(b1, z[2 * i + 1], acc));
+    }
+    return sc * acc;
 }
 
 struct Strixe2HeaderInfo {
@@ -803,6 +881,8 @@ struct Strixe2HeaderInfo {
     bool                  has_expert_id_map   = false;
     bool                  flatquant_absorbed  = false;
     bool                  inline_eora16       = false;
+    bool                  htq3_down           = false;
+    bool                  milo_q4_eora16_gu   = false;
     std::vector<uint32_t> cold_expert_ids; // length == header.n_cold_experts
 };
 
@@ -828,13 +908,27 @@ inline bool parse_strixe2_header(const void* page_bytes,
         if (err) *err = "STRIXE dim/inter_dim must be positive multiples of 64";
         return false;
     }
-    const bool want_eora16 = is_v2 && ((out.header.reserved & kStrixeFlagInlineEora16) != 0ULL);
+    if ((out.header.reserved & ~kStrixeKnownFlagsMask) != 0ULL) {
+        if (err) *err = "STRIXE header contains unknown reserved feature flags";
+        return false;
+    }
+    const bool flag_eora16 = (out.header.reserved & kStrixeFlagInlineEora16) != 0ULL;
+    const bool flag_htq3d  = (out.header.reserved & kStrixeFlagHtq3Down) != 0ULL;
+    const bool flag_milo   = (out.header.reserved & kStrixeFlagMiloQ4Eora16Gu) != 0ULL;
+    if (!is_v2 && (flag_eora16 || flag_htq3d || flag_milo)) {
+        if (err) *err = "STRIXE1 v1 does not support v2 EoRA/HTQ3-down/MiLo flags";
+        return false;
+    }
+    if (flag_eora16 && flag_milo) {
+        if (err) *err = "STRIXE2 cannot combine FP16 InlineEora16 and MiLo Q4 EoRA16 flags";
+        return false;
+    }
     const size_t min_stride = is_v2
-        ? (want_eora16 ? htq2_soa_eora_expert_stride_bytes(out.header.dim, out.header.inter_dim, 16u)
-                       : htq2_soa_expert_stride_bytes(out.header.dim, out.header.inter_dim))
+        ? strixe2_soa_expert_stride_bytes(out.header.dim, out.header.inter_dim,
+                                          flag_htq3d, flag_eora16, flag_milo, 16u)
         : htq2_expert_stride_bytes(out.header.dim, out.header.inter_dim);
     if (out.header.expert_stride_bytes < min_stride) {
-        if (err) *err = "STRIXE expert_stride_bytes smaller than packed HTQ2(+EoRA16) payload";
+        if (err) *err = "STRIXE expert_stride_bytes smaller than packed HTQ2/HTQ3(+EoRA16/MiLo) payload";
         return false;
     }
 
@@ -844,7 +938,9 @@ inline bool parse_strixe2_header(const void* page_bytes,
     out.is_v2_soa           = is_v2;
     out.has_expert_id_map   = (out.header.reserved & kStrixeFlagHasExpertIdMap) != 0ULL;
     out.flatquant_absorbed  = (out.header.reserved & kStrixeFlagFlatQuantAbsorbed) != 0ULL;
-    out.inline_eora16       = want_eora16;
+    out.inline_eora16       = is_v2 && flag_eora16;
+    out.htq3_down           = is_v2 && flag_htq3d;
+    out.milo_q4_eora16_gu   = is_v2 && flag_milo;
 
     const uint32_t n_cold = out.header.n_cold_experts;
     out.cold_expert_ids.resize(n_cold);
@@ -1246,6 +1342,131 @@ inline bool load_eora_shared_a(const std::string& path,
     for (float v : out.a_in)   { if (!std::isfinite(v)) { out = {}; if (err) *err = "Non-finite A_in"; return false; } }
     for (float v : out.a_down) { if (!std::isfinite(v)) { out = {}; if (err) *err = "Non-finite A_down"; return false; } }
     return true;
+}
+
+// Unified CPU reference forward for STRIXE2 v2 SoA experts:
+//   - HTQ2 gate/up + (HTQ3-down if htq3_down else HTQ2-down)
+//   - Optional EoRA-Eig Shared-A r=16:
+//       * milo_q4_eora16_gu: SoA MiLo Q4_0 B_gate/B_up (10 B/row, skips down EoRA!)
+//       * inline_eora16:     FP16 B_gate/B_up (+ B_down iff !htq3_down)
+inline void strixe2_soa_m1b_expert_forward_cpu(const uint8_t* expert_blob,
+                                               uint32_t dim,
+                                               uint32_t inter_dim,
+                                               bool htq3_down,
+                                               bool inline_eora16,
+                                               bool milo_q4_eora16_gu,
+                                               const float* x_orig,
+                                               const float* x_wht_rot,
+                                               const float* a_in,
+                                               const float* a_down,
+                                               float weight,
+                                               float swiglu_limit,
+                                               float* y_accum,
+                                               std::vector<float>& mid_scratch) {
+    if (!expert_blob || !x_wht_rot || !y_accum || dim == 0u || inter_dim == 0u ||
+        (dim % 64u) != 0u || (inter_dim % 64u) != 0u || weight == 0.0f) {
+        return;
+    }
+    const size_t gate_q2_bytes  = htq2_soa_q2_bytes(inter_dim, dim);
+    const size_t gate_sc_bytes  = htq2_soa_scale_bytes(inter_dim, dim);
+    const size_t gate_mat_bytes = gate_q2_bytes + gate_sc_bytes;
+    const size_t down_off       = 2u * gate_mat_bytes;
+    const size_t down_q_bytes   = htq3_down ? htq3_soa_q3_bytes(dim, inter_dim) : htq2_soa_q2_bytes(dim, inter_dim);
+    const size_t eora_b_off     = strixe2_soa_base_stride_bytes(dim, inter_dim, htq3_down);
+
+    const uint8_t*  wg_q2 = expert_blob;
+    const uint16_t* wg_sc = reinterpret_cast<const uint16_t*>(expert_blob + gate_q2_bytes);
+    const uint8_t*  wu_q2 = expert_blob + gate_mat_bytes;
+    const uint16_t* wu_sc = reinterpret_cast<const uint16_t*>(expert_blob + gate_mat_bytes + gate_q2_bytes);
+    const uint8_t*  wd_q  = expert_blob + down_off;
+    const uint16_t* wd_sc = reinterpret_cast<const uint16_t*>(expert_blob + down_off + down_q_bytes);
+
+    const bool has_gu_eora   = (inline_eora16 || milo_q4_eora16_gu) && (x_orig != nullptr && a_in != nullptr);
+    const bool has_down_eora = inline_eora16 && !htq3_down && !milo_q4_eora16_gu && (a_down != nullptr);
+    float z_in[16]{};
+    if (has_gu_eora) {
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            const float* ar = a_in + static_cast<size_t>(r) * dim;
+            float acc = 0.0f;
+            for (uint32_t j = 0u; j < dim; ++j) acc = std::fma(ar[j], x_orig[j], acc);
+            z_in[r] = acc;
+        }
+    }
+
+    const uint8_t*  bg_q4   = expert_blob + eora_b_off;
+    const uint16_t* bg_q4sc = reinterpret_cast<const uint16_t*>(bg_q4 + static_cast<size_t>(inter_dim) * 8u);
+    const uint8_t*  bu_q4   = reinterpret_cast<const uint8_t*>(bg_q4sc + inter_dim);
+    const uint16_t* bu_q4sc = reinterpret_cast<const uint16_t*>(bu_q4 + static_cast<size_t>(inter_dim) * 8u);
+
+    const uint16_t* bg_fp16 = reinterpret_cast<const uint16_t*>(expert_blob + eora_b_off);
+    const uint16_t* bu_fp16 = bg_fp16 + static_cast<size_t>(inter_dim) * 16u;
+    const uint16_t* bd_fp16 = bu_fp16 + static_cast<size_t>(inter_dim) * 16u;
+
+    const size_t k_q2_stride = static_cast<size_t>(dim) / 4u;
+    const size_t k_sc_stride = static_cast<size_t>(dim) / 64u;
+    const size_t n_q_stride  = htq3_down ? (static_cast<size_t>(inter_dim) / 64u * 24u) : (static_cast<size_t>(inter_dim) / 4u);
+    const size_t n_sc_stride = static_cast<size_t>(inter_dim) / 64u;
+
+    mid_scratch.resize(static_cast<size_t>(inter_dim) * 2u);
+    float* mid = mid_scratch.data();
+    float* mid_rot = mid + inter_dim;
+
+    for (uint32_t r = 0u; r < inter_dim; ++r) {
+        float g = decode_htq2_soa_dot_f32(
+            wg_q2 + static_cast<size_t>(r) * k_q2_stride,
+            wg_sc + static_cast<size_t>(r) * k_sc_stride,
+            x_wht_rot, dim);
+        float u = decode_htq2_soa_dot_f32(
+            wu_q2 + static_cast<size_t>(r) * k_q2_stride,
+            wu_sc + static_cast<size_t>(r) * k_sc_stride,
+            x_wht_rot, dim);
+        if (has_gu_eora) {
+            if (milo_q4_eora16_gu) {
+                g += decode_milo_q4_dot16_f32(bg_q4 + static_cast<size_t>(r) * 8u, bg_q4sc[r], z_in);
+                u += decode_milo_q4_dot16_f32(bu_q4 + static_cast<size_t>(r) * 8u, bu_q4sc[r], z_in);
+            } else {
+                const uint16_t* bgr = bg_fp16 + static_cast<size_t>(r) * 16u;
+                const uint16_t* bur = bu_fp16 + static_cast<size_t>(r) * 16u;
+                float dg = 0.0f, du = 0.0f;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    dg = std::fma(fp16_to_f32(bgr[j]), z_in[j], dg);
+                    du = std::fma(fp16_to_f32(bur[j]), z_in[j], du);
+                }
+                g += dg;
+                u += du;
+            }
+        }
+        mid[r] = ds41_clamped_swiglu(g, u, swiglu_limit);
+    }
+
+    float z_mid[16]{};
+    if (has_down_eora) {
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            const float* ar = a_down + static_cast<size_t>(r) * inter_dim;
+            float acc = 0.0f;
+            for (uint32_t j = 0u; j < inter_dim; ++j) acc = std::fma(ar[j], mid[j], acc);
+            z_mid[r] = acc;
+        }
+    }
+
+    wht64_vector(mid, mid_rot, inter_dim);
+
+    for (uint32_t k = 0u; k < dim; ++k) {
+        float d = htq3_down
+            ? decode_htq3_soa_dot_f32(wd_q + static_cast<size_t>(k) * n_q_stride,
+                                      wd_sc + static_cast<size_t>(k) * n_sc_stride,
+                                      mid_rot, inter_dim)
+            : decode_htq2_soa_dot_f32(wd_q + static_cast<size_t>(k) * n_q_stride,
+                                      wd_sc + static_cast<size_t>(k) * n_sc_stride,
+                                      mid_rot, inter_dim);
+        if (has_down_eora) {
+            const uint16_t* bdr = bd_fp16 + static_cast<size_t>(k) * 16u;
+            float dd = 0.0f;
+            for (uint32_t j = 0u; j < 16u; ++j) dd = std::fma(fp16_to_f32(bdr[j]), z_mid[j], dd);
+            d += dd;
+        }
+        y_accum[k] += weight * d;
+    }
 }
 
 // CPU reference forward for STRIXE2 SoA HTQ2 + optional Inline EoRA-Eig Shared-A r=16.

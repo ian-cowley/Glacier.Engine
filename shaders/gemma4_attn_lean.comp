@@ -48,6 +48,7 @@ layout(push_constant) uniform PC {
     float    softcap;          // >0 = logit softcap (e.g. 50.0f), 0 = disabled
     uint     verify_node_idx;  // when (flags & 2u) != 0
     uint     _pad;
+    uint64_t k_mean_addr;      // optional [n_kv_heads, head_dim] F32 per-head Key mean for TQ3 centering (0 = off)
 } pc;
 
 // Shared memory budget: sQ (2K) + sQRot (2K) + sQQjl (2K) + sFwht (2K) + sMergeO (16K) = 24 KiB (< 32 KiB!)
@@ -173,8 +174,19 @@ void main() {
     uint seedK2 = 0x517CC1B7u ^ (kvh * 0xC2B2AE35u);
     uint seedV1 = 0x243F6A88u ^ (kvh * 0x9E3779B9u);
 
-    // Pre-rotate query vector once for TQ3 (qRot = Pi_1(q), qQjl = Pi_2(qRot))
+    // Pre-rotate query vector once for TQ3 (qRot = Pi_1(q), qQjl = Pi_2(qRot)) + optional qDotMu = dot(sQ, k_mean[kvh])
+    float qDotMu = 0.0;
     if (KV_MODE == 2u) {
+        if (pc.k_mean_addr != 0ul) {
+            F32ROBuf KM = F32ROBuf(pc.k_mean_addr);
+            uint kmOff = kvh * hd;
+            float dm = 0.0;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint d = t + s * 128u;
+                if (d < hd) dm = fma(sQ[d], KM.d[kmOff + d], dm);
+            }
+            qDotMu = wgSum(dm);
+        }
         for (uint s = 0u; s < 4u; ++s) {
             uint d = t + s * 128u;
             if (d < hd) sFwht[d] = sQ[d] * rademacherSign(seedK1, d);
@@ -285,7 +297,7 @@ void main() {
                 }
                 float sumMse   = subgroupAdd(dotMse);
                 float sumQjl   = subgroupAdd(dotQjl);
-                float rawScore = sigK * sumMse + (qjlConst * rNormK) * sumQjl;
+                float rawScore = sigK * sumMse + (qjlConst * rNormK) * sumQjl + qDotMu;
                 float score    = applySoftcap(rawScore);
                 float mNew     = max(mVal, score);
                 float alpha    = exp(mVal - mNew);
@@ -420,7 +432,7 @@ void main() {
                         dq += sQQjl[d] * ((((w1 >> (d & 31u)) & 1u) != 0u) ? 1.0 : -1.0);
                     }
                 }
-                score = applySoftcap(ks.x * wgSum(dm) + (qjlConst * ks.y) * wgSum(dq));
+                score = applySoftcap(ks.x * wgSum(dm) + (qjlConst * ks.y) * wgSum(dq) + qDotMu);
                 float mNew = max(mTot, score);
                 float alpha = exp(mTot - mNew), w = exp(score - mNew);
                 lTot = lTot * alpha + w;
