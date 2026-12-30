@@ -2927,7 +2927,8 @@ std::string build_task_chat_body(const std::string& task_obj,
 
     static const char* kPassthroughKeys[] = {
         "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k",
-        "enable_thinking", "reasoning_effort", "chat_template_kwargs", "tools", "user"
+        "enable_thinking", "reasoning_effort", "chat_template_kwargs",
+        "response_format", "tools", "tool_choice", "user"
     };
     for (const char* k : kPassthroughKeys) {
         if (override_max_tokens > 0 &&

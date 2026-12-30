@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/gguf.h"
+#include "strix/grammar.h"
 #include "strix/logprobs.h"
 #include "strix/qwen4_model.h"
 #include "strix/speculative_drafter.h"
@@ -454,9 +455,21 @@ public:
                             int32_t start_pos);
 
     // Speculative Drafter Integration (`PromptLookupDrafter` / `SuffixDecoderDrafter`)
-    void set_drafter(ISpeculativeDrafter* drafter) noexcept { drafter_ = drafter; }
+    void set_drafter(ISpeculativeDrafter* drafter) noexcept {
+        drafter_ = drafter;
+        if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
+    }
     ISpeculativeDrafter* drafter() const noexcept { return drafter_; }
     SpeculativeTargetView target_view() const noexcept;
+
+    // Pillar 25: Optional speculative-safe CoW grammar constraint binding
+    void set_grammar(GrammarConstraint* grammar) noexcept {
+        grammar_       = grammar;
+        grammar_state_ = grammar ? grammar->initial_state() : GrammarConstraint::kInvalidState;
+        if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
+    }
+    GrammarConstraint* grammar() const noexcept { return grammar_; }
+    uint64_t grammar_state() const noexcept { return grammar_state_; }
 
     // Prefix cache management
     void clear_prefix_cache();
@@ -570,6 +583,8 @@ private:
 
     // Speculative verification & drafter state
     ISpeculativeDrafter*   drafter_ = nullptr;
+    GrammarConstraint*     grammar_ = nullptr;
+    uint64_t               grammar_state_ = GrammarConstraint::kInvalidState;
     DraftTree              last_verify_tree_{};
     std::vector<float>     verify_logits_;
     int32_t                verify_argmax_[DraftTree::kMaxNodes] = {};

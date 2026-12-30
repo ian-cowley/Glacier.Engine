@@ -6,6 +6,7 @@
 #include "strix/gemma4_multimodal.h"
 #include "strix/logprobs.h"
 #include "strix/neuralese.h"
+#include "strix/server_grammar_horizon.h"
 #include "strix/strix_api.h"
 #include "strix/strix_link.h"
 #include "strix/suffix_decoder.h"
@@ -1776,6 +1777,7 @@ struct ServerContext {
     std::mutex              conn_mu;
     std::condition_variable conn_cv;
     PrefillCoordState       coord;
+    strix::server::HorizonServerManager horizon_mgr;
 };
 
 inline std::string to_lower_ascii(const std::string& s) {
@@ -3129,6 +3131,85 @@ struct ScopedPrefillCoordinator {
 };
 #endif
 
+// Compile Pillar 25 grammar constraint (using global LRU-64 cache) BEFORE acquiring local_gpu_mu
+// so invalid schemas / unsupported keywords / recursion depth > 16 fail fast with HTTP 400.
+bool compile_local_request_grammar(const ServerContext& ctx,
+                                   const std::string& body,
+                                   bool enable_thinking_eff,
+                                   std::unique_ptr<strix::GrammarConstraint>& out_gc,
+                                   int& out_status,
+                                   std::string& out_err_json) {
+    out_gc.reset();
+    out_status = 200;
+    out_err_json.clear();
+
+#if STRIX_HAS_VULKAN
+    const bool is_nc = !ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa &&
+                       ctx.engine.runner.is_nemochonk();
+#else
+    const bool is_nc = false;
+#endif
+    strix::server::ServerGrammarSpec gspec{};
+    if (!strix::server::parse_chat_grammar_request(
+            body, enable_thinking_eff, ctx.is_gemma4, is_nc, gspec, out_status, out_err_json)) {
+        return false;
+    }
+    if (!gspec.enabled) return true;
+
+    const strix::Qwen4Tokenizer* tok_ptr = nullptr;
+    std::string tok_id;
+    if (ctx.is_gemma4 && ctx.gemma4) {
+        tok_ptr = &ctx.gemma4->tokenizer();
+        tok_id  = "gemma4:" + ctx.gemma4_model_name;
+    } else if (ctx.is_dense_gqa && ctx.dense_gqa) {
+        tok_ptr = &ctx.dense_gqa->tokenizer();
+        tok_id  = "dense_gqa:" + ctx.dense_gqa_model_name;
+    } else if (ctx.is_dory2 || ctx.is_nemotron_h) {
+        out_status   = 400;
+        out_err_json = strix::server::make_openai_error_json(
+            "Grammar-constrained decoding is not supported on the active runner architecture",
+            "invalid_request_error", "grammar_unsupported_runner");
+        return false;
+    } else {
+#if STRIX_HAS_VULKAN
+        tok_ptr = &ctx.engine.runner.tokenizer();
+        tok_id  = is_nc ? "nemochonk" : "qwen4";
+#else
+        out_status   = 500;
+        out_err_json = strix::server::make_openai_error_json(
+            "Active runner backend unavailable for grammar compilation", "server_error", "grammar_backend_error");
+        return false;
+#endif
+    }
+
+    return strix::server::compile_server_grammar_for_tokenizer(
+        *tok_ptr, tok_id, gspec, out_gc, out_status, out_err_json);
+}
+
+// Create an RAII scope guard that binds `gc` to the active runner under `local_gpu_mu`
+// and ALWAYS detaches nullptr + frees the grammar on scope exit (normal, error, or disconnect).
+strix::server::ScopedRunnerGrammarGuard attach_local_request_grammar(
+    ServerContext& ctx,
+    std::unique_ptr<strix::GrammarConstraint> gc) {
+    if (!gc) return {};
+    return strix::server::ScopedRunnerGrammarGuard(
+        std::move(gc),
+        [&ctx](strix::GrammarConstraint* ptr) {
+            if (ctx.is_gemma4 && ctx.gemma4) {
+                ctx.gemma4->set_grammar(ptr);
+            } else if (ctx.is_dense_gqa && ctx.dense_gqa) {
+                ctx.dense_gqa->set_grammar(ptr);
+            }
+#if STRIX_HAS_VULKAN
+            else if (!ctx.is_dory2 && !ctx.is_nemotron_h) {
+                ctx.engine.grammar       = ptr;
+                ctx.engine.grammar_state = ptr ? ptr->initial_state() : strix::GrammarConstraint::kInvalidState;
+                ctx.engine.speculator.set_grammar(ptr, ctx.engine.grammar_state);
+            }
+#endif
+        });
+}
+
 // Run a buffered (non-streaming) local chat completion under local_gpu_mu (used by both HTTP and /v1/team/dispatch).
 strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
                                                      const std::string& body,
@@ -3141,6 +3222,19 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         out.error         = p.media_err;
         out.response_json = "{\"error\":{\"message\":\"" + json_escape(p.media_err) + "\",\"type\":\"invalid_request_error\"}}";
         return out;
+    }
+
+    std::unique_ptr<strix::GrammarConstraint> compiled_grammar;
+    {
+        int gstatus = 200;
+        std::string gerr_json;
+        if (!compile_local_request_grammar(ctx, body, p.enable_thinking_eff, compiled_grammar, gstatus, gerr_json)) {
+            out.ok            = false;
+            out.status_code   = gstatus;
+            out.error         = "Grammar constraint compilation failed";
+            out.response_json = std::move(gerr_json);
+            return out;
+        }
     }
 
     std::vector<EncodedMediaBlock> encoded_media;
@@ -3168,6 +3262,7 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
     }
 
     LocalGpuLease lease(ctx, is_short);
+    auto grammar_guard = attach_local_request_grammar(ctx, std::move(compiled_grammar));
 #if STRIX_HAS_VULKAN
     if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
@@ -3512,6 +3607,15 @@ bool handle_local_chat_http(ServerContext&      ctx,
         sink.send_json(400, "{\"error\":{\"message\":\"" + json_escape(p.media_err) + "\",\"type\":\"invalid_request_error\"}}", member_id_hdr);
         return false;
     }
+    std::unique_ptr<strix::GrammarConstraint> compiled_grammar;
+    {
+        int gstatus = 200;
+        std::string gerr_json;
+        if (!compile_local_request_grammar(ctx, body, p.enable_thinking_eff, compiled_grammar, gstatus, gerr_json)) {
+            sink.send_json(gstatus, gerr_json, member_id_hdr);
+            return false;
+        }
+    }
     std::vector<EncodedMediaBlock> encoded_media;
     if (ctx.is_gemma4 && !p.media.empty()) {
         std::string merr;
@@ -3530,6 +3634,7 @@ bool handle_local_chat_http(ServerContext&      ctx,
     }
 
     LocalGpuLease lease(ctx, is_short);
+    auto grammar_guard = attach_local_request_grammar(ctx, std::move(compiled_grammar));
 #if STRIX_HAS_VULKAN
     if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
@@ -4667,6 +4772,7 @@ void dispatch_http_request(ServerContext&           ctx,
                           static_cast<double>(kvs.actual_kv_bytes) / (1024.0 * 1024.0));
             body += dgbuf;
         }
+        body += ctx.horizon_mgr.health_json_fragment();
         body += "}";
         sink.send_json(200, body);
         return;
@@ -5002,6 +5108,19 @@ void dispatch_http_request(ServerContext&           ctx,
         return;
     }
 
+    if (req.method == "GET" && req.path == "/v1/admin/horizon/status") {
+        sink.send_json(200, ctx.horizon_mgr.status_json());
+        return;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/admin/horizon/resume") {
+        int hstatus = 200;
+        std::string hresp;
+        ctx.horizon_mgr.handle_resume_request(req.body, hstatus, hresp);
+        sink.send_json(hstatus, hresp);
+        return;
+    }
+
     if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
         handle_routed_chat_http(ctx, sink, req);
         return;
@@ -5132,6 +5251,7 @@ int main(int argc, char** argv) {
     bool        kv_force_f32         = false;
     bool        kv_turboquant        = false;
     bool        kv_k8v3              = false;
+    strix::server::HorizonServerConfig horizon_cfg{};
     float       modes_top_p          = 0.0f;  // Opt-in MoDES (arXiv:2511.15690) top-p expert skipping
     float       xattention_keep      = 0.0f;  // Opt-in tiled XAttention global prefill keep ratio (0=off, rec 0.20..0.30)
     uint32_t    xattention_stride    = 16u;   // XAttention antidiagonal stride (8 or 16)
@@ -5183,7 +5303,8 @@ int main(int argc, char** argv) {
                 "Usage: %s -m <trunk.gguf> [--engram <ple.gguf>] [--shortlist <bin>] [--team <team.json>] "
                 "[--host 127.0.0.1] [--port 8080] [--ctx 16384] [--batch 512] "
                 "[--arena-mb N] [--expert-vram-mb N | --vram-expert-mb N] [--gmoe-profile <path>] [--strixe2-dir <dir>] [--flatquant-factors <path>] [--eora <path>] [--no-async-prefetch] "
-                "[--moe-cpu-layers N] [--kv fp16|int8] [--num-loops K] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
+                "[--moe-cpu-layers N] [--kv fp16|int8] [--kv-tier vram|horizon] [--horizon-kv-dir <dir>] [--horizon-kv-quota-gb N] [--horizon-kv-top-k K] "
+                "[--num-loops K] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
                 argv[0]);
             return 0;
         }
@@ -5282,6 +5403,18 @@ int main(int argc, char** argv) {
             else if (kv == "k8v3") { opts.use_int8_kv = false; kv_force_f32 = false; kv_turboquant = false; kv_k8v3 = true; }
             else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8|fp32|tq3|k8v3|turboquant)\n", kv.c_str()); return 2; }
         }
+        else if (a == "--kv-tier") {
+            std::string tier = to_lower_ascii(trim_ws(next_val()));
+            if (tier == "vram" || tier == "horizon") {
+                horizon_cfg.kv_tier = tier;
+            } else {
+                std::fprintf(stderr, "Invalid --kv-tier value '%s' (expected vram|horizon)\n", tier.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--horizon-kv-dir")         horizon_cfg.dir = next_val();
+        else if (a == "--horizon-kv-quota-gb")    horizon_cfg.quota_gb = static_cast<uint32_t>(std::max(1, std::atoi(next_val().c_str())));
+        else if (a == "--horizon-kv-top-k")       horizon_cfg.top_k = static_cast<uint32_t>(std::clamp(std::atoi(next_val().c_str()), 1, 256));
         else if (a == "--no-prefix-cache")        prefix_cache = false;
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--cache-disk")             try_set_opt_cache_disk_dir(opts, next_val());
@@ -5659,6 +5792,37 @@ int main(int argc, char** argv) {
     srv_ctx.api_key              = api_key;
     srv_ctx.debug_allowed_dir    = debug_allowed_dir;
     srv_ctx.allowed_cors_origins = allowed_cors_origins;
+
+    {
+        const std::string h_model_id = std::filesystem::path(model_path).filename().string();
+        const std::string h_backend  = srv_ctx.is_gemma4 ? srv_ctx.gemma4->execution_backend()
+            : (srv_ctx.is_dense_gqa ? srv_ctx.dense_gqa->execution_backend() : "strix");
+        const char* h_kv_label = kv_k8v3 ? "k8v3"
+            : (kv_turboquant ? "tq3"
+                : (kv_force_f32 ? "fp32"
+                    : (opts.use_int8_kv ? "q8_0" : "fp16")));
+        const int32_t h_kv_id = kv_k8v3 ? 4
+            : (kv_turboquant ? 3
+                : (kv_force_f32 ? 2
+                    : (opts.use_int8_kv ? 1 : 0)));
+        const auto h_compat = strix::horizon::compute_compat_hash_from_descriptor(
+            h_model_id, probed_arch, h_kv_label, h_kv_id, opts.max_seq_len, h_backend);
+        std::string herr;
+        if (!srv_ctx.horizon_mgr.init(horizon_cfg, h_compat, &herr)) {
+            std::fprintf(stderr, "[strix-serve] HorizonKV INIT FAILED: %s\n", herr.c_str());
+            return 1;
+        }
+        if (horizon_cfg.is_horizon_enabled()) {
+            const auto& pr = srv_ctx.horizon_mgr.probe_result();
+            std::printf("[strix-serve] HorizonKV ready: dir=%s quota=%uGiB top_k=%u gate=%s (seq=%.1f MB/s, rand=%.1f MB/s)\n",
+                        srv_ctx.horizon_mgr.config().dir.c_str(),
+                        srv_ctx.horizon_mgr.config().quota_gb,
+                        srv_ctx.horizon_mgr.config().top_k,
+                        pr.passed_auto_gate ? "ENABLED" : "DISABLED_SLOW_STORAGE",
+                        pr.seq_read_mb_s, pr.rand_read_mb_s);
+            std::fflush(stdout);
+        }
+    }
 #if STRIX_HAS_VULKAN
     srv_ctx.steer_active.store(!srv_ctx.is_gemma4 && !srv_ctx.is_dory2 && !srv_ctx.is_nemotron_h && !srv_ctx.is_dense_gqa && try_steering_enabled(engine.runner));
 #else

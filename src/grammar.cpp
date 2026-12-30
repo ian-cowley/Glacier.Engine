@@ -2951,7 +2951,8 @@ enum class GateMode : uint8_t {
     Armed              = 0, // Grammar actively constraining logits
     DormantInThink     = 1, // Inside <think>...</think> or <|channel>thought...<channel|>
     DormantWaitTrigger = 2, // Waiting for trigger_open_tag (e.g. "<tool_call>")
-    Finished           = 3  // Optional trigger_close_tag completed
+    Finished           = 3, // Optional trigger_close_tag completed
+    MatchCloseTag      = 4  // Consuming required trigger_close_tag (e.g. "</tool_call>")
 };
 
 struct GateConfig {
@@ -3999,18 +4000,58 @@ bool advance_node_bytes(const GrammarCompiledProgram& prog,
     }
 
     if (dst.gate_mode == GateMode::Finished) {
-        return false;
+        // After trigger_close_tag completes, allow only optional trailing whitespace (EOS handled in advance()).
+        while (idx < bytes.size()) {
+            if (!is_json_ws(static_cast<uint8_t>(bytes[idx]))) return false;
+            ++idx;
+        }
+        return true;
+    }
+
+    auto consume_close_tag = [&]() -> bool {
+        const std::string& ctag = gcfg.trigger_close_tag;
+        while (idx < bytes.size()) {
+            if (dst.gate_mode == GateMode::Finished) {
+                if (!is_json_ws(static_cast<uint8_t>(bytes[idx]))) return false;
+                ++idx;
+                continue;
+            }
+            const size_t pos = static_cast<size_t>(dst.tail_len);
+            if (pos >= ctag.size() || bytes[idx] != ctag[pos]) return false;
+            dst.tail_buf[dst.tail_len++] = bytes[idx++];
+            if (static_cast<size_t>(dst.tail_len) == ctag.size()) {
+                dst.tail_len  = 0;
+                dst.gate_mode = GateMode::Finished;
+            }
+        }
+        return true;
+    };
+
+    if (dst.gate_mode == GateMode::MatchCloseTag) {
+        return consume_close_tag();
     }
 
     // 5. Feed bytes [idx..bytes.size()) into active grammar engine!
     if (idx < bytes.size()) {
         dst.grammar_started = true;
     }
+    const bool has_close_tag = !gcfg.trigger_close_tag.empty();
     if (prog.engine_kind == GrammarCompiledProgram::EngineByteDfa) {
         int32_t s = dst.dfa_state;
         for (; idx < bytes.size(); ++idx) {
-            s = prog.dfa.step(s, static_cast<uint8_t>(bytes[idx]));
-            if (s < 0) return false;
+            const uint8_t b = static_cast<uint8_t>(bytes[idx]);
+            const int32_t ns = prog.dfa.step(s, b);
+            if (ns < 0) {
+                if (has_close_tag && prog.dfa.is_accepting(s) &&
+                    b == static_cast<uint8_t>(gcfg.trigger_close_tag[0])) {
+                    dst.dfa_state = s;
+                    dst.gate_mode = GateMode::MatchCloseTag;
+                    dst.tail_len  = 0;
+                    return consume_close_tag();
+                }
+                return false;
+            }
+            s = ns;
         }
         dst.dfa_state = s;
         return true;
@@ -4020,9 +4061,27 @@ bool advance_node_bytes(const GrammarCompiledProgram& prog,
         std::vector<uint32_t> nxt;
         nxt.reserve(cur.size() * 2 + 4);
         for (; idx < bytes.size(); ++idx) {
-            pda_step_set(prog.json_prog, prog.pda_arena, cur, static_cast<uint8_t>(bytes[idx]),
+            const uint8_t b = static_cast<uint8_t>(bytes[idx]);
+            pda_step_set(prog.json_prog, prog.pda_arena, cur, b,
                          prog.max_recursion_depth, nxt);
-            if (nxt.empty()) return false;
+            if (nxt.empty()) {
+                bool acc = false;
+                if (has_close_tag && b == static_cast<uint8_t>(gcfg.trigger_close_tag[0])) {
+                    for (uint32_t h : cur) {
+                        if (pda_head_is_accepting(prog.json_prog, prog.pda_arena, h)) {
+                            acc = true;
+                            break;
+                        }
+                    }
+                }
+                if (acc) {
+                    dst.pda_heads = std::move(cur);
+                    dst.gate_mode = GateMode::MatchCloseTag;
+                    dst.tail_len  = 0;
+                    return consume_close_tag();
+                }
+                return false;
+            }
             cur.swap(nxt);
         }
         dst.pda_heads = std::move(cur);
@@ -4030,12 +4089,7 @@ bool advance_node_bytes(const GrammarCompiledProgram& prog,
     }
 }
 
-bool is_node_accepting(const GrammarCompiledProgram& prog, const GrammarStateNode& st) noexcept {
-    if (st.gate_mode == GateMode::DormantInThink || st.gate_mode == GateMode::DormantWaitTrigger) {
-        return false;
-    }
-    if (st.gate_mode == GateMode::Finished) return true;
-    if (st.tail_len > 0) return false;
+bool is_engine_accepting(const GrammarCompiledProgram& prog, const GrammarStateNode& st) noexcept {
     if (prog.engine_kind == GrammarCompiledProgram::EngineByteDfa) {
         return prog.dfa.is_accepting(st.dfa_state);
     }
@@ -4044,6 +4098,18 @@ bool is_node_accepting(const GrammarCompiledProgram& prog, const GrammarStateNod
         if (pda_head_is_accepting(prog.json_prog, prog.pda_arena, h)) return true;
     }
     return false;
+}
+
+bool is_node_accepting(const GrammarCompiledProgram& prog, const GrammarStateNode& st) noexcept {
+    if (st.gate_mode == GateMode::DormantInThink ||
+        st.gate_mode == GateMode::DormantWaitTrigger ||
+        st.gate_mode == GateMode::MatchCloseTag) {
+        return false;
+    }
+    if (st.gate_mode == GateMode::Finished) return true;
+    if (!prog.gate_cfg.trigger_close_tag.empty()) return false;
+    if (st.tail_len > 0) return false;
+    return is_engine_accepting(prog, st);
 }
 
 inline void set_mask_bit(uint32_t* mask, int32_t id) noexcept {
@@ -4074,9 +4140,43 @@ std::vector<uint32_t> compute_bitmask_for_state(const GrammarCompiledProgram& pr
     }
 
     std::vector<uint32_t> mask(static_cast<size_t>(mw), 0u);
+    auto allow_subtrie_by_advance = [&](uint8_t first_byte) {
+        const int32_t child = ct.full_trie.root_child[first_byte];
+        if (child < 0) return;
+        std::vector<uint32_t> stk = {static_cast<uint32_t>(child)};
+        while (!stk.empty()) {
+            const uint32_t u = stk.back(); stk.pop_back();
+            const auto& nd = ct.full_trie.nodes[u];
+            if (nd.token_id >= 0) {
+                int32_t tid = nd.token_id;
+                while (tid >= 0) {
+                    GrammarStateNode tmp;
+                    if (advance_node_bytes(prog, st, ct.token_sv(tid), tmp)) {
+                        set_mask_bit(mask.data(), tid);
+                    }
+                    tid = ct.full_trie.dup_next[static_cast<size_t>(tid)];
+                }
+            }
+            for (uint16_t ei = 0; ei < nd.edge_count; ++ei) {
+                stk.push_back(ct.full_trie.edges[nd.edge_offset + ei].child);
+            }
+        }
+    };
+
     if (st.gate_mode == GateMode::Finished) {
         if (prog.gate_cfg.eos_token_id >= 0 && prog.gate_cfg.eos_token_id < ct.vocab_size) {
             set_mask_bit(mask.data(), prog.gate_cfg.eos_token_id);
+        }
+        for (uint8_t ws : {' ', '\t', '\r', '\n'}) {
+            allow_subtrie_by_advance(ws);
+        }
+        return mask;
+    }
+
+    if (st.gate_mode == GateMode::MatchCloseTag) {
+        const std::string& ctag = prog.gate_cfg.trigger_close_tag;
+        if (static_cast<size_t>(st.tail_len) < ctag.size()) {
+            allow_subtrie_by_advance(static_cast<uint8_t>(ctag[st.tail_len]));
         }
         return mask;
     }
@@ -4197,7 +4297,29 @@ std::vector<uint32_t> compute_bitmask_for_state(const GrammarCompiledProgram& pr
                     for (uint32_t k = 0; k < nd.suffix_len; ++k) {
                         pda_step_set(prog.json_prog, prog.pda_arena, cur, p[k],
                                      prog.max_recursion_depth, nxt_heads);
-                        if (nxt_heads.empty()) { ok = false; break; }
+                        if (nxt_heads.empty()) {
+                            ok = false;
+                            if (!prog.gate_cfg.trigger_close_tag.empty() &&
+                                p[k] == static_cast<uint8_t>(prog.gate_cfg.trigger_close_tag[0])) {
+                                bool acc = false;
+                                for (uint32_t h : cur) {
+                                    if (pda_head_is_accepting(prog.json_prog, prog.pda_arena, h)) { acc = true; break; }
+                                }
+                                if (acc) {
+                                    const std::string& ctag = prog.gate_cfg.trigger_close_tag;
+                                    size_t cpos = 0;
+                                    ok = true;
+                                    for (uint32_t j = k; j < nd.suffix_len; ++j) {
+                                        if (cpos < ctag.size()) {
+                                            if (p[j] != static_cast<uint8_t>(ctag[cpos++])) { ok = false; break; }
+                                        } else if (!is_json_ws(p[j])) {
+                                            ok = false; break;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         cur.swap(nxt_heads);
                     }
                     if (ok) mark_trie_node_tokens(bt, fr.trie_node, mask.data());
@@ -4243,6 +4365,14 @@ std::vector<uint32_t> compute_bitmask_for_state(const GrammarCompiledProgram& pr
                     stk.push_back(ct.full_trie.edges[nd.edge_offset + ei].child);
                 }
             }
+        }
+    }
+
+    // Allow trigger_close_tag (e.g. "</tool_call>") once engine reaches an accepting state
+    if (!prog.gate_cfg.trigger_close_tag.empty() && is_engine_accepting(prog, st)) {
+        allow_subtrie_by_advance(static_cast<uint8_t>(prog.gate_cfg.trigger_close_tag[0]));
+        for (uint8_t ws : {' ', '\t', '\r', '\n'}) {
+            allow_subtrie_by_advance(ws);
         }
     }
 
@@ -4690,7 +4820,10 @@ strix_grammar_state_t GrammarConstraint::advance(strix_grammar_state_t state, in
 
     // EOS token transitions accepting state to Finished (or stays dormant if inside <think>)
     if (impl_->prog->gate_cfg.eos_token_id >= 0 && token_id == impl_->prog->gate_cfg.eos_token_id) {
-        if (src.gate_mode == GateMode::Armed) {
+        if (src.gate_mode == GateMode::MatchCloseTag) {
+            return kInvalidState;
+        }
+        if (src.gate_mode == GateMode::Armed || src.gate_mode == GateMode::Finished) {
             if (!is_node_accepting(*impl_->prog, src)) return kInvalidState;
             GrammarStateNode dst = src;
             dst.gate_mode = GateMode::Finished;
