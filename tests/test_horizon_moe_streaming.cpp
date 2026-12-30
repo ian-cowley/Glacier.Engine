@@ -536,6 +536,61 @@ void test_real_nvme_cold_moe_benchmark(const fs::path& tmp_root) {
                 static_cast<unsigned long long>(st.cold_moe_misses));
 }
 
+void test_ds41_horizon_attach_unmaps_cold_mmap(const fs::path& tmp_root) {
+    const fs::path dir = tmp_root / "ds41_attach_unmap";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+
+    constexpr uint32_t kDim = 64u;
+    constexpr uint32_t kInter = 64u;
+    constexpr uint32_t kTotal = 4u;
+    constexpr uint32_t kHot = 2u;
+    constexpr uint32_t kCold = 2u;
+    const size_t stride = strix::htq2_soa_expert_stride_bytes(kDim, kInter);
+
+    std::vector<float> bias(kTotal, 0.0f);
+    std::vector<uint8_t> hot_blobs(static_cast<size_t>(kHot) * stride);
+    std::vector<uint8_t> cold_blobs(static_cast<size_t>(kCold) * stride);
+    for (uint32_t i = 0; i < kHot; ++i) {
+        fill_valid_htq_expert(hot_blobs.data() + static_cast<size_t>(i) * stride, stride, 0u, i, false, kDim, kInter);
+    }
+    for (uint32_t i = 0; i < kCold; ++i) {
+        fill_valid_htq_expert(cold_blobs.data() + static_cast<size_t>(i) * stride, stride, 0u, kHot + i, false, kDim, kInter);
+    }
+
+    const fs::path hot_path = dir / "layer_00_hot.strixe";
+    const fs::path cold_path = dir / "layer_00_cold.strixe";
+    write_strixe_subset(hot_path, false, 0u, hot_blobs, {0u, 1u}, bias, kTotal, kDim, kInter);
+    write_strixe_subset(cold_path, false, 0u, cold_blobs, {2u, 3u}, bias, kTotal, kDim, kInter);
+
+    strix::ds41::Ds41ExpertLayer layer;
+    std::string err;
+    CHECK(layer.open(hot_path.string(), cold_path.string(), &err));
+    CHECK(layer.has_cold_mmap());
+    CHECK(!layer.has_horizon_cold_pool());
+
+    std::vector<uint8_t> ref_scratch;
+    const uint8_t* ref_ptr = layer.get_expert_ptr(2u, ref_scratch);
+    CHECK(ref_ptr != nullptr);
+    std::vector<uint8_t> ref_bytes(ref_ptr, ref_ptr + stride);
+
+    strix::ds41::Ds41ColdMoeConfig hcfg;
+    hcfg.probe_dir = dir.string();
+    hcfg.ram_cache_bytes = 64ull * 1024ull * 1024ull;
+    hcfg.use_direct_io = true;
+    hcfg.auto_gate = false;
+    auto streamer = strix::ds41::create_ds41_horizon_cold_streamer(hcfg, &err);
+    CHECK(streamer != nullptr);
+    CHECK(streamer->attach_layer(layer, cold_path.string(), /*unmap_cold_mmap=*/true, &err));
+    CHECK(layer.has_horizon_cold_pool());
+    CHECK(!layer.has_cold_mmap());
+
+    std::vector<uint8_t> hkv_scratch;
+    const uint8_t* hkv_ptr = layer.get_expert_ptr(2u, hkv_scratch);
+    CHECK(hkv_ptr != nullptr);
+    CHECK(std::memcmp(ref_bytes.data(), hkv_ptr, stride) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -547,6 +602,7 @@ int main() {
     test_expert_memory_manager_cold_spill_evict_and_lru(tmp_root);
     test_storage_auto_gate_fail_closed(tmp_root);
     test_ds41_cold_moe_streaming_parity_and_lookahead(tmp_root);
+    test_ds41_horizon_attach_unmaps_cold_mmap(tmp_root);
     test_real_nvme_cold_moe_benchmark(tmp_root);
 
     fs::remove_all(tmp_root, ec);

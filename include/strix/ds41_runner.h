@@ -433,6 +433,7 @@ public:
                                         uint8_t* out_keep);
 
     const Ds41LayerWeights& weights() const noexcept { return weights_; }
+    Ds41LayerWeights& weights_mut() noexcept { return weights_; }
 
 private:
     struct ScratchBufs {
