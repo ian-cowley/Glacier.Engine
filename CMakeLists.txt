@@ -176,6 +176,7 @@ set(STRIX_CORE_SOURCES
     src/vk_runtime.cpp
     src/ple_engram.cpp
     src/tokenizer.cpp
+    src/grammar.cpp
     src/expert_memory_manager.cpp
     src/exact_bithead.cpp
     src/suffix_decoder.cpp
@@ -195,6 +196,9 @@ if(STRIX_ENABLE_VULKAN)
 else()
     target_compile_definitions(strix_core PUBLIC STRIX_HAS_VULKAN=0 STRIX_DEFAULT_SHADER_DIR="")
     target_link_libraries(strix_core PUBLIC Threads::Threads)
+endif()
+if(UNIX)
+    target_link_libraries(strix_core PUBLIC ${CMAKE_DL_LIBS})
 endif()
 if(STRIX_ENABLE_METAL)
     target_compile_definitions(strix_core PUBLIC STRIX_HAS_METAL=1)
@@ -632,6 +636,21 @@ if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_draft_
         add_dependencies(test_draft_tree_speculation strix_shaders)
     endif()
     add_test(NAME test_draft_tree_speculation COMMAND test_draft_tree_speculation)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_grammar_decoding.cpp")
+    enable_testing()
+    add_executable(test_grammar_decoding tests/test_grammar_decoding.cpp)
+    target_include_directories(test_grammar_decoding PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_grammar_decoding PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_grammar_decoding PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_grammar_decoding PRIVATE strix_engine Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_grammar_decoding strix_shaders)
+    endif()
+    add_test(NAME test_grammar_decoding COMMAND test_grammar_decoding)
 endif()
 
 if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gemma4_runner.cpp")

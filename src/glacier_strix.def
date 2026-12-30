@@ -17,3 +17,21 @@ EXPORTS
     strix_m5_has_layer
     strix_m5_close_all
     strix_m5_forward_moe_task
+    strix_grammar_default_options
+    strix_grammar_compile
+    strix_grammar_compile_for_engine
+    strix_grammar_free
+    strix_grammar_vocab_size
+    strix_grammar_mask_words
+    strix_grammar_backend_name
+    strix_grammar_initial_state
+    strix_grammar_is_dormant
+    strix_grammar_is_accepting
+    strix_grammar_next_mask
+    strix_grammar_advance
+    strix_grammar_apply_bitmask_f32
+    strix_grammar_cache_stats
+    strix_grammar_cache_set_capacity
+    strix_grammar_cache_clear
+    strix_set_grammar
+    strix_get_grammar

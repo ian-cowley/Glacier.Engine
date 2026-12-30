@@ -11,6 +11,7 @@
 namespace strix {
 
 class Qwen4Runner;
+class GrammarConstraint;
 
 // ============================================================================
 // Target-Agnostic View for Speculative Drafters (DFlash2, MTP, PromptLookup)
@@ -46,12 +47,24 @@ struct SpeculativeTargetView {
 struct DraftTree {
     static constexpr int32_t kMaxNodes = 16;
 
-    int32_t  num_nodes               = 0;
-    int32_t  token_ids[kMaxNodes]    = {};
-    int32_t  parent_idx[kMaxNodes]   = {};
-    int32_t  depth[kMaxNodes]        = {};
+    int32_t  num_nodes                = 0;
+    int32_t  token_ids[kMaxNodes]     = {};
+    int32_t  parent_idx[kMaxNodes]    = {};
+    int32_t  depth[kMaxNodes]         = {};
     uint32_t ancestor_mask[kMaxNodes] = {};
-    float    draft_probs[kMaxNodes]  = {};
+    float    draft_probs[kMaxNodes]   = {};
+    uint64_t grammar_states[kMaxNodes] = {
+        UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+        UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+        UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+        UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX
+    };
+    bool     has_grammar_states       = false;
+
+    inline uint64_t grammar_state_for_node(int32_t node_idx) const noexcept {
+        if (!has_grammar_states || node_idx < 0 || node_idx >= num_nodes) return UINT64_MAX;
+        return grammar_states[node_idx];
+    }
 
     // Validates topological order (no cycles, no out-of-order parents, num_nodes in [1..kMaxNodes])
     // and computes depth[i] and ancestor_mask[i]. Returns false and clears masks on invalid topology.
@@ -109,11 +122,12 @@ struct DraftTree {
 // Tree Verification Path Extraction Helpers
 // ============================================================================
 struct TreeVerifyPathResult {
-    int32_t path_indices[DraftTree::kMaxNodes]    = {};
-    int32_t path_len                              = 0;
-    int32_t emitted_tokens[DraftTree::kMaxNodes]  = {};
-    int32_t emitted_len                           = 0;
-    int32_t accepted_draft_count                  = 0;
+    int32_t  path_indices[DraftTree::kMaxNodes]    = {};
+    int32_t  path_len                              = 0;
+    int32_t  emitted_tokens[DraftTree::kMaxNodes]  = {};
+    int32_t  emitted_len                           = 0;
+    int32_t  accepted_draft_count                  = 0;
+    uint64_t accepted_grammar_state                = UINT64_MAX;
 };
 
 // Given a verified DraftTree and the target model's selected token for each node
@@ -153,6 +167,9 @@ inline TreeVerifyPathResult find_longest_accepted_path(
         }
         ++res.accepted_draft_count;
         cur = next_node;
+    }
+    if (tree.has_grammar_states && res.path_len > 0) {
+        res.accepted_grammar_state = tree.grammar_states[res.path_indices[res.path_len - 1]];
     }
     return res;
 }
@@ -249,6 +266,21 @@ public:
 
     // Optional post-verify telemetry / adaptive-depth feedback hook.
     virtual void on_verify_result(const int32_t* accepted_path, int32_t accepted_len, int32_t drafted_depth) {}
+
+    // Pillar 25: Optional speculative-safe CoW grammar constraint binding.
+    virtual void set_grammar(GrammarConstraint* grammar, uint64_t state) noexcept {
+        grammar_       = grammar;
+        grammar_state_ = state;
+    }
+    virtual void commit_grammar_state(uint64_t new_state) noexcept {
+        grammar_state_ = new_state;
+    }
+    GrammarConstraint* grammar() const noexcept { return grammar_; }
+    uint64_t grammar_state() const noexcept { return grammar_state_; }
+
+protected:
+    GrammarConstraint* grammar_       = nullptr;
+    uint64_t           grammar_state_ = UINT64_MAX;
 };
 
 // ============================================================================

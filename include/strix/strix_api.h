@@ -167,6 +167,116 @@ STRIX_API int32_t strix_decode(const strix_engine_t* engine, const int32_t* ids,
 STRIX_API const char* strix_version(void);
 STRIX_API int32_t     strix_abi_version(void);
 
+// ============================================================================
+// Pillar 25: Speculative-Safe Zero-Overhead Grammar Decoding C-ABI
+// ============================================================================
+typedef struct strix_grammar_t strix_grammar_t;
+typedef uint64_t strix_grammar_state_t;
+
+#define STRIX_GRAMMAR_INVALID_STATE ((strix_grammar_state_t)UINT64_MAX)
+
+typedef enum strix_grammar_kind_t {
+    STRIX_GRAMMAR_JSON_SCHEMA  = 0,
+    STRIX_GRAMMAR_TOOL_CALL    = 1,
+    STRIX_GRAMMAR_REGEX        = 2,
+    STRIX_GRAMMAR_CFG          = 3,
+    STRIX_GRAMMAR_FLASHCUA_RIL = 4
+} strix_grammar_kind_t;
+
+typedef enum strix_grammar_backend_t {
+    STRIX_GRAMMAR_BACKEND_AUTO       = 0,
+    STRIX_GRAMMAR_BACKEND_CLEANROOM  = 1,
+    STRIX_GRAMMAR_BACKEND_LLGUIDANCE = 2
+} strix_grammar_backend_t;
+
+typedef enum strix_grammar_err_t {
+    STRIX_GRAMMAR_OK                      =  0,
+    STRIX_GRAMMAR_ERR_INVALID_ARG         = -1,
+    STRIX_GRAMMAR_ERR_SYNTAX              = -2,
+    STRIX_GRAMMAR_ERR_UNSUPPORTED_KEYWORD = -3,
+    STRIX_GRAMMAR_ERR_RECURSION_DEPTH     = -4,
+    STRIX_GRAMMAR_ERR_COMPILE_TIMEOUT     = -5,
+    STRIX_GRAMMAR_ERR_INVALID_STATE       = -6,
+    STRIX_GRAMMAR_ERR_BACKEND             = -7,
+    STRIX_GRAMMAR_ERR_OOM                 = -8
+} strix_grammar_err_t;
+
+typedef struct strix_grammar_options_t {
+    uint32_t    struct_size;             // sizeof(strix_grammar_options_t)
+    int32_t     kind;                    // strix_grammar_kind_t (default STRIX_GRAMMAR_JSON_SCHEMA)
+    int32_t     backend;                 // strix_grammar_backend_t (default STRIX_GRAMMAR_BACKEND_AUTO)
+    int32_t     compile_timeout_ms;      // default 250 ms
+    int32_t     max_recursion_depth;     // default 16
+    int32_t     enable_think_gate;       // 1 = dormant inside <think>...</think> or <|channel>thought...<channel|>
+    int32_t     start_dormant;           // 1 = start inside think dormancy until closing tag
+    int32_t     allow_whitespace_before; // 1 = allow optional leading whitespace after </think> before grammar root
+    int32_t     strict_json;             // 1 = strict JSON schema mode (default 1)
+    int32_t     eos_token_id;            // optional EOS/stop token ID (-1 = none)
+    const char* tokenizer_id;            // cache key identifier (e.g. "qwen4-248k")
+    const char* llguidance_lib_path;     // optional explicit path to libllguidance shared library
+    const char* think_open_tag;          // optional custom open tag (NULL = auto)
+    const char* think_close_tag;         // optional custom close tag (NULL = auto)
+    const char* trigger_open_tag;        // optional trigger tag to arm grammar (e.g. "<tool_call>")
+    const char* trigger_close_tag;       // optional closing tag after grammar accepts (e.g. "</tool_call>")
+} strix_grammar_options_t;
+
+typedef struct strix_grammar_cache_stats_t {
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint32_t entries;
+    uint32_t capacity;
+} strix_grammar_cache_stats_t;
+
+STRIX_API void strix_grammar_default_options(strix_grammar_options_t* opts);
+
+// Compile a grammar against an explicit byte-level token table.
+// `token_lengths` may be NULL if all `token_pieces[i]` are NUL-terminated UTF-8 strings.
+STRIX_API strix_grammar_t* strix_grammar_compile(const char* spec_utf8,
+                                                 size_t spec_len,
+                                                 const char* const* token_pieces,
+                                                 const uint32_t* token_lengths,
+                                                 int32_t vocab_size,
+                                                 const strix_grammar_options_t* opts,
+                                                 int32_t* out_err_code,
+                                                 char* err_buf,
+                                                 size_t err_buf_len);
+
+// Compile a grammar against a loaded strix_engine_t's exact byte-level tokenizer vocabulary.
+STRIX_API strix_grammar_t* strix_grammar_compile_for_engine(const strix_engine_t* engine,
+                                                            const char* spec_utf8,
+                                                            size_t spec_len,
+                                                            const strix_grammar_options_t* opts,
+                                                            int32_t* out_err_code,
+                                                            char* err_buf,
+                                                            size_t err_buf_len);
+
+STRIX_API void                  strix_grammar_free(strix_grammar_t* grammar);
+STRIX_API int32_t               strix_grammar_vocab_size(const strix_grammar_t* grammar);
+STRIX_API int32_t               strix_grammar_mask_words(const strix_grammar_t* grammar);
+STRIX_API const char*           strix_grammar_backend_name(const strix_grammar_t* grammar);
+STRIX_API strix_grammar_state_t strix_grammar_initial_state(const strix_grammar_t* grammar);
+STRIX_API int32_t               strix_grammar_is_dormant(const strix_grammar_t* grammar, strix_grammar_state_t state);
+STRIX_API int32_t               strix_grammar_is_accepting(const strix_grammar_t* grammar, strix_grammar_state_t state);
+STRIX_API int32_t               strix_grammar_next_mask(strix_grammar_t* grammar,
+                                                        strix_grammar_state_t state,
+                                                        uint32_t* out_mask_words,
+                                                        int32_t mask_word_count);
+STRIX_API strix_grammar_state_t strix_grammar_advance(strix_grammar_t* grammar,
+                                                      strix_grammar_state_t state,
+                                                      int32_t token_id);
+STRIX_API int32_t               strix_grammar_apply_bitmask_f32(float* logits,
+                                                                int32_t vocab_size,
+                                                                const uint32_t* mask_words,
+                                                                int32_t mask_word_count);
+STRIX_API void                  strix_grammar_cache_stats(strix_grammar_cache_stats_t* out_stats);
+STRIX_API void                  strix_grammar_cache_set_capacity(uint32_t capacity);
+STRIX_API void                  strix_grammar_cache_clear(void);
+
+// Attach or detach a compiled grammar constraint on an engine (preserves ABI v3 struct layouts).
+STRIX_API int32_t          strix_set_grammar(strix_engine_t* engine, strix_grammar_t* grammar);
+STRIX_API strix_grammar_t* strix_get_grammar(const strix_engine_t* engine);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

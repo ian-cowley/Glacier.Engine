@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Fused Grammar Bitmask Logit Masking Shader (BDA-only, zero descriptor sets).
+// Applies packed uint32_t[(vocab_size + 31) / 32] bitmask(s) in-place to logits[batch, vocab_stride]
+// before top-k / top-p / argmax sampling:
+//   if ((mask[id >> 5u] & (1u << (id & 31u))) == 0u) logits[base_offset + id] = -INFINITY;
+// Supports B=1 single-token decode and B=2..16 speculative DraftTree parallel verification
+// (each batch row b reads mask row b * mask_words, or row 0 when flags bit 0 = broadcast_mask).
+// Dispatch: gx = (vocab_size + 255u) / 256u, gy = batch, gz = 1, local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;    // FP32 [batch, vocab_stride]
+    uint64_t mask_addr;      // U32  [batch or 1, mask_words]
+    uint     vocab_size;     // active vocabulary size (e.g. 128256, 248320, 262144)
+    uint     vocab_stride;   // row stride in floats (>= vocab_size)
+    uint     mask_words;     // (vocab_size + 31) / 32
+    uint     batch;          // 1..16
+    uint     flags;          // bit 0: broadcast mask row 0 across all batch rows
+    uint     _pad;
+} pc;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint b  = gl_WorkGroupID.y;
+    if (b >= pc.batch || id >= pc.vocab_size) return;
+
+    uint mask_row = ((pc.flags & 1u) != 0u) ? 0u : b;
+    uint word_idx = mask_row * pc.mask_words + (id >> 5u);
+    U32Buf MASK = U32Buf(pc.mask_addr);
+    uint word = MASK.d[word_idx];
+    if ((word & (1u << (id & 31u))) == 0u) {
+        F32Buf LOGITS = F32Buf(pc.logits_addr);
+        uint64_t base_offset = uint64_t(b) * uint64_t(pc.vocab_stride);
+        LOGITS.d[base_offset + uint64_t(id)] = uintBitsToFloat(0xFF800000u); // -INFINITY
+    }
+}

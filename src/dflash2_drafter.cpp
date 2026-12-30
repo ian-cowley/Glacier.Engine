@@ -1,4 +1,5 @@
 #include "strix/dflash2.h"
+#include "strix/grammar.h"
 
 #if STRIX_HAS_VULKAN
 #include "engine_internal.h"
@@ -515,10 +516,14 @@ bool DFlash2Drafter::draft_tree(void* cmd_buf,
     if (!out_tree) return false;
     const int32_t target_nodes = std::clamp<int32_t>(max_nodes, 1, DraftTree::kMaxNodes);
     if (target_nodes == 1) {
-        out_tree->num_nodes     = 1;
-        out_tree->token_ids[0]  = anchor_tok;
-        out_tree->parent_idx[0] = -1;
-        out_tree->draft_probs[0]= 1.0f;
+        out_tree->num_nodes          = 1;
+        out_tree->token_ids[0]       = anchor_tok;
+        out_tree->parent_idx[0]      = -1;
+        out_tree->draft_probs[0]     = 1.0f;
+        out_tree->has_grammar_states = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
+        if (out_tree->has_grammar_states) {
+            out_tree->grammar_states[0] = grammar_state_;
+        }
         return out_tree->rebuild_masks();
     }
     if (!loaded_) return false;
@@ -558,6 +563,13 @@ void DFlash2Drafter::commit_accepted(void* cmd_buf, int32_t accepted_len, const 
     if (last_draft_start_pos_ >= 0) {
         last_draft_start_pos_ += accepted_len;
     }
+    if (has_last_tree_ && last_tree_.has_grammar_states && path_indices && accepted_len > 0) {
+        const int32_t last_node = path_indices[accepted_len - 1];
+        if (last_node >= 0 && last_node < last_tree_.num_nodes) {
+            grammar_state_ = last_tree_.grammar_states[last_node];
+        }
+    }
+    has_last_tree_ = false;
 }
 
 void DFlash2Drafter::configure_caddtree(bool enabled, int32_t max_nodes, float alpha) noexcept {
@@ -1652,9 +1664,14 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
     }
     float* cond = cond_cache_.data();
 
-    auto score_step = [&](uint32_t pos_idx, int32_t parent_tok,
+    const bool use_grammar = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
+    auto score_step = [&](uint32_t pos_idx, int32_t parent_tok, uint64_t parent_gstate,
                           std::pair<int32_t, float>* out_ranked, int32_t& out_cnt) {
         out_cnt = 0;
+        const uint32_t* gmask = (use_grammar && parent_gstate != GrammarConstraint::kInvalidState)
+            ? grammar_->next_mask_ptr(parent_gstate)
+            : nullptr;
+        const int32_t gvocab = gmask ? grammar_->vocab_size() : 0;
         const float* gate = gate_cache_.data() + static_cast<size_t>(pos_idx) * R;
         const uint16_t* prev_row = sel_prev_bf16_ + static_cast<size_t>(parent_tok) * R;
         for (int32_t r = 0; r < R; ++r) {
@@ -1664,6 +1681,9 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
         for (int32_t k = 0; k < K; ++k) {
             const int32_t cid = cand_ids[pos_idx * K + k];
             if (cid < 0 || cid >= vocab_size_) continue;
+            if (gmask && (cid >= gvocab || (gmask[static_cast<size_t>(cid >> 5)] & (1u << static_cast<uint32_t>(cid & 31))) == 0u)) {
+                continue; // Mask out illegal candidate BEFORE proposing draft token!
+            }
             const uint16_t* next_row = sel_next_bf16_ + static_cast<size_t>(cid) * R;
             const float dot = dot_f32_bf16_simd(cond, next_row, R);
             const float sc  = cand_unary[pos_idx * K + k] + dot;
@@ -1684,71 +1704,83 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
         }
     };
 
-    // Primary greedy walk over positions 0..n_draft-1
+    // Primary greedy walk over positions 0..n_draft-1 (grammar-masked when active!)
     std::pair<int32_t, float> ranked[8][32];
-    int32_t ranked_cnt[8] = {};
-    int32_t primary_toks[8] = {};
-    float   primary_probs[8] = {};
-    int32_t prev_tok = anchor_tok;
+    int32_t  ranked_cnt[8]       = {};
+    int32_t  primary_toks[8]     = {};
+    float    primary_probs[8]    = {};
+    uint64_t primary_gstates[8]  = {};
+    uint32_t primary_valid_len   = 0;
+    int32_t  prev_tok            = anchor_tok;
+    uint64_t cur_gstate          = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
     for (uint32_t i = 0; i < n_draft; ++i) {
-        score_step(i, prev_tok, ranked[i], ranked_cnt[i]);
+        score_step(i, prev_tok, cur_gstate, ranked[i], ranked_cnt[i]);
+        if (use_grammar && ranked_cnt[i] <= 0) {
+            break; // All draft candidates were grammar-masked out; stop chain cleanly!
+        }
         const int32_t best_tok  = (ranked_cnt[i] > 0) ? ranked[i][0].first : cand_ids[i * K];
         const float   best_prob = (ranked_cnt[i] > 0) ? ranked[i][0].second : 1.0f;
-        primary_toks[i]  = best_tok;
-        primary_probs[i] = best_prob;
+        uint64_t next_gs = GrammarConstraint::kInvalidState;
+        if (use_grammar) {
+            next_gs = grammar_->advance(cur_gstate, best_tok);
+            if (next_gs == GrammarConstraint::kInvalidState) break;
+        }
+        primary_toks[i]    = best_tok;
+        primary_probs[i]   = best_prob;
+        primary_gstates[i] = next_gs;
         if (out_draft) out_draft[i] = best_tok;
-        prev_tok = best_tok;
+        prev_tok   = best_tok;
+        cur_gstate = next_gs;
+        primary_valid_len = i + 1u;
     }
 
     if (out_tree) {
         const int32_t cap_nodes = std::clamp<int32_t>(max_tree_nodes, 1, DraftTree::kMaxNodes);
 
         if (caddtree_enabled_ && cap_nodes >= 2) {
-            // Conditional-Bilinear Best-First Max-Heap (DDTree + DFlash2 Rank-256 Selector)
-            // + Cost-Aware Dynamic Node Budget (CaDDTree, arXiv:2606.01813):
-            // Pops nodes in non-increasing order of cumulative conditional path probability P(path to v),
-            // producing nested optimal trees for every N = 1..cap_nodes, then picks N* maximizing
-            // calibrated expected accepted tokens / online EWMA round cost!
             struct HeapNode {
                 float    path_prob;
                 float    edge_prob;
                 int32_t  parent;
                 uint32_t depth_pos;
                 int32_t  tok;
+                uint64_t gstate;
                 bool operator<(const HeapNode& o) const noexcept { return path_prob < o.path_prob; }
             };
 
             DraftTree ct{};
             float path_probs[DraftTree::kMaxNodes] = {};
-            ct.num_nodes      = 1;
-            ct.token_ids[0]   = anchor_tok;
-            ct.parent_idx[0]  = -1;
-            ct.draft_probs[0] = 1.0f;
-            path_probs[0]     = 1.0f;
+            ct.num_nodes          = 1;
+            ct.token_ids[0]       = anchor_tok;
+            ct.parent_idx[0]      = -1;
+            ct.draft_probs[0]     = 1.0f;
+            ct.has_grammar_states = use_grammar;
+            ct.grammar_states[0]  = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
+            path_probs[0]         = 1.0f;
 
-            // Default to linear dynamic-depth CaDDTree (N* in {1..cap_nodes} along the conditional-bilinear
-            // primary chain): on 256E MoE, linear dynamic N* beats branching trees on both throughput (zero
-            // sibling node stealing from depths 5..7, zero non-contiguous KV compaction overhead) and
-            // long-horizon quality stability. Set STRIX_CADDTREE_BRANCH=1 to opt into multi-branch heap trees.
             const char* env_br = std::getenv("STRIX_CADDTREE_BRANCH");
             const bool allow_branch = (env_br && (env_br[0] == '1' || env_br[0] == 't' || env_br[0] == 'T' ||
                                                   env_br[0] == 'y' || env_br[0] == 'Y'));
 
             if (!allow_branch) {
                 float cp = 1.0f;
-                for (uint32_t i = 0; i < n_draft && ct.num_nodes < cap_nodes; ++i) {
+                for (uint32_t i = 0; i < primary_valid_len && ct.num_nodes < cap_nodes; ++i) {
                     const int32_t idx = ct.num_nodes++;
-                    ct.token_ids[idx]   = primary_toks[i];
-                    ct.parent_idx[idx]  = static_cast<int32_t>(i);
-                    ct.draft_probs[idx] = primary_probs[i];
+                    ct.token_ids[idx]      = primary_toks[i];
+                    ct.parent_idx[idx]     = static_cast<int32_t>(i);
+                    ct.draft_probs[idx]    = primary_probs[i];
+                    ct.grammar_states[idx] = primary_gstates[i];
                     cp *= primary_probs[i];
-                    path_probs[idx]     = cp;
+                    path_probs[idx]        = cp;
                 }
             } else {
                 std::priority_queue<HeapNode> pq;
                 for (int32_t r = 0; r < ranked_cnt[0]; ++r) {
+                    const int32_t tok = ranked[0][r].first;
+                    const uint64_t gs = use_grammar ? grammar_->advance(grammar_state_, tok) : GrammarConstraint::kInvalidState;
+                    if (use_grammar && gs == GrammarConstraint::kInvalidState) continue;
                     const float ep = ranked[0][r].second;
-                    pq.push({ep, ep, 0, 0u, ranked[0][r].first});
+                    pq.push({ep, ep, 0, 0u, tok, gs});
                 }
                 std::pair<int32_t, float> sub[32];
                 int32_t sub_cnt = 0;
@@ -1756,16 +1788,20 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
                     const HeapNode cur = pq.top();
                     pq.pop();
                     const int32_t idx = ct.num_nodes++;
-                    ct.token_ids[idx]   = cur.tok;
-                    ct.parent_idx[idx]  = cur.parent;
-                    ct.draft_probs[idx] = cur.edge_prob;
-                    path_probs[idx]     = cur.path_prob;
+                    ct.token_ids[idx]      = cur.tok;
+                    ct.parent_idx[idx]     = cur.parent;
+                    ct.draft_probs[idx]    = cur.edge_prob;
+                    ct.grammar_states[idx] = cur.gstate;
+                    path_probs[idx]        = cur.path_prob;
                     if (cur.depth_pos + 1u < n_draft) {
                         const uint32_t nd = cur.depth_pos + 1u;
-                        score_step(nd, cur.tok, sub, sub_cnt);
+                        score_step(nd, cur.tok, cur.gstate, sub, sub_cnt);
                         for (int32_t r = 0; r < sub_cnt; ++r) {
+                            const int32_t ntok = sub[r].first;
+                            const uint64_t ngs = use_grammar ? grammar_->advance(cur.gstate, ntok) : GrammarConstraint::kInvalidState;
+                            if (use_grammar && ngs == GrammarConstraint::kInvalidState) continue;
                             const float ep = sub[r].second;
-                            pq.push({cur.path_prob * ep, ep, idx, nd, sub[r].first});
+                            pq.push({cur.path_prob * ep, ep, idx, nd, ntok, ngs});
                         }
                     }
                 }
@@ -1786,20 +1822,21 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
             *out_tree = ct;
             out_tree->num_nodes = best_n;
         } else {
-            out_tree->num_nodes      = 1;
-            out_tree->token_ids[0]   = anchor_tok;
-            out_tree->parent_idx[0]  = -1;
-            out_tree->draft_probs[0] = 1.0f;
+            out_tree->num_nodes          = 1;
+            out_tree->token_ids[0]       = anchor_tok;
+            out_tree->parent_idx[0]      = -1;
+            out_tree->draft_probs[0]     = 1.0f;
+            out_tree->has_grammar_states = use_grammar;
+            out_tree->grammar_states[0]  = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
 
-            // Emit primary chain [1..n_draft] when linear (--no-caddtree)
-            for (uint32_t i = 0; i < n_draft && out_tree->num_nodes < cap_nodes; ++i) {
+            for (uint32_t i = 0; i < primary_valid_len && out_tree->num_nodes < cap_nodes; ++i) {
                 const int32_t idx = out_tree->num_nodes++;
-                out_tree->token_ids[idx]   = primary_toks[i];
-                out_tree->parent_idx[idx]  = static_cast<int32_t>(i);
-                out_tree->draft_probs[idx] = primary_probs[i];
+                out_tree->token_ids[idx]      = primary_toks[i];
+                out_tree->parent_idx[idx]     = static_cast<int32_t>(i);
+                out_tree->draft_probs[idx]    = primary_probs[i];
+                out_tree->grammar_states[idx] = primary_gstates[i];
             }
 
-            // Expand multi-branch Top-K alternatives via Conditional-Bilinear best-first heap when cap_nodes > n_draft + 1
             if (cap_nodes > static_cast<int32_t>(n_draft) + 1) {
                 struct HeapNode {
                     float    path_prob;
@@ -1807,17 +1844,23 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
                     int32_t  parent;
                     uint32_t depth_pos;
                     int32_t  tok;
+                    uint64_t gstate;
                     bool operator<(const HeapNode& o) const noexcept { return path_prob < o.path_prob; }
                 };
                 DraftTree ct{};
-                ct.num_nodes      = 1;
-                ct.token_ids[0]   = anchor_tok;
-                ct.parent_idx[0]  = -1;
-                ct.draft_probs[0] = 1.0f;
+                ct.num_nodes          = 1;
+                ct.token_ids[0]       = anchor_tok;
+                ct.parent_idx[0]      = -1;
+                ct.draft_probs[0]     = 1.0f;
+                ct.has_grammar_states = use_grammar;
+                ct.grammar_states[0]  = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
                 std::priority_queue<HeapNode> pq;
                 for (int32_t r = 0; r < ranked_cnt[0]; ++r) {
+                    const int32_t tok = ranked[0][r].first;
+                    const uint64_t gs = use_grammar ? grammar_->advance(grammar_state_, tok) : GrammarConstraint::kInvalidState;
+                    if (use_grammar && gs == GrammarConstraint::kInvalidState) continue;
                     const float ep = ranked[0][r].second;
-                    pq.push({ep, ep, 0, 0u, ranked[0][r].first});
+                    pq.push({ep, ep, 0, 0u, tok, gs});
                 }
                 std::pair<int32_t, float> sub[32];
                 int32_t sub_cnt = 0;
@@ -1825,15 +1868,19 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
                     const HeapNode cur = pq.top();
                     pq.pop();
                     const int32_t idx = ct.num_nodes++;
-                    ct.token_ids[idx]   = cur.tok;
-                    ct.parent_idx[idx]  = cur.parent;
-                    ct.draft_probs[idx] = cur.edge_prob;
+                    ct.token_ids[idx]      = cur.tok;
+                    ct.parent_idx[idx]     = cur.parent;
+                    ct.draft_probs[idx]    = cur.edge_prob;
+                    ct.grammar_states[idx] = cur.gstate;
                     if (cur.depth_pos + 1u < n_draft) {
                         const uint32_t nd = cur.depth_pos + 1u;
-                        score_step(nd, cur.tok, sub, sub_cnt);
+                        score_step(nd, cur.tok, cur.gstate, sub, sub_cnt);
                         for (int32_t r = 0; r < sub_cnt; ++r) {
+                            const int32_t ntok = sub[r].first;
+                            const uint64_t ngs = use_grammar ? grammar_->advance(cur.gstate, ntok) : GrammarConstraint::kInvalidState;
+                            if (use_grammar && ngs == GrammarConstraint::kInvalidState) continue;
                             const float ep = sub[r].second;
-                            pq.push({cur.path_prob * ep, ep, idx, nd, sub[r].first});
+                            pq.push({cur.path_prob * ep, ep, idx, nd, ntok, ngs});
                         }
                     }
                 }
@@ -1844,6 +1891,8 @@ bool DFlash2Drafter::draft_block_core(VkCommandBuffer cb,
         if (!out_tree->rebuild_masks()) {
             return false;
         }
+        last_tree_     = *out_tree;
+        has_last_tree_ = true;
     }
 
     return true;

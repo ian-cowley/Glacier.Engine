@@ -2,6 +2,7 @@
 
 #include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
+#include "strix/grammar.h"
 #include "strix/htq2_format.h"
 #include "strix/logprobs.h"
 #include "strix/ple_engram.h"
@@ -559,6 +560,15 @@ public:
     ISpeculativeDrafter* drafter() const noexcept { return drafter_; }
     SpeculativeTargetView target_view() const noexcept;
 
+    // Pillar 25: Optional Speculative-Safe Grammar Constraint
+    void set_grammar(GrammarConstraint* grammar) noexcept {
+        grammar_ = grammar;
+        grammar_state_ = grammar ? grammar->initial_state() : GrammarConstraint::kInvalidState;
+    }
+    GrammarConstraint* grammar() const noexcept { return grammar_; }
+    uint64_t grammar_state() const noexcept { return grammar_state_; }
+    void set_grammar_state(uint64_t state) noexcept { grammar_state_ = state; }
+
     // Gemma 4 Sidecar MTP (NextN) loader & draft helper
     bool load_mtp_sidecar(const std::string& mtp_path, std::string* err = nullptr);
     bool load_mtp_sidecar_buffer(const uint8_t* data, size_t size, std::string* err = nullptr);
@@ -769,6 +779,8 @@ private:
     PleEngramEngine              ple_{};
     ExpertMemoryManager          expert_mem_{};
     ISpeculativeDrafter*         drafter_         = nullptr;
+    GrammarConstraint*           grammar_         = nullptr;
+    uint64_t                     grammar_state_   = GrammarConstraint::kInvalidState;
     std::vector<Gemma4LayerKvState> kv_states_;
 
     // Preallocated host scratch buffers (zero heap allocation on hot decode path)

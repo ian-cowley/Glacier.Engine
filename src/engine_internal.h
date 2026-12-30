@@ -5,6 +5,7 @@
 #include "strix/exact_bithead.h"
 #include "strix/expert_memory_manager.h"
 #include "strix/gguf.h"
+#include "strix/grammar.h"
 #include "strix/htq2_format.h"
 #include "strix/logprobs.h"
 #include "strix/ple_engram.h"
@@ -869,6 +870,15 @@ public:
     void set_suffix_decoder(SuffixDecoderDrafter* drafter) noexcept { suffix_drafter_ = drafter; }
     SuffixDecoderDrafter* suffix_decoder() const noexcept { return suffix_drafter_; }
 
+    // Pillar 25: Optional speculative-safe CoW grammar constraint binding
+    void set_grammar(GrammarConstraint* grammar, uint64_t state) noexcept {
+        grammar_       = grammar;
+        grammar_state_ = state;
+    }
+    void commit_grammar_state(uint64_t new_state) noexcept { grammar_state_ = new_state; }
+    GrammarConstraint* grammar() const noexcept { return grammar_; }
+    uint64_t grammar_state() const noexcept { return grammar_state_; }
+
     // Logprob support: force full lm_head & expose exact logit row indices for the last step()
     void set_force_full_lmhead(bool force) noexcept { force_full_lmhead_ = force; }
     const int32_t* last_step_logit_rows() const noexcept { return last_step_logit_rows_; }
@@ -942,6 +952,8 @@ private:
     int32_t               last_step_logit_rows_[DraftTree::kMaxNodes]{};
     std::vector<int32_t>  cross_turn_pool_{};
     HybridDrafterRouter   hybrid_router_{};
+    GrammarConstraint*    grammar_       = nullptr;
+    uint64_t              grammar_state_ = GrammarConstraint::kInvalidState;
 };
 
 // Standalone verification test for multi-turn prefix cache eviction, host-RAM spillover,
@@ -960,6 +972,8 @@ struct StrixEngineImpl {
     RoundFlushCb      round_flush_cb      = nullptr;
     void*             round_flush_ud      = nullptr;
     PrefillCoordHook* prefill_coord_hook  = nullptr;
+    GrammarConstraint* grammar            = nullptr;
+    uint64_t          grammar_state       = GrammarConstraint::kInvalidState;
 
     int32_t generate(const int32_t* prompt_tokens,
                      int32_t n_prompt,

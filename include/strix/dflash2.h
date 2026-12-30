@@ -275,6 +275,8 @@ private:
     static constexpr int32_t kMaxDraftCbSlots = 8; // n_draft in 1..7 direct-mapped
     static constexpr int32_t kMaxDraftCbModes = 4; // 0=16K, 1=98K, 2=248K, 3=full
     std::array<std::array<DraftCbSlot, kMaxDraftCbModes>, kMaxDraftCbSlots> draft_cb_cache_{};
+    DraftTree last_tree_{};
+    bool      has_last_tree_ = false;
 };
 
 } // namespace strix
