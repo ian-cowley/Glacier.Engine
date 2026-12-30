@@ -2326,3 +2326,515 @@ template [[host_name("k8v3_flash_attn_tensor_d128")]] kernel k8v3_flash_attn_ten
 template [[host_name("k8v3_flash_attn_tensor_d256")]] kernel k8v3_flash_attn_tensor_t k8v3_flash_attn_tensor<256, 32>;
 template [[host_name("k8v3_flash_attn_tensor_d512")]] kernel k8v3_flash_attn_tensor_t k8v3_flash_attn_tensor<512, 32>;
 #endif
+
+// ============================================================================
+// 9. Pillar 24: HorizonKV Sparse NVMe Paging on 3-Bit TurboQuant (Metal 4 UMA)
+//    - horizonkv_tq_sparse_streamk:
+//        Scans resident sink (4-8 tok) + resident recent window (1K-4K tok) +
+//        retrieved 64-tok cold GLCKV2 TurboQuant pages in Stream-K tiles.
+//        Emits partials 100% ABI-compatible with existing gemma4_lean_attn_merge
+//        when LeanAttnParams.flags |= 64u (turboquant_3bit inverse Pi^T).
+//        TG mem: 12,324 B <= 16,384 B (2x occupancy!).
+//    - horizonkv_bbox_score_blocks:
+//        GPU pre-RoPE bounding-box upper-bound scorer for 64-tok blocks and
+//        1,024-tok superblocks on Apple UMA (supports direct + sound RoPE envelope).
+//        TG mem: 6,144 B <= 8,192 B.
+//    Leaves ALL existing Metal kernels 100% ABI-unchanged.
+// ============================================================================
+struct HorizonKvSparseParams {
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;         // 64, 128, 256, or 512
+    uint  batch;            // active decode batch
+    uint  sink_tokens;      // pinned attention sink prefix count (4..8)
+    uint  recent_tokens;    // resident recent window token count (1024..4096)
+    uint  recent_ring_cap;  // ring capacity for recent window (0 = linear)
+    uint  recent_start_pos; // logical start position of recent window
+    uint  n_cold_pages;     // retrieved 64-tok cold pages (K = 16..64)
+    uint  cold_page_tokens; // tokens per cold page (64)
+    uint  num_ctas;         // persistent Stream-K threadgroup count
+    uint  kv_tile;          // Stream-K tile size (default 64)
+    uint  max_splits;       // max partial slots per (tok, qh) task (matches gemma4_lean_attn_merge)
+    uint  flags;            // bit0: has cold_page_lens, bit1: force_partial_output, bit6: turboquant_3bit (64u)
+    float attn_scale;       // attention scale
+    float softcap;          // >0 = logit softcap, 0 = disabled
+};
+
+struct HorizonBboxScoreParams {
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;         // 64, 128, 256, or 512
+    uint  n_boxes;          // number of blocks or superblocks to score
+    uint  box_span_tokens;  // 64 for blocks, 1024 for superblocks
+    uint  rope_dim;         // rotary dimensions (0 = pre-RoPE direct)
+    uint  flags;            // bit0: interleaved RoPE pairs (0=half-split), bit1: use box_start_pos buffer
+    uint  _pad0;
+    float rope_theta;       // e.g. 1000000.0f (0 = disable RoPE)
+    float attn_scale;       // query scale
+    uint  _pad1;
+    uint  _pad2;
+};
+
+constant uint kHorizonSparseStreamKTgBytes = 512u * sizeof(float) + 512u * sizeof(float)
+                                           + 4u * 512u * sizeof(float)
+                                           + 4u * sizeof(float) + 4u * sizeof(float) + sizeof(uint);
+constant uint kHorizonBboxScoreTgBytes     = 512u * sizeof(float)
+                                           + 256u * sizeof(float) * 4u;
+
+static_assert(sizeof(HorizonKvSparseParams) == 64u, "HorizonKvSparseParams must be 64 bytes");
+static_assert(sizeof(HorizonBboxScoreParams) == 48u, "HorizonBboxScoreParams must be 48 bytes");
+static_assert(kHorizonSparseStreamKTgBytes == 12324u && kHorizonSparseStreamKTgBytes <= 16384u,
+              "horizonkv_tq_sparse_streamk 16 KiB TG cap");
+static_assert(kHorizonBboxScoreTgBytes == 6144u && kHorizonBboxScoreTgBytes <= 8192u,
+              "horizonkv_bbox_score_blocks 8 KiB TG cap");
+
+template<uint BLOCKS32>
+inline void horizon_tq_eval_token(
+    const device uint* kp,
+    const device uint* vp,
+    const threadgroup float* sQrot,
+    const threadgroup float* sQqjl,
+    uint lane,
+    float c2_lo,
+    float c2_hi,
+    float v0, float v1, float v2, float v3,
+    float qjlScale,
+    float softcap,
+    thread float& mVal,
+    thread float& lVal,
+    thread float (&acc)[BLOCKS32])
+{
+    constexpr uint kMseWords = BLOCKS32 * 2u;
+    const uint laneMseWord   = lane >> 4u;
+    const uint laneMseShift  = (lane & 15u) << 1u;
+
+    const half2 kn    = as_type<half2>(kp[0]);
+    const float kNorm = float(kn.x);
+    const float rNorm = float(kn.y);
+
+    float dpMse = 0.0f;
+    float dpQjl = 0.0f;
+    #pragma unroll
+    for (uint b = 0u; b < BLOCKS32; ++b) {
+        uint d    = (b << 5u) + lane;
+        uint wMse = kp[1u + (b << 1u) + laneMseWord];
+        uint q2   = (wMse >> laneMseShift) & 3u;
+        dpMse = fma(sQrot[d], tq_decode2_branchless(q2, c2_lo, c2_hi), dpMse);
+
+        uint wQjl = kp[1u + kMseWords + b];
+        float sgn = ((wQjl >> lane) & 1u) ? 1.0f : -1.0f;
+        dpQjl = fma(sQqjl[d], sgn, dpQjl);
+    }
+    const float totMse = simd_sum(dpMse);
+    const float totQjl = simd_sum(dpQjl);
+    const float score  = lean_apply_softcap(kNorm * (totMse + qjlScale * rNorm * totQjl), softcap);
+
+    // Simdgroup-uniform Sparse-V skip when attention weight contribution < 1e-5
+    if (mVal > -1e29f && score < mVal - 11.5f) {
+        return;
+    }
+
+    const float mNew  = max(mVal, score);
+    const float alpha = exp(mVal - mNew);
+    const float w     = exp(score - mNew);
+    lVal = lVal * alpha + w;
+    mVal = mNew;
+
+    const float vNorm = float(as_type<half2>(vp[0]).x);
+    const float wv    = w * vNorm;
+    #pragma unroll
+    for (uint b = 0u; b < BLOCKS32; ++b) {
+        uint b0 = vp[1u + b * 3u + 0u];
+        uint b1 = vp[1u + b * 3u + 1u];
+        uint b2 = vp[1u + b * 3u + 2u];
+        float vVal = tq_decode3_branchless(b0, b1, b2, lane, v0, v1, v2, v3);
+        acc[b] = fma(vVal, wv, acc[b] * alpha);
+    }
+}
+
+template<uint BLOCKS32>
+inline void horizon_tq_scan_virtual(
+    constant HorizonKvSparseParams& pc,
+    const device uint* K_sink,
+    const device uint* V_sink,
+    const device uint* K_recent,
+    const device uint* V_recent,
+    const device uint* K_cold,
+    const device uint* V_cold,
+    const device uint* cold_page_lens,
+    const threadgroup float* sQrot,
+    const threadgroup float* sQqjl,
+    uint vLo,
+    uint vHi,
+    uint rowWords,
+    uint kvhOff,
+    uint sg,
+    uint lane,
+    float c2_lo,
+    float c2_hi,
+    float v0, float v1, float v2, float v3,
+    float qjlScale,
+    thread float& mVal,
+    thread float& lVal,
+    thread float (&acc)[BLOCKS32])
+{
+    const uint sinkEnd   = pc.sink_tokens;
+    const uint recentEnd = sinkEnd + pc.recent_tokens;
+    const uint pageToks  = max(1u, pc.cold_page_tokens);
+    const bool hasLens   = (pc.flags & 1u) != 0u;
+
+    // Tier 0: Resident sink [0, sinkEnd)
+    const uint sLo = min(vLo, sinkEnd);
+    const uint sHi = min(vHi, sinkEnd);
+    for (uint p = sLo + sg; p < sHi; p += 4u) {
+        const ulong off = ulong(p) * ulong(rowWords) + ulong(kvhOff);
+        horizon_tq_eval_token<BLOCKS32>(K_sink + off, V_sink + off, sQrot, sQqjl, lane,
+                                        c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, pc.softcap,
+                                        mVal, lVal, acc);
+    }
+
+    // Tier 1: Resident recent sliding window [sinkEnd, recentEnd)
+    const uint rLo = max(vLo, sinkEnd);
+    const uint rHi = min(vHi, recentEnd);
+    if (rLo < rHi) {
+        const uint ringCap = pc.recent_ring_cap;
+        for (uint vp = rLo + sg; vp < rHi; vp += 4u) {
+            const uint rel  = vp - sinkEnd;
+            const uint slot = (ringCap > 0u) ? ((pc.recent_start_pos + rel) % ringCap) : rel;
+            const ulong off = ulong(slot) * ulong(rowWords) + ulong(kvhOff);
+            horizon_tq_eval_token<BLOCKS32>(K_recent + off, V_recent + off, sQrot, sQqjl, lane,
+                                            c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, pc.softcap,
+                                            mVal, lVal, acc);
+        }
+    }
+
+    // Tier 2: Retrieved 64-tok cold GLCKV2 TurboQuant pages [recentEnd, totalToks)
+    const uint cLo = max(vLo, recentEnd);
+    const uint cHi = vHi;
+    if (cLo < cHi) {
+        for (uint vp = cLo + sg; vp < cHi; vp += 4u) {
+            const uint cRel    = vp - recentEnd;
+            const uint pageIdx = cRel / pageToks;
+            const uint tokInPg = cRel - pageIdx * pageToks;
+            if (hasLens && tokInPg >= cold_page_lens[pageIdx]) continue;
+            const ulong off = (ulong(pageIdx) * ulong(pageToks) + ulong(tokInPg)) * ulong(rowWords) + ulong(kvhOff);
+            horizon_tq_eval_token<BLOCKS32>(K_cold + off, V_cold + off, sQrot, sQqjl, lane,
+                                            c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, pc.softcap,
+                                            mVal, lVal, acc);
+        }
+    }
+}
+
+// ============================================================================
+// HorizonKV Sparse 3-Bit TurboQuant Stream-K Attention Kernel
+//   Dispatch: threadgroups = (num_ctas, 1, 1), threadsPerThreadgroup = (128, 1, 1).
+//   Compatible with gemma4_lean_attn_merge (with LeanAttnParams.flags |= 64u).
+// ============================================================================
+kernel void horizonkv_tq_sparse_streamk(
+    constant HorizonKvSparseParams& pc [[buffer(0)]],
+    const device float* Q              [[buffer(1)]],
+    const device uint*  K_sink         [[buffer(2)]],
+    const device uint*  V_sink         [[buffer(3)]],
+    const device uint*  K_recent       [[buffer(4)]],
+    const device uint*  V_recent       [[buffer(5)]],
+    const device uint*  K_cold         [[buffer(6)]],
+    const device uint*  V_cold         [[buffer(7)]],
+    const device uint*  cold_page_lens [[buffer(8)]],
+    device float*       Out            [[buffer(9)]],
+    device float*       PartialM       [[buffer(10)]],
+    device float*       PartialL       [[buffer(11)]],
+    device float*       PartialO       [[buffer(12)]],
+    device atomic_uint* TaskCounts     [[buffer(13)]],
+    uint3 tgid                         [[threadgroup_position_in_grid]],
+    uint  t                            [[thread_index_in_threadgroup]],
+    uint  sg                           [[simdgroup_index_in_threadgroup]],
+    uint  lane                         [[thread_index_in_simdgroup]])
+{
+    threadgroup float sQrot[512];     // 2,048 B
+    threadgroup float sQqjl[512];     // 2,048 B
+    threadgroup float sAcc[4 * 512];  // 8,192 B
+    threadgroup float sM[4];          //    16 B
+    threadgroup float sL[4];          //    16 B
+    threadgroup uint  sSlot;          //     4 B
+
+    const uint cid     = tgid.x;
+    const uint numCtas = max(1u, pc.num_ctas);
+    if (cid >= numCtas) return;
+
+    const uint nTasks    = pc.batch * pc.n_heads;
+    const uint hd        = pc.head_dim;
+    const uint blocks32  = hd >> 5u;
+    const uint slotWords = 1u + 3u * blocks32;
+    const uint rowWords  = pc.n_kv_heads * slotWords;
+    const uint tileSz    = max(64u, pc.kv_tile);
+    const uint totalToks = pc.sink_tokens + pc.recent_tokens + pc.n_cold_pages * pc.cold_page_tokens;
+    if (totalToks == 0u || nTasks == 0u) return;
+
+    const uint tilesPerTask = max(1u, (totalToks + tileSz - 1u) / tileSz);
+    const ulong totalTiles  = ulong(nTasks) * ulong(tilesPerTask);
+
+    const uint tStart = uint((ulong(cid) * totalTiles) / ulong(numCtas));
+    const uint tEnd   = uint((ulong(cid + 1u) * totalTiles) / ulong(numCtas));
+    if (tStart >= tEnd) return;
+
+    const uint  groupSize    = max(1u, pc.n_heads / pc.n_kv_heads);
+    const float invSqrtD     = rsqrt(float(hd));
+    const float qjlScale     = sqrt(1.5707963268f / float(hd));
+    const bool  forcePartial = (pc.flags & 2u) != 0u;
+
+    const float c2_lo = tq_beta2_centroid(hd, 2u, invSqrtD);
+    const float c2_hi = tq_beta2_centroid(hd, 3u, invSqrtD);
+    const float v0    = tq_beta3_centroid(hd, 4u, invSqrtD);
+    const float v1    = tq_beta3_centroid(hd, 5u, invSqrtD);
+    const float v2    = tq_beta3_centroid(hd, 6u, invSqrtD);
+    const float v3    = tq_beta3_centroid(hd, 7u, invSqrtD);
+
+    uint curTile = tStart;
+    while (curTile < tEnd) {
+        const uint taskId   = curTile / tilesPerTask;
+        const uint localLo  = curTile - taskId * tilesPerTask;
+        const uint taskEnd  = (taskId + 1u) * tilesPerTask;
+        const uint runEnd   = min(tEnd, taskEnd);
+        const uint localHi  = runEnd - taskId * tilesPerTask;
+        const bool fullTask = (localLo == 0u && localHi == tilesPerTask) && !forcePartial;
+
+        const uint tok    = taskId / pc.n_heads;
+        const uint qh     = taskId - tok * pc.n_heads;
+        const uint kvh    = qh / groupSize;
+        const uint kvhOff = kvh * slotWords;
+
+        const uint vLo = min(localLo * tileSz, totalToks);
+        const uint vHi = (localHi == tilesPerTask) ? totalToks : min(localHi * tileSz, totalToks);
+
+        // Pre-rotate Q ONCE into sQrot = Pi(q * attn_scale) and sQqjl = S(q_rot)
+        const ulong qBase = ulong(tok * pc.n_heads + qh) * ulong(hd);
+        for (uint d = t; d < hd; d += 128u) {
+            sQrot[d] = (Q[qBase + d] * pc.attn_scale) * tq_rademacher(d, kSeedPi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sQrot, hd, t);
+
+        for (uint d = t; d < hd; d += 128u) {
+            sQqjl[d] = sQrot[d] * tq_rademacher(d, kSeedQjl);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized(sQqjl, hd, t);
+
+        float mVal = -1e30f;
+        float lVal = 0.0f;
+
+        if (blocks32 == 16u) {
+            float acc16[16];
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) acc16[b] = 0.0f;
+            horizon_tq_scan_virtual<16u>(pc, K_sink, V_sink, K_recent, V_recent, K_cold, V_cold, cold_page_lens,
+                                         sQrot, sQqjl, vLo, vHi, rowWords, kvhOff, sg, lane,
+                                         c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, mVal, lVal, acc16);
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc16[b];
+        } else if (blocks32 == 8u) {
+            float acc8[8];
+            #pragma unroll
+            for (uint b = 0u; b < 8u; ++b) acc8[b] = 0.0f;
+            horizon_tq_scan_virtual<8u>(pc, K_sink, V_sink, K_recent, V_recent, K_cold, V_cold, cold_page_lens,
+                                        sQrot, sQqjl, vLo, vHi, rowWords, kvhOff, sg, lane,
+                                        c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, mVal, lVal, acc8);
+            #pragma unroll
+            for (uint b = 0u; b < 8u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc8[b];
+        } else if (blocks32 == 4u) {
+            float acc4[4];
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) acc4[b] = 0.0f;
+            horizon_tq_scan_virtual<4u>(pc, K_sink, V_sink, K_recent, V_recent, K_cold, V_cold, cold_page_lens,
+                                        sQrot, sQqjl, vLo, vHi, rowWords, kvhOff, sg, lane,
+                                        c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, mVal, lVal, acc4);
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) sAcc[sg * 512u + (b << 5u) + lane] = acc4[b];
+        } else {
+            float acc2[2];
+            acc2[0] = 0.0f; acc2[1] = 0.0f;
+            horizon_tq_scan_virtual<2u>(pc, K_sink, V_sink, K_recent, V_recent, K_cold, V_cold, cold_page_lens,
+                                        sQrot, sQqjl, vLo, vHi, rowWords, kvhOff, sg, lane,
+                                        c2_lo, c2_hi, v0, v1, v2, v3, qjlScale, mVal, lVal, acc2);
+            sAcc[sg * 512u + lane]       = acc2[0];
+            sAcc[sg * 512u + 32u + lane] = acc2[1];
+        }
+
+        if (lane == 0u) {
+            sM[sg] = mVal;
+            sL[sg] = lVal;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gMax = -1e30f;
+        for (uint k = 0u; k < 4u; ++k) {
+            if (sL[k] > 0.0f) gMax = max(gMax, sM[k]);
+        }
+        float w0 = (sL[0] > 0.0f) ? exp(sM[0] - gMax) : 0.0f;
+        float w1 = (sL[1] > 0.0f) ? exp(sM[1] - gMax) : 0.0f;
+        float w2 = (sL[2] > 0.0f) ? exp(sM[2] - gMax) : 0.0f;
+        float w3 = (sL[3] > 0.0f) ? exp(sM[3] - gMax) : 0.0f;
+        float gL = sL[0] * w0 + sL[1] * w1 + sL[2] * w2 + sL[3] * w3;
+
+        if (fullTask) {
+            const float invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
+            for (uint d = t; d < hd; d += 128u) {
+                float merged = sAcc[0u * 512u + d] * w0 + sAcc[1u * 512u + d] * w1
+                             + sAcc[2u * 512u + d] * w2 + sAcc[3u * 512u + d] * w3;
+                sQrot[d] = merged * invL;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tg_fwht_normalized(sQrot, hd, t);
+            device float* OutF = Out + qBase;
+            for (uint d = t; d < hd; d += 128u) {
+                OutF[d] = sQrot[d] * tq_rademacher(d, kSeedPi);
+            }
+        } else {
+            // Emit Stream-K partial directly consumable by gemma4_lean_attn_merge (flags |= 64u)
+            if (t == 0u) {
+                sSlot = atomic_fetch_add_explicit(&TaskCounts[taskId], 1u, memory_order_relaxed);
+                if (sSlot < pc.max_splits) {
+                    uint pIdx = taskId * pc.max_splits + sSlot;
+                    PartialM[pIdx] = gMax;
+                    PartialL[pIdx] = gL;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sSlot < pc.max_splits) {
+                device float* dstP = PartialO + ulong(taskId * pc.max_splits + sSlot) * ulong(hd);
+                for (uint d = t; d < hd; d += 128u) {
+                    dstP[d] = sAcc[0u * 512u + d] * w0 + sAcc[1u * 512u + d] * w1
+                            + sAcc[2u * 512u + d] * w2 + sAcc[3u * 512u + d] * w3;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        curTile = runEnd;
+    }
+}
+
+// ============================================================================
+// HorizonKV GPU Pre-RoPE Bounding-Box Upper-Bound Scorer (Apple UMA)
+//   Scores 64-tok blocks or 1,024-tok superblocks using exact bounded-RoPE
+//   upper-bound scoring (or direct pre-RoPE when rope_dim == 0 || rope_theta <= 0).
+//   Layout of K_min / K_max: [n_kv_heads, n_boxes, head_dim] FP16.
+//   Dispatch: threadgroups = (n_heads, (n_boxes + 3) / 4, 1), threads = (128, 1, 1).
+//   TG mem: 6,144 B <= 8,192 B.
+// ============================================================================
+kernel void horizonkv_bbox_score_blocks(
+    constant HorizonBboxScoreParams& pc [[buffer(0)]],
+    const device float* Q               [[buffer(1)]], // [n_heads, head_dim]
+    const device half*  K_min           [[buffer(2)]], // [n_kv_heads, n_boxes, head_dim]
+    const device half*  K_max           [[buffer(3)]], // [n_kv_heads, n_boxes, head_dim]
+    const device uint*  box_start_pos   [[buffer(4)]], // optional [n_boxes] when flags & 2u
+    device float*       OutScores       [[buffer(5)]], // [n_heads, n_boxes]
+    uint3 tgid                          [[threadgroup_position_in_grid]],
+    uint  t                             [[thread_index_in_threadgroup]],
+    uint  sg                            [[simdgroup_index_in_threadgroup]],
+    uint  lane                          [[thread_index_in_simdgroup]])
+{
+    threadgroup float sQ[512];        // 2,048 B
+    threadgroup float sInvFreq[256];  // 1,024 B
+    threadgroup float sCosDelta[256]; // 1,024 B
+    threadgroup float sSinDelta[256]; // 1,024 B
+    threadgroup float sQNorm[256];    // 1,024 B
+
+    const uint qh = tgid.x;
+    if (qh >= pc.n_heads) return;
+
+    const uint hd          = pc.head_dim;
+    const uint groupSize   = max(1u, pc.n_heads / pc.n_kv_heads);
+    const uint kvh         = qh / groupSize;
+    const bool interleaved = (pc.flags & 1u) != 0u;
+    const bool hasStartPos = (pc.flags & 2u) != 0u;
+    const uint rdim        = (pc.rope_theta > 0.0f) ? (min(pc.rope_dim, hd) & ~1u) : 0u;
+    const uint rp          = rdim >> 1u;
+    const float halfSpan   = 0.5f * float(max(1u, pc.box_span_tokens) - 1u);
+
+    const ulong qBase = ulong(qh) * ulong(hd);
+    for (uint d = t; d < hd; d += 128u) {
+        sQ[d] = Q[qBase + d] * pc.attn_scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint p = t; p < rp; p += 128u) {
+        const float invF  = pow(pc.rope_theta, -float(2u * p) / float(rdim));
+        const float delta = halfSpan * invF;
+        sInvFreq[p]  = invF;
+        sCosDelta[p] = (delta >= 3.141592f) ? -2.0f : cos(delta); // sentinel < -1.5 marks full circle
+        sSinDelta[p] = (delta >= 3.141592f) ?  0.0f : sin(delta);
+        const uint i0 = interleaved ? (2u * p) : p;
+        const uint i1 = interleaved ? (2u * p + 1u) : (p + rp);
+        sQNorm[p] = sqrt(sQ[i0] * sQ[i0] + sQ[i1] * sQ[i1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint boxIdx = tgid.y * 4u + sg;
+    if (boxIdx >= pc.n_boxes) return;
+
+    const ulong boxOff = (ulong(kvh) * ulong(pc.n_boxes) + ulong(boxIdx)) * ulong(hd);
+    const device half* bMin = K_min + boxOff;
+    const device half* bMax = K_max + boxOff;
+
+    float partial = 0.0f;
+    if (rp == 0u) {
+        for (uint d = lane; d < hd; d += 32u) {
+            const float qv = sQ[d];
+            partial += max(qv * float(bMin[d]), qv * float(bMax[d]));
+        }
+    } else {
+        const float startPos = hasStartPos ? float(box_start_pos[boxIdx])
+                                           : float(boxIdx * max(1u, pc.box_span_tokens));
+        const float midPos   = startPos + halfSpan;
+
+        for (uint p = lane; p < rp; p += 32u) {
+            const uint i0 = interleaved ? (2u * p) : p;
+            const uint i1 = interleaved ? (2u * p + 1u) : (p + rp);
+            const float a0 = float(bMin[i0]);
+            const float a1 = float(bMax[i0]);
+            const float b0 = float(bMin[i1]);
+            const float b1 = float(bMax[i1]);
+            const float r  = sQNorm[p];
+            const float cd = sCosDelta[p];
+
+            if (cd < -1.5f) {
+                const float ax = max(fabs(a0), fabs(a1));
+                const float ay = max(fabs(b0), fabs(b1));
+                partial += r * sqrt(ax * ax + ay * ay);
+            } else {
+                const float sd  = sSinDelta[p];
+                const float ang = -midPos * sInvFreq[p];
+                const float cm  = cos(ang);
+                const float sm  = sin(ang);
+                const float q0  = sQ[i0];
+                const float q1  = sQ[i1];
+                const float u   = q0 * cm - q1 * sm;
+                const float v   = q0 * sm + q1 * cm;
+
+                const float uP = u * cd - v * sd;
+                const float uM = u * cd + v * sd;
+                const float vP = u * sd + v * cd;
+                const float vM = v * cd - u * sd;
+                const float rc = r * cd;
+
+                const float uMax = (u >= rc)  ?  r : max(uP, uM);
+                const float uMin = (-u >= rc) ? -r : min(uP, uM);
+                const float vMax = (v >= rc)  ?  r : max(vP, vM);
+                const float vMin = (-v >= rc) ? -r : min(vP, vM);
+
+                partial += max(max(uMin * a0, uMin * a1), max(uMax * a0, uMax * a1));
+                partial += max(max(vMin * b0, vMin * b1), max(vMax * b0, vMax * b1));
+            }
+        }
+        // Non-rotary tail dimensions (if rope_dim < head_dim)
+        for (uint d = rdim + lane; d < hd; d += 32u) {
+            const float qv = sQ[d];
+            partial += max(qv * float(bMin[d]), qv * float(bMax[d]));
+        }
+    }
+
+    const float totalScore = simd_sum(partial);
+    if (lane == 0u) {
+        OutScores[ulong(qh) * ulong(pc.n_boxes) + ulong(boxIdx)] = totalScore;
+    }
+}

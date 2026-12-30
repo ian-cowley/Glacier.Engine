@@ -180,6 +180,7 @@ set(STRIX_CORE_SOURCES
     src/exact_bithead.cpp
     src/suffix_decoder.cpp
     src/eora_sidecar.cpp
+    src/horizon_kv.cpp
 )
 
 add_library(strix_core STATIC ${STRIX_CORE_SOURCES})
@@ -836,4 +837,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ds41_loader.cpp" AND
         target_link_libraries(test_ds41_runtime PRIVATE strix_ds41)
         add_test(NAME test_ds41_runtime COMMAND test_ds41_runtime)
     endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_horizon_kv.cpp")
+    enable_testing()
+    add_executable(test_horizon_kv tests/test_horizon_kv.cpp)
+    target_include_directories(test_horizon_kv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_horizon_kv PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_horizon_kv PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_horizon_kv PRIVATE strix_core Threads::Threads)
+    add_test(NAME test_horizon_kv COMMAND test_horizon_kv)
 endif()
