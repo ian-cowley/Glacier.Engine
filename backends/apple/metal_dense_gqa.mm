@@ -23,7 +23,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <string>
+#include <sys/mman.h>
 #include <vector>
 
 namespace strix {
@@ -245,15 +247,27 @@ public:
                    mp_k8v3_streamk_.valid() && mp_lean_attn_merge_.valid();
         kv_fp16_ = !kv_k8v3_ && opts.use_fp16_kv;
 
-        // Zero-copy UMA aliasing over mmap'd GGUF files
+        // Zero-copy UMA aliasing over mmap'd GGUF files (skip external/USB mounts to avoid
+        // IOGPU wedges; apply F_NOCACHE + periodic MADV_DONTNEED to prevent double-resident RAM).
+        struct ExternalMmapRange {
+            void*  base = nullptr;
+            size_t size = 0;
+            int    fd   = -1;
+        };
+        std::vector<ExternalMmapRange> external_mmaps;
         const uint64_t max_buf_len = mtl_.caps().max_buffer_length;
         for (const auto& mf : weights.archive.files()) {
             if (mf.borrowed || mf.no_mmap || !mf.mmap_base || mf.file_size == 0) continue;
             if (is_external_storage_fd(mf.fd)) {
                 std::fprintf(stderr,
                              "[DenseGqaMetalBackend] External/USB volume detected for '%s'; "
-                             "staging weights via anonymous UMA instead of mmap wrap_no_copy.\n",
+                             "staging weights via anonymous UMA (F_NOCACHE + MADV_DONTNEED) instead of mmap wrap_no_copy.\n",
                              mf.path.c_str());
+                if (mf.fd >= 0) {
+                    (void)::fcntl(mf.fd, F_NOCACHE, 1);
+                }
+                (void)::madvise(mf.mmap_base, mf.file_size, MADV_SEQUENTIAL);
+                external_mmaps.push_back(ExternalMmapRange{mf.mmap_base, mf.file_size, mf.fd});
                 continue;
             }
             const size_t aligned_sz = (mf.file_size + kDarwinPageSize - 1ULL) & ~(kDarwinPageSize - 1ULL);
@@ -263,6 +277,11 @@ public:
                 mmap_files_.push_back(wrapped);
             }
         }
+        auto evict_external_page_cache = [&]() {
+            for (const auto& ext : external_mmaps) {
+                (void)::madvise(ext.base, ext.size, MADV_DONTNEED);
+            }
+        };
 
         weight_arena_.init(&mtl_, mmap_files_.empty() ? (64ULL << 20) : (16ULL << 20));
         scratch_arena_.init(&mtl_, 32ULL << 20);
@@ -308,6 +327,7 @@ public:
         bool ok = up_tv(weights.tok_embd) &&
                   (weights.tied_output ? (weights.output.mtl_buf = weights.tok_embd.mtl_buf, true) : up_tv(weights.output)) &&
                   (weights.output_norm.empty() || weights.mtl_output_norm.valid());
+        evict_external_page_cache();
 
         for (int32_t il = 0; il < cfg.n_layers && ok; ++il) {
             auto& lw = weights.layers[static_cast<size_t>(il)];
@@ -331,7 +351,11 @@ public:
             ok = ok && up_tv(lw.attn_q) && up_tv(lw.attn_k) && up_tv(lw.attn_v) &&
                  up_tv(lw.attn_output) && up_tv(lw.attn_gate) &&
                  up_tv(lw.ffn_gate) && up_tv(lw.ffn_up) && up_tv(lw.ffn_down);
+            if ((il & 3) == 3) {
+                evict_external_page_cache();
+            }
         }
+        evict_external_page_cache();
         if (!ok) {
             if (err) *err = "DenseGqaMetalBackend: failed to upload/alias model weights to Metal UMA";
             destroy();
