@@ -146,6 +146,8 @@ int main() {
                 lib_kernels.emplace_back(stem, "turboquant_kv_encode");
                 lib_kernels.emplace_back(stem, "turboquant_kv_commit");
                 lib_kernels.emplace_back(stem, "turboquant_attn_streamk");
+                lib_kernels.emplace_back(stem, "horizonkv_tq_sparse_streamk");
+                lib_kernels.emplace_back(stem, "horizonkv_bbox_score_blocks");
             } else if (stem == "gemm_kquant") {
                 lib_kernels.emplace_back(stem, "gemm_q4_k_sg");
                 lib_kernels.emplace_back(stem, "gemm_q6_k_sg");
