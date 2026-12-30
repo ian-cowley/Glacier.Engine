@@ -150,3 +150,56 @@ Real-weight parity and throughput across **EVO-X1** (Radeon 890M Vulkan 1.4 RADV
 - `POST /v1/chat/completions` with `input_audio` (`wav` 16-bit PCM mono 16 kHz): **200** (`prompt_tok=24` on EVO-X1 & M6).
 - `POST /v1/chat/completions` with `input_audio` (`f32_mel` `16x128`): **200** (`prompt_tok=22`, EVO-X1).
 - `POST /v1/chat/completions` (`stream: true` SSE with `image_url` PPM): **200** (`19` SSE chunks on both EVO-X1 & M6).
+
+---
+
+## 8. Phase 5 Stacked Gauntlet-70 v2.0 Records (`2026-12-29`, `PR #125–#129`)
+
+All runs used `seed=202612`, `ctx=32768`, and live Roslyn C#, DXC `cs_6_6`, Node.js, and Python subprocess verifiers.
+
+| Host / Hardware | Model & Stack | Score | Rubric | `tok_wt_pp` | `tok_wt_tg` (`probe_tg`) | Wall Time | Key Gain |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **EVO-X1** (Radeon 890M, 64 GiB UMA) | `Qwen4-35B-A3B` `STRIXE2 M1B + MiLo Q4_0 EoRA` + `DFlash-2` + `INT8 KV` | **`61 / 70` (`87.14%`)** | **`0.8926`** | `444.33 t/s` | `51.69 t/s` (`53.95`) | `872.0 s` | `MedianKL 0.1131 -> 0.0562` (`2.01×`); `-9.5%` wall |
+| **Apple M6** (Metal 4, 32 GiB UMA) | `Gemma 4 26B-A4B Q4_0` + `F16 MTP` + `--kv k8v3` (`Sparse-V`) | **`59 / 70` (`84.29%`)** | **`0.8905`** | `703.93 t/s` | `76.55 t/s` (`107.86`) | `674.7 s` | `317.0 MiB` KV (`-97.7%` vs F32, `-551 MiB` wired UMA) |
+| **RTX 3060 12 GB** (Vulkan) | `Qwen4-35B-A3B` `CaDDTree` + `M1B` + `MiLo Q4_0 EoRA` + `INT8 KV` | **`56 / 70` (`80.00%`)** | **`0.8533`** | `481.79 t/s` | `60.67 t/s` (`124.8`) | `795.7 s` | `df_acc 67.85%` (`+9.9 pp`, `1,001` `N*=1` bailouts); `11,078 MiB` peak |
+
+---
+
+## 9. Unified `DenseGqaRunner` Real-Weight Oracles & Phase 6 Roofline (`PR #135`, `#137`, `#141`)
+
+All models passed the upstream `llama-server` parity gate (`temp=0`, `seed=42`, `64` tokens across `coding`, `math_reasoning`, `structured_json`; gate: exact `64/64` or `MeanKL < 0.005` & `Top-1 >= 98%`).
+
+### Vulkan (RADV Strix Halo `111 GB/s` & RTX 3060 `360 GB/s`)
+
+| Model (Arch) | Host / KV | Oracle (`coding` / `math` / `json`) | `tg128` BEFORE (`87d71e7`) | **`tg128` AFTER (`5a3d855`)** | Peak BW % | `pp512` / Suffix `tg_edit` |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| `Glacier-Architect-Coder-14B` (`qwen2`) | RTX 3060 / `INT8` (`396 MiB`) | `top1=100%` `KL=0.00033` / `64/64` / `64/64` | `21.43 t/s` (`182.6 GB/s`) | **`32.90 t/s` (`280.3 GB/s`, `+53.5%`)** | **`77.9%`** | `279.2 t/s` / `31.16 t/s` (`30.18` FP16) |
+| `Devstral-Small-2-24B` (`mistral3`) | EVO-X1 / `FP16` (`640 MiB`) | `64/64` / `64/64` / `41/42` (`top1=100%`) | `6.71 t/s` (`96.2 GB/s`) | **`6.86 t/s` (`98.4 GB/s`, `+2.2%`)** | **`88.6%`** | `139.2 t/s` / `15.26 t/s` (`2.28×`) |
+| `Devstral-Small-2-24B` (`mistral3`) | EVO-X1 / `INT8` (`330 MiB`, `-48.4%`) | `64/64` / `64/64` / `top1=100%` | `6.74 t/s` (`96.7 GB/s`) | **`6.89 t/s` (`98.8 GB/s`, `+2.2%`)** | **`89.0%`** | `132.7 t/s` |
+| `Muse-Glimmer-1.5-30B` (`muse-glimmer`) | EVO-X1 / `FP16` (`130 MiB`) | `64/64` / `64/64` / `34/64` (`top1=100%`) | `5.15 t/s` (`llama-server`) | **`6.10 t/s` (`+18.4%`)** | — | `93.1–121.5 t/s` |
+| `Olmo-3.1-32B-Think` (`olmo2`) | EVO-X1 / `FP16` (`1024 MiB`) | **`64/64` / `64/64` / `64/64` (`192/192`)** | — | Direct-FP32 `B=1` exact | — | Dual-Plane DP4A dropped (`1.06× < 1.25×`) |
+
+### Apple M6 Metal 4 (`133.75 GB/s` peak UMA, `PR #137` `87d71e7`)
+
+| Model (Arch) | KV Mode (`MiB`) | Oracle (`coding` / `math` / `json`) | `tg128` (eff GB/s, % UMA) | `pp512` / `pp2048` |
+| :--- | :--- | :--- | :---: | :---: |
+| `Muse-Glimmer-1.5-30B` (`muse-glimmer`) | `FP16` (`130.0`) | **`64/64` / `64/64` / `64/64` (`192/192`)** | **`7.95 t/s`** (`124.8 GB/s`, **`93.3%`**) | `262.3` / `259.0 t/s` |
+| `Muse-Glimmer-1.5-30B` (`muse-glimmer`) | `K8V3` (`49.8`, `-61.7%`) | `46/64` (`100%`) / `33/64` (`100%`) / `34/64` (`98%`) | **`8.09 t/s`** (`126.9 GB/s`, **`94.9%`**) | `257.8` / `257.5 t/s` |
+| `Olmo-3.1-32B-Think` (`olmo2`) | `FP16` (`1024.0`) | **`64/64` / `64/64` / `64/64` (`192/192`)** | **`6.70 t/s`** (`130.5 GB/s`, **`97.6%`**) | `210.9` / `209.1 t/s` |
+| `Devstral-Small-2-24B` (`mistral3`) | `FP16` (`640.0`) | `64/64` / `64/64` / `42/42` text-exact | **`9.13 t/s`** (`130.9 GB/s`, **`97.8%`**) | `301.8` / `295.7 t/s` |
+
+On Apple M6 (`32 GiB` UMA), `PR #143` (`c59223a`) adds `F_NOCACHE` + `MADV_SEQUENTIAL` + periodic `MADV_DONTNEED` eviction when staging external/USB GGUFs (`Devstral-Small-2-24B` `14.3 GB` off USB T7: `90% -> 42% -> 90%` free RAM, **`+0.00 MB` swap**).
+
+---
+
+## 10. Pillar 23 Lazy-Load Fleet & Verifier-Gated Collective v2 (`2026-12-30`)
+
+- **Fleet Supervision (`strix-link-proxy`, `StrixLink-PQ v1`, `max_loaded=1`, `idle_unload=300s`):** `0 MB` idle VRAM across all 4 hosts (`evo-200`, `beast-108`, `apple-m6`, `a7-177`); POSIX `SIGTERM` shutdown cut `184s -> 4.5s` (`PR #133`).
+- **Hard-10 Collective Mind v2 (`seed=202612`, live `Glacier.EvaluationHarness.exe`):**
+
+| Configuration | Pass / 10 | Continuous Rubric | Notes |
+| :--- | :---: | :---: | :--- |
+| **`Session 4 Verified-4Fam`** (verifier-gated) | **`8 / 10` (`80.0%`)** | **`0.8150`** | `8/9` (`88.9%`) verifiable tasks; `7` Wave-1A short-circuits; `0/4 -> 1.00` emergent Roslyn win on `CS_02_SPSC_RING` |
+| `Session 3 Collective-3Fam` (text arbiter) | `5 / 10` (`50.0%`) | `0.6567` | `+38.3%` rubric vs strongest constituent; `0/3 -> 1.00` on `RSN2_H4` & `CS_03` |
+| `Solo Muse-Glimmer-30B` | `5 / 10` (`50.0%`) | `0.5550` | Solved universal `0/3` failure `PY_02_PREFIX_TRIE` |
+| `Solo Gemma4-26B` / `Solo Qwen4-35B` | `4 / 10` / `1 / 10` | `0.4900` / `0.3133` | — |

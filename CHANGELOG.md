@@ -2,6 +2,24 @@
 
 All notable changes to `Glacier.Engine` *(formerly `Glacier.Strix`)* are documented here chronologically.
 
+## 2026-12-30
+
+### Added & Changed
+- **Phase 6 Vulkan `Q4_K` Coalesced `LDG.E.128` GEMV (`PR #141`, `5a3d855`):** Rewrote `shaders/gemv_q4_k.comp` (`USE_DP4A=1`, `K >= 1024`) from 4 scalar lanes/superblock (`12.5%` sector utilization) to 8 lanes/superblock with 128-bit `Uvec4Buf` coalesced loads (`100%` sector utilization) and `2×` MLP unroll gated on `MAX_B == 1u`. Lifted `beast-108` RTX 3060 `Glacier-Architect-Coder-14B` decode from `21.43 -> 32.90 tok/s` (`182.6 -> 280.3 GB/s`, `77.9%` peak GDDR6, `+53.5%`) and `evo-200` RADV `Devstral-Small-2-24B` from `6.74 -> 6.89 tok/s` (`98.8 GB/s`, `89.0%` peak, `+2.2%`), passing both real-weight oracles. Tested and dropped `olmo2` Dual-Plane Residual DP4A after it hit `1.06×` (`< 1.25×` kill gate).
+- **External-Volume Double-Memory Fix & Child Exit Diagnostics (`PR #143`, `c59223a`):** Added `F_NOCACHE` + `MADV_SEQUENTIAL` and periodic `MADV_DONTNEED` eviction in `backends/apple/metal_dense_gqa.mm` during external/USB UMA staging (verified `+0.00 MB` swap spike loading `14.3 GB` `Devstral-Small-2-24B` off USB T7 on 32 GiB Apple M6; `90% -> 42% -> 90%` free RAM), and reported child `(exit_code=N)` / `(signal=N)` in `LazyModelSupervisor` startup failures.
+- **Proxy, macOS External-Mount & LZ77 Hardening (`PR #139`, `0b5f0f0`):** Added per-model `upstream_timeout_sec` overrides (`[5, 3600]`, deployed at `600s` for `olmo-3.1-32b-think`), macOS `is_external_storage_fd` guard skipping `wrap_no_copy` on external/USB volumes to prevent IOGPU wedges, and `StrixLink-PQ` LZ77 decompression-bomb hardening (removed upfront `64 MiB` `out.reserve(orig_len)` on tiny headers, added `(len - 4) * 255 + 20` upper bound and `fuzz_strix_parsers.cpp` coverage).
+
+## 2026-12-29
+
+### Added & Changed
+- **Apple Metal 4 `DenseGqaRunner` & Track 3 GEMV/GEMM (`PR #137`, `87d71e7`):** Added `backends/apple/metal_dense_gqa.mm` and `dense_gqa_ops.metal` (zero-copy UMA, `MTLResidencySet`, 1-CB decode/prefill, `FP16`/`F32`/`K8V3` SWA ring KV) plus zero-spill `B=1` `gemv_q4_k` (`80.0 -> 132.6 GB/s`) and `gemm_q4_k_128x64_h` prefill (`ffn_down` `7.27 -> 14.17 TF/s`). Verified on Apple M6: `Muse-Glimmer-1.5-30B` `192/192` exact (`7.95 tok/s` FP16 / `8.09 tok/s` `K8V3` `-61.7%` KV), `Olmo-3.1-32B-Think` `192/192` exact (`6.70 tok/s`, `97.6%` peak UMA), and `Devstral-Small-2-24B` (`9.13 tok/s`, `97.8%` peak UMA, `pp512 301.8 tok/s`).
+- **Unified Generic `DenseGqaRunner` (`PR #135`, `8428885`):** Added CPU + Vulkan support for `llama`, `qwen2`, `qwen3`, `olmo2`, `mistral3`, and `muse-glimmer` with fused `Mode 0`/`Mode 12`/`Mode 4`/`Mode 2` shaders, `tight_vram` slab sizing for `<= 16 GiB` discrete GPUs, `PostNorm` Direct-FP32 `B=1` outlier fix, and chunked prefill TDR flushes. Passed 4/4 real-weight upstream `llama-server` oracles (`Muse-Glimmer-1.5-30B`, `Glacier-Architect-Coder-14B` `192/192`, `Devstral-Small-2-24B` FP16 & INT8 `-48.4%` KV, `Olmo-3.1-32B-Think` `192/192`).
+- **Pillar 23 `LazyModelSupervisor` & `SIGTERM` Fix (`PR #131` `86339dd`, `PR #133` `3aabc85`):** Added on-demand `strix-link-proxy` child supervision (`0 MB` idle VRAM, single-flight cold-wake, LRU swap, `--max-loaded-models`, `--idle-unload-sec`, admin endpoints with fail-closed API key) and polled `stop_flag` in `250 ms` slices to cut POSIX `SIGTERM` shutdown from `184s` to `4.5s`.
+- **Phase 5 Stacked Records (`PR #125` `cf2e195`, `PR #127` `cbfa758`, `PR #129` `2f085a2`):**
+  - Apple M6 `--kv k8v3` + `TurboQuant+ Sparse-V` (`317.0 MiB` at 32K, `-97.7%` vs F32), `MTLResidencySet`, and 1-CB MTP draft chaining (`Gemma 4 26B-A4B`: `59/70`, rubric `0.8905`).
+  - `CaDDTree` dynamic $N^*\in\{1..8\}$ drafting + 16-node non-contiguous `DFlash-2` tap compaction (`beast-108` RTX 3060 `Qwen4-35B-A3B`: `probe_tg 128.8 tok/s`, `wall 859.6s`; stacked with M1B: `56/70`, rubric `0.8533`, `wall 795.7s`).
+  - `STRIXE2 M1B` (`HTQ3-down + HTQ2-gate/up + MiLo Q4_0 EoRA(16/16/0)`) + `TQ3` Key Centering (`evo-200` `Qwen4-35B-A3B`: `61/70` `87.14%`, rubric `0.8926`, `MedianKL 0.1131 -> 0.0562`).
+
 ## 2026-12-27
 
 ### Added & Changed

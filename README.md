@@ -18,7 +18,7 @@ Because 64 GiB LPDDR5X-7500 APUs share a single `~112 GB/s` memory controller ac
 | :--- | :--- | :--- |
 | **`Glacier.Engine.Amd`** | [`backends/amd/`](backends/amd/README.md) | Active — Vulkan 1.3/1.4 RADV (`shaders/*.comp`) + Zen 5 AVX-512 (Strix Point / Radeon 890M `gfx1150`) |
 | **`Glacier.Engine.Nvidia`** | [`backends/nvidia/`](backends/nvidia/README.md) | Partial — CUDA DS4.1 HTQ2 MoE bridge (`cuda/*.cu`) + Windows/Linux Vulkan |
-| **`Glacier.Engine.Apple`** | [`backends/apple/`](backends/apple/README.md) | Active — C++/Obj-C++20 Metal 4 UMA (15/15 `.metal` shaders, GPU MoE slot pool) + ARM64 NEON (`strix::neon`) |
+| **`Glacier.Engine.Apple`** | [`backends/apple/`](backends/apple/README.md) | Active — C++/Obj-C++20 Metal 4 UMA (`28` `.metal` shaders, GPU MoE slot pool, `DenseGqaRunner`) + ARM64 NEON (`strix::neon`) |
 
 ![Glacier.Engine Overview](assets/overview.jpg)
 
@@ -70,6 +70,9 @@ Measured on a 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (Ryzen A
 | **Multi-Node Team Fleet** | **4/4** encrypted `strixs://` peers · **1.36x** SSE dispatch speedup | `X25519+ML-KEM-768+ChaCha20-Poly1305` links with `delta.reasoning_content` & `prefer_member` routing |
 | **`IQ4_NL` PLE Split Shards** | Native `GGML_TYPE_IQ4_NL` PLE Engram + auto shard 2/2 attach | Loads split-shard GGUF PLE Engram tables (e.g., `LuceQwen4-35B-Fast-UD-Q4_K_XL` with embedded `blk.40` MTP) with SIMD parity |
 | **Gemma 4 + `TQ3` + `FR-Spec` (`PR #81–#87`)** | **26B-A4B `52.2 tok/s`** lossless (`65/70` Gauntlet v2.0, `0.03 GiB` GTT, Strix Point) · **`95.2–96.6 tok/s`** lossless / **`105.2 tok/s`** `MoDES` (Apple M6 Metal 4) | `PLE=DIRECT`, `shared_kv_layers`, `mmproj` Vision+Audio, `3-bit TurboQuant` KV (`-98.86%`), Wave32 `Q4_0` DP4A, zero-spill indirect MoE, embedded `FR-Spec` 16K MTP, `--modes-top-p`, `--moe-spec-budget` |
+| **Phase 5 Stacked Gauntlet-70 v2.0 (`PR #125–#129`)** | **`61/70`** (`0.8926`, EVO-X1) · **`59/70`** (`0.8905`, M6 `K8V3`) · **`56/70`** (`0.8533`, RTX 3060) | `STRIXE2 M1B + MiLo Q4_0 EoRA` (`2.01×` lower KL), `CaDDTree` dynamic $N^*\in\{1..8\}$ (`128.8 tok/s` probe), `K8V3` (`317 MiB` @ 32K, `-97.7%` vs F32) |
+| **Generic `DenseGqaRunner` & `Q4_K` (`PR #135–#141`)** | **`32.90 tok/s`** RTX 3060 (`280.3 GB/s`, `+53.5%`) · **`9.13 tok/s`** M6 (`97.8%` peak UMA) · **`6.89 tok/s`** EVO-X1 (`89.0%`) | 6 dense families (`llama`, `qwen2`, `qwen3`, `olmo2`, `mistral3`, `muse-glimmer`), CPU + Vulkan + Metal 4, 8-lane coalesced `LDG.E.128` `Q4_K`, `192/192` exact oracles |
+| **Lazy-Load Proxy & Collective v2 (`PR #131–#143`)** | **`0 MB` idle VRAM** · **`8/10`** (`0.8150`) Hard-10 verifier-gated (`+30 pp` vs `5/10` solo/blind) | `strix-link-proxy` single-flight wake, per-model timeout, macOS external-mount `F_NOCACHE + MADV_DONTNEED`, LZ77 bomb fuzzing; `8/9` verifiable tasks |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for the hardware bus shootout, `2026-12-09` R&D suite, 5-request parity proof, and OpenCode progression.
 
