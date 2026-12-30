@@ -5797,9 +5797,16 @@ int main(int argc, char** argv) {
         const std::string h_model_id = std::filesystem::path(model_path).filename().string();
         const std::string h_backend  = srv_ctx.is_gemma4 ? srv_ctx.gemma4->execution_backend()
             : (srv_ctx.is_dense_gqa ? srv_ctx.dense_gqa->execution_backend() : "strix");
+        const char* h_kv_label = kv_k8v3 ? "k8v3"
+            : (kv_turboquant ? "tq3"
+                : (kv_force_f32 ? "fp32"
+                    : (opts.use_int8_kv ? "q8_0" : "fp16")));
+        const int32_t h_kv_id = kv_k8v3 ? 4
+            : (kv_turboquant ? 3
+                : (kv_force_f32 ? 2
+                    : (opts.use_int8_kv ? 1 : 0)));
         const auto h_compat = strix::horizon::compute_compat_hash_from_descriptor(
-            h_model_id, probed_arch, kv_turboquant ? "tq3" : (opts.use_int8_kv ? "q8_0" : "fp16"),
-            kv_turboquant ? 3 : (opts.use_int8_kv ? 1 : 0), opts.max_seq_len, h_backend);
+            h_model_id, probed_arch, h_kv_label, h_kv_id, opts.max_seq_len, h_backend);
         std::string herr;
         if (!srv_ctx.horizon_mgr.init(horizon_cfg, h_compat, &herr)) {
             std::fprintf(stderr, "[strix-serve] HorizonKV INIT FAILED: %s\n", herr.c_str());

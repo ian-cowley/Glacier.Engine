@@ -1,6 +1,8 @@
 #include "strix/server_grammar_horizon.h"
+#include "strix/dense_gqa_model.h"
 #include "strix/grammar.h"
 #include "strix/horizon_kv.h"
+#include "strix/speculative_drafter.h"
 
 #include <array>
 #include <cassert>
@@ -479,6 +481,27 @@ void test_raii_cleanup_and_lru_cache(const SyntheticVocab& v) {
     const auto stats_after = strix::GrammarConstraint::cache_stats();
     TEST_ASSERT(attached_ptr == nullptr && detach_calls == 2, "expected RAII detach even on exception");
     TEST_ASSERT(stats_after.hits == stats_before.hits + 1, "expected LRU-64 cache hit on repeated schema");
+
+    // Verify DenseGqaRunner::set_grammar(nullptr) propagates to attached ISpeculativeDrafter (zero dangling pointer!)
+    {
+        strix::DenseGqaRunner runner;
+        strix::PromptLookupDrafter drafter;
+        runner.set_drafter(&drafter);
+        {
+            std::unique_ptr<strix::GrammarConstraint> gc3;
+            TEST_ASSERT(strix::server::compile_server_grammar_for_vocab(
+                            v.ptrs.data(), v.lens.data(), static_cast<int32_t>(v.pieces.size()),
+                            v.eos_id, "test-lru-vocab", spec, gc3, status, err_json),
+                        "third compile");
+            strix::server::ScopedRunnerGrammarGuard guard(std::move(gc3), [&](strix::GrammarConstraint* p) {
+                runner.set_grammar(p);
+            });
+            TEST_ASSERT(runner.grammar() != nullptr && drafter.grammar() == runner.grammar(),
+                        "expected drafter grammar synced on attach");
+        }
+        TEST_ASSERT(runner.grammar() == nullptr && drafter.grammar() == nullptr,
+                    "expected drafter grammar cleared to nullptr on RAII detach");
+    }
 }
 
 void test_horizon_kv_server_manager_and_admin_endpoints() {
@@ -598,6 +621,20 @@ void test_horizon_kv_server_manager_and_admin_endpoints() {
         TEST_ASSERT(mgr_bad.init(cfg, wrong_compat, &err, &probe), "mgr_bad init");
         mgr_bad.handle_resume_request(R"({"session_id":"sess_alpha_01"})", sc, rj);
         TEST_ASSERT(sc == 409, "compat-hash mismatch must return HTTP 409");
+
+        // Verify all 5 --kv modes produce distinct compat hashes (fp16, q8_0, fp32, tq3, k8v3)
+        const std::pair<const char*, int32_t> kv_modes[5] = {
+            {"fp16", 0}, {"q8_0", 1}, {"fp32", 2}, {"tq3", 3}, {"k8v3", 4}
+        };
+        std::array<std::array<uint8_t, 32>, 5> mode_hashes{};
+        for (size_t i = 0; i < 5; ++i) {
+            mode_hashes[i] = strix::horizon::compute_compat_hash_from_descriptor(
+                "gemma4-26b-test.gguf", "gemma4", kv_modes[i].first, kv_modes[i].second, 262144, "cpu");
+            for (size_t j = 0; j < i; ++j) {
+                TEST_ASSERT(mode_hashes[i] != mode_hashes[j],
+                            "all 5 --kv modes must produce distinct HorizonKV compat hashes");
+            }
+        }
     }
 
     std::filesystem::remove_all(tmp_dir, ec);

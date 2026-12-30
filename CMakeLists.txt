@@ -870,7 +870,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_horizon_kv.cpp")
     add_test(NAME test_horizon_kv COMMAND test_horizon_kv)
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_strix_server_grammar_horizon.cpp"
+if(TARGET strix_engine
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_strix_server_grammar_horizon.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/team_router.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/strix_link.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/neuralese.cpp")
@@ -887,6 +888,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_strix_server_grammar_horizon.c
         target_compile_definitions(test_strix_server_grammar_horizon PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
         target_link_libraries(test_strix_server_grammar_horizon PRIVATE ws2_32 bcrypt)
     endif()
-    target_link_libraries(test_strix_server_grammar_horizon PRIVATE strix_core Threads::Threads)
+    target_link_libraries(test_strix_server_grammar_horizon PRIVATE strix_engine Threads::Threads)
     add_test(NAME test_strix_server_grammar_horizon COMMAND test_strix_server_grammar_horizon)
 endif()

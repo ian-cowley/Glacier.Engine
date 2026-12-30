@@ -455,7 +455,10 @@ public:
                             int32_t start_pos);
 
     // Speculative Drafter Integration (`PromptLookupDrafter` / `SuffixDecoderDrafter`)
-    void set_drafter(ISpeculativeDrafter* drafter) noexcept { drafter_ = drafter; }
+    void set_drafter(ISpeculativeDrafter* drafter) noexcept {
+        drafter_ = drafter;
+        if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
+    }
     ISpeculativeDrafter* drafter() const noexcept { return drafter_; }
     SpeculativeTargetView target_view() const noexcept;
 
@@ -463,6 +466,7 @@ public:
     void set_grammar(GrammarConstraint* grammar) noexcept {
         grammar_       = grammar;
         grammar_state_ = grammar ? grammar->initial_state() : GrammarConstraint::kInvalidState;
+        if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
     }
     GrammarConstraint* grammar() const noexcept { return grammar_; }
     uint64_t grammar_state() const noexcept { return grammar_state_; }

@@ -3195,10 +3195,8 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
     }
 
     const bool has_grammar = (grammar_ != nullptr);
-    if (has_grammar) {
-        grammar_state_ = grammar_->initial_state();
-        if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
-    }
+    grammar_state_ = has_grammar ? grammar_->initial_state() : GrammarConstraint::kInvalidState;
+    if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
 
     const bool want_lp = (lp_cfg && lp_cfg->enabled && lp_cb != nullptr);
     const bool need_prefill_logits = want_lp || has_grammar || (gen_params.temperature > 0.0f);
