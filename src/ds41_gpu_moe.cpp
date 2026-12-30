@@ -13,6 +13,8 @@
 #include <dlfcn.h>
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -917,6 +919,154 @@ private:
 };
 
 } // namespace
+
+bool Ds41HorizonColdMoeStreamer::init(const Ds41ColdMoeConfig& cfg, std::string* err) {
+    cfg_ = cfg;
+    horizon::HorizonPoolConfig hcfg{};
+    hcfg.ram_cache_bytes = cfg.ram_cache_bytes;
+    hcfg.use_direct_io   = cfg.use_direct_io;
+    hcfg.pin_ram_cache   = cfg.pin_ram_cache;
+    hcfg.io_threads      = 2u;
+    hcfg.validate_glckv2 = false;
+    pool_ = std::make_unique<horizon::HorizonNvmePagePool>(hcfg);
+    if (!pool_) {
+        if (err) *err = "Failed to allocate HorizonNvmePagePool";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        layers_.clear();
+    }
+    lookahead_disk_bytes_.store(0ULL, std::memory_order_relaxed);
+    lookahead_disk_ns_.store(0ULL, std::memory_order_relaxed);
+    probe_result_ = {};
+
+    if (cfg.auto_gate &&
+        (!cfg.probe_dir.empty() ||
+         cfg.probe_cfg.simulated_seq_mb_s > 0.0 ||
+         cfg.probe_cfg.simulated_rand_mb_s > 0.0)) {
+        probe_result_ = pool_->probe_and_gate(cfg.probe_dir, cfg.probe_cfg);
+    }
+    return true;
+}
+
+horizon::StorageProbeResult Ds41HorizonColdMoeStreamer::probe_and_gate(const std::string& dir,
+                                                                       const horizon::StorageProbeConfig& probe_cfg) {
+    if (!pool_) {
+        horizon::StorageProbeResult empty{};
+        empty.reason = "Ds41HorizonColdMoeStreamer is not initialized";
+        return empty;
+    }
+    const std::string target_dir = !dir.empty() ? dir : cfg_.probe_dir;
+    probe_result_ = pool_->probe_and_gate(target_dir, probe_cfg);
+    return probe_result_;
+}
+
+bool Ds41HorizonColdMoeStreamer::attach_layer(Ds41ExpertLayer& layer,
+                                              const std::string& cold_path,
+                                              bool unmap_cold_mmap,
+                                              std::string* err) {
+    if (!pool_) {
+        if (err) *err = "Ds41HorizonColdMoeStreamer is not initialized";
+        return false;
+    }
+    if (!layer.attach_horizon_cold_pool(pool_.get(), cold_path, unmap_cold_mmap, err)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    layers_[layer.cache_key_id()] = &layer;
+    return true;
+}
+
+bool Ds41HorizonColdMoeStreamer::prefetch_layer_lookahead(uint32_t next_layer_id,
+                                                          const uint32_t* expert_ids,
+                                                          uint32_t count) {
+    if (!pool_ || !pool_->paging_enabled() || !expert_ids || count == 0u) return false;
+    const Ds41ExpertLayer* layer = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = layers_.find(next_layer_id);
+        if (it == layers_.end()) return false;
+        layer = it->second;
+    }
+    return layer->prefetch_cold_experts_async(next_layer_id & 1u, expert_ids, count);
+}
+
+size_t Ds41HorizonColdMoeStreamer::wait_layer_lookahead(uint32_t layer_id) {
+    if (!pool_) return 0u;
+    const Ds41ExpertLayer* layer = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = layers_.find(layer_id);
+        if (it == layers_.end()) return 0u;
+        layer = it->second;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t bytes_before = pool_->stats().disk_bytes_read;
+    const size_t n = layer->wait_cold_experts_async(layer_id & 1u);
+    const uint64_t bytes_after = pool_->stats().disk_bytes_read;
+    const auto t1 = std::chrono::steady_clock::now();
+    if (bytes_after > bytes_before) {
+        lookahead_disk_bytes_.fetch_add(bytes_after - bytes_before, std::memory_order_relaxed);
+        const uint64_t dt_ns = static_cast<uint64_t>(
+            std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
+        lookahead_disk_ns_.fetch_add(dt_ns, std::memory_order_relaxed);
+    }
+    return n;
+}
+
+void Ds41HorizonColdMoeStreamer::clear_ram_cache() {
+    if (pool_) pool_->clear_ram_cache();
+}
+
+bool Ds41HorizonColdMoeStreamer::auto_gate_enabled() const noexcept {
+    return pool_ && pool_->paging_enabled();
+}
+
+Ds41ColdMoeStats Ds41HorizonColdMoeStreamer::stats() const noexcept {
+    Ds41ColdMoeStats out{};
+    if (!pool_) return out;
+    const horizon::HorizonPoolStats ps = pool_->stats();
+    out.cold_moe_hits             = ps.cache_hits;
+    out.cold_moe_misses           = ps.cache_misses;
+    out.auto_gate_enabled         = ps.paging_enabled;
+    out.cold_moe_bytes_read       = ps.disk_bytes_read;
+    out.cold_moe_evictions        = ps.cache_evictions;
+    out.cold_moe_prefetch_batches = ps.prefetch_batches;
+
+    // Combine measured NVMe read bandwidth across all attached layers & lookahead batches.
+    uint64_t total_bytes = lookahead_disk_bytes_.load(std::memory_order_relaxed);
+    uint64_t total_ns    = lookahead_disk_ns_.load(std::memory_order_relaxed);
+    double max_layer_mb_s = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& kv : layers_) {
+            const auto ls = kv.second->cold_stream_stats();
+            if (ls.cold_moe_nvme_mb_s > max_layer_mb_s) {
+                max_layer_mb_s = ls.cold_moe_nvme_mb_s;
+            }
+        }
+    }
+    if (total_bytes > 0ULL && total_ns > 0ULL) {
+        out.cold_moe_nvme_mb_s = (static_cast<double>(total_bytes) / (1024.0 * 1024.0)) /
+                                 (static_cast<double>(total_ns) * 1e-9);
+    } else if (max_layer_mb_s > 0.0) {
+        out.cold_moe_nvme_mb_s = max_layer_mb_s;
+    } else {
+        out.cold_moe_nvme_mb_s = probe_result_.seq_read_mb_s;
+    }
+    return out;
+}
+
+std::unique_ptr<Ds41HorizonColdMoeStreamer> create_ds41_horizon_cold_streamer(
+    const Ds41ColdMoeConfig& cfg,
+    std::string* err) {
+    auto s = std::make_unique<Ds41HorizonColdMoeStreamer>();
+    if (!s->init(cfg, err)) {
+        return nullptr;
+    }
+    return s;
+}
 
 std::unique_ptr<Ds41MoeBackend> create_ds41_cuda_moe_backend(
     const std::string& lib_path,
