@@ -1,6 +1,7 @@
 #include "strix/strix_api.h"
 #include "strix/avx512_kernels.h"
 #include "strix/gemma4_model.h"
+#include "strix/grammar.h"
 #include "strix/nemochonk_moe.h"
 #include "engine_internal.h"
 
@@ -28,6 +29,7 @@ struct strix_engine_t {
 #endif
     std::unique_ptr<strix::Gemma4Runner>         gemma4;
     std::unique_ptr<strix::PromptLookupDrafter>  gemma4_lookup;
+    strix_grammar_t*                             active_grammar = nullptr;
     bool is_gemma4           = false;
     bool steer_thinking_only = false;
 };
@@ -541,7 +543,84 @@ STRIX_API int32_t strix_abi_version(void) {
     return STRIX_ABI_VERSION;
 }
 
-// Force linker retention of exported NemoChonk MoE C ABI symbols from static strix_engine archive.
+STRIX_API strix_grammar_t* strix_grammar_compile_for_engine(const strix_engine_t* engine,
+                                                            const char* spec_utf8,
+                                                            size_t spec_len,
+                                                            const strix_grammar_options_t* opts,
+                                                            int32_t* out_err_code,
+                                                            char* err_buf,
+                                                            size_t err_buf_len) {
+    if (!engine) {
+        if (out_err_code) *out_err_code = STRIX_GRAMMAR_ERR_INVALID_ARG;
+        write_err(err_buf, err_buf_len, "strix_grammar_compile_for_engine: engine is required.");
+        return nullptr;
+    }
+    try {
+        strix_grammar_options_t eff{};
+        if (opts) {
+            if (opts->struct_size != 0 && opts->struct_size != static_cast<uint32_t>(sizeof(strix_grammar_options_t))) {
+                if (out_err_code) *out_err_code = STRIX_GRAMMAR_ERR_INVALID_ARG;
+                write_err(err_buf, err_buf_len, "strix_grammar_compile_for_engine: options struct_size mismatch.");
+                return nullptr;
+            }
+            eff = *opts;
+        } else {
+            strix_grammar_default_options(&eff);
+        }
+
+#if STRIX_HAS_VULKAN
+        const auto& tok = (engine->is_gemma4 && engine->gemma4)
+            ? engine->gemma4->tokenizer()
+            : engine->impl.runner.tokenizer();
+#else
+        if (!engine->is_gemma4 || !engine->gemma4) {
+            if (out_err_code) *out_err_code = STRIX_GRAMMAR_ERR_BACKEND;
+            write_err(err_buf, err_buf_len, "strix_grammar_compile_for_engine: engine backend unavailable.");
+            return nullptr;
+        }
+        const auto& tok = engine->gemma4->tokenizer();
+#endif
+        strix::GrammarCompileResult res{};
+        auto gc = strix::GrammarConstraint::compile_for_tokenizer(tok, spec_utf8, spec_len, eff, &res);
+        if (out_err_code) *out_err_code = res.error_code;
+        if (!gc) {
+            write_err(err_buf, err_buf_len, res.error_message);
+            return nullptr;
+        }
+        return strix::wrap_grammar(std::move(gc));
+    } catch (const std::exception& ex) {
+        if (out_err_code) *out_err_code = STRIX_GRAMMAR_ERR_BACKEND;
+        write_err(err_buf, err_buf_len, ex.what());
+        return nullptr;
+    } catch (...) {
+        if (out_err_code) *out_err_code = STRIX_GRAMMAR_ERR_BACKEND;
+        write_err(err_buf, err_buf_len, "Unknown C++ exception in strix_grammar_compile_for_engine.");
+        return nullptr;
+    }
+}
+
+STRIX_API int32_t strix_set_grammar(strix_engine_t* engine, strix_grammar_t* grammar) {
+    if (!engine) return -1;
+    engine->active_grammar = grammar;
+    strix::GrammarConstraint* gc = strix::unwrap_grammar(grammar);
+    if (engine->is_gemma4 && engine->gemma4) {
+        engine->gemma4->set_grammar(gc);
+    }
+#if STRIX_HAS_VULKAN
+    else {
+        engine->impl.grammar       = gc;
+        engine->impl.grammar_state = gc ? gc->initial_state() : strix::GrammarConstraint::kInvalidState;
+        engine->impl.speculator.set_grammar(gc, engine->impl.grammar_state);
+    }
+#endif
+    return 0;
+}
+
+STRIX_API strix_grammar_t* strix_get_grammar(const strix_engine_t* engine) {
+    return engine ? engine->active_grammar : nullptr;
+}
+
+// Force linker retention of exported NemoChonk MoE & Pillar 25 Grammar C ABI symbols from static archives.
 #if defined(_MSC_VER)
 static const void* const kStrixM5SymbolAnchors[] = {
 #else
@@ -551,6 +630,24 @@ __attribute__((used)) static const void* const kStrixM5SymbolAnchors[] = {
     reinterpret_cast<const void*>(&strix_m5_has_layer),
     reinterpret_cast<const void*>(&strix_m5_close_all),
     reinterpret_cast<const void*>(&strix_m5_forward_moe_task),
+    reinterpret_cast<const void*>(&strix_grammar_default_options),
+    reinterpret_cast<const void*>(&strix_grammar_compile),
+    reinterpret_cast<const void*>(&strix_grammar_compile_for_engine),
+    reinterpret_cast<const void*>(&strix_grammar_free),
+    reinterpret_cast<const void*>(&strix_grammar_vocab_size),
+    reinterpret_cast<const void*>(&strix_grammar_mask_words),
+    reinterpret_cast<const void*>(&strix_grammar_backend_name),
+    reinterpret_cast<const void*>(&strix_grammar_initial_state),
+    reinterpret_cast<const void*>(&strix_grammar_is_dormant),
+    reinterpret_cast<const void*>(&strix_grammar_is_accepting),
+    reinterpret_cast<const void*>(&strix_grammar_next_mask),
+    reinterpret_cast<const void*>(&strix_grammar_advance),
+    reinterpret_cast<const void*>(&strix_grammar_apply_bitmask_f32),
+    reinterpret_cast<const void*>(&strix_grammar_cache_stats),
+    reinterpret_cast<const void*>(&strix_grammar_cache_set_capacity),
+    reinterpret_cast<const void*>(&strix_grammar_cache_clear),
+    reinterpret_cast<const void*>(&strix_set_grammar),
+    reinterpret_cast<const void*>(&strix_get_grammar),
 };
 
 } // extern "C"

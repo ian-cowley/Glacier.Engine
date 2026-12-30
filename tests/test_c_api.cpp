@@ -183,6 +183,50 @@ void test_load_guards() {
     EXPECT_TRUE(strix_prefill_embeddings(nullptr, dummy_emb, 1, 0, nullptr) == -1, "strix_prefill_embeddings rejects nullptr engine");
     EXPECT_TRUE(strix_encode_image_tokens(nullptr, dummy_emb, 1, 0) == -1, "strix_encode_image_tokens rejects nullptr engine");
     EXPECT_TRUE(strix_encode_audio_tokens(nullptr, dummy_emb, 1, 0) == -1, "strix_encode_audio_tokens rejects nullptr engine");
+
+    // Pillar 25 Grammar C-ABI export smoke test
+    strix_grammar_options_t gopts{};
+    strix_grammar_default_options(&gopts);
+    EXPECT_EQ_U64(gopts.struct_size, sizeof(strix_grammar_options_t), "grammar default struct_size");
+    EXPECT_TRUE(gopts.compile_timeout_ms == 250, "grammar default timeout 250ms");
+    EXPECT_TRUE(gopts.max_recursion_depth == 16, "grammar default max_recursion_depth 16");
+    EXPECT_TRUE(strix_set_grammar(nullptr, nullptr) == -1, "strix_set_grammar rejects nullptr engine");
+    EXPECT_TRUE(strix_get_grammar(nullptr) == nullptr, "strix_get_grammar(nullptr) returns nullptr");
+    int32_t gerr = 0;
+    EXPECT_TRUE(strix_grammar_compile_for_engine(nullptr, "{}", 2, &gopts, &gerr, err, sizeof(err)) == nullptr,
+                "strix_grammar_compile_for_engine rejects nullptr engine");
+    EXPECT_TRUE(gerr == STRIX_GRAMMAR_ERR_INVALID_ARG, "compile_for_engine sets INVALID_ARG");
+
+    const char* mini_vocab[] = {"{", "\"ok\"", ":", "true", "}"};
+    const char* mini_schema = R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})";
+    gopts.tokenizer_id = "test-c-api-mini";
+    strix_grammar_t* g = strix_grammar_compile(mini_schema, std::strlen(mini_schema), mini_vocab, nullptr, 5, &gopts, &gerr, err, sizeof(err));
+    EXPECT_TRUE(g != nullptr && gerr == STRIX_GRAMMAR_OK, "strix_grammar_compile via DLL succeeds");
+    if (g) {
+        EXPECT_TRUE(strix_grammar_vocab_size(g) == 5, "grammar vocab_size == 5");
+        EXPECT_TRUE(strix_grammar_mask_words(g) == 1, "grammar mask_words == 1");
+        EXPECT_TRUE(std::strcmp(strix_grammar_backend_name(g), "cleanroom") == 0, "cleanroom fallback backend");
+        strix_grammar_state_t st = strix_grammar_initial_state(g);
+        EXPECT_TRUE(st != STRIX_GRAMMAR_INVALID_STATE, "valid initial state");
+        EXPECT_TRUE(strix_grammar_is_dormant(g, st) == 0, "initially armed");
+        uint32_t mask[1] = {0u};
+        EXPECT_TRUE(strix_grammar_next_mask(g, st, mask, 1) == STRIX_GRAMMAR_OK, "next_mask ok");
+        EXPECT_TRUE((mask[0] & 1u) != 0u && (mask[0] & 2u) == 0u, "only '{' legal at root");
+        float logits[5] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+        EXPECT_TRUE(strix_grammar_apply_bitmask_f32(logits, 5, mask, 1) == STRIX_GRAMMAR_OK, "apply_bitmask_f32 ok");
+        EXPECT_TRUE(logits[0] == 1.0f && logits[1] < -1e30f, "masked logits set to -inf");
+        for (int32_t tok = 0; tok < 5; ++tok) {
+            st = strix_grammar_advance(g, st, tok);
+            EXPECT_TRUE(st != STRIX_GRAMMAR_INVALID_STATE, "advance sequence ok");
+        }
+        EXPECT_TRUE(strix_grammar_is_accepting(g, st) == 1, "complete JSON object accepting");
+        strix_grammar_free(g);
+    }
+    strix_grammar_cache_stats_t cstats{};
+    strix_grammar_cache_stats(&cstats);
+    EXPECT_TRUE(cstats.capacity == 64u, "default LRU capacity 64");
+    strix_grammar_cache_set_capacity(64u);
+    strix_grammar_cache_clear();
 }
 #endif
 

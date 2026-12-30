@@ -1,4 +1,5 @@
 #include "strix/speculative_drafter.h"
+#include "strix/grammar.h"
 
 #include <algorithm>
 #include <utility>
@@ -109,6 +110,14 @@ bool PromptLookupDrafter::draft_tree(void* /*cmd_buf*/,
     out_tree->token_ids[0]  = anchor_tok;
     out_tree->parent_idx[0] = -1;
     out_tree->draft_probs[0]= 1.0f;
+    const bool use_grammar  = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
+    out_tree->has_grammar_states = use_grammar;
+    for (int32_t i = 0; i < DraftTree::kMaxNodes; ++i) {
+        out_tree->grammar_states[i] = GrammarConstraint::kInvalidState;
+    }
+    if (use_grammar) {
+        out_tree->grammar_states[0] = grammar_state_;
+    }
     out_tree->rebuild_masks();
     has_last_tree_ = false;
 
@@ -211,16 +220,26 @@ bool PromptLookupDrafter::draft_tree(void* /*cmd_buf*/,
     const int32_t branch_budget = std::min<int32_t>(max_branches_, static_cast<int32_t>(matches.size()));
 
     // First emit the primary highest-priority path so greedy linear paths match 1:1.
+    // When grammar is active, prune illegal continuation tokens before inserting into DraftTree.
     const MatchSpan& primary = matches[0];
+    uint64_t primary_gstate = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
     for (int32_t k = 0; k < primary.cnt && out_tree->num_nodes < cap_nodes; ++k) {
+        const int32_t cand_tok = tokens_[primary.pos + 1 + k];
+        uint64_t next_gs = GrammarConstraint::kInvalidState;
+        if (use_grammar) {
+            next_gs = grammar_->advance(primary_gstate, cand_tok);
+            if (next_gs == GrammarConstraint::kInvalidState) break;
+        }
         const int32_t idx = out_tree->num_nodes++;
-        out_tree->token_ids[idx]   = tokens_[primary.pos + 1 + k];
-        out_tree->parent_idx[idx]  = (k == 0) ? 0 : (idx - 1);
-        out_tree->draft_probs[idx] = 1.0f;
+        out_tree->token_ids[idx]      = cand_tok;
+        out_tree->parent_idx[idx]     = (k == 0) ? 0 : (idx - 1);
+        out_tree->draft_probs[idx]    = 1.0f;
+        out_tree->grammar_states[idx] = next_gs;
+        primary_gstate = next_gs;
     }
 
     // Add up to (branch_budget - 1) distinct alternative continuation branches within cap_nodes.
-    int32_t branches_added = 1;
+    int32_t branches_added = (out_tree->num_nodes > 1) ? 1 : 0;
     for (size_t m = 1; m < matches.size() && out_tree->num_nodes < cap_nodes && branches_added < branch_budget; ++m) {
         const MatchSpan& sp = matches[m];
         int32_t cur_parent = 0;
@@ -238,10 +257,17 @@ bool PromptLookupDrafter::draft_tree(void* /*cmd_buf*/,
                 cur_parent = existing_child;
                 continue;
             }
+            uint64_t next_gs = GrammarConstraint::kInvalidState;
+            if (use_grammar) {
+                const uint64_t parent_gs = out_tree->grammar_states[cur_parent];
+                next_gs = grammar_->advance(parent_gs, tok);
+                if (next_gs == GrammarConstraint::kInvalidState) break;
+            }
             const int32_t new_idx = out_tree->num_nodes++;
-            out_tree->token_ids[new_idx]   = tok;
-            out_tree->parent_idx[new_idx]  = cur_parent;
-            out_tree->draft_probs[new_idx] = 1.0f / static_cast<float>(branches_added + 1);
+            out_tree->token_ids[new_idx]      = tok;
+            out_tree->parent_idx[new_idx]     = cur_parent;
+            out_tree->draft_probs[new_idx]    = 1.0f / static_cast<float>(branches_added + 1);
+            out_tree->grammar_states[new_idx] = next_gs;
             cur_parent = new_idx;
             created_new_branch = true;
         }
@@ -292,14 +318,19 @@ void PromptLookupDrafter::commit_accepted(void* /*cmd_buf*/,
         return;
     }
     const int32_t n = std::min<int32_t>(accepted_len, last_tree_.num_nodes);
+    int32_t last_valid_node = -1;
     for (int32_t i = 0; i < n; ++i) {
         const int32_t node = path_indices[i];
         if (node < 0 || node >= last_tree_.num_nodes) continue;
+        last_valid_node = node;
         const int32_t tok = last_tree_.token_ids[node];
         if (i == 0 && !tokens_.empty() && tokens_.back() == tok) {
             continue;
         }
         push_token(tok);
+    }
+    if (last_tree_.has_grammar_states && last_valid_node >= 0) {
+        grammar_state_ = last_tree_.grammar_states[last_valid_node];
     }
     has_last_tree_ = false;
 }

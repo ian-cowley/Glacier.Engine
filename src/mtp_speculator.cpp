@@ -190,6 +190,20 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                             float* out_first_logits) {
     const auto& cfg  = runner_->config();
     const auto& opts = runner_->options();
+    const bool use_grammar = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
+    auto sample_masked = [&](float* row_logits, uint64_t gstate) -> int32_t {
+        if (use_grammar && gstate != GrammarConstraint::kInvalidState) {
+            grammar_->apply_mask_f32(gstate, row_logits, cfg.vocab_size);
+        }
+        return sample_from_logits(row_logits, cfg.vocab_size, gen, rng_state);
+    };
+    auto commit_grammar_after = [&](uint64_t base_gs, int32_t last_tok) {
+        if (!use_grammar || base_gs == GrammarConstraint::kInvalidState) return;
+        const uint64_t next_gs = grammar_->advance(base_gs, last_tok);
+        if (next_gs != GrammarConstraint::kInvalidState) {
+            grammar_state_ = next_gs;
+        }
+    };
 
     // 1. Hybrid Prompt-Lookup fast path (0.0 ms GPU draft cost, K=4..8 pre-recorded BDA verify CB!)
     //    Strict 4-gram minimum on cold probes eliminates noisy 3-gram false positives on creative prose;
@@ -207,6 +221,17 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             const double tl0 = now_ms();
             int32_t n_draft = lookup_idx_.lookup(runner_->tokenizer(), lookup_min_, cap,
                                                  allow_3gram, draft_toks, &match_ngram);
+            if (use_grammar && n_draft > 0) {
+                uint64_t gs = grammar_state_;
+                int32_t valid_n = 0;
+                for (int32_t k = 0; k < n_draft; ++k) {
+                    const uint64_t ngs = grammar_->advance(gs, draft_toks[k]);
+                    if (ngs == GrammarConstraint::kInvalidState) break;
+                    gs = ngs;
+                    valid_n = k + 1;
+                }
+                n_draft = valid_n;
+            }
             const double tl1 = now_ms();
             if (n_draft >= lookup_min_) {
                 // Confidence-scaled draft length: cold 4-gram probes cap at 4 (K=5) until confirmed (>=5-gram or active hit streak)
@@ -234,24 +259,39 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         if (cap >= 2) {
             DraftTree tree{};
             const SpeculativeTargetView target_view = runner_->target_view(false);
+            suffix_drafter_->set_grammar(grammar_, grammar_state_);
             const double ts0 = now_ms();
             const bool drafted = suffix_drafter_->draft_tree(
                 runner_->work_cb(), target_view, cur_token, pos, cap, &tree);
             const double ts1 = now_ms();
             if (drafted && tree.num_nodes > 1) {
+                if (use_grammar && !tree.has_grammar_states) {
+                    tree.has_grammar_states = true;
+                    tree.grammar_states[0]  = grammar_state_;
+                    for (int32_t ni = 1; ni < tree.num_nodes; ++ni) {
+                        const uint64_t pgs = tree.grammar_states[tree.parent_idx[ni]];
+                        tree.grammar_states[ni] = (pgs != GrammarConstraint::kInvalidState)
+                            ? grammar_->advance(pgs, tree.token_ids[ni])
+                            : GrammarConstraint::kInvalidState;
+                    }
+                }
                 const double tv0 = now_ms();
                 std::vector<int32_t> node_argmax;
                 if (!runner_->verify_draft_tree(tree, pos, &node_argmax, /*compute_full_lmhead=*/true)) {
                     return -1;
                 }
                 const double tv1 = now_ms();
-                const float* all_logits = static_cast<const float*>(runner_->scratch().logits.host_ptr);
+                float* all_logits = static_cast<float*>(runner_->scratch().logits.host_ptr);
                 if (out_first_logits) {
                     std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
                 }
                 int32_t target_toks[DraftTree::kMaxNodes] = {};
                 for (int32_t ni = 0; ni < tree.num_nodes; ++ni) {
-                    if (gen.temperature <= 0.0f) {
+                    if (use_grammar && tree.grammar_states[ni] != GrammarConstraint::kInvalidState) {
+                        target_toks[ni] = sample_masked(
+                            all_logits + static_cast<size_t>(ni) * cfg.vocab_size,
+                            tree.grammar_states[ni]);
+                    } else if (gen.temperature <= 0.0f) {
                         target_toks[ni] = node_argmax[static_cast<size_t>(ni)];
                     } else {
                         target_toks[ni] = sample_from_logits(
@@ -270,6 +310,11 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                 for (int32_t i = 0; i < path_res.emitted_len; ++i) {
                     out_tokens[i]           = path_res.emitted_tokens[i];
                     last_step_logit_rows_[i] = path_res.path_indices[i];
+                }
+                if (use_grammar && path_res.path_len > 0 && path_res.emitted_len > 0) {
+                    commit_grammar_after(tree.grammar_states[path_res.path_indices[path_res.path_len - 1]],
+                                         path_res.emitted_tokens[path_res.emitted_len - 1]);
+                    suffix_drafter_->commit_grammar_state(grammar_state_);
                 }
                 stats_.rounds          += 1;
                 stats_.drafted_tokens  += (tree.num_nodes - 1);
@@ -295,14 +340,17 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             ema_accept_    = 0.35f;
             ar_low_streak_ = 0;
         }
-        const bool full_lm = force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+        const bool full_lm = use_grammar || force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
         const double ts0 = now_ms();
         int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
         const double ts1 = now_ms();
         if (runner_->dflash2().valid()) {
             runner_->dflash2().observe_single_ms(ts1 - ts0);
         }
-        if (gen.temperature > 0.0f && full_lm) {
+        if (use_grammar && full_lm) {
+            next_tok = sample_masked(static_cast<float*>(runner_->scratch().logits.host_ptr), grammar_state_);
+            commit_grammar_after(grammar_state_, next_tok);
+        } else if (gen.temperature > 0.0f && full_lm) {
             next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                           runner_->config().vocab_size, gen, rng_state);
         }
@@ -340,6 +388,7 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         if (depth >= 1) {
             DraftTree tree{};
             ISpeculativeDrafter& drafter = runner_->dflash2();
+            drafter.set_grammar(grammar_, grammar_state_);
             const SpeculativeTargetView target_view = runner_->target_view(
                 !opts.dflash2_full_lmhead && opts.use_shortlist_lmhead);
             const int32_t req_nodes = use_cadd
@@ -356,13 +405,17 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             const double t1 = now_ms();
             if (ok && use_cadd && tree.num_nodes == 1) {
                 // CaDDTree dynamic bailout (N* = 1) on high-entropy step: skip verify_draft_tree and run fast B=1!
-                const bool full_lm = force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+                const bool full_lm = use_grammar || force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
                 const double ts0 = now_ms();
                 int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
                 const double ts1 = now_ms();
                 runner_->dflash2().observe_single_ms(ts1 - ts0);
                 if (next_tok < 0) return -1;
-                if (gen.temperature > 0.0f && full_lm) {
+                if (use_grammar && full_lm) {
+                    next_tok = sample_masked(static_cast<float*>(runner_->scratch().logits.host_ptr), grammar_state_);
+                    commit_grammar_after(grammar_state_, next_tok);
+                    drafter.commit_grammar_state(grammar_state_);
+                } else if (gen.temperature > 0.0f && full_lm) {
                     next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                                   cfg.vocab_size, gen, rng_state);
                 }
@@ -408,14 +461,18 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                 }
                 const double tv1 = now_ms();
 
-                const float* all_logits = static_cast<const float*>(runner_->scratch().logits.host_ptr);
+                float* all_logits = static_cast<float*>(runner_->scratch().logits.host_ptr);
                 if (out_first_logits) {
                     std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
                 }
 
                 int32_t target_toks[DraftTree::kMaxNodes] = {};
                 for (int32_t ni = 0; ni < tree.num_nodes; ++ni) {
-                    if (gen.temperature <= 0.0f) {
+                    if (use_grammar && tree.has_grammar_states && tree.grammar_states[ni] != GrammarConstraint::kInvalidState) {
+                        target_toks[ni] = sample_masked(
+                            all_logits + static_cast<size_t>(ni) * cfg.vocab_size,
+                            tree.grammar_states[ni]);
+                    } else if (gen.temperature <= 0.0f) {
                         target_toks[ni] = node_argmax[static_cast<size_t>(ni)];
                     } else {
                         target_toks[ni] = sample_from_logits(
@@ -437,6 +494,11 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                 for (int32_t i = 0; i < path_res.emitted_len; ++i) {
                     out_tokens[i]            = path_res.emitted_tokens[i];
                     last_step_logit_rows_[i] = path_res.path_indices[i];
+                }
+                if (use_grammar && tree.has_grammar_states && path_res.path_len > 0 && path_res.emitted_len > 0) {
+                    commit_grammar_after(tree.grammar_states[path_res.path_indices[path_res.path_len - 1]],
+                                         path_res.emitted_tokens[path_res.emitted_len - 1]);
+                    drafter.commit_grammar_state(grammar_state_);
                 }
 
                 const int32_t n_acc_draft = path_res.accepted_draft_count;
@@ -476,9 +538,12 @@ int32_t MtpSpeculator::step(int32_t cur_token,
 
     // 3. Plain single-token fallback when MTP is disabled
     if (!opts.use_mtp || !runner_->weights().has_mtp_layer || max_out <= 1) {
-        const bool full_lm = force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+        const bool full_lm = use_grammar || force_full_lmhead_ || !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
         int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
-        if (gen.temperature > 0.0f && full_lm) {
+        if (use_grammar && full_lm) {
+            next_tok = sample_masked(static_cast<float*>(runner_->scratch().logits.host_ptr), grammar_state_);
+            commit_grammar_after(grammar_state_, next_tok);
+        } else if (gen.temperature > 0.0f && full_lm) {
             next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                           runner_->config().vocab_size, gen, rng_state);
         }
@@ -513,15 +578,24 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
     const int32_t clamped_depth = std::clamp<int32_t>(depth, 1, DraftTree::kMaxNodes - 1);
     const int32_t k_verify = clamped_depth + 1;
 
+    const bool use_grammar = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
     DraftTree tree{};
-    tree.num_nodes      = k_verify;
-    tree.token_ids[0]   = cur_token;
-    tree.parent_idx[0]  = -1;
-    tree.draft_probs[0] = 1.0f;
+    tree.num_nodes          = k_verify;
+    tree.token_ids[0]       = cur_token;
+    tree.parent_idx[0]      = -1;
+    tree.draft_probs[0]     = 1.0f;
+    tree.has_grammar_states = use_grammar;
+    tree.grammar_states[0]  = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
     for (int32_t j = 0; j < clamped_depth; ++j) {
         tree.token_ids[j + 1]   = draft_tokens[j];
         tree.parent_idx[j + 1]  = j;
         tree.draft_probs[j + 1] = draft_probs ? draft_probs[j] : 1.0f;
+        if (use_grammar) {
+            const uint64_t pgs = tree.grammar_states[j];
+            tree.grammar_states[j + 1] = (pgs != GrammarConstraint::kInvalidState)
+                ? grammar_->advance(pgs, draft_tokens[j])
+                : GrammarConstraint::kInvalidState;
+        }
     }
     tree.rebuild_masks();
 
@@ -535,7 +609,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
     }
     const double t2 = now_ms();
 
-    const float* all_logits    = static_cast<const float*>(runner_->scratch().logits.host_ptr);
+    float* all_logits          = static_cast<float*>(runner_->scratch().logits.host_ptr);
     const uint32_t* gpu_argmax = static_cast<const uint32_t*>(runner_->scratch().argmax_out.host_ptr);
     if (out_first_logits) {
         std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
@@ -548,10 +622,17 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
 
     for (int32_t j = 0; j < clamped_depth; ++j) {
         accept_nodes[j] = j;
-        const float* row_logits = all_logits + static_cast<size_t>(j) * cfg.vocab_size;
+        float* row_logits = all_logits + static_cast<size_t>(j) * cfg.vocab_size;
+        const bool node_masked = use_grammar && tree.grammar_states[j] != GrammarConstraint::kInvalidState &&
+                                 !grammar_->is_dormant(tree.grammar_states[j]);
+        if (node_masked) {
+            grammar_->apply_mask_f32(tree.grammar_states[j], row_logits, cfg.vocab_size);
+        }
 
         if (gen.temperature <= 0.0f) {
-            const int32_t target_tok = static_cast<int32_t>(gpu_argmax[j]);
+            const int32_t target_tok = node_masked
+                ? avx512::sample_greedy(row_logits, cfg.vocab_size, nullptr)
+                : static_cast<int32_t>(gpu_argmax[j]);
             last_step_logit_rows_[n_emitted] = j;
             out_tokens[n_emitted++] = target_tok;
             if (runner_->tokenizer().is_stop_token(target_tok)) {
@@ -591,12 +672,30 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
     // If all `clamped_depth` draft tokens were accepted, emit the bonus token from node `clamped_depth`!
     if (n_draft_accepted == clamped_depth) {
         accept_nodes[clamped_depth] = clamped_depth;
-        const float* last_logits = all_logits + static_cast<size_t>(clamped_depth) * cfg.vocab_size;
+        float* last_logits = all_logits + static_cast<size_t>(clamped_depth) * cfg.vocab_size;
+        const bool node_masked = use_grammar && tree.grammar_states[clamped_depth] != GrammarConstraint::kInvalidState &&
+                                 !grammar_->is_dormant(tree.grammar_states[clamped_depth]);
+        if (node_masked) {
+            grammar_->apply_mask_f32(tree.grammar_states[clamped_depth], last_logits, cfg.vocab_size);
+        }
         const int32_t bonus_tok = (gen.temperature <= 0.0f)
-            ? static_cast<int32_t>(gpu_argmax[clamped_depth])
+            ? (node_masked ? avx512::sample_greedy(last_logits, cfg.vocab_size, nullptr)
+                           : static_cast<int32_t>(gpu_argmax[clamped_depth]))
             : sample_from_logits(last_logits, cfg.vocab_size, gen, rng_state);
         last_step_logit_rows_[n_emitted] = clamped_depth;
         out_tokens[n_emitted++] = bonus_tok;
+    }
+
+    // O(1) CoW grammar commit to accepted node + final emitted token
+    if (use_grammar && n_emitted > 0) {
+        const int32_t last_node = accept_nodes[n_emitted - 1];
+        const uint64_t base_gs = tree.grammar_states[last_node];
+        if (base_gs != GrammarConstraint::kInvalidState) {
+            const uint64_t next_gs = grammar_->advance(base_gs, out_tokens[n_emitted - 1]);
+            if (next_gs != GrammarConstraint::kInvalidState) {
+                grammar_state_ = next_gs;
+            }
+        }
     }
 
     // 3. Commit ONLY the accepted prefix (n_commit = n_draft_accepted + 1 = n_emitted) into DeltaNet S_0 & caches!
@@ -738,6 +837,8 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
     float   draft_p[DraftTree::kMaxNodes]    = {};
 
     // Draft `depth` tokens sequentially using embedded/override blk.40 + 16K shortlisted lm_head!
+    const bool use_grammar = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
+    uint64_t draft_gs = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
     const double t0 = now_ms();
     int32_t prev_tok = cur_token;
     int32_t actual_depth = 0;
@@ -751,6 +852,11 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
                                      nullptr)) {
             break;
         }
+        if (use_grammar) {
+            const uint64_t ngs = grammar_->advance(draft_gs, d_tok);
+            if (ngs == GrammarConstraint::kInvalidState) break;
+            draft_gs = ngs;
+        }
         draft_toks[j] = d_tok;
         draft_p[j]    = std::max(d_prob, 1e-6f);
         prev_tok      = d_tok;
@@ -760,7 +866,17 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
 
     if (actual_depth <= 0) {
         int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, true);
-        if (gen.temperature > 0.0f) {
+        if (use_grammar) {
+            float* lptr = static_cast<float*>(runner_->scratch().logits.host_ptr);
+            if (!grammar_->is_dormant(grammar_state_)) {
+                grammar_->apply_mask_f32(grammar_state_, lptr, cfg.vocab_size);
+                next_tok = sample_from_logits(lptr, cfg.vocab_size, gen, rng_state);
+            } else if (gen.temperature > 0.0f) {
+                next_tok = sample_from_logits(lptr, cfg.vocab_size, gen, rng_state);
+            }
+            const uint64_t ngs = grammar_->advance(grammar_state_, next_tok);
+            if (ngs != GrammarConstraint::kInvalidState) grammar_state_ = ngs;
+        } else if (gen.temperature > 0.0f) {
             next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
                                           cfg.vocab_size, gen, rng_state);
         }
@@ -923,19 +1039,30 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
 
     const double t1 = now_ms();
 
+    const bool use_grammar = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
     DraftTree tree{};
-    tree.num_nodes      = 5;
-    tree.token_ids[0]   = cur_token;
-    tree.token_ids[1]   = d1a;
-    tree.token_ids[2]   = d1b;
-    tree.token_ids[3]   = d2a;
-    tree.token_ids[4]   = d2b;
-    tree.parent_idx[0]  = -1;
-    tree.parent_idx[1]  = 0;
-    tree.parent_idx[2]  = 0;
-    tree.parent_idx[3]  = 1;
-    tree.parent_idx[4]  = 2;
+    tree.num_nodes          = 5;
+    tree.token_ids[0]       = cur_token;
+    tree.token_ids[1]       = d1a;
+    tree.token_ids[2]       = d1b;
+    tree.token_ids[3]       = d2a;
+    tree.token_ids[4]       = d2b;
+    tree.parent_idx[0]      = -1;
+    tree.parent_idx[1]      = 0;
+    tree.parent_idx[2]      = 0;
+    tree.parent_idx[3]      = 1;
+    tree.parent_idx[4]      = 2;
     std::fill_n(tree.draft_probs, 5, 1.0f);
+    if (use_grammar) {
+        tree.has_grammar_states = true;
+        tree.grammar_states[0]  = grammar_state_;
+        for (int32_t ni = 1; ni < tree.num_nodes; ++ni) {
+            const uint64_t pgs = tree.grammar_states[tree.parent_idx[ni]];
+            tree.grammar_states[ni] = (pgs != GrammarConstraint::kInvalidState)
+                ? grammar_->advance(pgs, tree.token_ids[ni])
+                : GrammarConstraint::kInvalidState;
+        }
+    }
     tree.rebuild_masks();
 
     int32_t node_pos[DraftTree::kMaxNodes] = {};
@@ -946,7 +1073,7 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
     }
     const double t2 = now_ms();
 
-    const float* all_logits    = static_cast<const float*>(runner_->scratch().logits.host_ptr);
+    float* all_logits          = static_cast<float*>(runner_->scratch().logits.host_ptr);
     const uint32_t* gpu_argmax = static_cast<const uint32_t*>(runner_->scratch().argmax_out.host_ptr);
     if (out_first_logits) {
         std::memcpy(out_first_logits, all_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
@@ -954,11 +1081,18 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
 
     int32_t target_toks[DraftTree::kMaxNodes] = {};
     for (int32_t ni = 0; ni < tree.num_nodes; ++ni) {
+        float* row_l = all_logits + static_cast<size_t>(ni) * cfg.vocab_size;
+        const bool node_masked = use_grammar && tree.grammar_states[ni] != GrammarConstraint::kInvalidState &&
+                                 !grammar_->is_dormant(tree.grammar_states[ni]);
+        if (node_masked) {
+            grammar_->apply_mask_f32(tree.grammar_states[ni], row_l, cfg.vocab_size);
+        }
         if (gen.temperature <= 0.0f) {
-            target_toks[ni] = static_cast<int32_t>(gpu_argmax[ni]);
+            target_toks[ni] = node_masked
+                ? avx512::sample_greedy(row_l, cfg.vocab_size, nullptr)
+                : static_cast<int32_t>(gpu_argmax[ni]);
         } else {
-            target_toks[ni] = sample_from_logits(all_logits + static_cast<size_t>(ni) * cfg.vocab_size,
-                                                 cfg.vocab_size, gen, rng_state);
+            target_toks[ni] = sample_from_logits(row_l, cfg.vocab_size, gen, rng_state);
         }
     }
 
@@ -970,6 +1104,13 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
     for (int32_t i = 0; i < n_emitted; ++i) {
         out_tokens[i]            = path_res.emitted_tokens[i];
         last_step_logit_rows_[i] = path_res.path_indices[i];
+    }
+    if (use_grammar && n_commit > 0 && n_emitted > 0) {
+        const uint64_t base_gs = tree.grammar_states[path_res.path_indices[n_commit - 1]];
+        if (base_gs != GrammarConstraint::kInvalidState) {
+            const uint64_t ngs = grammar_->advance(base_gs, path_res.emitted_tokens[n_emitted - 1]);
+            if (ngs != GrammarConstraint::kInvalidState) grammar_state_ = ngs;
+        }
     }
 
     if (!runner_->commit_verify_path(tree.token_ids, path_res.path_indices, n_commit, pos)) {
@@ -1155,13 +1296,34 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
     // Sample first generated token from prefill's final logits
     const auto& cfg = runner.config();
-    const float* prefill_logits = static_cast<const float*>(runner.scratch().logits.host_ptr);
+    float* prefill_logits = static_cast<float*>(runner.scratch().logits.host_ptr);
+    const bool use_grammar = (grammar != nullptr);
+    if (use_grammar) {
+        grammar->reset_session_states();
+        grammar_state = grammar->initial_state();
+        if (!grammar->is_dormant(grammar_state)) {
+            grammar->apply_mask_f32(grammar_state, prefill_logits, cfg.vocab_size);
+        }
+    } else {
+        grammar_state = GrammarConstraint::kInvalidState;
+    }
     int32_t cur_tok = (gen.temperature <= 0.0f)
-        ? static_cast<int32_t>(*static_cast<const uint32_t*>(runner.scratch().argmax_out.host_ptr))
+        ? ((use_grammar && !grammar->is_dormant(grammar_state))
+            ? avx512::sample_greedy(prefill_logits, cfg.vocab_size, nullptr)
+            : static_cast<int32_t>(*static_cast<const uint32_t*>(runner.scratch().argmax_out.host_ptr)))
         : avx512::sample_top_k_top_p(prefill_logits, cfg.vocab_size, gen.temperature,
                                      gen.top_k > 0 ? gen.top_k : 20,
                                      gen.top_p > 0.0f ? gen.top_p : 0.95f,
                                      &rng_state);
+    if (use_grammar) {
+        const uint64_t next_gs = grammar->advance(grammar_state, cur_tok);
+        if (next_gs != GrammarConstraint::kInvalidState) {
+            grammar_state = next_gs;
+        }
+        speculator.set_grammar(grammar, grammar_state);
+    } else {
+        speculator.set_grammar(nullptr, GrammarConstraint::kInvalidState);
+    }
 
     int32_t generated = 0;
     const int32_t max_tokens = gen.max_tokens > 0 ? gen.max_tokens : 128;
@@ -1407,10 +1569,13 @@ bool MtpDrafterAdapter::draft_tree(void* /*cmd_buf*/,
                                    DraftTree* out_tree) {
     if (!out_tree) return false;
     const int32_t cap_nodes = std::clamp<int32_t>(max_nodes, 1, DraftTree::kMaxNodes);
-    out_tree->num_nodes      = 1;
-    out_tree->token_ids[0]   = anchor_tok;
-    out_tree->parent_idx[0]  = -1;
-    out_tree->draft_probs[0] = 1.0f;
+    const bool use_grammar = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
+    out_tree->num_nodes          = 1;
+    out_tree->token_ids[0]       = anchor_tok;
+    out_tree->parent_idx[0]      = -1;
+    out_tree->draft_probs[0]     = 1.0f;
+    out_tree->has_grammar_states = use_grammar;
+    out_tree->grammar_states[0]  = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
     out_tree->rebuild_masks();
     last_pos_ = start_pos;
 
@@ -1420,6 +1585,7 @@ bool MtpDrafterAdapter::draft_tree(void* /*cmd_buf*/,
     const int32_t h_slots = std::max<int32_t>(4, runner_->config().max_verify_k);
     if (branch_width_ <= 1 || cap_nodes == 2) {
         int32_t prev_tok = anchor_tok;
+        uint64_t cur_gs  = use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState;
         for (int32_t d = 0; d < cap_nodes - 1; ++d) {
             int32_t top1 = 0;
             float   p1   = 1.0f;
@@ -1428,25 +1594,33 @@ bool MtpDrafterAdapter::draft_tree(void* /*cmd_buf*/,
                                          &top1, nullptr, &p1, nullptr)) {
                 break;
             }
+            uint64_t next_gs = GrammarConstraint::kInvalidState;
+            if (use_grammar) {
+                next_gs = grammar_->advance(cur_gs, top1);
+                if (next_gs == GrammarConstraint::kInvalidState) break;
+            }
             const int32_t idx = out_tree->num_nodes++;
-            out_tree->token_ids[idx]   = top1;
-            out_tree->parent_idx[idx]  = idx - 1;
-            out_tree->draft_probs[idx] = std::max(p1, 1e-6f);
+            out_tree->token_ids[idx]      = top1;
+            out_tree->parent_idx[idx]     = idx - 1;
+            out_tree->draft_probs[idx]    = std::max(p1, 1e-6f);
+            out_tree->grammar_states[idx] = next_gs;
             prev_tok = top1;
+            cur_gs   = next_gs;
         }
         return out_tree->rebuild_masks() && out_tree->num_nodes > 1;
     }
 
     // BFS multi-branch tree expansion up to cap_nodes (<= 16)
     struct QueueNode {
-        int32_t node_idx;
-        int32_t depth;
-        int32_t h_slot;
+        int32_t  node_idx;
+        int32_t  depth;
+        int32_t  h_slot;
+        uint64_t gstate;
     };
     QueueNode queue[DraftTree::kMaxNodes]{};
     int32_t q_head = 0;
     int32_t q_tail = 0;
-    queue[q_tail++] = {0, 0, 0};
+    queue[q_tail++] = {0, 0, 0, use_grammar ? grammar_state_ : GrammarConstraint::kInvalidState};
     int32_t next_h_slot = 1;
 
     while (q_head < q_tail && out_tree->num_nodes < cap_nodes) {
@@ -1471,21 +1645,31 @@ bool MtpDrafterAdapter::draft_tree(void* /*cmd_buf*/,
         }
         if (next_h_slot < h_slots) ++next_h_slot;
 
-        const int32_t idx1 = out_tree->num_nodes++;
-        out_tree->token_ids[idx1]   = d1;
-        out_tree->parent_idx[idx1]  = cur.node_idx;
-        out_tree->draft_probs[idx1] = std::max(p1, 1e-6f);
-        if (out_tree->num_nodes < cap_nodes && out_slot != 0) {
-            queue[q_tail++] = {idx1, cur.depth + 1, out_slot};
+        uint64_t gs1 = GrammarConstraint::kInvalidState;
+        const bool d1_ok = !use_grammar || ((gs1 = grammar_->advance(cur.gstate, d1)) != GrammarConstraint::kInvalidState);
+        if (d1_ok && out_tree->num_nodes < cap_nodes) {
+            const int32_t idx1 = out_tree->num_nodes++;
+            out_tree->token_ids[idx1]      = d1;
+            out_tree->parent_idx[idx1]     = cur.node_idx;
+            out_tree->draft_probs[idx1]    = std::max(p1, 1e-6f);
+            out_tree->grammar_states[idx1] = gs1;
+            if (out_tree->num_nodes < cap_nodes && out_slot != 0) {
+                queue[q_tail++] = {idx1, cur.depth + 1, out_slot, gs1};
+            }
         }
 
         if (want_two && d2 != d1 && p2 >= 0.15f && out_tree->num_nodes < cap_nodes) {
-            const int32_t idx2 = out_tree->num_nodes++;
-            out_tree->token_ids[idx2]   = d2;
-            out_tree->parent_idx[idx2]  = cur.node_idx;
-            out_tree->draft_probs[idx2] = std::max(p2, 1e-6f);
-            if (out_tree->num_nodes < cap_nodes && out_slot != 0) {
-                queue[q_tail++] = {idx2, cur.depth + 1, out_slot};
+            uint64_t gs2 = GrammarConstraint::kInvalidState;
+            const bool d2_ok = !use_grammar || ((gs2 = grammar_->advance(cur.gstate, d2)) != GrammarConstraint::kInvalidState);
+            if (d2_ok) {
+                const int32_t idx2 = out_tree->num_nodes++;
+                out_tree->token_ids[idx2]      = d2;
+                out_tree->parent_idx[idx2]     = cur.node_idx;
+                out_tree->draft_probs[idx2]    = std::max(p2, 1e-6f);
+                out_tree->grammar_states[idx2] = gs2;
+                if (out_tree->num_nodes < cap_nodes && out_slot != 0) {
+                    queue[q_tail++] = {idx2, cur.depth + 1, out_slot, gs2};
+                }
             }
         }
     }

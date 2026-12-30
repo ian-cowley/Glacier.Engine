@@ -7644,7 +7644,11 @@ int32_t Gemma4Runner::step(int32_t token_id,
     if (gen_params.seed != 0) rng_state_ = gen_params.seed;
 
     const int32_t vocab_size = weights_.cfg.vocab_size;
-    auto sample_node = [&](const float* logits) -> int32_t {
+    const bool use_grammar = (grammar_ != nullptr && grammar_state_ != GrammarConstraint::kInvalidState);
+    auto sample_node = [&](float* logits, uint64_t gstate) -> int32_t {
+        if (use_grammar && gstate != GrammarConstraint::kInvalidState) {
+            grammar_->apply_mask_f32(gstate, logits, vocab_size);
+        }
         if (gen_params.temperature <= 1e-6f || gen_params.top_k == 1) {
             return avx512::sample_greedy(logits, vocab_size, nullptr);
         }
@@ -7660,21 +7664,37 @@ int32_t Gemma4Runner::step(int32_t token_id,
         ISpeculativeDrafter* active_drafter = nullptr;
         const int32_t cap = std::min<int32_t>({DraftTree::kMaxNodes, max_out, weights_.cfg.max_seq_len - pos});
         bool drafted = false;
+        if (drafter_) {
+            drafter_->set_grammar(grammar_, grammar_state_);
+        }
         if (drafter_ && drafter_->draft_tree(nullptr, target_view(), token_id, pos, cap, &tree) && tree.num_nodes > 1) {
             drafted = true;
             active_drafter = drafter_;
         } else if (mtp_drafter_ && mtp_.loaded && drafter_ != mtp_drafter_.get()) {
             tree = DraftTree{};
+            mtp_drafter_->set_grammar(grammar_, grammar_state_);
             if (mtp_drafter_->draft_tree(nullptr, target_view(), token_id, pos, cap, &tree) && tree.num_nodes > 1) {
                 drafted = true;
                 active_drafter = mtp_drafter_.get();
             }
         }
+        if (drafted && use_grammar && !tree.has_grammar_states) {
+            // Populate CoW grammar states along drafted tree topology if drafter did not fill them
+            tree.has_grammar_states = true;
+            tree.grammar_states[0]  = grammar_state_;
+            for (int32_t i = 1; i < tree.num_nodes; ++i) {
+                const uint64_t pgs = tree.grammar_states[tree.parent_idx[i]];
+                tree.grammar_states[i] = (pgs != GrammarConstraint::kInvalidState)
+                    ? grammar_->advance(pgs, tree.token_ids[i])
+                    : GrammarConstraint::kInvalidState;
+            }
+        }
         if (drafted && forward_verify_tree(tree, pos, /*compute_logits=*/true)) {
             int32_t target_toks[DraftTree::kMaxNodes]{};
             for (int32_t i = 0; i < tree.num_nodes; ++i) {
-                const float* node_l = logits_buf_.data() + static_cast<size_t>(i) * vocab_size;
-                target_toks[i] = sample_node(node_l);
+                float* node_l = logits_buf_.data() + static_cast<size_t>(i) * vocab_size;
+                const uint64_t ngs = tree.has_grammar_states ? tree.grammar_states[i] : GrammarConstraint::kInvalidState;
+                target_toks[i] = sample_node(node_l, ngs);
             }
             if (out_logits) {
                 std::memcpy(out_logits, logits_buf_.data(), static_cast<size_t>(vocab_size) * sizeof(float));
@@ -7699,6 +7719,17 @@ int32_t Gemma4Runner::step(int32_t token_id,
                     out_tokens[i]            = res.emitted_tokens[i];
                     last_step_logit_rows_[i] = res.path_indices[i];
                 }
+                // O(1) CoW grammar commit to accepted tree node + final emitted token!
+                if (use_grammar && res.path_len > 0 && res.emitted_len > 0) {
+                    const uint64_t base_gs = (res.accepted_grammar_state != GrammarConstraint::kInvalidState)
+                        ? res.accepted_grammar_state
+                        : tree.grammar_states[res.path_indices[res.path_len - 1]];
+                    const uint64_t next_gs = grammar_->advance(base_gs, res.emitted_tokens[res.emitted_len - 1]);
+                    if (next_gs != GrammarConstraint::kInvalidState) {
+                        grammar_state_ = next_gs;
+                    }
+                    if (active_drafter) active_drafter->commit_grammar_state(grammar_state_);
+                }
                 last_step_committed_tree_ = (active_drafter == saved_drafter);
                 return res.emitted_len;
             }
@@ -7708,9 +7739,16 @@ int32_t Gemma4Runner::step(int32_t token_id,
     if (forward_single(token_id, pos, out_logits, /*compute_logits=*/true) < 0) {
         return -2;
     }
-    const float* lptr = out_logits ? out_logits : logits_buf_.data();
-    out_tokens[0]            = sample_node(lptr);
+    float* lptr = out_logits ? out_logits : logits_buf_.data();
+    const int32_t tok = sample_node(lptr, grammar_state_);
+    out_tokens[0]            = tok;
     last_step_logit_rows_[0] = 0;
+    if (use_grammar) {
+        const uint64_t next_gs = grammar_->advance(grammar_state_, tok);
+        if (next_gs != GrammarConstraint::kInvalidState) {
+            grammar_state_ = next_gs;
+        }
+    }
     return 1;
 }
 
@@ -7830,15 +7868,34 @@ int32_t Gemma4Runner::generate_internal(const int32_t* prompt_tokens,
     bool    forced_think_close = false;
     std::string stream_tail;
 
+    if (grammar_) {
+        grammar_->reset_session_states();
+        grammar_state_ = grammar_->initial_state();
+    } else {
+        grammar_state_ = GrammarConstraint::kInvalidState;
+    }
+
     auto sample_first = [&]() -> int32_t {
-        if (gen_params.temperature <= 1e-6f || gen_params.top_k == 1) {
-            return avx512::sample_greedy(logits_buf_.data(), vocab_size, nullptr);
+        if (grammar_ && grammar_state_ != GrammarConstraint::kInvalidState) {
+            grammar_->apply_mask_f32(grammar_state_, logits_buf_.data(), vocab_size);
         }
-        return avx512::sample_top_k_top_p(
-            logits_buf_.data(), vocab_size, gen_params.temperature,
-            gen_params.top_k > 0 ? gen_params.top_k : 20,
-            gen_params.top_p > 0.0f ? gen_params.top_p : 0.95f,
-            &rng_state_);
+        int32_t tok = 0;
+        if (gen_params.temperature <= 1e-6f || gen_params.top_k == 1) {
+            tok = avx512::sample_greedy(logits_buf_.data(), vocab_size, nullptr);
+        } else {
+            tok = avx512::sample_top_k_top_p(
+                logits_buf_.data(), vocab_size, gen_params.temperature,
+                gen_params.top_k > 0 ? gen_params.top_k : 20,
+                gen_params.top_p > 0.0f ? gen_params.top_p : 0.95f,
+                &rng_state_);
+        }
+        if (grammar_ && grammar_state_ != GrammarConstraint::kInvalidState) {
+            const uint64_t next_gs = grammar_->advance(grammar_state_, tok);
+            if (next_gs != GrammarConstraint::kInvalidState) {
+                grammar_state_ = next_gs;
+            }
+        }
+        return tok;
     };
 
     int32_t cur_tok   = sample_first();
