@@ -35,8 +35,8 @@ void main() {
     U32Buf MASK = U32Buf(pc.mask_addr);
     uint word = MASK.d[word_idx];
     if ((word & (1u << (id & 31u))) == 0u) {
-        F32Buf LOGITS = F32Buf(pc.logits_addr);
-        uint64_t base_offset = uint64_t(b) * uint64_t(pc.vocab_stride);
-        LOGITS.d[base_offset + uint64_t(id)] = uintBitsToFloat(0xFF800000u); // -INFINITY
+        uint64_t row_byte_offset = uint64_t(b) * uint64_t(pc.vocab_stride) * 4ul;
+        F32Buf LOGITS = F32Buf(pc.logits_addr + row_byte_offset);
+        LOGITS.d[id] = uintBitsToFloat(0xFF800000u); // -INFINITY
     }
 }
