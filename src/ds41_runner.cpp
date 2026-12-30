@@ -1799,7 +1799,85 @@ bool Ds41LayerRunner::forward(float* x_stream,
     }
     local_stats.router_ms = elapsed_ms(t0, std::chrono::steady_clock::now());
 
-    // 5. Routed HTQ2 MoE (GPU backend + overlapped Shared Experts when attached, else AVX-512 / AVX2 CPU fallback)
+    // 5. Intra-layer async Horizon cold-MoE prefetch overlapped with Shared-Expert FFN (CPU path).
+    // Bit-exact: preserves the exact addition order ffn_out[i] += sout[i] after routed MoE.
+    const bool has_horizon_cold =
+        (local_stats.cold_hits > 0u && weights_.expert_layer && weights_.expert_layer->has_horizon_cold_pool());
+    bool cold_prefetch_submitted = false;
+    if (has_horizon_cold) {
+        std::vector<uint32_t> cold_eids;
+        cold_eids.reserve(local_stats.selected_experts.size());
+        for (uint32_t eid : local_stats.selected_experts) {
+            if (weights_.expert_layer->hot_slot(eid) >= 0) continue;
+            if (weights_.expert_layer->cold_slot(eid) < 0) continue;
+            if (std::find(cold_eids.begin(), cold_eids.end(), eid) == cold_eids.end()) {
+                cold_eids.push_back(eid);
+            }
+        }
+        if (!cold_eids.empty()) {
+            cold_prefetch_submitted = weights_.expert_layer->prefetch_cold_experts_async(
+                weights_.layer_id & 1u, cold_eids.data(), static_cast<uint32_t>(cold_eids.size()));
+        }
+    }
+
+    auto compute_shared_experts = [&]() -> bool {
+        const uint32_t inter = cfg_.moe_inter_dim;
+        auto& sg = scratch_.sg;
+        auto& su = scratch_.su;
+        auto& smid = scratch_.smid;
+        auto& sout = scratch_.sout;
+        sg.resize(static_cast<size_t>(B) * inter);
+        su.resize(static_cast<size_t>(B) * inter);
+        smid.resize(static_cast<size_t>(B) * inter);
+        sout.resize(static_cast<size_t>(B) * dim);
+
+        if (use_cpu_q8 && weights_.shared_w1_q4.valid() && weights_.shared_w3_q4.valid()) {
+            ds41_q4_64_dual_matvec_batch(weights_.shared_w1_q4.q4.data(), weights_.shared_w1_q4.scales.data(), inter,
+                                         sg.data(), inter,
+                                         weights_.shared_w3_q4.q4.data(), weights_.shared_w3_q4.scales.data(), inter,
+                                         su.data(), inter,
+                                         h_norm.data(), dim, dim, B);
+        } else if (use_cpu_q8 && weights_.shared_w1_q8.valid() && weights_.shared_w3_q8.valid()) {
+            ds41_q8_64_dual_matvec_batch(weights_.shared_w1_q8.q8.data(), weights_.shared_w1_q8.scales.data(), inter,
+                                         sg.data(), inter,
+                                         weights_.shared_w3_q8.q8.data(), weights_.shared_w3_q8.scales.data(), inter,
+                                         su.data(), inter,
+                                         h_norm.data(), dim, dim, B);
+        } else if (!run_lin4(weights_.shared_w1_w, weights_.shared_w1_s, weights_.shared_w1_q4, weights_.shared_w1_q8,
+                             h_norm.data(), dim, 0u, sg.data(), inter, 0u, inter, dim, 0u, B) ||
+                   !run_lin4(weights_.shared_w3_w, weights_.shared_w3_s, weights_.shared_w3_q4, weights_.shared_w3_q8,
+                             h_norm.data(), dim, 0u, su.data(), inter, 0u, inter, dim, 0u, B)) {
+            if (err) *err = "shared_experts w1/w3 failed";
+            return false;
+        }
+        for (size_t i = 0; i < smid.size(); ++i) {
+            smid[i] = ds41_clamped_swiglu(sg[i], su[i], cfg_.swiglu_limit);
+        }
+        if (!run_lin4(weights_.shared_w2_w, weights_.shared_w2_s, weights_.shared_w2_q4, weights_.shared_w2_q8,
+                      smid.data(), inter, 0u, sout.data(), dim, 0u, dim, inter, 0u, B)) {
+            if (err) *err = "shared_experts w2 failed";
+            return false;
+        }
+        return true;
+    };
+
+    bool shared_precomputed = false;
+    double shared_pre_ms = 0.0;
+    if (cold_prefetch_submitted && weights_.has_shared_experts && moe_backend_ == nullptr) {
+        const auto ts0 = std::chrono::steady_clock::now();
+        if (!compute_shared_experts()) {
+            (void)weights_.expert_layer->wait_cold_experts_async(weights_.layer_id & 1u);
+            return false;
+        }
+        shared_pre_ms = elapsed_ms(ts0, std::chrono::steady_clock::now());
+        shared_precomputed = true;
+    }
+
+    if (cold_prefetch_submitted) {
+        (void)weights_.expert_layer->wait_cold_experts_async(weights_.layer_id & 1u);
+    }
+
+    // 5b. Routed HTQ2 MoE (GPU backend + overlapped Shared Experts when attached, else AVX-512 / AVX2 CPU fallback)
     t0 = std::chrono::steady_clock::now();
     auto& ffn_out = scratch_.ffn_out;
     ffn_out.resize(static_cast<size_t>(B) * dim);
@@ -1851,48 +1929,16 @@ bool Ds41LayerRunner::forward(float* x_stream,
     // 6. Optional Shared Experts + HC post
     t0 = std::chrono::steady_clock::now();
     if (weights_.has_shared_experts && !shared_done) {
-        const uint32_t inter = cfg_.moe_inter_dim;
-        auto& sg = scratch_.sg;
-        auto& su = scratch_.su;
-        auto& smid = scratch_.smid;
+        if (!shared_precomputed && !compute_shared_experts()) {
+            return false;
+        }
         auto& sout = scratch_.sout;
-        sg.resize(static_cast<size_t>(B) * inter);
-        su.resize(static_cast<size_t>(B) * inter);
-        smid.resize(static_cast<size_t>(B) * inter);
-        sout.resize(static_cast<size_t>(B) * dim);
-
-        if (use_cpu_q8 && weights_.shared_w1_q4.valid() && weights_.shared_w3_q4.valid()) {
-            ds41_q4_64_dual_matvec_batch(weights_.shared_w1_q4.q4.data(), weights_.shared_w1_q4.scales.data(), inter,
-                                         sg.data(), inter,
-                                         weights_.shared_w3_q4.q4.data(), weights_.shared_w3_q4.scales.data(), inter,
-                                         su.data(), inter,
-                                         h_norm.data(), dim, dim, B);
-        } else if (use_cpu_q8 && weights_.shared_w1_q8.valid() && weights_.shared_w3_q8.valid()) {
-            ds41_q8_64_dual_matvec_batch(weights_.shared_w1_q8.q8.data(), weights_.shared_w1_q8.scales.data(), inter,
-                                         sg.data(), inter,
-                                         weights_.shared_w3_q8.q8.data(), weights_.shared_w3_q8.scales.data(), inter,
-                                         su.data(), inter,
-                                         h_norm.data(), dim, dim, B);
-        } else if (!run_lin4(weights_.shared_w1_w, weights_.shared_w1_s, weights_.shared_w1_q4, weights_.shared_w1_q8,
-                             h_norm.data(), dim, 0u, sg.data(), inter, 0u, inter, dim, 0u, B) ||
-                   !run_lin4(weights_.shared_w3_w, weights_.shared_w3_s, weights_.shared_w3_q4, weights_.shared_w3_q8,
-                             h_norm.data(), dim, 0u, su.data(), inter, 0u, inter, dim, 0u, B)) {
-            if (err) *err = "shared_experts w1/w3 failed";
-            return false;
-        }
-        for (size_t i = 0; i < smid.size(); ++i) {
-            smid[i] = ds41_clamped_swiglu(sg[i], su[i], cfg_.swiglu_limit);
-        }
-        if (!run_lin4(weights_.shared_w2_w, weights_.shared_w2_s, weights_.shared_w2_q4, weights_.shared_w2_q8,
-                      smid.data(), inter, 0u, sout.data(), dim, 0u, dim, inter, 0u, B)) {
-            if (err) *err = "shared_experts w2 failed";
-            return false;
-        }
         for (size_t i = 0; i < ffn_out.size(); ++i) {
             ffn_out[i] += sout[i];
         }
     }
     ds41_hc_post(x_stream, ffn_out.data(), ffn_comb.data(), ffn_post.data(), dim, B);
+    local_stats.shared_ms = shared_pre_ms + elapsed_ms(t0, std::chrono::steady_clock::now());
     if (pre_mix_io != nullptr) {
         std::memcpy(pre_mix_io, ffn_pre.data(), ffn_pre.size() * sizeof(float));
     }

@@ -1,6 +1,7 @@
 #include "strix/ds41_gpu_moe.h"
 #include "strix/ds41_runner.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -183,11 +184,29 @@ int main(int argc, char** argv) {
         for (uint32_t b = 0; b < B; ++b) pre_mix[static_cast<size_t>(b) * cfg.hc_mult] = 1.0f;
         strix::ds41::Ds41SharedAttnState shared_attn;
 
+        std::vector<std::vector<uint32_t>> prev_cold_experts(runners.size());
         for (size_t idx = 0; idx < runners.size(); ++idx) {
+            if (horizon_streamer && idx + 1u < runners.size() && !prev_cold_experts[idx + 1u].empty()) {
+                (void)horizon_streamer->prefetch_layer_lookahead(
+                    runners[idx + 1u]->weights().layer_id,
+                    prev_cold_experts[idx + 1u].data(),
+                    static_cast<uint32_t>(prev_cold_experts[idx + 1u].size()));
+            }
             strix::ds41::Ds41StepStats st;
             if (!runners[idx]->forward(x.data(), B, 0u, &st, &err, pre_mix.data(), &shared_attn)) {
                 std::fprintf(stderr, "forward layer %u (%s) failed: %s\n", layer_start + static_cast<unsigned>(idx), tag, err.c_str());
                 return 1;
+            }
+            if (horizon_streamer && runners[idx]->weights().expert_layer) {
+                auto& pc = prev_cold_experts[idx];
+                pc.clear();
+                for (uint32_t eid : st.selected_experts) {
+                    if (runners[idx]->weights().expert_layer->cold_slot(eid) >= 0 &&
+                        runners[idx]->weights().expert_layer->hot_slot(eid) < 0 &&
+                        std::find(pc.begin(), pc.end(), eid) == pc.end()) {
+                        pc.push_back(eid);
+                    }
+                }
             }
             char subtag[64];
             if (has_layer_range || runners.size() > 1u) {
