@@ -115,9 +115,17 @@ if(APPLE AND STRIX_ENABLE_METAL)
         message(STATUS "Glacier.Engine: xcrun metal not found; using runtime MSL compilation via newLibraryWithSource")
     endif()
 
-    add_library(strix_metal STATIC
+    set(STRIX_METAL_SOURCES
         "${STRIX_APPLE_DIR}/metal_runtime.mm"
     )
+    set(STRIX_HAS_DENSE_GQA_METAL FALSE)
+    if(EXISTS "${STRIX_APPLE_DIR}/metal_dense_gqa.mm" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/strix/dense_gqa_model.h")
+        list(APPEND STRIX_METAL_SOURCES "${STRIX_APPLE_DIR}/metal_dense_gqa.mm")
+        set(STRIX_HAS_DENSE_GQA_METAL TRUE)
+    endif()
+
+    add_library(strix_metal STATIC ${STRIX_METAL_SOURCES})
     add_dependencies(strix_metal strix_metal_msl_stage)
     if(TARGET strix_metallib)
         add_dependencies(strix_metal strix_metallib)
@@ -129,6 +137,12 @@ if(APPLE AND STRIX_ENABLE_METAL)
     set_source_files_properties("${STRIX_APPLE_DIR}/metal_runtime.mm" PROPERTIES
         COMPILE_OPTIONS "-ObjC++;-fobjc-arc;-std=c++20;-O3;-Wall;-Wextra;-Wno-unused-parameter"
     )
+    if(STRIX_HAS_DENSE_GQA_METAL)
+        set_source_files_properties("${STRIX_APPLE_DIR}/metal_dense_gqa.mm" PROPERTIES
+            COMPILE_OPTIONS "-ObjC++;-fobjc-arc;-std=c++20;-O3;-Wall;-Wextra;-Wno-unused-parameter"
+        )
+        target_compile_definitions(strix_metal PUBLIC STRIX_HAS_DENSE_GQA_METAL=1)
+    endif()
     target_compile_definitions(strix_metal PUBLIC
         STRIX_HAS_METAL=1
         STRIX_DEFAULT_METAL_SHADER_DIR="${STRIX_METAL_SHADER_BIN_DIR}"
