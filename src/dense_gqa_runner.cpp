@@ -3194,8 +3194,14 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
         reset();
     }
 
+    const bool has_grammar = (grammar_ != nullptr);
+    if (has_grammar) {
+        grammar_state_ = grammar_->initial_state();
+        if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
+    }
+
     const bool want_lp = (lp_cfg && lp_cfg->enabled && lp_cb != nullptr);
-    const bool need_prefill_logits = want_lp || (gen_params.temperature > 0.0f);
+    const bool need_prefill_logits = want_lp || has_grammar || (gen_params.temperature > 0.0f);
     std::vector<float> step_logits;
     if (need_prefill_logits || !vk_active_) {
         step_logits.resize(static_cast<size_t>(cfg.vocab_size));
@@ -3254,12 +3260,20 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
     };
 
     const auto t_decode_start = Clock::now();
-    const bool need_decode_logits = want_lp || (gen_params.temperature > 0.0f);
+    const bool need_decode_logits = want_lp || has_grammar || (gen_params.temperature > 0.0f);
 
     if (max_new > 0) {
-        int32_t next_tok = (gen_params.temperature <= 0.0f && vk_active_ && step_logits.empty())
+        if (has_grammar && !step_logits.empty() && grammar_state_ != GrammarConstraint::kInvalidState) {
+            (void)grammar_->apply_mask_f32(grammar_state_, step_logits.data(), cfg.vocab_size);
+        }
+        int32_t next_tok = (gen_params.temperature <= 0.0f && vk_active_ && step_logits.empty() && !has_grammar)
             ? verify_argmax_[0]
             : sample_token_from_logits(step_logits.data(), cfg.vocab_size, gen_params, &rng);
+        if (has_grammar && grammar_state_ != GrammarConstraint::kInvalidState) {
+            const uint64_t ns = grammar_->advance(grammar_state_, next_tok);
+            if (ns != GrammarConstraint::kInvalidState) grammar_state_ = ns;
+            if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
+        }
 
         bool keep_going = emit_token(next_tok, step_logits.empty() ? nullptr : step_logits.data());
         if (keep_going) push_drafter_tok(next_tok);
@@ -3277,6 +3291,25 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
                     if (forward_verify_tree(tree, pos, true)) {
                         ++last_spec_rounds_;
                         last_spec_drafted_ += (tree.num_nodes - 1);
+                        // Apply CoW grammar bitmask to each tree node's logits before greedy acceptance!
+                        uint64_t node_gstates[DraftTree::kMaxNodes]{};
+                        if (has_grammar && grammar_state_ != GrammarConstraint::kInvalidState) {
+                            node_gstates[0] = grammar_state_;
+                            for (int32_t ni = 1; ni < tree.num_nodes; ++ni) {
+                                const int32_t pni = tree.parent_idx[ni];
+                                const uint64_t pgs = (pni >= 0 && pni < ni) ? node_gstates[pni] : GrammarConstraint::kInvalidState;
+                                node_gstates[ni] = (pgs != GrammarConstraint::kInvalidState)
+                                    ? grammar_->advance(pgs, tree.token_ids[ni])
+                                    : GrammarConstraint::kInvalidState;
+                            }
+                            for (int32_t ni = 0; ni < tree.num_nodes; ++ni) {
+                                if (node_gstates[ni] != GrammarConstraint::kInvalidState) {
+                                    float* nlog = verify_logits_.data() + static_cast<size_t>(ni) * cfg.vocab_size;
+                                    (void)grammar_->apply_mask_f32(node_gstates[ni], nlog, cfg.vocab_size);
+                                    verify_argmax_[ni] = avx512::sample_greedy(nlog, cfg.vocab_size, nullptr);
+                                }
+                            }
+                        }
                         const auto path = find_longest_accepted_path(
                             tree, verify_argmax_, max_new - generated,
                             [this](int32_t tid) { return tokenizer_.is_stop_token(tid); });
@@ -3293,12 +3326,17 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
                                 const int32_t node_idx = path.path_indices[i];
                                 const float* nlog = verify_logits_.data() + static_cast<size_t>(node_idx) * cfg.vocab_size;
                                 cur_tok = path.emitted_tokens[i];
+                                if (has_grammar && grammar_state_ != GrammarConstraint::kInvalidState) {
+                                    const uint64_t ns = grammar_->advance(grammar_state_, cur_tok);
+                                    if (ns != GrammarConstraint::kInvalidState) grammar_state_ = ns;
+                                }
                                 keep_going = emit_token(cur_tok, nlog);
                                 if (i == path.emitted_len - 1 && keep_going) {
                                     push_drafter_tok(cur_tok);
                                 }
                                 if (!keep_going || generated >= max_new) break;
                             }
+                            if (has_grammar && drafter_) drafter_->set_grammar(grammar_, grammar_state_);
                         }
                     }
                 }
@@ -3310,9 +3348,17 @@ int32_t DenseGqaRunner::generate(const int32_t* prompt_tokens,
                 if (greedy_t < 0) return -1;
                 active_tokens_.push_back(cur_tok);
                 ++pos;
-                cur_tok = (gen_params.temperature <= 0.0f)
+                if (has_grammar && lg_ptr && grammar_state_ != GrammarConstraint::kInvalidState) {
+                    (void)grammar_->apply_mask_f32(grammar_state_, lg_ptr, cfg.vocab_size);
+                }
+                cur_tok = (gen_params.temperature <= 0.0f && !has_grammar)
                     ? greedy_t
                     : sample_token_from_logits(lg_ptr, cfg.vocab_size, gen_params, &rng);
+                if (has_grammar && grammar_state_ != GrammarConstraint::kInvalidState) {
+                    const uint64_t ns = grammar_->advance(grammar_state_, cur_tok);
+                    if (ns != GrammarConstraint::kInvalidState) grammar_state_ = ns;
+                    if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
+                }
                 keep_going = emit_token(cur_tok, lg_ptr);
                 if (keep_going) push_drafter_tok(cur_tok);
             }
