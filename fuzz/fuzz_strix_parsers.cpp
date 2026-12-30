@@ -2,7 +2,6 @@
 #include "strix/nemochonk_moe.h"
 #include "strix/strix_link.h"
 
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -34,12 +33,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         (void)strix::nemochonk::validate_layer_buffer(payload, payload_size, &hdr, err, sizeof(err));
     } else {
         std::vector<uint8_t> decomp;
-        const bool ok = strix::link::decompress_fast(
+        (void)strix::link::decompress_fast(
             payload, payload_size, decomp, strix::link::kMaxFrameBodyBytes);
-        if (ok && decomp.size() > strix::link::kMaxFrameBodyBytes) {
+        if (decomp.size() > strix::link::kMaxFrameBodyBytes) {
             __builtin_trap();
         }
-        (void)ok;
     }
 
     return 0;
