@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -566,7 +567,7 @@ void print_usage(const char* prog) {
         "          [--engram-shard <path> --engram-meta <path>]\n"
         "          [--default-thinking-mode thinking|chat] [--default-reasoning-effort <1..100|low|high|max>]\n"
         "          [--max-thinking-tokens N] [--backend cpu|vulkan|cuda] [--gpu-device N] [--gpu-vram-mb MB]\n"
-        "          [--shader-dir <dir>] [--cuda-lib <path>] [--codec q8|bf16] [--temperature F] [--threads N] [--prefault] [--hot-only-prefault] [--q8-dense|--no-q8-dense] [--q4-dense|--no-q4-dense]\n",
+        "          [--shader-dir <dir>] [--cuda-lib <path>] [--codec q8|bf16] [--temperature F] [--threads N] [--prefault] [--hot-only-prefault] [--horizon-cold-moe] [--horizon-cold-ram-mb N] [--no-horizon-auto-gate] [--q8-dense|--no-q8-dense] [--q4-dense|--no-q4-dense]\n",
         prog);
 }
 
@@ -599,6 +600,9 @@ int main(int argc, char** argv) {
     bool use_q8 = true;
     bool prefault = false;
     bool hot_only_prefault = false;
+    bool horizon_cold_moe = false;
+    bool horizon_auto_gate = true;
+    uint64_t horizon_cold_ram_mb = 256u;
     int q8_dense_mode = 0; // 0 = auto (exact FP8 on AVX-512 BF16 CPUs, Q8_64 otherwise), 1 = force on, -1 = force off
     bool use_q4_dense = false;
     float default_temp = 0.0f;
@@ -641,6 +645,9 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(need("--threads").c_str());
         else if (a == "--prefault") prefault = true;
         else if (a == "--hot-only-prefault") { prefault = true; hot_only_prefault = true; }
+        else if (a == "--horizon-cold-moe") horizon_cold_moe = true;
+        else if (a == "--horizon-cold-ram-mb") horizon_cold_ram_mb = static_cast<uint64_t>(std::strtoull(need("--horizon-cold-ram-mb").c_str(), nullptr, 10));
+        else if (a == "--no-horizon-auto-gate") horizon_auto_gate = false;
         else if (a == "--q8-dense") q8_dense_mode = 1;
         else if (a == "--no-q8-dense") q8_dense_mode = -1;
         else if (a == "--q4-dense") use_q4_dense = true;
@@ -689,12 +696,40 @@ int main(int argc, char** argv) {
     auto* db = strix::ds41::get_ds41_cuda_dense_backend(gpu_backend.get());
     const bool use_cpu_q8_dense = (!db) && (q8_dense_mode > 0 || use_q4_dense || (q8_dense_mode == 0 && !strix::ds41::ds41_cpu_has_avx512_bf16()));
     strix::ds41::Ds41Config cfg;
+    std::unique_ptr<strix::ds41::Ds41HorizonColdMoeStreamer> horizon_streamer;
+    if (horizon_cold_moe) {
+        strix::ds41::Ds41ColdMoeConfig hcfg;
+        hcfg.probe_dir = model_dir;
+        hcfg.ram_cache_bytes = horizon_cold_ram_mb * 1024ull * 1024ull;
+        hcfg.use_direct_io = true;
+        hcfg.auto_gate = horizon_auto_gate;
+        horizon_streamer = strix::ds41::create_ds41_horizon_cold_streamer(hcfg, &err);
+        if (!horizon_streamer) {
+            std::fprintf(stderr, "[ds41-server] Horizon cold MoE init failed: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    size_t horizon_attached = 0u;
     std::vector<std::unique_ptr<strix::ds41::Ds41LayerRunner>> runners;
     for (uint32_t l = layer_start; l <= layer_end; ++l) {
         auto r = std::make_unique<strix::ds41::Ds41LayerRunner>(cfg);
         if (!r->init(l, model_dir, &err)) {
             std::fprintf(stderr, "[ds41-server] Layer %u init failed: %s\n", l, err.c_str());
             return 1;
+        }
+        if (horizon_streamer && r->weights_mut().expert_layer) {
+            char cold_fname[48];
+            std::snprintf(cold_fname, sizeof(cold_fname), "layer_%02u_cold.strixe", l);
+            const std::string cold_path = (std::filesystem::path(model_dir) / cold_fname).string();
+            std::FILE* chk = std::fopen(cold_path.c_str(), "rb");
+            if (chk) {
+                std::fclose(chk);
+                if (!horizon_streamer->attach_layer(*r->weights_mut().expert_layer, cold_path, /*unmap_cold_mmap=*/true, &err)) {
+                    std::fprintf(stderr, "[ds41-server] Horizon attach layer %u failed: %s\n", l, err.c_str());
+                    return 1;
+                }
+                ++horizon_attached;
+            }
         }
         if (gpu_backend) r->set_moe_backend(gpu_backend.get());
         if (db) {
@@ -705,8 +740,14 @@ int main(int argc, char** argv) {
         }
         runners.push_back(std::move(r));
     }
+    if (horizon_streamer) {
+        std::fprintf(stderr, "[ds41-server] horizon_cold_moe=ON gate=%s ram_mb=%llu layers_attached=%zu\n",
+                     horizon_streamer->auto_gate_enabled() ? "ON" : "OFF",
+                     static_cast<unsigned long long>(horizon_cold_ram_mb),
+                     horizon_attached);
+    }
     if (prefault) {
-        if (!hot_only_prefault && (gpu_backend != nullptr || runners.size() <= 14u)) {
+        if (!hot_only_prefault && !horizon_streamer && (gpu_backend != nullptr || runners.size() <= 14u)) {
             for (size_t ri = runners.size(); ri > 0u; --ri) {
                 runners[ri - 1u]->advise_prefault_cold();
             }

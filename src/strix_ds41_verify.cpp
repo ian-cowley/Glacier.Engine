@@ -1,9 +1,11 @@
+#include "strix/ds41_gpu_moe.h"
 #include "strix/ds41_runner.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -60,6 +62,10 @@ int main(int argc, char** argv) {
     uint32_t layer_end = 0u;
     bool has_layer_range = false;
     bool prefault = false;
+    bool hot_only_prefault = false;
+    bool horizon_cold_moe = false;
+    bool horizon_auto_gate = true;
+    uint64_t horizon_cold_ram_mb = 256u;
     bool no_q8_dense = false;
     bool use_q4_dense = false;
     int threads = 0;
@@ -83,6 +89,15 @@ int main(int argc, char** argv) {
             threads = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--prefault") == 0) {
             prefault = true;
+        } else if (std::strcmp(argv[i], "--hot-only-prefault") == 0) {
+            prefault = true;
+            hot_only_prefault = true;
+        } else if (std::strcmp(argv[i], "--horizon-cold-moe") == 0) {
+            horizon_cold_moe = true;
+        } else if (std::strcmp(argv[i], "--horizon-cold-ram-mb") == 0 && i + 1 < argc) {
+            horizon_cold_ram_mb = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--no-horizon-auto-gate") == 0) {
+            horizon_auto_gate = false;
         } else if (std::strcmp(argv[i], "--no-q8-dense") == 0) {
             no_q8_dense = true;
         } else if (std::strcmp(argv[i], "--q4-dense") == 0) {
@@ -92,7 +107,7 @@ int main(int argc, char** argv) {
         }
     }
     if (model_dir.empty() || layer_end < layer_start) {
-        std::fprintf(stderr, "Usage: strix-ds41-verify --model-dir <path> [--layer N | --layers S E] [--threads N] [--prefault] [--no-q8-dense] [--q4-dense|--no-q4-dense] [--dump-b1 f1.bin] [--dump-out f5.bin]\n");
+        std::fprintf(stderr, "Usage: strix-ds41-verify --model-dir <path> [--layer N | --layers S E] [--threads N] [--prefault] [--hot-only-prefault] [--horizon-cold-moe] [--horizon-cold-ram-mb N] [--no-horizon-auto-gate] [--no-q8-dense] [--q4-dense|--no-q4-dense] [--dump-b1 f1.bin] [--dump-out f5.bin]\n");
         return 2;
     }
 #ifdef _OPENMP
@@ -101,6 +116,22 @@ int main(int argc, char** argv) {
     (void)threads;
 
     strix::ds41::Ds41Config cfg;
+    std::unique_ptr<strix::ds41::Ds41HorizonColdMoeStreamer> horizon_streamer;
+    if (horizon_cold_moe) {
+        strix::ds41::Ds41ColdMoeConfig hcfg;
+        hcfg.probe_dir = model_dir;
+        hcfg.ram_cache_bytes = horizon_cold_ram_mb * 1024ull * 1024ull;
+        hcfg.use_direct_io = true;
+        hcfg.auto_gate = horizon_auto_gate;
+        std::string herr;
+        horizon_streamer = strix::ds41::create_ds41_horizon_cold_streamer(hcfg, &herr);
+        if (!horizon_streamer) {
+            std::fprintf(stderr, "create_ds41_horizon_cold_streamer failed: %s\n", herr.c_str());
+            return 1;
+        }
+    }
+
+    size_t horizon_attached = 0u;
     std::vector<std::unique_ptr<strix::ds41::Ds41LayerRunner>> runners;
     for (uint32_t l = layer_start; l <= layer_end; ++l) {
         auto r = std::make_unique<strix::ds41::Ds41LayerRunner>(cfg);
@@ -109,9 +140,35 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "init layer %u failed: %s\n", l, err.c_str());
             return 1;
         }
+        if (horizon_streamer && r->weights_mut().expert_layer) {
+            char cold_fname[48];
+            std::snprintf(cold_fname, sizeof(cold_fname), "layer_%02u_cold.strixe", l);
+            const std::string cold_path = (std::filesystem::path(model_dir) / cold_fname).string();
+            std::ifstream chk(cold_path, std::ios::binary);
+            if (chk.good()) {
+                chk.close();
+                if (!horizon_streamer->attach_layer(*r->weights_mut().expert_layer, cold_path, /*unmap_cold_mmap=*/true, &err)) {
+                    std::fprintf(stderr, "horizon attach layer %u failed: %s\n", l, err.c_str());
+                    return 1;
+                }
+                ++horizon_attached;
+            }
+        }
         if (!no_q8_dense) r->prepare_cpu_q8_64(use_q4_dense);
-        if (prefault) r->advise_prefault();
+        if (prefault) {
+            if (hot_only_prefault || horizon_streamer) {
+                r->advise_prefault_hot();
+            } else {
+                r->advise_prefault();
+            }
+        }
         runners.push_back(std::move(r));
+    }
+    if (horizon_streamer) {
+        std::printf("[horizon-cold-moe] init gate=%s ram_mb=%llu layers_attached=%zu\n",
+                    horizon_streamer->auto_gate_enabled() ? "ON" : "OFF",
+                    static_cast<unsigned long long>(horizon_cold_ram_mb),
+                    horizon_attached);
     }
 
     auto run_pass = [&](const char* tag, const std::vector<uint32_t>& toks, const std::string& out_path) -> int {
@@ -156,5 +213,15 @@ int main(int argc, char** argv) {
     if (rc1 != 0) return rc1;
     for (auto& r : runners) r->reset_cache();
     const int rc5 = run_pass("B=5", tokens, dump_out);
+    if (horizon_streamer) {
+        const auto hs = horizon_streamer->stats();
+        std::printf("[horizon-cold-moe] gate=%s hits=%llu misses=%llu bytes=%llu evictions=%llu nvme_mb_s=%.1f\n",
+                    hs.auto_gate_enabled ? "ON" : "OFF",
+                    static_cast<unsigned long long>(hs.cold_moe_hits),
+                    static_cast<unsigned long long>(hs.cold_moe_misses),
+                    static_cast<unsigned long long>(hs.cold_moe_bytes_read),
+                    static_cast<unsigned long long>(hs.cold_moe_evictions),
+                    hs.cold_moe_nvme_mb_s);
+    }
     return rc5;
 }
