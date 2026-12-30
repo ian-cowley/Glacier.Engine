@@ -690,6 +690,8 @@ struct LazyModelSupervisor::ChildProcess {
     bool    exited   = true;
 #endif
     std::atomic<int64_t> os_pid{0};
+    int                  last_exit_code = -1;
+    int                  last_term_sig  = 0;
 
     ~ChildProcess() { close_handles(); }
 
@@ -702,7 +704,19 @@ struct LazyModelSupervisor::ChildProcess {
         pid    = -1;
         exited = true;
 #endif
+        last_exit_code = -1;
+        last_term_sig  = 0;
         os_pid.store(0, std::memory_order_release);
+    }
+
+    std::string exit_reason_suffix() const {
+        if (last_term_sig > 0) {
+            return " (signal=" + std::to_string(last_term_sig) + ")";
+        }
+        if (last_exit_code >= 0) {
+            return " (exit_code=" + std::to_string(last_exit_code) + ")";
+        }
+        return "";
     }
 
     bool spawn(const std::vector<std::string>& argv, std::string& out_err) {
@@ -798,12 +812,27 @@ struct LazyModelSupervisor::ChildProcess {
     bool is_alive() {
 #ifdef _WIN32
         if (!hProcess) return false;
-        return ::WaitForSingleObject(hProcess, 0) == WAIT_TIMEOUT;
+        const DWORD wait_rc = ::WaitForSingleObject(hProcess, 0);
+        if (wait_rc == WAIT_TIMEOUT) return true;
+        DWORD ec = 0;
+        if (::GetExitCodeProcess(hProcess, &ec) && ec != STILL_ACTIVE) {
+            last_exit_code = static_cast<int>(ec);
+        }
+        return false;
 #else
         if (pid <= 0 || exited) return false;
         int status = 0;
         const pid_t r = ::waitpid(pid, &status, WNOHANG);
-        if (r == pid || (r < 0 && errno == ECHILD)) {
+        if (r == pid) {
+            exited = true;
+            if (WIFEXITED(status)) {
+                last_exit_code = WEXITSTATUS(status);
+            } else if (WIFSIGNALED(status)) {
+                last_term_sig = WTERMSIG(status);
+            }
+            return false;
+        }
+        if (r < 0 && errno == ECHILD) {
             exited = true;
             return false;
         }
@@ -1292,7 +1321,7 @@ bool LazyModelSupervisor::ensure_model_ready(const ModelManifestEntry& entry,
                     }
                 }
                 if (!slot->proc.is_alive()) {
-                    spawn_err = "model process exited before becoming healthy";
+                    spawn_err = "model process exited before becoming healthy" + slot->proc.exit_reason_suffix();
                     break;
                 }
                 const LocalHttpGetResult h = local_http_get(

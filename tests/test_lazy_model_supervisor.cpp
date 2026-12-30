@@ -352,10 +352,12 @@ void test_sleeping_probe_single_flight_and_sse() {
     EXPECT_TRUE(sse.status_code == 200, "SSE 200");
     EXPECT_TRUE(sse.body.find("data: [DONE]") != std::string::npos, "SSE contains DONE");
 
-    // Spawn failure returns clean HTTP 503 (holds headers until READY/failure)
+    // Spawn failure returns clean HTTP 503 (holds headers until READY/failure) with exit code detail
     auto fail_r = invoke_supervisor(sup, "POST", "/v1/chat/completions",
                                     R"({"model":"model-fail","messages":[{"role":"user","content":"f"}]})");
     EXPECT_TRUE(fail_r.status_code == 503, "failed spawn returns HTTP 503");
+    EXPECT_TRUE(fail_r.body.find("exit_code=") != std::string::npos,
+                "failed spawn error includes child exit_code");
 
     sup.shutdown();
 }
