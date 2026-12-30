@@ -232,11 +232,17 @@ public:
     uint32_t recent_start_pos() const noexcept;
     uint32_t recent_count() const noexcept;
 
-    /// First 64-token block index eligible for cold eviction (skips block 0 if sink_tokens > 0).
+    /// First 64-token block index eligible for cold eviction (includes block sink_tokens/64 so [sink_tokens..63] is never orphaned).
     uint32_t first_cold_block_index() const noexcept;
 
-    /// Exclusive upper bound on cold block indices strictly before recent_start_pos().
+    /// Exclusive upper bound on evictable complete cold block indices covering [sink_count()..recent_start_pos()).
     uint32_t evictable_cold_block_end() const noexcept;
+
+    /// Clamps a cold block's [0..token_count) range to exclude overlap with resident sink [0..sink_count()) and recent [recent_start_pos()..total_tokens()).
+    void cold_block_active_range(uint32_t block_index,
+                                 uint32_t block_token_count,
+                                 uint32_t* out_local_start,
+                                 uint32_t* out_local_end) const noexcept;
 
     /// Advances sequence length by `delta_tokens` and appends newly evictable block indices to `out_new_cold_blocks`.
     void advance(uint32_t delta_tokens, std::vector<uint32_t>* out_new_cold_blocks = nullptr);

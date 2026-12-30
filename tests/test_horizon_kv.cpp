@@ -278,15 +278,39 @@ bool test_phase0_64k_tq3_roundtrip_quota_swa_and_immutability() {
     CHECK(!qstore.has_page(0u, 1u), "LRU victim block 1 should have been evicted");
     CHECK(qstore.has_page(0u, 9u), "Newest block 9 must remain resident");
 
-    // 3. Resident tracker test
-    HorizonResidentTracker tracker(HorizonResidentConfig{8u, 2048u, 32u});
-    std::vector<uint32_t> newly_cold;
-    tracker.advance(4096u, &newly_cold);
-    CHECK(tracker.sink_count() == 8u, "sink_count mismatch");
-    CHECK(tracker.recent_count() == 2048u, "recent_count mismatch");
-    CHECK(tracker.first_cold_block_index() == 1u, "block 0 overlaps sink so cold starts at block 1");
-    CHECK(newly_cold.size() == 31u && newly_cold.front() == 1u && newly_cold.back() == 31u,
-          "Expected cold blocks 1..31 at 4096 tokens with recent=2048");
+    // 3. Resident tracker exact-partition test (64-aligned AND non-64-aligned boundaries: zero orphans, zero duplicates!)
+    {
+        HorizonResidentTracker tracker(HorizonResidentConfig{8u, 2048u, 32u});
+        std::vector<uint32_t> newly_cold;
+        tracker.advance(4096u, &newly_cold);
+        CHECK(tracker.sink_count() == 8u, "sink_count mismatch");
+        CHECK(tracker.recent_count() == 2048u, "recent_count mismatch");
+        CHECK(tracker.first_cold_block_index() == 0u, "block 0 included so [8..63] is never orphaned");
+        CHECK(newly_cold.size() == 32u && newly_cold.front() == 0u && newly_cold.back() == 31u,
+              "Expected cold blocks 0..31 at 4096 tokens with recent=2048");
+
+        // Advance by 4 more tokens -> total_tokens = 4100, recent_start = 2052 (non-64-aligned!)
+        // Block 32 ([2048..2111]) is complete and holds [2048..2051], so it MUST evict now.
+        std::vector<uint32_t> extra_cold;
+        tracker.advance(4u, &extra_cold);
+        CHECK(extra_cold.size() == 1u && extra_cold[0] == 32u,
+              "Expected block 32 to evict at non-64-aligned recent_start=2052");
+
+        // Verify exact partition of [0..4100): every position covered exactly once across sink + clamped cold + recent!
+        std::vector<int> coverage(tracker.total_tokens(), 0);
+        for (uint32_t p = 0u; p < tracker.sink_count(); ++p) coverage[p]++;
+        for (uint32_t b = tracker.first_cold_block_index(); b < tracker.evictable_cold_block_end(); ++b) {
+            uint32_t lo = 0u, hi = 0u;
+            tracker.cold_block_active_range(b, kHorizonBlockTokens, &lo, &hi);
+            for (uint32_t off = lo; off < hi; ++off) {
+                coverage[b * kHorizonBlockTokens + off]++;
+            }
+        }
+        for (uint32_t p = tracker.recent_start_pos(); p < tracker.total_tokens(); ++p) coverage[p]++;
+        for (uint32_t p = 0u; p < tracker.total_tokens(); ++p) {
+            CHECK(coverage[p] == 1, "Exact partition violated: position orphaned or double-counted");
+        }
+    }
 
     std::printf("  [PASS] 64K (1,024 blocks) TQ3 bit-for-bit verified, immutability, CRC fail-closed, LRU quota & SWA skip OK.\n");
     return true;

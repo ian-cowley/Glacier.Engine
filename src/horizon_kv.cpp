@@ -579,8 +579,9 @@ uint32_t HorizonResidentTracker::sink_count() const noexcept {
 }
 
 uint32_t HorizonResidentTracker::recent_start_pos() const noexcept {
-    if (total_tokens_ <= cfg_.recent_window_tokens) return 0u;
-    return total_tokens_ - cfg_.recent_window_tokens;
+    const uint32_t s = sink_count();
+    if (total_tokens_ <= cfg_.recent_window_tokens) return s;
+    return std::max(s, total_tokens_ - cfg_.recent_window_tokens);
 }
 
 uint32_t HorizonResidentTracker::recent_count() const noexcept {
@@ -588,14 +589,36 @@ uint32_t HorizonResidentTracker::recent_count() const noexcept {
 }
 
 uint32_t HorizonResidentTracker::first_cold_block_index() const noexcept {
-    // Any block overlapping sink tokens stays pinned in VRAM; cold eviction starts after sink.
-    return (cfg_.sink_tokens + kHorizonBlockTokens - 1u) / kHorizonBlockTokens;
+    // Include block (sink_tokens / 64) so non-64-aligned sink prefixes (e.g. 4..8 tokens)
+    // never orphan tokens [sink_tokens..63]; overlap with [0..sink_tokens) is clamped on scan.
+    return cfg_.sink_tokens / kHorizonBlockTokens;
 }
 
 uint32_t HorizonResidentTracker::evictable_cold_block_end() const noexcept {
+    const uint32_t s      = sink_count();
     const uint32_t rstart = recent_start_pos();
-    const uint32_t end_blk = rstart / kHorizonBlockTokens;
-    return std::max(end_blk, first_cold_block_index());
+    const uint32_t first  = first_cold_block_index();
+    if (rstart <= s) return first;
+    // Include ceil(rstart / 64) once complete (all 64 tokens arrived) so non-64-aligned
+    // [floor(rstart/64)*64 .. rstart) tail tokens are never orphaned.
+    const uint32_t needed_end      = (rstart + kHorizonBlockTokens - 1u) / kHorizonBlockTokens;
+    const uint32_t completed_end   = total_tokens_ / kHorizonBlockTokens;
+    const uint32_t evictable_end   = std::min(needed_end, completed_end);
+    return std::max(evictable_end, first);
+}
+
+void HorizonResidentTracker::cold_block_active_range(uint32_t block_index,
+                                                     uint32_t block_token_count,
+                                                     uint32_t* out_local_start,
+                                                     uint32_t* out_local_end) const noexcept {
+    const uint32_t blk_start = block_index * kHorizonBlockTokens;
+    const uint32_t s         = sink_count();
+    const uint32_t rstart    = recent_start_pos();
+    uint32_t lo = (s > blk_start) ? std::min(block_token_count, s - blk_start) : 0u;
+    uint32_t hi = (rstart > blk_start) ? std::min(block_token_count, rstart - blk_start) : 0u;
+    if (hi < lo) hi = lo;
+    if (out_local_start) *out_local_start = lo;
+    if (out_local_end) *out_local_end = hi;
 }
 
 void HorizonResidentTracker::advance(uint32_t delta_tokens, std::vector<uint32_t>* out_new_cold_blocks) {
