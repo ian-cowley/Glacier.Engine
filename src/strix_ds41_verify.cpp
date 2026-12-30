@@ -1,6 +1,7 @@
 #include "strix/ds41_gpu_moe.h"
 #include "strix/ds41_runner.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
