@@ -38,6 +38,7 @@ jobs:
             src/gguf_loader.cpp \
             src/vk_runtime.cpp \
             src/nemochonk_moe.cpp \
+            src/strix_link.cpp \
             -pthread -lvulkan \
             -o fuzz-out/fuzz_strix_parsers
 

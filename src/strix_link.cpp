@@ -2137,12 +2137,22 @@ std::vector<uint8_t> compress_fast(const uint8_t* data, size_t len) {
 
 bool decompress_fast(const uint8_t* data, size_t len, std::vector<uint8_t>& out, size_t max_output_bytes) {
     out.clear();
-    if (len < 4) return false;
+    if (!data || len < 4) return false;
     const uint32_t orig_len = load_le32(data);
     if (orig_len > max_output_bytes) return false;
     if (orig_len == 0) return len == 4;
 
-    out.reserve(orig_len);
+    // Mathematical upper bound on valid output expansion from `len` compressed bytes:
+    // after 4-byte header and >=1 literal byte (for offset >= 1), each token/ext byte adds <= 255 bytes.
+    const size_t body_len = len - 4;
+    if (body_len == 0) return false;
+    const size_t max_possible = (body_len <= (std::numeric_limits<size_t>::max() - 20) / 255)
+                                    ? (body_len * 255 + 20)
+                                    : max_output_bytes;
+    if (orig_len > max_possible) return false;
+
+    // Avoid upfront 64 MiB reserve() on small crafted headers.
+    out.reserve(std::min<size_t>(orig_len, std::max<size_t>(len * 8, 4096)));
     size_t ip = 4;
 
     while (ip < len) {
@@ -2152,18 +2162,18 @@ bool decompress_fast(const uint8_t* data, size_t len, std::vector<uint8_t>& out,
             while (true) {
                 if (ip >= len) return false;
                 const uint8_t b = data[ip++];
+                if (lit_len > orig_len - out.size() || b > (orig_len - out.size()) - lit_len) return false;
                 lit_len += b;
-                if (lit_len > orig_len) return false;
                 if (b != 255) break;
             }
         }
-        if (ip + lit_len > len || out.size() + lit_len > orig_len) return false;
+        if (lit_len > len - ip || lit_len > orig_len - out.size()) return false;
         out.insert(out.end(), data + ip, data + ip + lit_len);
         ip += lit_len;
 
         if (ip >= len) break; // End of stream after trailing literals
 
-        if (ip + 2 > len) return false;
+        if (len - ip < 2) return false;
         const uint16_t offset = load_le16(data + ip);
         ip += 2;
         if (offset == 0 || offset > out.size()) return false;
@@ -2173,12 +2183,12 @@ bool decompress_fast(const uint8_t* data, size_t len, std::vector<uint8_t>& out,
             while (true) {
                 if (ip >= len) return false;
                 const uint8_t b = data[ip++];
+                if (match_len > orig_len - out.size() || b > (orig_len - out.size()) - match_len) return false;
                 match_len += b;
-                if (match_len > orig_len) return false;
                 if (b != 255) break;
             }
         }
-        if (out.size() + match_len > orig_len) return false;
+        if (match_len > orig_len - out.size()) return false;
         const size_t src_start = out.size() - offset;
         for (size_t i = 0; i < match_len; ++i) {
             out.push_back(out[src_start + i]);

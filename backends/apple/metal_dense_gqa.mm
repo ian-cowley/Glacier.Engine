@@ -249,6 +249,13 @@ public:
         const uint64_t max_buf_len = mtl_.caps().max_buffer_length;
         for (const auto& mf : weights.archive.files()) {
             if (mf.borrowed || mf.no_mmap || !mf.mmap_base || mf.file_size == 0) continue;
+            if (is_external_storage_fd(mf.fd)) {
+                std::fprintf(stderr,
+                             "[DenseGqaMetalBackend] External/USB volume detected for '%s'; "
+                             "staging weights via anonymous UMA instead of mmap wrap_no_copy.\n",
+                             mf.path.c_str());
+                continue;
+            }
             const size_t aligned_sz = (mf.file_size + kDarwinPageSize - 1ULL) & ~(kDarwinPageSize - 1ULL);
             if (max_buf_len > 0 && aligned_sz > max_buf_len) continue;
             MetalBufferRef wrapped = mtl_.wrap_no_copy(mf.mmap_base, aligned_sz, nullptr);

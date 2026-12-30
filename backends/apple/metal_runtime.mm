@@ -12,9 +12,12 @@
 
 #if defined(__APPLE__) && STRIX_HAS_METAL
 
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 
 #include <algorithm>
@@ -60,7 +63,88 @@ std::string nsstring_to_std(NSString* s) {
     return utf8 ? std::string(utf8) : std::string();
 }
 
+bool query_iokit_bsd_is_external(const char* mntfromname) noexcept {
+    if (!mntfromname) return false;
+    const char* bsd = (std::strncmp(mntfromname, "/dev/", 5) == 0) ? (mntfromname + 5) : mntfromname;
+    if (!bsd[0]) return false;
+
+    CFMutableDictionaryRef match = IOBSDNameMatching(kIOMainPortDefault, 0, bsd);
+    if (!match) return false;
+    io_service_t cur = IOServiceGetMatchingService(kIOMainPortDefault, match); // consumes match
+    if (cur == IO_OBJECT_NULL) return false;
+
+    bool is_external = false;
+    for (int depth = 0; depth < 16 && cur != IO_OBJECT_NULL; ++depth) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(
+            cur, CFSTR("Protocol Characteristics"), kCFAllocatorDefault, 0);
+        if (prop) {
+            if (CFGetTypeID(prop) == CFDictionaryGetTypeID()) {
+                CFTypeRef loc = CFDictionaryGetValue(
+                    static_cast<CFDictionaryRef>(prop), CFSTR("Physical Interconnect Location"));
+                if (loc && CFGetTypeID(loc) == CFStringGetTypeID() &&
+                    CFStringCompare(static_cast<CFStringRef>(loc), CFSTR("External"),
+                                    kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
+                    is_external = true;
+                }
+            }
+            CFRelease(prop);
+        }
+        if (!is_external) {
+            CFTypeRef direct_loc = IORegistryEntryCreateCFProperty(
+                cur, CFSTR("Physical Interconnect Location"), kCFAllocatorDefault, 0);
+            if (direct_loc) {
+                if (CFGetTypeID(direct_loc) == CFStringGetTypeID() &&
+                    CFStringCompare(static_cast<CFStringRef>(direct_loc), CFSTR("External"),
+                                    kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
+                    is_external = true;
+                }
+                CFRelease(direct_loc);
+            }
+        }
+        if (is_external) break;
+
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        const kern_return_t kr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent);
+        IOObjectRelease(cur);
+        if (kr != KERN_SUCCESS) {
+            cur = IO_OBJECT_NULL;
+            break;
+        }
+        cur = parent;
+    }
+    if (cur != IO_OBJECT_NULL) {
+        IOObjectRelease(cur);
+    }
+    return is_external;
+}
+
 } // namespace
+
+bool is_external_storage_fs_flags(bool is_local,
+                                  bool is_removable,
+                                  const char* mount_on_name,
+                                  bool iokit_external) noexcept {
+    if (!is_local) return true;
+    if (is_removable) return true;
+    if (mount_on_name && std::strncmp(mount_on_name, "/Volumes/", 9) == 0 && iokit_external) {
+        return true;
+    }
+    return false;
+}
+
+bool is_external_storage_fd(int fd) noexcept {
+    if (fd < 0) return false;
+    struct statfs sfs{};
+    if (fstatfs(fd, &sfs) != 0) return false;
+    const bool is_local     = (sfs.f_flags & MNT_LOCAL) != 0u;
+    const bool is_removable = (sfs.f_flags & MNT_REMOVABLE) != 0u;
+    if (!is_local || is_removable) return true;
+    if (std::strncmp(sfs.f_mntonname, "/Volumes/", 9) == 0) {
+        const bool iokit_ext = query_iokit_bsd_is_external(sfs.f_mntfromname);
+        return is_external_storage_fs_flags(is_local, is_removable, sfs.f_mntonname, iokit_ext);
+    }
+    return false;
+}
 
 struct MetalRuntime::Impl {
     id<MTLDevice>       device = nil;
