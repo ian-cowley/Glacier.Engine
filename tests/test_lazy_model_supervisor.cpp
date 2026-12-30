@@ -240,6 +240,25 @@ void test_manifest_parsing() {
     EXPECT_TRUE(!strix::proxy::parse_model_manifest_json(non_loopback, m, &err), "non-loopback health_url rejected");
     const std::string crlf_url = "{\"models\":[{\"id\":\"a\",\"cmd\":[\"x\"],\"health_url\":\"http://127.0.0.1:8080/health\\r\\nX: 1\"}]}";
     EXPECT_TRUE(!strix::proxy::parse_model_manifest_json(crlf_url, m, &err), "CRLF health_url path rejected");
+
+    // Per-model upstream_timeout_sec parsing: inherit (-1), 600 override, clamp [5, 3600], <=0 inherit
+    const std::string timeout_json = R"({
+      "models": [
+        {"id":"inherit","cmd":["x"],"health_url":"http://127.0.0.1:1/health"},
+        {"id":"custom600","cmd":["x"],"health_url":"http://127.0.0.1:2/health","upstream_timeout_sec":600},
+        {"id":"clamp_low","cmd":["x"],"health_url":"http://127.0.0.1:3/health","upstream_timeout_sec":1},
+        {"id":"clamp_high","cmd":["x"],"health_url":"http://127.0.0.1:4/health","upstream_timeout_sec":99999},
+        {"id":"zero_inherit","cmd":["x"],"health_url":"http://127.0.0.1:5/health","upstream_timeout_sec":0},
+        {"id":"neg_inherit","cmd":["x"],"health_url":"http://127.0.0.1:6/health","upstream_timeout_sec":-5}
+      ]
+    })";
+    EXPECT_TRUE(strix::proxy::parse_model_manifest_json(timeout_json, m, &err), "timeout manifest parses");
+    EXPECT_TRUE(m.models[0].upstream_timeout_sec == -1, "omitted upstream_timeout_sec inherits (-1)");
+    EXPECT_TRUE(m.models[1].upstream_timeout_sec == 600, "upstream_timeout_sec=600 preserved");
+    EXPECT_TRUE(m.models[2].upstream_timeout_sec == 5, "upstream_timeout_sec=1 clamped to 5");
+    EXPECT_TRUE(m.models[3].upstream_timeout_sec == 3600, "upstream_timeout_sec=99999 clamped to 3600");
+    EXPECT_TRUE(m.models[4].upstream_timeout_sec == -1, "upstream_timeout_sec=0 inherits (-1)");
+    EXPECT_TRUE(m.models[5].upstream_timeout_sec == -1, "upstream_timeout_sec=-5 inherits (-1)");
 }
 
 void test_sleeping_probe_single_flight_and_sse() {

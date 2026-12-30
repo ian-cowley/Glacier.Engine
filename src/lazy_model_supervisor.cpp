@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -631,6 +632,14 @@ bool parse_model_manifest_json(const std::string& json_text,
         } else {
             e.idle_unload_sec = -1;
         }
+        bool has_up_timeout = false;
+        const double up_timeout_val = get_json_num(item, "upstream_timeout_sec", -1.0, &has_up_timeout);
+        if (has_up_timeout && std::isfinite(up_timeout_val) && up_timeout_val > 0.0) {
+            const double clamped = std::clamp(up_timeout_val, 5.0, 3600.0);
+            e.upstream_timeout_sec = static_cast<int>(clamped);
+        } else {
+            e.upstream_timeout_sec = -1;
+        }
         e.pinned = get_json_bool(item, "pinned", false);
 
         manifest.models.push_back(std::move(e));
@@ -881,12 +890,14 @@ LazyModelSupervisor::ModelLease::ModelLease(LazyModelSupervisor*      sup,
                                             std::shared_ptr<ModelSlot> slot,
                                             std::string                model_id,
                                             std::string                upstream_host,
-                                            int                        upstream_port)
+                                            int                        upstream_port,
+                                            int                        upstream_timeout_sec)
     : sup_(sup),
       slot_(std::move(slot)),
       model_id_(std::move(model_id)),
       upstream_host_(std::move(upstream_host)),
-      upstream_port_(upstream_port) {}
+      upstream_port_(upstream_port),
+      upstream_timeout_sec_(upstream_timeout_sec) {}
 
 LazyModelSupervisor::ModelLease::~ModelLease() {
     release();
@@ -897,21 +908,25 @@ LazyModelSupervisor::ModelLease::ModelLease(ModelLease&& other) noexcept
       slot_(std::move(other.slot_)),
       model_id_(std::move(other.model_id_)),
       upstream_host_(std::move(other.upstream_host_)),
-      upstream_port_(other.upstream_port_) {
+      upstream_port_(other.upstream_port_),
+      upstream_timeout_sec_(other.upstream_timeout_sec_) {
     other.sup_ = nullptr;
     other.upstream_port_ = 0;
+    other.upstream_timeout_sec_ = 300;
 }
 
 LazyModelSupervisor::ModelLease& LazyModelSupervisor::ModelLease::operator=(ModelLease&& other) noexcept {
     if (this != &other) {
         release();
-        sup_           = other.sup_;
-        slot_          = std::move(other.slot_);
-        model_id_      = std::move(other.model_id_);
-        upstream_host_ = std::move(other.upstream_host_);
-        upstream_port_ = other.upstream_port_;
-        other.sup_     = nullptr;
-        other.upstream_port_ = 0;
+        sup_                  = other.sup_;
+        slot_                 = std::move(other.slot_);
+        model_id_             = std::move(other.model_id_);
+        upstream_host_        = std::move(other.upstream_host_);
+        upstream_port_        = other.upstream_port_;
+        upstream_timeout_sec_ = other.upstream_timeout_sec_;
+        other.sup_            = nullptr;
+        other.upstream_port_  = 0;
+        other.upstream_timeout_sec_ = 300;
     }
     return *this;
 }
@@ -1047,6 +1062,13 @@ int LazyModelSupervisor::effective_idle_unload_sec(const ModelManifestEntry& ent
     return cfg_.idle_unload_sec;
 }
 
+int LazyModelSupervisor::effective_upstream_timeout_sec(const ModelManifestEntry& entry) const noexcept {
+    if (entry.upstream_timeout_sec > 0) {
+        return std::clamp(entry.upstream_timeout_sec, 5, 3600);
+    }
+    return std::max(1, cfg_.upstream_timeout_sec);
+}
+
 void LazyModelSupervisor::release_lease(const std::shared_ptr<ModelSlot>& slot) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (slot->in_flight > 0) {
@@ -1113,7 +1135,8 @@ bool LazyModelSupervisor::ensure_model_ready(const ModelManifestEntry& entry,
                 }
                 slot->in_flight++;
                 slot->last_used = std::chrono::steady_clock::now();
-                out_lease = ModelLease(this, slot, entry.id, entry.upstream_host, entry.upstream_port);
+                out_lease = ModelLease(this, slot, entry.id, entry.upstream_host, entry.upstream_port,
+                                       effective_upstream_timeout_sec(entry));
                 return true;
             }
             if (slot->state == SlotState::Loading) {
@@ -1335,7 +1358,8 @@ bool LazyModelSupervisor::ensure_model_ready(const ModelManifestEntry& entry,
                     entry.id.c_str(), static_cast<long long>(slot->proc.os_pid.load(std::memory_order_acquire)));
         std::fflush(stdout);
 
-        out_lease = ModelLease(this, slot, entry.id, entry.upstream_host, entry.upstream_port);
+        out_lease = ModelLease(this, slot, entry.id, entry.upstream_host, entry.upstream_port,
+                               effective_upstream_timeout_sec(entry));
         return true;
     }
 }
@@ -1781,7 +1805,7 @@ bool LazyModelSupervisor::handle_http_request(const strix::link::LinkServerReque
     const bool fwd_ok = strix::link::forward_http_to_local_upstream(
         lease.upstream_host(), lease.upstream_port(), req, writer,
         /*connect_timeout_ms=*/2000,
-        /*read_timeout_ms=*/cfg_.upstream_timeout_sec * 1000,
+        /*read_timeout_ms=*/std::max(1, lease.upstream_timeout_sec()) * 1000,
         &fwd_err);
     if (!fwd_ok) {
         std::printf("[strix-link-proxy] upstream error (%s %s model=%s from %s): %s\n",

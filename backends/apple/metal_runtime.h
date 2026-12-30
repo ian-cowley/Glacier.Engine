@@ -87,6 +87,14 @@ struct MetalTransferSlot {
     size_t capacity_bytes() const noexcept { return staging_buffer.size; }
 };
 
+// macOS external/USB storage guard (avoids wiring USB-backed mmap into Metal IOGPU).
+// Always returns false on non-Apple platforms.
+bool is_external_storage_fs_flags(bool is_local,
+                                  bool is_removable,
+                                  const char* mount_on_name,
+                                  bool iokit_external) noexcept;
+bool is_external_storage_fd(int fd) noexcept;
+
 // Bare-metal Apple Silicon Metal 3/4 runtime using pure C++20 public ABI.
 // Implemented in backends/apple/metal_runtime.mm (Objective-C++20 with -fobjc-arc).
 class MetalRuntime {
@@ -271,6 +279,8 @@ private:
 };
 
 #if !STRIX_HAS_METAL || !defined(__APPLE__)
+inline bool is_external_storage_fs_flags(bool, bool, const char*, bool) noexcept { return false; }
+inline bool is_external_storage_fd(int) noexcept { return false; }
 // Portable no-op inline definitions for non-Apple / Metal-disabled builds so C++ targets
 // (Windows/Linux CI, Gemma4Runner with Vulkan/CPU) compile and link cleanly without metal_runtime.mm.
 inline MetalRuntime::~MetalRuntime() = default;

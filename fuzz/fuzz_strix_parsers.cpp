@@ -1,9 +1,11 @@
 #include "strix/gguf.h"
 #include "strix/nemochonk_moe.h"
+#include "strix/strix_link.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (!data || size < 2u) return 0;
@@ -12,7 +14,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const uint8_t* payload = data + 1u;
     const size_t payload_size = size - 1u;
 
-    if ((selector & 1u) == 0u) {
+    const uint32_t branch = static_cast<uint32_t>(selector) % 3u;
+    if (branch == 0u) {
         strix::GgufArchive ar;
         std::string err;
         if (ar.open_buffer(payload, payload_size, &err)) {
@@ -24,10 +27,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 (void)ar.find_tensor(t.name);
             }
         }
-    } else {
+    } else if (branch == 1u) {
         strix::nemochonk::StrixMistral5LayerHeader hdr{};
         char err[128] = {};
         (void)strix::nemochonk::validate_layer_buffer(payload, payload_size, &hdr, err, sizeof(err));
+    } else {
+        std::vector<uint8_t> decomp;
+        (void)strix::link::decompress_fast(
+            payload, payload_size, decomp, strix::link::kMaxFrameBodyBytes);
+        if (decomp.size() > strix::link::kMaxFrameBodyBytes) {
+            __builtin_trap();
+        }
     }
 
     return 0;

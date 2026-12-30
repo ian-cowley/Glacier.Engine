@@ -23,8 +23,9 @@ struct ModelManifestEntry {
     int                      upstream_port = 0;
     std::string              health_path   = "/health";
     double                   vram_gb       = 0.0;
-    int                      idle_unload_sec = -1; // -1 = inherit default; 0 = disable eviction
-    bool                     pinned          = false;
+    int                      idle_unload_sec      = -1; // -1 = inherit default; 0 = disable eviction
+    int                      upstream_timeout_sec = -1; // -1 = inherit default; positive clamped to [5, 3600]
+    bool                     pinned               = false;
 };
 
 struct ModelManifest {
@@ -94,6 +95,7 @@ public:
         const std::string& model_id() const noexcept { return model_id_; }
         const std::string& upstream_host() const noexcept { return upstream_host_; }
         int                upstream_port() const noexcept { return upstream_port_; }
+        int                upstream_timeout_sec() const noexcept { return upstream_timeout_sec_; }
         void               release() noexcept;
 
     private:
@@ -102,13 +104,15 @@ public:
                    std::shared_ptr<ModelSlot> slot,
                    std::string                model_id,
                    std::string                upstream_host,
-                   int                        upstream_port);
+                   int                        upstream_port,
+                   int                        upstream_timeout_sec);
 
-        LazyModelSupervisor*       sup_           = nullptr;
+        LazyModelSupervisor*       sup_                  = nullptr;
         std::shared_ptr<ModelSlot> slot_;
         std::string                model_id_;
         std::string                upstream_host_;
-        int                        upstream_port_ = 0;
+        int                        upstream_port_        = 0;
+        int                        upstream_timeout_sec_ = 300;
     };
 
     LazyModelSupervisor(ModelManifest manifest, SupervisorConfig cfg);
@@ -134,6 +138,7 @@ private:
     const ModelManifestEntry* resolve_model_locked(const std::string& requested_model,
                                                    bool               allow_default) const;
     int effective_idle_unload_sec(const ModelManifestEntry& entry) const noexcept;
+    int effective_upstream_timeout_sec(const ModelManifestEntry& entry) const noexcept;
 
     bool ensure_model_ready(const ModelManifestEntry& entry,
                             ModelLease&               out_lease,

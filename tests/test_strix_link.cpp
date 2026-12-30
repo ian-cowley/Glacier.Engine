@@ -339,7 +339,7 @@ void test_lz_compression() {
         CHECK(std::string(d1.begin(), d1.end()) == tiny);
     }
 
-    // Malformed / truncated / out-of-bounds offset MUST fail cleanly
+    // Malformed / truncated / out-of-bounds offset / decompression bombs MUST fail cleanly
     {
         const uint8_t bad1[3] = {1, 2, 3};
         std::vector<uint8_t> out;
@@ -347,6 +347,25 @@ void test_lz_compression() {
 
         const uint8_t bad_offset[] = {0x10, 0x00, 0x00, 0x00, 0x10, 'A', 0x05, 0x00}; // offset 5 > out.size()=1
         CHECK(!decompress_fast(bad_offset, sizeof(bad_offset), out));
+
+        // 4-byte header claiming 64 MiB (0x04000000) with zero body bytes
+        const uint8_t header_only_bomb[4] = {0x00, 0x00, 0x00, 0x04};
+        CHECK(!decompress_fast(header_only_bomb, sizeof(header_only_bomb), out, kMaxFrameBodyBytes));
+        CHECK(out.empty());
+
+        // Tiny crafted header claiming 64 MiB with 1 literal + repeating offset=1 match bomb
+        std::vector<uint8_t> tiny_bomb = {0x00, 0x00, 0x00, 0x04, 0x1F, 'A', 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0x00};
+        CHECK(!decompress_fast(tiny_bomb.data(), tiny_bomb.size(), out, kMaxFrameBodyBytes));
+        CHECK(out.size() <= kMaxFrameBodyBytes);
+
+        // High-expansion repeating-byte stream exceeding a tighter caller cap (4096 B)
+        std::vector<uint8_t> zeros(8192, 0x42u);
+        const auto zcomp = compress_fast(zeros.data(), zeros.size());
+        CHECK(zcomp.size() < 256u); // Verify >32x compression ratio
+        CHECK(!decompress_fast(zcomp.data(), zcomp.size(), out, 4096u));
+        CHECK(out.size() <= 4096u);
+        CHECK(decompress_fast(zcomp.data(), zcomp.size(), out, 8192u));
+        CHECK(out.size() == 8192u);
     }
 }
 

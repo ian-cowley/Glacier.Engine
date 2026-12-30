@@ -3042,6 +3042,24 @@ int main() {
         rt.destroy_pipeline(pf_base); rt.destroy_pipeline(pf_per); rt.destroy_pipeline(pp_pack);
     }
 
+    // External/USB storage guard (avoids wiring USB-backed mmap into Metal IOGPU)
+    {
+        EXPECT_TRUE(!strix::is_external_storage_fd(-1), "invalid fd is not external");
+        EXPECT_TRUE(!strix::is_external_storage_fs_flags(true, false, "/", false), "internal root is not external");
+        EXPECT_TRUE(!strix::is_external_storage_fs_flags(true, false, "/Volumes/InternalData", false),
+                    "non-external /Volumes/ mount is not flagged");
+        EXPECT_TRUE(strix::is_external_storage_fs_flags(false, false, "/Volumes/NFS", false),
+                    "non-local mount is external");
+        EXPECT_TRUE(strix::is_external_storage_fs_flags(true, true, "/Volumes/SD", false),
+                    "removable mount is external");
+        EXPECT_TRUE(strix::is_external_storage_fs_flags(true, false, "/Volumes/T7", true),
+                    "IOKit external /Volumes/ mount is external");
+        if (FILE* tf = std::tmpfile()) {
+            EXPECT_TRUE(!strix::is_external_storage_fd(fileno(tf)), "internal NVMe tmpfile is not external");
+            std::fclose(tf);
+        }
+    }
+
     rt.destroy();
     if (g_failures == 0) {
         std::printf("[PASS] test_metal_runtime all checks passed!\n");
