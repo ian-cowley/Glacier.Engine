@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/horizon_kv.h"
 #include "strix/vk_runtime.h"
 
 #include <atomic>
@@ -163,6 +164,7 @@ struct ExpertSliceSource {
     size_t          byte_size    = 0;       // Exact byte size (single-slice or total packed slab span)
     uint64_t        aux_tag      = 0;       // Optional caller metadata (e.g. HTQ1 vs HTQ2 flag)
     bool            is_file_mmap = false;   // True ONLY for read-only file-backed mmap (safe for MADV_DONTNEED)
+    bool            is_horizon_cold = false;// True when backed by HorizonNvmePagePool(kColdDomainMoeExpert)
     uint32_t        part_count   = 0;       // 0 = single-slice; 1..3 = packed multi-part [gate|up|down] slab
     ExpertSlicePart parts[3]{};
 
@@ -175,7 +177,7 @@ struct ExpertSliceSource {
             }
             return true;
         }
-        return byte_size > 0 && (host_ptr != nullptr || shard_id >= 0);
+        return byte_size > 0 && (host_ptr != nullptr || shard_id >= 0 || is_horizon_cold);
     }
 };
 
@@ -222,6 +224,25 @@ struct ExpertMemoryConfig {
     bool             release_host_pages_on_upload = true;  // Release strictly-interior file-mmap host pages (Linux MADV_DONTNEED)
     uint32_t         admission_min_hits           = 1;     // 1 = promote on first miss; 2+ = Strata N-hit filter once pool is full
     MoeCpuFallbackFn cpu_fallback;                         // Injected CPU fallback delegate
+
+    // Pillar 2.20: Optional HorizonNvmePagePool (kColdDomainMoeExpert) cold-NVMe MoE slab backing
+    bool                        enable_horizon_cold_moe = false; // True to create internal HorizonNvmePagePool for cold MoE slabs
+    std::string                 horizon_cold_dir;                // Directory for spilled cold slabs & NVMe throughput probe
+    uint64_t                    horizon_ram_cache_bytes = horizon::kDefaultRamCacheBytes; // Pinned/aligned Host RAM LRU cache budget
+    bool                        horizon_use_direct_io   = true;  // 4K-aligned Direct/Async I/O (NO_BUFFERING / O_DIRECT / F_NOCACHE)
+    bool                        horizon_pin_ram_cache   = false; // Best-effort VirtualLock / mlock on RAM LRU entries
+    bool                        horizon_auto_gate       = true;  // Auto-disable cold NVMe streaming on slow SATA/HDD
+    horizon::StorageProbeConfig horizon_probe_cfg{};             // Optional probe thresholds / deterministic test overrides
+};
+
+struct ColdMoePoolStats {
+    uint64_t cold_moe_hits             = 0;
+    uint64_t cold_moe_misses           = 0;
+    double   cold_moe_nvme_mb_s        = 0.0;
+    bool     auto_gate_enabled         = false;
+    uint64_t cold_moe_bytes_read       = 0;
+    uint64_t cold_moe_evictions        = 0;
+    uint64_t cold_moe_prefetch_batches = 0;
 };
 
 struct ExpertMemoryBudgets {
@@ -253,6 +274,10 @@ struct ExpertMemoryTelemetry {
     uint64_t fate_router_hits        = 0;
     uint64_t mixed_bit_htq2_slabs    = 0; // Live gauge of Tier 0 slabs holding STRIXE2 HTQ2/HTQ1 cold experts
     uint64_t strixe2_cold_registered = 0; // Total STRIXE2 cold-expert slices registered across all layers
+    uint64_t cold_moe_hits           = 0; // HorizonNvmePagePool(kColdDomainMoeExpert) Host RAM LRU hits
+    uint64_t cold_moe_misses         = 0; // HorizonNvmePagePool(kColdDomainMoeExpert) cold NVMe misses
+    double   cold_moe_nvme_mb_s      = 0.0; // Measured cold MoE NVMe read throughput (MB/s)
+    bool     auto_gate_enabled       = false; // True when HorizonNvmePagePool passed storage throughput auto-gate
 
     double hit_rate() const noexcept {
         const uint64_t total = tier0_hits + tier0_misses;
@@ -433,6 +458,23 @@ public:
     void reset_telemetry() noexcept;
     bool save_profile(const std::string& path, std::string* err = nullptr) const;
 
+    // Pillar 2.20: HorizonNvmePagePool(kColdDomainMoeExpert) cold-NVMe MoE slab backing & lookahead prefetch.
+    void attach_horizon_pool(horizon::HorizonNvmePagePool* external_pool,
+                             const horizon::StorageProbeResult* probe_result = nullptr);
+    horizon::HorizonNvmePagePool* horizon_pool() const noexcept;
+    bool horizon_cold_moe_active() const noexcept;
+    horizon::StorageProbeResult probe_horizon_storage(const std::string& dir,
+                                                      const horizon::StorageProbeConfig& probe_cfg = {});
+    bool spill_cold_expert_slab(ExpertKey key,
+                                const void* data,
+                                size_t byte_size,
+                                uint64_t aux_tag = 0ULL,
+                                std::string* err = nullptr);
+    bool prefetch_cold_experts_lookahead(uint32_t next_layer, const uint32_t* expert_ids, uint32_t k);
+    size_t wait_cold_experts_lookahead(uint32_t layer);
+    void clear_horizon_ram_cache();
+    ColdMoePoolStats cold_moe_stats() const noexcept;
+
 private:
     struct Tier0Slot {
         ExpertKey           key{};
@@ -526,7 +568,10 @@ private:
     uint32_t select_tier0_victim_locked(uint16_t size_class) const noexcept;
     uint32_t allocate_or_evict_tier0_locked(ExpertKey key, double init_freq, uint16_t size_class, bool* out_was_eviction = nullptr);
     double   compute_eviction_score(const Tier0Slot& slot) const noexcept;
+    bool     load_source_bytes_unlocked(ExpertKey key, const ExpertSliceSource& src, void* dst, size_t max_bytes, size_t* out_bytes);
     bool     load_source_bytes_unlocked(const ExpertSliceSource& src, void* dst, size_t max_bytes, size_t* out_bytes);
+    void     register_horizon_cold_slice_unlocked(ExpertKey key, const std::string& path, uint64_t abs_offset, size_t byte_size, uint64_t file_size);
+    bool     read_horizon_cold_bytes_unlocked(ExpertKey key, void* dst, size_t max_bytes, size_t* out_bytes);
     bool     upload_tier0_slot_sync(Tier0Slot& slot, const void* src_bytes, size_t bytes);
     bool     upload_tier0_source_sync(Tier0Slot& slot, const ExpertSliceSource& src, const void* materialized_bytes, size_t bytes);
     void     maybe_release_source_host_pages(const ExpertSliceSource& src) noexcept;
@@ -585,6 +630,19 @@ private:
     std::mutex bounce_mu_;
     std::vector<BounceBuffer> bounce_pool_;
     uint64_t bounce_lru_clock_ = 1;
+
+    // Pillar 2.20: Optional HorizonNvmePagePool (kColdDomainMoeExpert) cold-NVMe MoE backing
+    struct HorizonColdSliceMeta {
+        uint64_t head_pad    = 0ULL;
+        size_t   exact_bytes = 0u;
+    };
+    mutable std::mutex horizon_mu_;
+    std::unique_ptr<horizon::HorizonNvmePagePool> owned_horizon_pool_;
+    horizon::HorizonNvmePagePool* horizon_pool_ = nullptr;
+    std::unordered_map<ExpertKey, HorizonColdSliceMeta, ExpertKeyHash> horizon_cold_meta_;
+    horizon::StorageProbeResult horizon_probe_result_{};
+    std::atomic<uint64_t> horizon_disk_bytes_{0ULL};
+    std::atomic<uint64_t> horizon_disk_ns_{0ULL};
 
     // Running .gmoe.profile EMA tracking (seeded on load, updated on prefetch_experts)
     double               profile_decay_ = 0.995;

@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1120,6 +1121,29 @@ bool ExpertMemoryManager::init(const ExpertMemoryConfig& cfg, VkRuntime* vk, std
         }
     }
 
+    if (cfg_.enable_horizon_cold_moe) {
+        horizon::HorizonPoolConfig hcfg{};
+        hcfg.ram_cache_bytes = cfg_.horizon_ram_cache_bytes;
+        hcfg.use_direct_io   = cfg_.horizon_use_direct_io;
+        hcfg.pin_ram_cache   = cfg_.horizon_pin_ram_cache;
+        hcfg.io_threads      = 2u;
+        hcfg.validate_glckv2 = false;
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        owned_horizon_pool_ = std::make_unique<horizon::HorizonNvmePagePool>(hcfg);
+        horizon_pool_       = owned_horizon_pool_.get();
+        horizon_cold_meta_.clear();
+        horizon_disk_bytes_.store(0ULL, std::memory_order_relaxed);
+        horizon_disk_ns_.store(0ULL, std::memory_order_relaxed);
+        horizon_probe_result_ = {};
+    }
+
+    if (cfg_.enable_horizon_cold_moe && cfg_.horizon_auto_gate &&
+        (!cfg_.horizon_cold_dir.empty() ||
+         cfg_.horizon_probe_cfg.simulated_seq_mb_s > 0.0 ||
+         cfg_.horizon_probe_cfg.simulated_rand_mb_s > 0.0)) {
+        (void)probe_horizon_storage(cfg_.horizon_cold_dir, cfg_.horizon_probe_cfg);
+    }
+
     initialized_ = true;
     return true;
 }
@@ -1196,6 +1220,16 @@ void ExpertMemoryManager::shutdown() {
     {
         std::lock_guard<std::mutex> slk(shard_mu_);
         shards_.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        horizon_cold_meta_.clear();
+        horizon_pool_ = nullptr;
+        owned_horizon_pool_.reset();
+        horizon_probe_result_ = {};
+        horizon_disk_bytes_.store(0ULL, std::memory_order_relaxed);
+        horizon_disk_ns_.store(0ULL, std::memory_order_relaxed);
     }
 
     vk_ = nullptr;
@@ -1555,6 +1589,18 @@ bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSlice
                 release_tier0_slot_locked(old_idx);
             }
         }
+        if (src.shard_id >= 0 && src.host_ptr == nullptr && src.part_count == 0u) {
+            std::shared_ptr<ShardHandle> sh;
+            {
+                std::lock_guard<std::mutex> slk(shard_mu_);
+                if (static_cast<size_t>(src.shard_id) < shards_.size()) {
+                    sh = shards_[static_cast<size_t>(src.shard_id)];
+                }
+            }
+            if (sh) {
+                register_horizon_cold_slice_unlocked(key, sh->path, src.abs_offset, src.byte_size, sh->file_size);
+            }
+        }
     }
 
     if (need_seed_upload) {
@@ -1563,7 +1609,7 @@ bool ExpertMemoryManager::register_expert_slice(ExpertKey key, const ExpertSlice
         size_t sz = src.byte_size;
         if (!ptr && src.part_count == 0u) {
             tmp.resize(sz);
-            if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+            if (!load_source_bytes_unlocked(key, src, tmp.data(), sz, &sz)) {
                 if (err) *err = "Failed reading seeded Tier 2 expert slice";
                 return false;
             }
@@ -1874,7 +1920,75 @@ uint32_t ExpertMemoryManager::allocate_or_evict_tier0_locked(ExpertKey key, doub
     return victim;
 }
 
-bool ExpertMemoryManager::load_source_bytes_unlocked(const ExpertSliceSource& src,
+void ExpertMemoryManager::register_horizon_cold_slice_unlocked(ExpertKey key,
+                                                               const std::string& path,
+                                                               uint64_t abs_offset,
+                                                               size_t byte_size,
+                                                               uint64_t file_size) {
+    if (path.empty() || byte_size == 0u) return;
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+        if (!pool) return;
+        const uint64_t aligned_off = (abs_offset / kSectorAlignBytes) * kSectorAlignBytes;
+        const uint64_t head_pad    = abs_offset - aligned_off;
+        const uint64_t req_end     = abs_offset + static_cast<uint64_t>(byte_size);
+        uint64_t aligned_end = ((req_end + kSectorAlignBytes - 1ULL) / kSectorAlignBytes) * kSectorAlignBytes;
+        if (file_size > 0ULL && aligned_end > file_size) {
+            aligned_end = file_size;
+        }
+        const uint64_t read_len = (aligned_end > aligned_off) ? (aligned_end - aligned_off) : static_cast<uint64_t>(byte_size);
+        pool->register_cold_blob(
+            horizon::ColdPageKey{horizon::kColdDomainMoeExpert, key.layer(), key.expert()},
+            path,
+            aligned_off,
+            read_len);
+        horizon_cold_meta_[key] = HorizonColdSliceMeta{head_pad, byte_size};
+    }
+}
+
+bool ExpertMemoryManager::read_horizon_cold_bytes_unlocked(ExpertKey key,
+                                                           void* dst,
+                                                           size_t max_bytes,
+                                                           size_t* out_bytes) {
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    HorizonColdSliceMeta meta{};
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+        if (!pool || !pool->paging_enabled()) return false;
+        auto it = horizon_cold_meta_.find(key);
+        if (it == horizon_cold_meta_.end()) return false;
+        meta = it->second;
+    }
+    if (!dst || max_bytes < meta.exact_bytes || meta.exact_bytes == 0u) return false;
+
+    horizon::ColdPageRequest req{};
+    req.key = horizon::ColdPageKey{horizon::kColdDomainMoeExpert, key.layer(), key.expert()};
+    const auto t0 = std::chrono::steady_clock::now();
+    horizon::CachedColdPage page = pool->read_page(req);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (page.status != horizon::Glckv2Status::Ok || !page.buffer) {
+        return false;
+    }
+    if (meta.head_pad + meta.exact_bytes > page.buffer->size()) {
+        return false;
+    }
+    if (!page.from_ram_cache) {
+        const uint64_t dt_ns = static_cast<uint64_t>(
+            std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
+        horizon_disk_bytes_.fetch_add(static_cast<uint64_t>(page.buffer->size()), std::memory_order_relaxed);
+        horizon_disk_ns_.fetch_add(dt_ns, std::memory_order_relaxed);
+        telemetry_.tier2_reads.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::memcpy(dst, page.buffer->data() + meta.head_pad, meta.exact_bytes);
+    if (out_bytes) *out_bytes = meta.exact_bytes;
+    return true;
+}
+
+bool ExpertMemoryManager::load_source_bytes_unlocked(ExpertKey key,
+                                                     const ExpertSliceSource& src,
                                                      void* dst,
                                                      size_t max_bytes,
                                                      size_t* out_bytes) {
@@ -1892,11 +2006,24 @@ bool ExpertMemoryManager::load_source_bytes_unlocked(const ExpertSliceSource& sr
         if (out_bytes) *out_bytes = src.byte_size;
         return true;
     }
+    if (read_horizon_cold_bytes_unlocked(key, dst, max_bytes, out_bytes)) {
+        return true;
+    }
+    if (src.shard_id < 0) {
+        return false;
+    }
     if (!read_shard_aligned(src.shard_id, src.abs_offset, src.byte_size, dst, nullptr)) {
         return false;
     }
     if (out_bytes) *out_bytes = src.byte_size;
     return true;
+}
+
+bool ExpertMemoryManager::load_source_bytes_unlocked(const ExpertSliceSource& src,
+                                                     void* dst,
+                                                     size_t max_bytes,
+                                                     size_t* out_bytes) {
+    return load_source_bytes_unlocked(ExpertKey{}, src, dst, max_bytes, out_bytes);
 }
 
 bool ExpertMemoryManager::upload_tier0_slot_sync(Tier0Slot& slot, const void* src_bytes, size_t bytes) {
@@ -2275,7 +2402,8 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
                 bool all_loaded = true;
                 for (uint32_t j = 0; j < count; ++j) {
                     size_t got = 0;
-                    if (!load_source_bytes_unlocked(batch[j].src,
+                    if (!load_source_bytes_unlocked(batch[j].key,
+                                                    batch[j].src,
                                                     stage_ptr + static_cast<size_t>(j) * slot_size_bytes_,
                                                     slot_size_bytes_,
                                                     &got)) {
@@ -2337,7 +2465,7 @@ void ExpertMemoryManager::prefetch_experts(uint32_t layer, const uint32_t* exper
     std::vector<uint8_t> tmp(slot_size_bytes_);
     for (const auto& pc : to_copy) {
         size_t got = 0;
-        const bool loaded = load_source_bytes_unlocked(pc.src, tmp.data(), slot_size_bytes_, &got);
+        const bool loaded = load_source_bytes_unlocked(pc.key, pc.src, tmp.data(), slot_size_bytes_, &got);
         bool uploaded = false;
         {
             std::lock_guard<std::mutex> relock(mu_);
@@ -2529,7 +2657,8 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
                 bool all_loaded = true;
                 for (uint32_t j = 0; j < count; ++j) {
                     size_t got = 0;
-                    if (!load_source_bytes_unlocked(batch[j].src,
+                    if (!load_source_bytes_unlocked(batch[j].key,
+                                                    batch[j].src,
                                                     stage_ptr + static_cast<size_t>(j) * slot_size_bytes_,
                                                     slot_size_bytes_,
                                                     &got)) {
@@ -2605,7 +2734,7 @@ uint32_t ExpertMemoryManager::prefetch_experts_speculative(uint32_t layer,
         bool loaded = true;
         if (!ptr && pc.src.part_count == 0u) {
             tmp.resize(slot_size_bytes_);
-            loaded = load_source_bytes_unlocked(pc.src, tmp.data(), slot_size_bytes_, &got);
+            loaded = load_source_bytes_unlocked(pc.key, pc.src, tmp.data(), slot_size_bytes_, &got);
             ptr = tmp.data();
         }
         bool uploaded = false;
@@ -2765,7 +2894,7 @@ uint32_t ExpertMemoryManager::promote_to_tier0(ExpertKey key, uint64_t* out_bda)
         }
         if (!ptr) {
             tmp.resize(sz);
-            if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+            if (!load_source_bytes_unlocked(key, src, tmp.data(), sz, &sz)) {
                 return UINT32_MAX;
             }
             ptr = tmp.data();
@@ -2924,7 +3053,7 @@ uint32_t ExpertMemoryManager::admit_and_promote_to_tier0(ExpertKey key, uint64_t
         }
         if (!ptr) {
             tmp.resize(sz);
-            if (!load_source_bytes_unlocked(src, tmp.data(), sz, &sz)) {
+            if (!load_source_bytes_unlocked(key, src, tmp.data(), sz, &sz)) {
                 return UINT32_MAX;
             }
             ptr = tmp.data();
@@ -3042,7 +3171,7 @@ bool ExpertMemoryManager::read_expert_bytes(ExpertKey key, void* out_ptr, size_t
     }
 
     if (max_bytes < src.byte_size) return false;
-    if (!load_source_bytes_unlocked(src, out_ptr, max_bytes, out_bytes)) {
+    if (!load_source_bytes_unlocked(key, src, out_ptr, max_bytes, out_bytes)) {
         return false;
     }
 
@@ -3188,7 +3317,7 @@ uint64_t ExpertMemoryManager::acquire_tier1_gpu_bda(ExpertKey key) {
     }
 
     size_t got = 0;
-    if (!load_source_bytes_unlocked(src, dst_ptr, tier1_slot_size_bytes_, &got) || got == 0 || got > tier1_slot_size_bytes_) {
+    if (!load_source_bytes_unlocked(key, src, dst_ptr, tier1_slot_size_bytes_, &got) || got == 0 || got > tier1_slot_size_bytes_) {
         return 0ULL;
     }
 
@@ -3435,7 +3564,7 @@ uint32_t ExpertMemoryManager::hotswap_gpu_direct_experts(uint32_t n_layers, uint
 
         // 1. Read evicted cold Tier-0 expert FIRST into staging buffer (fail-closed before modifying VRAM/Tier-1!)
         size_t cold_bytes = 0u;
-        if (!load_source_bytes_unlocked(cold_src, cold_tmp.data(), cold_tmp.size(), &cold_bytes) || cold_bytes == 0u) {
+        if (!load_source_bytes_unlocked(c.key, cold_src, cold_tmp.data(), cold_tmp.size(), &cold_bytes) || cold_bytes == 0u) {
             continue;
         }
         // 2. DMA hot Tier-1 expert from pinned t1_ptr -> Tier-0 VRAM slot
@@ -3561,7 +3690,259 @@ ExpertMemoryTelemetry ExpertMemoryManager::telemetry() const noexcept {
     t.fate_router_hits        = telemetry_.fate_router_hits.load(std::memory_order_relaxed);
     t.mixed_bit_htq2_slabs    = telemetry_.mixed_bit_htq2_slabs.load(std::memory_order_relaxed);
     t.strixe2_cold_registered = telemetry_.strixe2_cold_registered.load(std::memory_order_relaxed);
+    const ColdMoePoolStats cm = cold_moe_stats();
+    t.cold_moe_hits           = cm.cold_moe_hits;
+    t.cold_moe_misses         = cm.cold_moe_misses;
+    t.cold_moe_nvme_mb_s      = cm.cold_moe_nvme_mb_s;
+    t.auto_gate_enabled       = cm.auto_gate_enabled;
     return t;
+}
+
+void ExpertMemoryManager::attach_horizon_pool(horizon::HorizonNvmePagePool* external_pool,
+                                              const horizon::StorageProbeResult* probe_result) {
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        owned_horizon_pool_.reset();
+        horizon_pool_ = external_pool;
+        horizon_cold_meta_.clear();
+        horizon_disk_bytes_.store(0ULL, std::memory_order_relaxed);
+        horizon_disk_ns_.store(0ULL, std::memory_order_relaxed);
+        if (probe_result) {
+            horizon_probe_result_ = *probe_result;
+        } else {
+            horizon_probe_result_ = {};
+        }
+    }
+    if (!external_pool) return;
+
+    // Back-register any already-registered Tier 2 shard slices into the attached HorizonNvmePagePool.
+    std::vector<std::pair<ExpertKey, ExpertSliceSource>> shard_sources;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        shard_sources.reserve(sources_.size());
+        for (const auto& kv : sources_) {
+            if (kv.second.shard_id >= 0 && kv.second.host_ptr == nullptr && kv.second.part_count == 0u) {
+                shard_sources.push_back(kv);
+            }
+        }
+    }
+    for (const auto& [k, src] : shard_sources) {
+        std::shared_ptr<ShardHandle> sh;
+        {
+            std::lock_guard<std::mutex> slk(shard_mu_);
+            if (static_cast<size_t>(src.shard_id) < shards_.size()) {
+                sh = shards_[static_cast<size_t>(src.shard_id)];
+            }
+        }
+        if (sh) {
+            register_horizon_cold_slice_unlocked(k, sh->path, src.abs_offset, src.byte_size, sh->file_size);
+        }
+    }
+}
+
+horizon::HorizonNvmePagePool* ExpertMemoryManager::horizon_pool() const noexcept {
+    std::lock_guard<std::mutex> hlk(horizon_mu_);
+    return horizon_pool_;
+}
+
+bool ExpertMemoryManager::horizon_cold_moe_active() const noexcept {
+    std::lock_guard<std::mutex> hlk(horizon_mu_);
+    return horizon_pool_ != nullptr && horizon_pool_->paging_enabled();
+}
+
+horizon::StorageProbeResult ExpertMemoryManager::probe_horizon_storage(const std::string& dir,
+                                                                       const horizon::StorageProbeConfig& probe_cfg) {
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+    }
+    if (!pool) {
+        horizon::StorageProbeResult empty{};
+        empty.reason = "No HorizonNvmePagePool attached";
+        return empty;
+    }
+    const std::string target_dir = !dir.empty() ? dir : cfg_.horizon_cold_dir;
+    horizon::StorageProbeResult res = pool->probe_and_gate(target_dir, probe_cfg);
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        horizon_probe_result_ = res;
+    }
+    return res;
+}
+
+bool ExpertMemoryManager::spill_cold_expert_slab(ExpertKey key,
+                                                 const void* data,
+                                                 size_t byte_size,
+                                                 uint64_t aux_tag,
+                                                 std::string* err) {
+    if (!initialized_) {
+        if (err) *err = "ExpertMemoryManager is not initialized";
+        return false;
+    }
+    if (!data || byte_size == 0u) {
+        if (err) *err = "Null or empty cold expert slab buffer";
+        return false;
+    }
+    if (byte_size > slot_size_bytes_) {
+        if (err) *err = "Cold expert slab byte_size exceeds configured slot_size_bytes";
+        return false;
+    }
+    if (cfg_.horizon_cold_dir.empty()) {
+        if (err) *err = "horizon_cold_dir is empty; configure ExpertMemoryConfig::horizon_cold_dir before spilling";
+        return false;
+    }
+
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+    }
+    if (!pool) {
+        if (err) *err = "No HorizonNvmePagePool attached or enabled";
+        return false;
+    }
+    if (!pool->paging_enabled()) {
+        if (err) *err = "HorizonNvmePagePool cold MoE streaming is disabled by storage throughput auto-gate";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(cfg_.horizon_cold_dir, ec);
+    if (ec) {
+        if (err) *err = "Failed creating horizon_cold_dir: " + cfg_.horizon_cold_dir;
+        return false;
+    }
+
+    const size_t padded_bytes = align_up_size(byte_size, kSectorAlignBytes);
+    horizon::AlignedBuffer aligned_buf(padded_bytes, kSectorAlignBytes);
+    if (aligned_buf.empty()) {
+        if (err) *err = "Failed allocating 4 KiB-aligned spill buffer";
+        return false;
+    }
+    std::memcpy(aligned_buf.data(), data, byte_size);
+    if (padded_bytes > byte_size) {
+        std::memset(aligned_buf.data() + byte_size, 0, padded_bytes - byte_size);
+    }
+
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "moe_l%04u_e%05u.hmoe", key.layer(), key.expert());
+    const std::string slab_path = (std::filesystem::path(cfg_.horizon_cold_dir) / fname).string();
+    if (!horizon::Glckv2PageStore::write_file_aligned(slab_path, aligned_buf.data(), padded_bytes, cfg_.horizon_use_direct_io, err)) {
+        return false;
+    }
+
+    register_horizon_cold_slice_unlocked(key, slab_path, 0ULL, byte_size, padded_bytes);
+
+    ExpertSliceSource src{};
+    src.byte_size       = byte_size;
+    src.aux_tag         = aux_tag;
+    src.is_horizon_cold = true;
+    return register_expert_slice(key, src, err);
+}
+
+bool ExpertMemoryManager::prefetch_cold_experts_lookahead(uint32_t next_layer,
+                                                          const uint32_t* expert_ids,
+                                                          uint32_t k) {
+    if (!initialized_ || !expert_ids || k == 0u) return false;
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    std::vector<horizon::ColdPageRequest> reqs;
+    reqs.reserve(k);
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+        if (!pool || !pool->paging_enabled()) return false;
+        for (uint32_t i = 0u; i < k; ++i) {
+            const ExpertKey ek = ExpertKey::make(next_layer, expert_ids[i]);
+            if (horizon_cold_meta_.find(ek) != horizon_cold_meta_.end()) {
+                horizon::ColdPageRequest r{};
+                r.key = horizon::ColdPageKey{horizon::kColdDomainMoeExpert, next_layer, expert_ids[i]};
+                reqs.push_back(std::move(r));
+            }
+        }
+    }
+    if (reqs.empty()) return false;
+    return pool->submit_prefetch(next_layer & 1u, std::move(reqs));
+}
+
+size_t ExpertMemoryManager::wait_cold_experts_lookahead(uint32_t layer) {
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+    }
+    if (!pool) return 0u;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<horizon::CachedColdPage> loaded = pool->wait_prefetch(layer & 1u);
+    const auto t1 = std::chrono::steady_clock::now();
+    size_t ok_count = 0u;
+    uint64_t disk_bytes = 0ULL;
+    for (const auto& p : loaded) {
+        if (p.status == horizon::Glckv2Status::Ok && p.buffer) {
+            ++ok_count;
+            if (!p.from_ram_cache) {
+                disk_bytes += static_cast<uint64_t>(p.buffer->size());
+            }
+        }
+    }
+    if (disk_bytes > 0ULL) {
+        const uint64_t dt_ns = static_cast<uint64_t>(
+            std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
+        horizon_disk_bytes_.fetch_add(disk_bytes, std::memory_order_relaxed);
+        horizon_disk_ns_.fetch_add(dt_ns, std::memory_order_relaxed);
+    }
+    return ok_count;
+}
+
+void ExpertMemoryManager::clear_horizon_ram_cache() {
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+    }
+    if (pool) {
+        pool->clear_ram_cache();
+    }
+    // Also evict any Tier 1 cached copies of Horizon-backed cold experts so cold-reload benchmarks hit NVMe cleanly.
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& e : tier1_slots_) {
+        if (!e.occupied) continue;
+        auto sit = sources_.find(e.key);
+        if (sit != sources_.end() && (sit->second.is_horizon_cold || sit->second.shard_id >= 0)) {
+            key_to_tier1_.erase(e.key);
+            e.occupied = false;
+            e.key = {};
+            e.byte_size = 0u;
+        }
+    }
+}
+
+ColdMoePoolStats ExpertMemoryManager::cold_moe_stats() const noexcept {
+    ColdMoePoolStats out{};
+    horizon::HorizonNvmePagePool* pool = nullptr;
+    double probe_mb_s = 0.0;
+    {
+        std::lock_guard<std::mutex> hlk(horizon_mu_);
+        pool = horizon_pool_;
+        probe_mb_s = horizon_probe_result_.seq_read_mb_s;
+    }
+    if (!pool) return out;
+    const horizon::HorizonPoolStats ps = pool->stats();
+    out.cold_moe_hits             = ps.cache_hits;
+    out.cold_moe_misses           = ps.cache_misses;
+    out.auto_gate_enabled         = ps.paging_enabled;
+    out.cold_moe_bytes_read       = ps.disk_bytes_read;
+    out.cold_moe_evictions        = ps.cache_evictions;
+    out.cold_moe_prefetch_batches = ps.prefetch_batches;
+    const uint64_t dbytes = horizon_disk_bytes_.load(std::memory_order_relaxed);
+    const uint64_t dns    = horizon_disk_ns_.load(std::memory_order_relaxed);
+    if (dbytes > 0ULL && dns > 0ULL) {
+        const double sec = static_cast<double>(dns) * 1e-9;
+        out.cold_moe_nvme_mb_s = (static_cast<double>(dbytes) / (1024.0 * 1024.0)) / sec;
+    } else {
+        out.cold_moe_nvme_mb_s = probe_mb_s;
+    }
+    return out;
 }
 
 void ExpertMemoryManager::reset_telemetry() noexcept {

@@ -856,6 +856,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ds41_loader.cpp" AND
         target_link_libraries(test_ds41_runtime PRIVATE strix_ds41)
         add_test(NAME test_ds41_runtime COMMAND test_ds41_runtime)
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_horizon_moe_streaming.cpp")
+        enable_testing()
+        add_executable(test_horizon_moe_streaming tests/test_horizon_moe_streaming.cpp)
+        target_compile_options(test_horizon_moe_streaming PRIVATE ${STRIX_CXX_FLAGS})
+        if(MSVC AND OpenMP_CXX_FOUND)
+            target_compile_options(test_horizon_moe_streaming PRIVATE /openmp:llvm)
+        endif()
+        target_link_libraries(test_horizon_moe_streaming PRIVATE strix_ds41)
+        add_test(NAME test_horizon_moe_streaming COMMAND test_horizon_moe_streaming)
+    endif()
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_horizon_kv.cpp")

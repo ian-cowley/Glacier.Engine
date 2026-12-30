@@ -4323,10 +4323,11 @@ void ds41_htq2_soa_moe_groups_cpu(const Ds41ExpertLayer& layer,
     if ((dim % 64u) != 0u || (inter_dim % 64u) != 0u) {
         std::vector<float> mid(static_cast<size_t>(pairs) * inter_dim, 0.0f);
         std::vector<float> mid_rot(static_cast<size_t>(pairs) * inter_dim, 0.0f);
+        std::vector<uint8_t> cold_scratch;
         for (uint32_t gi = 0; gi < ng; ++gi) {
             const StrixExpertGroup& grp = groups[gi];
             if (layer.is_htq1_expert(grp.expert_id)) continue;
-            const uint8_t* ep = layer.get_expert_ptr(grp.expert_id);
+            const uint8_t* ep = layer.get_expert_ptr(grp.expert_id, cold_scratch);
             if (!ep) continue;
             const uint32_t cnt = grp.count;
             const float* x_ptrs[kMaxGroupTokens]{};
@@ -4352,6 +4353,7 @@ void ds41_htq2_soa_moe_groups_cpu(const Ds41ExpertLayer& layer,
     const uint32_t max_quad_cnt = use_vnni ? 4u : 1u;
 
     thread_local std::vector<const uint8_t*> tl_ep;
+    thread_local std::vector<std::vector<uint8_t>> tl_cold_bufs;
     thread_local std::vector<uint8_t> tl_is_q1;
     thread_local std::vector<int8_t> tl_xq;
     thread_local std::vector<float> tl_xsc;
@@ -4360,9 +4362,10 @@ void ds41_htq2_soa_moe_groups_cpu(const Ds41ExpertLayer& layer,
     thread_local std::vector<float> tl_msc;
     thread_local std::vector<float> tl_mcorr;
     tl_ep.resize(ng);
+    if (tl_cold_bufs.size() < ng) tl_cold_bufs.resize(ng);
     tl_is_q1.resize(ng);
     for (uint32_t gi = 0u; gi < ng; ++gi) {
-        tl_ep[gi] = layer.get_expert_ptr(groups[gi].expert_id);
+        tl_ep[gi] = layer.get_expert_ptr(groups[gi].expert_id, tl_cold_bufs[gi]);
         tl_is_q1[gi] = layer.is_htq1_expert(groups[gi].expert_id) ? 1u : 0u;
     }
     tl_xq.resize(static_cast<size_t>(B) * dim);

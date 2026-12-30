@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/horizon_kv.h"
 #include "strix/htq2_format.h"
 
 #include <array>
@@ -155,6 +156,30 @@ public:
     // Returns direct pointer inside hot or cold mmap (zero syscalls, zero allocations).
     const uint8_t* get_expert_ptr(uint32_t eid) const noexcept;
     const uint8_t* get_expert_ptr(uint32_t eid, std::vector<uint8_t>& cold_scratch) const;
+
+    // Pillar 2.20: Attach a shared HorizonNvmePagePool(kColdDomainMoeExpert) for cold STRIXE2/STRIXE3
+    // slab streaming (4K-aligned direct/async NVMe I/O + pinned Host RAM LRU + double-buffered lookahead).
+    // When `unmap_cold_mmap` is true, releases any cold mmap so cold experts use 0 bytes of mmap RSS.
+    bool attach_horizon_cold_pool(horizon::HorizonNvmePagePool* pool,
+                                  const std::string& cold_path,
+                                  bool unmap_cold_mmap = true,
+                                  std::string* err = nullptr);
+    void detach_horizon_cold_pool() noexcept;
+    bool has_horizon_cold_pool() const noexcept;
+    bool has_cold_mmap() const noexcept;
+
+    // Double-buffered async lookahead prefetch for cold experts on this layer (slot_id = 0 or 1).
+    bool prefetch_cold_experts_async(uint32_t slot_id, const uint32_t* expert_ids, uint32_t count) const;
+    size_t wait_cold_experts_async(uint32_t slot_id) const;
+
+    struct ColdStreamStats {
+        uint64_t cold_moe_hits       = 0;
+        uint64_t cold_moe_misses     = 0;
+        double   cold_moe_nvme_mb_s  = 0.0;
+        bool     auto_gate_enabled   = false;
+        uint64_t cold_moe_bytes_read = 0;
+    };
+    ColdStreamStats cold_stream_stats() const noexcept;
 
     void advise_prefault_hot() const;
     void advise_prefault_cold() const;
