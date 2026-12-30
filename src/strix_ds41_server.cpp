@@ -939,7 +939,15 @@ int main(int argc, char** argv) {
         out_pre_mix.assign(static_cast<size_t>(B) * cfg.hc_mult, 0.0f);
         for (uint32_t b = 0; b < B; ++b) out_pre_mix[static_cast<size_t>(b) * cfg.hc_mult] = 1.0f;
 
-        for (auto& r : runners) {
+        std::vector<std::vector<uint32_t>> prev_cold_experts(runners.size());
+        for (size_t ri = 0; ri < runners.size(); ++ri) {
+            auto& r = runners[ri];
+            if (horizon_streamer && ri + 1u < runners.size() && !prev_cold_experts[ri + 1u].empty()) {
+                (void)horizon_streamer->prefetch_layer_lookahead(
+                    runners[ri + 1u]->weights().layer_id,
+                    prev_cold_experts[ri + 1u].data(),
+                    static_cast<uint32_t>(prev_cold_experts[ri + 1u].size()));
+            }
             if (has_engram && r->weights().layer_id == engram_layer_id) {
                 if (use_async_engram) {
                     const bool lookup_ok = engram_worker.wait();
@@ -962,8 +970,20 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!r->forward(out_x.data(), B, start_pos, nullptr, &out_err, out_pre_mix.data(), &shared_attn)) {
+            strix::ds41::Ds41StepStats step_st;
+            if (!r->forward(out_x.data(), B, start_pos, horizon_streamer ? &step_st : nullptr, &out_err, out_pre_mix.data(), &shared_attn)) {
                 return false;
+            }
+            if (horizon_streamer && r->weights().expert_layer) {
+                auto& pc = prev_cold_experts[ri];
+                pc.clear();
+                for (uint32_t eid : step_st.selected_experts) {
+                    if (r->weights().expert_layer->cold_slot(eid) >= 0 &&
+                        r->weights().expert_layer->hot_slot(eid) < 0 &&
+                        std::find(pc.begin(), pc.end(), eid) == pc.end()) {
+                        pc.push_back(eid);
+                    }
+                }
             }
         }
 

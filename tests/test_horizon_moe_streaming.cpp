@@ -589,6 +589,19 @@ void test_ds41_horizon_attach_unmaps_cold_mmap(const fs::path& tmp_root) {
     const uint8_t* hkv_ptr = layer.get_expert_ptr(2u, hkv_scratch);
     CHECK(hkv_ptr != nullptr);
     CHECK(std::memcmp(ref_bytes.data(), hkv_ptr, stride) == 0);
+
+    // Verify async lookahead prefetch populates Host RAM LRU so subsequent read is a RAM hit.
+    streamer->clear_ram_cache();
+    const uint32_t prefetch_ids[1] = {3u};
+    const auto before = layer.cold_stream_stats();
+    CHECK(streamer->prefetch_layer_lookahead(0u, prefetch_ids, 1u));
+    CHECK(streamer->wait_layer_lookahead(0u) == 1u);
+    std::vector<uint8_t> ref3_scratch, hkv3_scratch;
+    const uint8_t* hkv3_ptr = layer.get_expert_ptr(3u, hkv3_scratch);
+    CHECK(hkv3_ptr != nullptr);
+    const auto after = layer.cold_stream_stats();
+    CHECK(after.cold_moe_hits > before.cold_moe_hits);
+    CHECK(std::memcmp(cold_blobs.data() + stride, hkv3_ptr, stride) == 0);
 }
 
 } // namespace
