@@ -1955,6 +1955,113 @@ float HorizonBoundingBoxIndex::score_single_box_rope(const float* q_mid_rot,
         }
         return acc;
     }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    if (cfg_.rope_layout == RopeLayout::HalfSplit) {
+        const float* cd_ptr   = is_superblock ? cos_sb_.data()       : cos_blk_.data();
+        const float* sd_ptr   = is_superblock ? sin_sb_.data()       : sin_blk_.data();
+        const float* fmsk_ptr = is_superblock ? full_mask_sb_.data() : full_mask_blk_.data();
+        float32x4_t vsum = vdupq_n_f32(0.0f);
+        uint32_t p = 0u;
+        for (; p + 4u <= rp; p += 4u) {
+            const float32x4_t r    = vld1q_f32(q_pair_norm + p);
+            const uint32x4_t  fmsk = vreinterpretq_u32_f32(vld1q_f32(fmsk_ptr + p));
+            const uint64x2_t  m64  = vreinterpretq_u64_u32(fmsk);
+            const uint64_t    andm = vgetq_lane_u64(m64, 0) & vgetq_lane_u64(m64, 1);
+            if (andm == ~0ull) {
+                const float32x4_t rho = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_rho_fp16 + p)));
+                vsum = vmlaq_f32(vsum, r, rho);
+                continue;
+            }
+            const float32x4_t u   = vld1q_f32(q_mid_rot + p);
+            const float32x4_t v   = vld1q_f32(q_mid_rot + rp + p);
+            const float32x4_t c_d = vld1q_f32(cd_ptr + p);
+            const float32x4_t s_d = vld1q_f32(sd_ptr + p);
+
+            const float32x4_t a_min = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_min_fp16 + p)));
+            const float32x4_t a_max = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_max_fp16 + p)));
+            const float32x4_t b_min = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_min_fp16 + rp + p)));
+            const float32x4_t b_max = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_max_fp16 + rp + p)));
+
+            const float32x4_t uc = vmulq_f32(u, c_d);
+            const float32x4_t vs = vmulq_f32(v, s_d);
+            const float32x4_t us = vmulq_f32(u, s_d);
+            const float32x4_t vc = vmulq_f32(v, c_d);
+
+            const float32x4_t u_plus  = vsubq_f32(uc, vs);
+            const float32x4_t u_minus = vaddq_f32(uc, vs);
+            const float32x4_t v_plus  = vaddq_f32(us, vc);
+            const float32x4_t v_minus = vsubq_f32(vc, us);
+
+            const float32x4_t rc    = vmulq_f32(r, c_d);
+            const float32x4_t neg_r = vnegq_f32(r);
+            const float32x4_t neg_u = vnegq_f32(u);
+            const float32x4_t neg_v = vnegq_f32(v);
+
+            const float32x4_t u_max = vbslq_f32(vcgeq_f32(u,     rc), r,     vmaxq_f32(u_plus, u_minus));
+            const float32x4_t u_min = vbslq_f32(vcgeq_f32(neg_u, rc), neg_r, vminq_f32(u_plus, u_minus));
+            const float32x4_t v_max = vbslq_f32(vcgeq_f32(v,     rc), r,     vmaxq_f32(v_plus, v_minus));
+            const float32x4_t v_min = vbslq_f32(vcgeq_f32(neg_v, rc), neg_r, vminq_f32(v_plus, v_minus));
+
+            const float32x4_t du = vmaxq_f32(
+                vmaxq_f32(vmulq_f32(u_min, a_min), vmulq_f32(u_min, a_max)),
+                vmaxq_f32(vmulq_f32(u_max, a_min), vmulq_f32(u_max, a_max)));
+            const float32x4_t dv = vmaxq_f32(
+                vmaxq_f32(vmulq_f32(v_min, b_min), vmulq_f32(v_min, b_max)),
+                vmaxq_f32(vmulq_f32(v_max, b_min), vmulq_f32(v_max, b_max)));
+
+            const float32x4_t env_c = vaddq_f32(du, dv);
+            const uint64_t orm = vgetq_lane_u64(m64, 0) | vgetq_lane_u64(m64, 1);
+            if (orm == 0ull) {
+                vsum = vaddq_f32(vsum, env_c);
+            } else {
+                const float32x4_t rho = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_rho_fp16 + p)));
+                vsum = vaddq_f32(vsum, vbslq_f32(fmsk, vmulq_f32(r, rho), env_c));
+            }
+        }
+#  if defined(__aarch64__)
+        acc += vaddvq_f32(vsum);
+#  else
+        float tmp4[4];
+        vst1q_f32(tmp4, vsum);
+        acc += tmp4[0] + tmp4[1] + tmp4[2] + tmp4[3];
+#  endif
+        for (; p < rp; ++p) {
+            const auto& pt = trig_[p];
+            const bool full = is_superblock ? pt.sb_full : pt.blk_full;
+            if (full) {
+                acc += q_pair_norm[p] * fp16_to_f32(k_rho_fp16[p]);
+            } else {
+                const float u = q_mid_rot[p];
+                const float v = q_mid_rot[rp + p];
+                const float r = q_pair_norm[p];
+                const float c_d = is_superblock ? pt.cos_sb : pt.cos_blk;
+                const float s_d = is_superblock ? pt.sin_sb : pt.sin_blk;
+                const float u_p = u * c_d - v * s_d;
+                const float u_m = u * c_d + v * s_d;
+                const float v_p = u * s_d + v * c_d;
+                const float v_m = v * c_d - u * s_d;
+                const float rc  = r * c_d;
+                const float u_max = (u >= rc)  ?  r : std::max(u_p, u_m);
+                const float u_min = (-u >= rc) ? -r : std::min(u_p, u_m);
+                const float v_max = (v >= rc)  ?  r : std::max(v_p, v_m);
+                const float v_min = (-v >= rc) ? -r : std::min(v_p, v_m);
+                const float a0 = fp16_to_f32(k_min_fp16[p]);
+                const float a1 = fp16_to_f32(k_max_fp16[p]);
+                const float b0 = fp16_to_f32(k_min_fp16[rp + p]);
+                const float b1 = fp16_to_f32(k_max_fp16[rp + p]);
+                acc += std::max(std::max(u_min * a0, u_min * a1), std::max(u_max * a0, u_max * a1));
+                acc += std::max(std::max(v_min * b0, v_min * b1), std::max(v_max * b0, v_max * b1));
+            }
+        }
+        const uint32_t non_rot_start = rp * 2u;
+        if (non_rot_start < hd) {
+            acc += score_box_upper_bound_simd(q_mid_rot + non_rot_start,
+                                              k_min_fp16 + non_rot_start,
+                                              k_max_fp16 + non_rot_start,
+                                              hd - non_rot_start);
+        }
+        return acc;
+    }
 #endif
 
     // Portable scalar / Interleaved path
@@ -2065,6 +2172,19 @@ void HorizonBoundingBoxIndex::score_all_superblocks(const float* q_rope,
                         const __m256 s = _mm256_loadu_ps(ss + p);
                         _mm256_storeu_ps(q_cur + p,      _mm256_sub_ps(_mm256_mul_ps(u, c), _mm256_mul_ps(v, s)));
                         _mm256_storeu_ps(q_cur + rp + p, _mm256_add_ps(_mm256_mul_ps(u, s), _mm256_mul_ps(v, c)));
+                    }
+                }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+                if (cfg_.rope_layout == RopeLayout::HalfSplit) {
+                    const float* sc = step_sb_c_.data();
+                    const float* ss = step_sb_s_.data();
+                    for (; p + 4u <= rp; p += 4u) {
+                        const float32x4_t u = vld1q_f32(q_cur + p);
+                        const float32x4_t v = vld1q_f32(q_cur + rp + p);
+                        const float32x4_t c = vld1q_f32(sc + p);
+                        const float32x4_t s = vld1q_f32(ss + p);
+                        vst1q_f32(q_cur + p,      vmlsq_f32(vmulq_f32(u, c), v, s));
+                        vst1q_f32(q_cur + rp + p, vmlaq_f32(vmulq_f32(u, s), v, c));
                     }
                 }
 #endif
