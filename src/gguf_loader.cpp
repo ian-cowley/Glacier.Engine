@@ -954,6 +954,13 @@ std::vector<int32_t> GgufArchive::get_i32_arr(const std::string& key) const {
     return {};
 }
 
+std::vector<float> GgufArchive::get_f32_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return {};
+    if (auto* v = std::get_if<std::vector<float>>(&it->second)) return *v;
+    return {};
+}
+
 std::vector<bool> GgufArchive::get_bool_arr(const std::string& key) const {
     auto it = kv_.find(key);
     if (it == kv_.end()) return {};

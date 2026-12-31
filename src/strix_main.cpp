@@ -1,6 +1,10 @@
+#include "dory2_runner.h"
 #include "engine_internal.h"
+#include "strix/dense_gqa_model.h"
 #include "strix/gemma4_model.h"
 #include "strix/gemma4_multimodal.h"
+#include "strix/muse_glimmer_vision.h"
+#include "strix/server_grammar_horizon.h"
 
 #include <algorithm>
 #include <chrono>
@@ -153,7 +157,10 @@ void print_usage(const char* prog) {
         "  --gmoe-profile <path>  Optional .gmoe.profile hot-expert warmup profile path\n"
         "  --strixe2-dir <dir>    Directory with layer_XX_cold.strixe 2.25 bpw HTQ2 cold experts\n"
         "  --flatquant-factors <p> Optional FlatQuant Kronecker P_L/P_R .safetensors override\n"
-        "  --mmproj <path>        Optional Gemma 4 multimodal projector (vision/audio) GGUF\n"
+        "  --mmproj <path>        Optional Gemma 4 / Muse-Glimmer-1.5 multimodal projector GGUF\n"
+        "  --dory-loops <1..4>    Dory 2.0 Elastic Latent Recurrence loop count (alias: --num-loops)\n"
+        "  --override-kv <spec>   GGUF KV override (e.g. dory2.num_loops=int:2)\n"
+        "  --dory2-kv-mode <m>    Dory 2.0 KV cache mode (per_loop|last_loop)\n"
         "  --no-async-prefetch    Disable async Tier 1 -> Tier 0 DMA expert prefetch\n"
         "  --thinking <0|1>       Enable reasoning/thinking output (default: 0)\n"
         "  --max-think-tokens <N> Max reasoning tokens inside think block (0 = unlimited, <0 = auto)\n"
@@ -186,6 +193,8 @@ int main(int argc, char** argv) {
     std::string dump_logits_path;
     std::string eval_kl_path;
     std::string mmproj_path;
+    int32_t dory2_num_loops = 0;
+    int32_t dory2_kv_mode   = -1;
     bool run_bench = false;
     bool run_needle_bench = false;
     bool run_prefix_bench = false;
@@ -290,6 +299,23 @@ int main(int argc, char** argv) {
         else if (a == "--flatquant-factors")       opts.flatquant_factors_path = next_val();
         else if (a == "--eora")                    opts.eora_path = next_val();
         else if (a == "--mmproj")                  mmproj_path = next_val();
+        else if (a == "--dory-loops" || a == "--num-loops") {
+            dory2_num_loops = strix::server::clamp_dory2_loop_count(std::atoi(next_val().c_str()), 4);
+        }
+        else if (a == "--override-kv") {
+            std::string kv_spec = next_val();
+            std::string kv_err;
+            if (!strix::server::parse_dory2_kv_override(kv_spec, dory2_num_loops, dory2_kv_mode, kv_err)) {
+                std::fprintf(stderr, "[strix-bench] %s\n", kv_err.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--dory2-kv-mode") {
+            std::string dm = next_val();
+            if (dm == "per_loop") dory2_kv_mode = 0;
+            else if (dm == "last_loop") dory2_kv_mode = 1;
+            else { std::fprintf(stderr, "Invalid --dory2-kv-mode '%s'\n", dm.c_str()); return 2; }
+        }
         else if (a == "--no-async-prefetch")       opts.enable_async_prefetch = false;
         else if (a == "--verify-golden")           golden_dir = next_val();
         else if (a == "--dump-nemochonk-lab")      dump_nemochonk_lab_path = next_val();
@@ -509,6 +535,139 @@ int main(int argc, char** argv) {
                              opts.gmoe_profile_path.c_str(), perr.c_str());
             }
         }
+        return 0;
+    }
+
+    if (probed_arch == "dory2") {
+        strix::Dory2Runner dory2;
+        strix::Dory2LoadOptions dopts{};
+        dopts.device_ordinal = opts.device_ordinal;
+        dopts.max_seq_len    = opts.max_seq_len;
+        dopts.max_batch      = opts.max_batch;
+        dopts.num_loops      = dory2_num_loops;
+        dopts.kv_cache_mode  = dory2_kv_mode;
+        dopts.shader_dir     = opts.shader_dir;
+        std::string err;
+        const auto t_load0 = std::chrono::steady_clock::now();
+        if (!dory2.init(dopts, model_path, &err)) {
+            std::fprintf(stderr, "[strix-bench] Dory2 INIT FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+        std::printf("[strix-bench] Loaded %s in %.2fs | Arch=Dory2 | Backend=%s | K=%d/%d | Virtual=%d | KvMode=%s\n",
+                    model_path.c_str(), load_s, dory2.execution_backend(),
+                    dory2.config().num_loops, dory2.config().max_loops,
+                    dory2.config().n_virtual,
+                    strix::dory2_kv_cache_mode_name(dory2.config().kv_cache_mode));
+
+        const std::string ptxt = prompt_text.empty()
+            ? "What is 17 * 23? Answer concisely."
+            : prompt_text;
+        const std::string fmt = raw_prompt
+            ? ptxt
+            : ("<|im_start|>user\n" + ptxt + "<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        auto ids = dory2.tokenizer().encode(fmt, true);
+        if (ids.empty()) ids = {1, 2, 3};
+
+        strix_gen_params_t gp{};
+        gp.max_tokens  = max_tokens;
+        gp.temperature = temperature;
+        strix_metrics_t met{};
+        std::string out_txt;
+        auto cb = [](int32_t, const char* piece, void* ud) -> int {
+            static_cast<std::string*>(ud)->append(piece);
+            return 0;
+        };
+        dory2.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, &out_txt, &met);
+        std::printf("[strix-bench] Dory2 K=%d | pp=%.1f t/s (%d tok) | tg=%.1f t/s (%d tok)\n%s\n",
+                    dory2.config().num_loops, met.prefill_tok_per_sec, met.prompt_tokens,
+                    met.decode_tok_per_sec, met.generated_tokens, out_txt.c_str());
+        return 0;
+    }
+
+    if (strix::is_dense_gqa_architecture(probed_arch)) {
+        strix::DenseGqaRunner dg;
+        strix::DenseGqaLoadOptions dgopts{};
+        dgopts.device_ordinal = opts.device_ordinal;
+        dgopts.max_seq_len    = opts.max_seq_len;
+        dgopts.max_batch      = opts.max_batch;
+        dgopts.shader_dir     = opts.shader_dir;
+        dgopts.use_int8_kv    = opts.use_int8_kv;
+        dgopts.use_fp16_kv    = !opts.use_int8_kv;
+        std::string err;
+        const auto t_load0 = std::chrono::steady_clock::now();
+        if (!dg.init(dgopts, model_path, &err)) {
+            std::fprintf(stderr, "[strix-bench] DenseGqa (%s) INIT FAILED: %s\n", probed_arch.c_str(), err.c_str());
+            return 1;
+        }
+        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+        std::printf("[strix-bench] Loaded %s in %.2fs | Arch=%s | Backend=%s | Ctx=%d\n",
+                    model_path.c_str(), load_s, probed_arch.c_str(), dg.execution_backend(), dg.config().max_seq_len);
+
+        std::vector<float> img_embeds;
+        int32_t img_tokens = 0;
+        if (!mmproj_path.empty()) {
+            strix::MuseGlimmerVisionTower vt;
+            std::string mm_err;
+            const auto t_mm0 = std::chrono::steady_clock::now();
+            if (!vt.init(mmproj_path, &mm_err)) {
+                std::fprintf(stderr, "[strix-bench] Muse-Glimmer mmproj INIT FAILED: %s\n", mm_err.c_str());
+                return 1;
+            }
+            const double mm_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mm0).count();
+            std::printf("[strix-bench] Loaded Muse-Glimmer Vision mmproj %s (%s) in %.2fs | layers=%d hidden=%d merge=%d out=%d temporal=%s\n",
+                        mmproj_path.c_str(), vt.projector_type().c_str(), mm_load_s,
+                        vt.num_layers(), vt.hidden_dim(), vt.spatial_merge_size(), vt.out_dim(),
+                        vt.has_temporal_patch1() ? "pt2" : "pt1");
+            // Encode compact 28x28 RGB smoke pattern (2x2 patches -> 1 visual soft token)
+            const int32_t sw = vt.patch_size() * vt.spatial_merge_size();
+            const int32_t sh = sw;
+            std::vector<float> rgb(static_cast<size_t>(sw * sh * 3), 0.25f);
+            for (int32_t y = 0; y < sh; ++y) {
+                for (int32_t x = 0; x < sw; ++x) {
+                    const size_t idx = static_cast<size_t>(y * sw + x) * 3u;
+                    rgb[idx + 0] = static_cast<float>(x) / static_cast<float>(std::max(1, sw - 1));
+                    rgb[idx + 1] = static_cast<float>(y) / static_cast<float>(std::max(1, sh - 1));
+                    rgb[idx + 2] = 0.5f;
+                }
+            }
+            int32_t gh = 0, gw = 0;
+            const auto t_enc0 = std::chrono::steady_clock::now();
+            if (!vt.encode_rgb(rgb.data(), sw, sh, img_embeds, &gh, &gw, 2, &mm_err)) {
+                std::fprintf(stderr, "[strix-bench] Muse-Glimmer vision encode FAILED: %s\n", mm_err.c_str());
+                return 1;
+            }
+            const double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+            img_tokens = static_cast<int32_t>(img_embeds.size() / static_cast<size_t>(vt.out_dim()));
+            std::printf("[strix-bench] Muse-Glimmer Vision encode %dx%d (grid=%dx%d) -> %d soft token(s) x %d in %.1f ms\n",
+                        sw, sh, gh, gw, img_tokens, vt.out_dim(), enc_ms);
+        }
+
+        const std::string ptxt = prompt_text.empty() ? "Describe the image briefly." : prompt_text;
+        auto ids = dg.tokenizer().encode(ptxt, true);
+        if (ids.empty()) ids = {1, 2, 3};
+        strix_gen_params_t gp{};
+        gp.max_tokens  = max_tokens;
+        gp.temperature = temperature;
+        strix_metrics_t met{};
+        std::string out_txt;
+        auto cb = [](int32_t, const char* piece, void* ud) -> int {
+            static_cast<std::string*>(ud)->append(piece);
+            return 0;
+        };
+        if (img_tokens > 0) {
+            dg.reset();
+            if (!dg.encode_image_tokens(img_embeds.data(), img_tokens, 0, &err)) {
+                std::fprintf(stderr, "[strix-bench] encode_image_tokens FAILED: %s\n", err.c_str());
+                return 1;
+            }
+            dg.generate_continuation(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, &out_txt, &met);
+        } else {
+            dg.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, &out_txt, &met);
+        }
+        std::printf("[strix-bench] DenseGqa (%s) | pp=%.1f t/s (%d tok) | tg=%.1f t/s (%d tok)\n%s\n",
+                    probed_arch.c_str(), met.prefill_tok_per_sec, met.prompt_tokens,
+                    met.decode_tok_per_sec, met.generated_tokens, out_txt.c_str());
         return 0;
     }
 

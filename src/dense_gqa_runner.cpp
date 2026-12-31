@@ -1415,8 +1415,9 @@ bool DenseGqaRunner::forward_tokens_cpu(const int32_t* tokens,
                                         const DraftTree* tree,
                                         float* out_logits,
                                         bool compute_logits,
-                                        bool is_verify) {
-    if (!tokens || n_tokens <= 0) return false;
+                                        bool is_verify,
+                                        const float* custom_embeds) {
+    if ((!tokens && !custom_embeds) || n_tokens <= 0) return false;
     const auto& cfg = weights_.cfg;
     const int32_t B = n_tokens;
     const int32_t D = cfg.d_model;
@@ -1448,16 +1449,26 @@ bool DenseGqaRunner::forward_tokens_cpu(const int32_t* tokens,
         for (int32_t b = 0; b < B; ++b) positions[static_cast<size_t>(b)] = start_pos + b;
     }
 
-    // 1. Token embeddings (+ parameter-free RMSNorm for muse-glimmer)
-    const size_t emb_row_bytes = ggml_row_bytes(weights_.tok_embd.type, static_cast<uint64_t>(D));
-    for (int32_t b = 0; b < B; ++b) {
-        const int32_t tid = std::clamp<int32_t>(tokens[b], 0, cfg.vocab_size - 1);
-        float* dst = cpu_x_.data() + static_cast<size_t>(b) * D;
-        dequant_row_f32(weights_.tok_embd.type,
-                        weights_.tok_embd.host_ptr + static_cast<size_t>(tid) * emb_row_bytes,
-                        D, dst);
+    // 1. Token embeddings (or custom multimodal soft-token embeddings) + parameter-free RMSNorm for muse-glimmer
+    if (custom_embeds) {
+        std::memcpy(cpu_x_.data(), custom_embeds, static_cast<size_t>(B) * static_cast<size_t>(D) * sizeof(float));
         if (cfg.embd_rms_norm) {
-            cpu_rmsnorm(dst, nullptr, dst, D, cfg.rms_eps, false);
+            for (int32_t b = 0; b < B; ++b) {
+                float* dst = cpu_x_.data() + static_cast<size_t>(b) * D;
+                cpu_rmsnorm(dst, nullptr, dst, D, cfg.rms_eps, false);
+            }
+        }
+    } else {
+        const size_t emb_row_bytes = ggml_row_bytes(weights_.tok_embd.type, static_cast<uint64_t>(D));
+        for (int32_t b = 0; b < B; ++b) {
+            const int32_t tid = std::clamp<int32_t>(tokens[b], 0, cfg.vocab_size - 1);
+            float* dst = cpu_x_.data() + static_cast<size_t>(b) * D;
+            dequant_row_f32(weights_.tok_embd.type,
+                            weights_.tok_embd.host_ptr + static_cast<size_t>(tid) * emb_row_bytes,
+                            D, dst);
+            if (cfg.embd_rms_norm) {
+                cpu_rmsnorm(dst, nullptr, dst, D, cfg.rms_eps, false);
+            }
         }
     }
 
@@ -1957,12 +1968,13 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
                                            const DraftTree* tree,
                                            float* out_logits,
                                            bool compute_logits,
-                                           bool is_verify) {
+                                           bool is_verify,
+                                           const float* custom_embeds) {
 #if !STRIX_HAS_VULKAN
-    (void)tokens; (void)n_tokens; (void)start_pos; (void)tree; (void)out_logits; (void)compute_logits; (void)is_verify;
+    (void)tokens; (void)n_tokens; (void)start_pos; (void)tree; (void)out_logits; (void)compute_logits; (void)is_verify; (void)custom_embeds;
     return false;
 #else
-    if (!vk_ || !tokens || n_tokens <= 0 || vk_->rt.is_device_lost()) return false;
+    if (!vk_ || (!tokens && !custom_embeds) || n_tokens <= 0 || vk_->rt.is_device_lost()) return false;
     const auto& cfg = weights_.cfg;
     const uint32_t B   = static_cast<uint32_t>(n_tokens);
     const uint32_t D   = static_cast<uint32_t>(cfg.d_model);
@@ -1975,15 +1987,19 @@ bool DenseGqaRunner::forward_tokens_vulkan(const int32_t* tokens,
     const uint32_t rd  = static_cast<uint32_t>(cfg.rope_dim);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
-    // 1. Extract token embeddings on CPU into host-visible staging buffer
+    // 1. Extract token embeddings (or copy custom multimodal embeddings) into host-visible staging buffer
     float* emb_dst = static_cast<float*>(vk_->x_host.host_ptr);
-    const size_t emb_rb = ggml_row_bytes(weights_.tok_embd.type, D);
-    for (uint32_t b = 0; b < B; ++b) {
-        const int32_t tid = std::clamp<int32_t>(tokens[b], 0, cfg.vocab_size - 1);
-        dequant_row_f32(weights_.tok_embd.type,
-                        weights_.tok_embd.host_ptr + static_cast<size_t>(tid) * emb_rb,
-                        static_cast<int32_t>(D),
-                        emb_dst + static_cast<size_t>(b) * D);
+    if (custom_embeds) {
+        std::memcpy(emb_dst, custom_embeds, static_cast<size_t>(B) * static_cast<size_t>(D) * sizeof(float));
+    } else {
+        const size_t emb_rb = ggml_row_bytes(weights_.tok_embd.type, D);
+        for (uint32_t b = 0; b < B; ++b) {
+            const int32_t tid = std::clamp<int32_t>(tokens[b], 0, cfg.vocab_size - 1);
+            dequant_row_f32(weights_.tok_embd.type,
+                            weights_.tok_embd.host_ptr + static_cast<size_t>(tid) * emb_rb,
+                            static_cast<int32_t>(D),
+                            emb_dst + static_cast<size_t>(b) * D);
+        }
     }
 
     if (is_verify && tree) {
@@ -2778,6 +2794,160 @@ bool DenseGqaRunner::prefill(const int32_t* tokens,
         done += nb;
     }
     return true;
+}
+
+bool DenseGqaRunner::encode_image_tokens(const float* embeds,
+                                         int32_t n_tokens,
+                                         int32_t start_pos,
+                                         std::string* err) {
+    if (!initialized_ || !embeds || n_tokens <= 0) {
+        if (err) *err = "DenseGqaRunner::encode_image_tokens invalid arguments or uninitialized runner";
+        return false;
+    }
+    const auto& cfg = weights_.cfg;
+    if (start_pos < 0 || start_pos + n_tokens > cfg.max_seq_len) {
+        if (err) *err = "Multimodal soft tokens exceed DenseGqa max_seq_len";
+        return false;
+    }
+
+#if STRIX_HAS_METAL
+    if (mtl_active_ && mtl_) {
+        const bool ok = mtl_->prefill_embeds(embeds, n_tokens, start_pos, nullptr, false);
+        if (ok && (start_pos + n_tokens) > cur_pos_) cur_pos_ = start_pos + n_tokens;
+        if (!ok && err) *err = "Metal DenseGqa prefill_embeds failed";
+        return ok;
+    }
+#endif
+
+    const int32_t chunk_max = std::max<int32_t>(1, cfg.max_batch);
+    const size_t D = static_cast<size_t>(cfg.d_model);
+    int32_t done = 0;
+    while (done < n_tokens) {
+        const int32_t nb = std::min<int32_t>(chunk_max, n_tokens - done);
+        const float* chunk_ptr = embeds + static_cast<size_t>(done) * D;
+        const bool ok = vk_active_
+            ? forward_tokens_vulkan(nullptr, nb, start_pos + done, nullptr, nullptr, false, false, chunk_ptr)
+            : forward_tokens_cpu(nullptr, nb, start_pos + done, nullptr, nullptr, false, false, chunk_ptr);
+        if (!ok) {
+            if (err) *err = "DenseGqa multimodal soft-token prefill failed";
+            return false;
+        }
+        done += nb;
+    }
+    return true;
+}
+
+int32_t DenseGqaRunner::generate_continuation(const int32_t* prompt_tokens,
+                                              int32_t n_prompt,
+                                              const strix_gen_params_t& gen_params,
+                                              strix_token_cb_t callback,
+                                              void* user_data,
+                                              strix_metrics_t* out_metrics,
+                                              const LogprobConfig* lp_cfg,
+                                              TokenLogprobCallback lp_cb,
+                                              void* lp_ud) {
+    if (!initialized_ || !prompt_tokens || n_prompt <= 0) return -1;
+    const auto& cfg = weights_.cfg;
+    const int32_t start_pos = cur_pos_;
+    if (start_pos < 0 || start_pos + n_prompt >= cfg.max_seq_len) return -1;
+
+    using Clock = std::chrono::steady_clock;
+    const auto t_prefill_start = Clock::now();
+
+    last_spec_rounds_   = 0;
+    last_spec_drafted_  = 0;
+    last_spec_accepted_ = 0;
+
+    const bool has_grammar = (grammar_ != nullptr);
+    grammar_state_ = has_grammar ? grammar_->initial_state() : GrammarConstraint::kInvalidState;
+    if (drafter_) drafter_->set_grammar(grammar_, grammar_state_);
+
+    const bool want_lp = (lp_cfg && lp_cfg->enabled && lp_cb != nullptr);
+    const bool need_prefill_logits = want_lp || has_grammar || (gen_params.temperature > 0.0f);
+    std::vector<float> step_logits;
+    if (need_prefill_logits || !vk_active_) {
+        step_logits.resize(static_cast<size_t>(cfg.vocab_size));
+    }
+
+    if (!prefill(prompt_tokens, n_prompt, start_pos,
+                 step_logits.empty() ? nullptr : step_logits.data(), true)) {
+        return -1;
+    }
+
+    const auto t_prefill_end = Clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+
+    uint64_t rng = (gen_params.seed != 0ULL) ? gen_params.seed : 42ULL;
+    const int32_t max_new = std::max<int32_t>(0, gen_params.max_tokens);
+    int32_t generated = 0;
+
+    auto emit_token = [&](int32_t tok, const float* logits_for_tok) -> bool {
+        if (tokenizer_.is_stop_token(tok)) return false;
+        if (want_lp && logits_for_tok) {
+            TokenLogprobRecord rec{};
+            if (compute_token_logprobs(logits_for_tok, cfg.vocab_size, tok, lp_cfg->top_logprobs, &rec)) {
+                lp_cb(rec, lp_ud);
+            }
+        }
+        ++generated;
+        if (callback) {
+            const std::string piece = tokenizer_.decode_token(tok, false);
+            if (callback(tok, piece.c_str(), user_data) != 0) return false;
+        }
+        return true;
+    };
+
+    const auto t_decode_start = Clock::now();
+    const bool need_decode_logits = want_lp || has_grammar || (gen_params.temperature > 0.0f);
+
+    if (max_new > 0) {
+        if (has_grammar && !step_logits.empty() && grammar_state_ != GrammarConstraint::kInvalidState) {
+            (void)grammar_->apply_mask_f32(grammar_state_, step_logits.data(), cfg.vocab_size);
+        }
+        int32_t next_tok = (gen_params.temperature <= 0.0f && vk_active_ && step_logits.empty() && !has_grammar)
+            ? verify_argmax_[0]
+            : sample_token_from_logits(step_logits.data(), cfg.vocab_size, gen_params, &rng);
+        if (has_grammar && grammar_state_ != GrammarConstraint::kInvalidState) {
+            const uint64_t ns = grammar_->advance(grammar_state_, next_tok);
+            if (ns != GrammarConstraint::kInvalidState) grammar_state_ = ns;
+        }
+
+        bool keep_going = emit_token(next_tok, step_logits.empty() ? nullptr : step_logits.data());
+        int32_t pos = start_pos + n_prompt;
+        int32_t cur_tok = next_tok;
+
+        while (keep_going && generated < max_new && pos < cfg.max_seq_len) {
+            float* lg_ptr = (need_decode_logits && !step_logits.empty()) ? step_logits.data() : nullptr;
+            const int32_t greedy_t = forward_single(cur_tok, pos, lg_ptr, true);
+            if (greedy_t < 0) return -1;
+            ++pos;
+            if (has_grammar && lg_ptr && grammar_state_ != GrammarConstraint::kInvalidState) {
+                (void)grammar_->apply_mask_f32(grammar_state_, lg_ptr, cfg.vocab_size);
+            }
+            cur_tok = (gen_params.temperature <= 0.0f && !has_grammar)
+                ? greedy_t
+                : sample_token_from_logits(lg_ptr, cfg.vocab_size, gen_params, &rng);
+            if (has_grammar && grammar_state_ != GrammarConstraint::kInvalidState) {
+                const uint64_t ns = grammar_->advance(grammar_state_, cur_tok);
+                if (ns != GrammarConstraint::kInvalidState) grammar_state_ = ns;
+            }
+            keep_going = emit_token(cur_tok, lg_ptr);
+        }
+    }
+
+    const auto t_decode_end = Clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
+
+    if (out_metrics) {
+        out_metrics->prompt_tokens       = start_pos + n_prompt;
+        out_metrics->generated_tokens    = generated;
+        out_metrics->prefill_ms          = prefill_ms;
+        out_metrics->decode_ms           = decode_ms;
+        out_metrics->prefill_tok_per_sec = (prefill_ms > 0.0) ? (static_cast<double>(n_prompt) * 1000.0 / prefill_ms) : 0.0;
+        out_metrics->decode_tok_per_sec  = (decode_ms > 0.0 && generated > 1)
+            ? (static_cast<double>(generated - 1) * 1000.0 / decode_ms) : 0.0;
+    }
+    return generated;
 }
 
 int32_t DenseGqaRunner::forward_single(int32_t token_id,

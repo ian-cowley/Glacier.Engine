@@ -437,7 +437,20 @@ int run_unit_tests() {
 
     // Distinct K values must produce distinct representations (loop conditioning & recurrence active)
     CHECK(max_abs_diff(logits_by_k[1], logits_by_k[4]) > 1e-3f, "K=1 and K=4 must differ");
-    std::printf("[PASS] K=1..4 recurrence & prefill/single-step equivalence\n");
+
+    // Bounds clamping: out-of-range K (> max_loops) must clamp cleanly to max_loops (4)
+    {
+        CHECK(strix::Dory2Config::clamp_num_loops(0, 4) == 1, "clamp(0, 4) == 1");
+        CHECK(strix::Dory2Config::clamp_num_loops(-7, 4) == 1, "clamp(-7, 4) == 1");
+        CHECK(strix::Dory2Config::clamp_num_loops(9, 4) == 4, "clamp(9, 4) == 4");
+        CHECK(cpu_runner.set_num_loops(99, 0, &err), "set_num_loops(99) should clamp to max_loops=4");
+        CHECK(cpu_runner.config().num_loops == 4, "set_num_loops(99) clamped num_loops == 4");
+        std::vector<float> clamped_logits(static_cast<size_t>(spec.vocab_size));
+        CHECK(cpu_runner.prefill(prompt.data(), static_cast<int32_t>(prompt.size()), 0, clamped_logits.data(), true),
+              "clamped K=4 prefill failed");
+        CHECK(max_abs_diff(logits_by_k[4], clamped_logits) < 1e-6f, "clamped K=99 must match K=4");
+    }
+    std::printf("[PASS] K=1..4 recurrence, bounds clamping, & prefill/single-step equivalence\n");
 
     // 3. per_loop vs last_loop KV cache semantics
     {

@@ -640,6 +640,96 @@ void test_horizon_kv_server_manager_and_admin_endpoints() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void test_dory2_loop_controls_and_kv_override() {
+    std::printf("[test] 6. Dory 2.0 loop_count HTTP controls, bounds clamping, --override-kv & RAII restore...\n");
+
+    // 6a. --override-kv parsing
+    {
+        int32_t k = 0;
+        int32_t kv = -1;
+        std::string err;
+        TEST_ASSERT(strix::server::parse_dory2_kv_override("dory2.num_loops=int:2", k, kv, err) && k == 2,
+                    "dory2.num_loops=int:2 must parse to K=2");
+        TEST_ASSERT(strix::server::parse_dory2_kv_override("dory2.num_loops=int:99", k, kv, err) && k == 4,
+                    "dory2.num_loops=int:99 must clamp to K=4");
+        TEST_ASSERT(strix::server::parse_dory2_kv_override("dory2.num_loops=int:0", k, kv, err) && k == 1,
+                    "dory2.num_loops=int:0 must clamp to K=1");
+        TEST_ASSERT(strix::server::parse_dory2_kv_override("dory2.recurrent_kv_cache_mode=str:last_loop", k, kv, err) && kv == 1,
+                    "recurrent_kv_cache_mode=str:last_loop must parse to 1");
+        TEST_ASSERT(!strix::server::parse_dory2_kv_override("dory2.num_loops=str:abc", k, kv, err),
+                    "non-int type for dory2.num_loops must fail");
+    }
+
+    // 6b. Per-request loop_count parsing & bounds clamping
+    {
+        strix::server::Dory2RequestControls ctrl{};
+        int status = 0;
+        std::string err_json;
+        TEST_ASSERT(strix::server::parse_dory2_request_controls(R"({"model":"dory2","loop_count":2})", 4, 4, ctrl, status, err_json),
+                    "valid loop_count=2 failed");
+        TEST_ASSERT(ctrl.has_loop_count && ctrl.effective_loop_count == 2 && !ctrl.clamped,
+                    "expected unclamped loop_count=2");
+
+        TEST_ASSERT(strix::server::parse_dory2_request_controls(R"({"model":"dory2","loop_count":10})", 4, 4, ctrl, status, err_json),
+                    "out-of-range high loop_count=10 should clamp");
+        TEST_ASSERT(ctrl.effective_loop_count == 4 && ctrl.clamped, "loop_count=10 must clamp to 4");
+
+        TEST_ASSERT(strix::server::parse_dory2_request_controls(R"({"model":"dory2","loop_count":-3})", 4, 4, ctrl, status, err_json),
+                    "out-of-range low loop_count=-3 should clamp");
+        TEST_ASSERT(ctrl.effective_loop_count == 1 && ctrl.clamped, "loop_count=-3 must clamp to 1");
+
+        TEST_ASSERT(strix::server::parse_dory2_request_controls(
+                        R"({"model":"dory2","dory2":{"num_loops":3,"kv_cache_mode":"last_loop","early_exit_tau":0.05}})",
+                        4, 4, ctrl, status, err_json),
+                    "nested dory2 object failed");
+        TEST_ASSERT(ctrl.effective_loop_count == 3 && ctrl.kv_cache_mode == 1 && ctrl.has_early_exit_tau,
+                    "nested dory2 fields mismatch");
+
+        TEST_ASSERT(!strix::server::parse_dory2_request_controls(R"({"model":"dory2","loop_count":"two"})", 4, 4, ctrl, status, err_json) && status == 400,
+                    "non-numeric loop_count must return HTTP 400");
+    }
+
+    // 6c. ScopedDory2LoopGuard RAII application & clean restore
+    {
+        struct MockDoryConfig {
+            int32_t num_loops = 4;
+            int32_t kv_cache_mode = 0;
+            float   early_exit_tau = 0.0f;
+            int32_t early_exit_min_loops = 2;
+        };
+        struct MockDoryRunner {
+            MockDoryConfig cfg{};
+            int set_calls = 0;
+            const MockDoryConfig& config() const noexcept { return cfg; }
+            bool set_num_loops(int32_t k, int32_t kv, std::string*) {
+                cfg.num_loops = k;
+                if (kv >= 0) cfg.kv_cache_mode = kv;
+                ++set_calls;
+                return true;
+            }
+            void set_early_exit(float tau, int32_t min_k) {
+                cfg.early_exit_tau = tau;
+                cfg.early_exit_min_loops = min_k;
+            }
+        } mock;
+
+        strix::server::Dory2RequestControls ctrl{};
+        ctrl.has_loop_count = true;
+        ctrl.effective_loop_count = 2;
+        ctrl.kv_cache_mode = 1;
+        ctrl.has_early_exit_tau = true;
+        ctrl.early_exit_tau = 0.08f;
+        {
+            strix::server::ScopedDory2LoopGuard<MockDoryRunner> guard(&mock, ctrl);
+            TEST_ASSERT(guard.ok(), "ScopedDory2LoopGuard failed");
+            TEST_ASSERT(mock.cfg.num_loops == 2 && mock.cfg.kv_cache_mode == 1 && mock.cfg.early_exit_tau > 0.07f,
+                        "guard did not apply per-request Dory 2.0 controls");
+        }
+        TEST_ASSERT(mock.cfg.num_loops == 4 && mock.cfg.kv_cache_mode == 0 && mock.cfg.early_exit_tau == 0.0f && mock.set_calls == 2,
+                    "ScopedDory2LoopGuard must restore server defaults on scope exit");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -649,6 +739,7 @@ int main() {
     test_http400_rejection_and_think_dormancy(vocab);
     test_raii_cleanup_and_lru_cache(vocab);
     test_horizon_kv_server_manager_and_admin_endpoints();
+    test_dory2_loop_controls_and_kv_override();
     std::printf("[PASS] test_strix_server_grammar_horizon all checks passed!\n");
     return 0;
 }

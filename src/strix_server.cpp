@@ -4,6 +4,7 @@
 #include "strix/dense_gqa_model.h"
 #include "strix/gemma4_model.h"
 #include "strix/gemma4_multimodal.h"
+#include "strix/muse_glimmer_vision.h"
 #include "strix/logprobs.h"
 #include "strix/neuralese.h"
 #include "strix/server_grammar_horizon.h"
@@ -1757,6 +1758,7 @@ struct ServerContext {
     bool                    is_nemotron_h = false;
     std::string             nemotron_h_model_name = "nemotron-h-moe";
     std::unique_ptr<strix::DenseGqaRunner> dense_gqa;
+    std::unique_ptr<strix::MuseGlimmerVisionTower> muse_glimmer_vision;
     std::unique_ptr<strix::PromptLookupDrafter> dense_gqa_lookup;
     std::unique_ptr<strix::SuffixDecoderDrafter> dense_gqa_suffix;
     bool                    is_dense_gqa = false;
@@ -2667,6 +2669,43 @@ bool encode_gemma4_media_blocks(const ServerContext& ctx,
     return true;
 }
 
+bool encode_muse_glimmer_media_blocks(const ServerContext& ctx,
+                                      const std::vector<MediaPayload>& media,
+                                      std::vector<EncodedMediaBlock>& out_blocks,
+                                      std::string& out_err) {
+    out_blocks.clear();
+    if (media.empty()) return true;
+    if (!ctx.muse_glimmer_vision || !ctx.muse_glimmer_vision->is_initialized()) {
+        out_err = "Server has no Muse-Glimmer vision mmproj loaded (pass --mmproj <mmproj.gguf>)";
+        return false;
+    }
+    const auto& vt = *ctx.muse_glimmer_vision;
+    for (const auto& mp : media) {
+        if (mp.kind != MediaPayload::Kind::ImagePatches && mp.kind != MediaPayload::Kind::ImageRgb) {
+            out_err = "Muse-Glimmer multimodal currently supports image payloads only";
+            return false;
+        }
+        EncodedMediaBlock blk;
+        blk.is_audio = false;
+        if (mp.kind == MediaPayload::Kind::ImagePatches) {
+            if (static_cast<int32_t>(mp.data.size()) != mp.dim0 * mp.dim1 * vt.patch_in_dim()) {
+                out_err = "image_patches element count mismatch with grid_h*grid_w*patch_in_dim";
+                return false;
+            }
+            if (!vt.encode_patches(mp.data.data(), mp.dim0, mp.dim1, blk.embeds, &out_err)) {
+                return false;
+            }
+        } else {
+            if (!vt.encode_rgb(mp.data.data(), mp.dim0, mp.dim1, blk.embeds, nullptr, nullptr, 0, &out_err)) {
+                return false;
+            }
+        }
+        blk.n_tokens = static_cast<int32_t>(blk.embeds.size() / static_cast<size_t>(vt.out_dim()));
+        out_blocks.push_back(std::move(blk));
+    }
+    return true;
+}
+
 LocalPreparedReq prepare_local_chat_req(const ServerContext& ctx, const std::string& body) {
     LocalPreparedReq p;
     p.req_seq    = ++g_req_seq;
@@ -3247,6 +3286,30 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
             out.response_json = "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}";
             return out;
         }
+    } else if (ctx.is_dense_gqa && !p.media.empty()) {
+        std::string merr;
+        if (!encode_muse_glimmer_media_blocks(ctx, p.media, encoded_media, merr)) {
+            out.ok            = false;
+            out.status_code   = 400;
+            out.error         = merr;
+            out.response_json = "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}";
+            return out;
+        }
+    }
+
+    strix::server::Dory2RequestControls dory2_ctrl{};
+    if (ctx.is_dory2 && ctx.dory2) {
+        int dstatus = 200;
+        std::string derr_json;
+        if (!strix::server::parse_dory2_request_controls(
+                body, ctx.dory2->config().num_loops, ctx.dory2->config().max_loops,
+                dory2_ctrl, dstatus, derr_json)) {
+            out.ok            = false;
+            out.status_code   = dstatus;
+            out.error         = "Invalid Dory 2.0 loop_count parameters";
+            out.response_json = std::move(derr_json);
+            return out;
+        }
     }
 
     std::vector<int32_t> prompt_ids;
@@ -3263,6 +3326,16 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
 
     LocalGpuLease lease(ctx, is_short);
     auto grammar_guard = attach_local_request_grammar(ctx, std::move(compiled_grammar));
+    std::string dory2_guard_err;
+    strix::server::ScopedDory2LoopGuard<strix::Dory2Runner> dory2_guard(
+        (ctx.is_dory2 && ctx.dory2) ? ctx.dory2.get() : nullptr, dory2_ctrl, &dory2_guard_err);
+    if (!dory2_guard.ok()) {
+        out.ok            = false;
+        out.status_code   = 400;
+        out.error         = dory2_guard_err.empty() ? "Failed to apply Dory 2.0 loop_count" : dory2_guard_err;
+        out.response_json = strix::server::make_openai_error_json(out.error, "invalid_request_error", "dory2_loop_error");
+        return out;
+    }
 #if STRIX_HAS_VULKAN
     if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
@@ -3369,9 +3442,29 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         }
     } else if (ctx.is_dense_gqa && ctx.dense_gqa) {
         lp_supported = true;
-        const int32_t gen_rc = ctx.dense_gqa->generate(
-            prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
-            gp, cb, &full_text, &metrics, lp_cfg_ptr, lp_cb_ptr, lp_ud_ptr);
+        int32_t gen_rc = -1;
+        if (!encoded_media.empty()) {
+            ctx.dense_gqa->reset();
+            int32_t mpos = 0;
+            std::string merr;
+            for (const auto& blk : encoded_media) {
+                if (!ctx.dense_gqa->encode_image_tokens(blk.embeds.data(), blk.n_tokens, mpos, &merr)) {
+                    out.ok = false;
+                    out.status_code = 400;
+                    out.error = merr;
+                    out.response_json = "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}";
+                    return out;
+                }
+                mpos += blk.n_tokens;
+            }
+            gen_rc = ctx.dense_gqa->generate_continuation(
+                prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                gp, cb, &full_text, &metrics, lp_cfg_ptr, lp_cb_ptr, lp_ud_ptr);
+        } else {
+            gen_rc = ctx.dense_gqa->generate(
+                prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                gp, cb, &full_text, &metrics, lp_cfg_ptr, lp_cb_ptr, lp_ud_ptr);
+        }
         if (gen_rc < 0) {
             out.ok            = false;
             out.status_code   = 500;
@@ -3523,7 +3616,17 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
        << ",\"mtp_accepted_tokens\":" << metrics.mtp_accepted_tokens
        << ",\"mtp_mean_accept_len\":" << metrics.mtp_mean_accept_len
        << ",\"mtp_accept_rate\":" << metrics.mtp_accept_rate
-       << ",\"cache_n\":" << cache_n << "}}";
+       << ",\"cache_n\":" << cache_n << "}";
+    if (ctx.is_dory2 && ctx.dory2) {
+        const auto& dc = ctx.dory2->config();
+        const auto& ds = ctx.dory2->adaptive_stats();
+        js << ",\"dory2\":{\"loop_count\":" << dc.num_loops
+           << ",\"max_loops\":" << dc.max_loops
+           << ",\"clamped\":" << (dory2_ctrl.clamped ? "true" : "false")
+           << ",\"kv_cache_mode\":\"" << strix::dory2_kv_cache_mode_name(dc.kv_cache_mode) << "\""
+           << ",\"avg_loops\":" << ds.avg_loops() << "}";
+    }
+    js << "}";
 
     if (ctx.is_gemma4) {
         const std::string tag = member_id_log.empty() ? "" : (" [" + member_id_log + "]");
@@ -3623,6 +3726,23 @@ bool handle_local_chat_http(ServerContext&      ctx,
             sink.send_json(400, "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}", member_id_hdr);
             return false;
         }
+    } else if (ctx.is_dense_gqa && !p.media.empty()) {
+        std::string merr;
+        if (!encode_muse_glimmer_media_blocks(ctx, p.media, encoded_media, merr)) {
+            sink.send_json(400, "{\"error\":{\"message\":\"" + json_escape(merr) + "\",\"type\":\"invalid_request_error\"}}", member_id_hdr);
+            return false;
+        }
+    }
+    strix::server::Dory2RequestControls dory2_ctrl{};
+    if (ctx.is_dory2 && ctx.dory2) {
+        int dstatus = 200;
+        std::string derr_json;
+        if (!strix::server::parse_dory2_request_controls(
+                body, ctx.dory2->config().num_loops, ctx.dory2->config().max_loops,
+                dory2_ctrl, dstatus, derr_json)) {
+            sink.send_json(dstatus, derr_json, member_id_hdr);
+            return false;
+        }
     }
     std::vector<int32_t> prompt_ids;
     int32_t max_tok = 0;
@@ -3635,6 +3755,15 @@ bool handle_local_chat_http(ServerContext&      ctx,
 
     LocalGpuLease lease(ctx, is_short);
     auto grammar_guard = attach_local_request_grammar(ctx, std::move(compiled_grammar));
+    std::string dory2_guard_err;
+    strix::server::ScopedDory2LoopGuard<strix::Dory2Runner> dory2_guard(
+        (ctx.is_dory2 && ctx.dory2) ? ctx.dory2.get() : nullptr, dory2_ctrl, &dory2_guard_err);
+    if (!dory2_guard.ok()) {
+        sink.send_json(400, strix::server::make_openai_error_json(
+            dory2_guard_err.empty() ? "Failed to apply Dory 2.0 loop_count" : dory2_guard_err,
+            "invalid_request_error", "dory2_loop_error"), member_id_hdr);
+        return false;
+    }
 #if STRIX_HAS_VULKAN
     if (!ctx.is_gemma4 && !ctx.is_dory2 && !ctx.is_nemotron_h && !ctx.is_dense_gqa) {
         try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
@@ -4083,9 +4212,29 @@ bool handle_local_chat_http(ServerContext&      ctx,
             return false;
         }
     } else if (is_dg) {
-        const int32_t gen_rc = ctx.dense_gqa->generate(
-            prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
-            gp, cb, &sctx, &metrics, stream_lp_cfg_ptr, stream_lp_cb_ptr, stream_lp_ud_ptr);
+        int32_t gen_rc = -1;
+        if (!encoded_media.empty()) {
+            ctx.dense_gqa->reset();
+            int32_t mpos = 0;
+            std::string merr;
+            bool ok_m = true;
+            for (const auto& blk : encoded_media) {
+                if (!ctx.dense_gqa->encode_image_tokens(blk.embeds.data(), blk.n_tokens, mpos, &merr)) {
+                    ok_m = false;
+                    break;
+                }
+                mpos += blk.n_tokens;
+            }
+            if (ok_m) {
+                gen_rc = ctx.dense_gqa->generate_continuation(
+                    prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                    gp, cb, &sctx, &metrics, stream_lp_cfg_ptr, stream_lp_cb_ptr, stream_lp_ud_ptr);
+            }
+        } else {
+            gen_rc = ctx.dense_gqa->generate(
+                prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                gp, cb, &sctx, &metrics, stream_lp_cfg_ptr, stream_lp_cb_ptr, stream_lp_ud_ptr);
+        }
         if (gen_rc < 0) {
             sink.write_stream_chunk(
                 std::string("data: {\"error\":{\"message\":\"DenseGqa inference generation failed\",\"type\":\"server_error\"}}\n\n")
@@ -4995,7 +5144,28 @@ void dispatch_http_request(ServerContext&           ctx,
         }
         const int32_t max_tok = std::clamp<int32_t>(max_tok_req, 1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 1);
 
+        strix::server::Dory2RequestControls dory2_ctrl{};
+        if (ctx.is_dory2 && ctx.dory2) {
+            int dstatus = 200;
+            std::string derr_json;
+            if (!strix::server::parse_dory2_request_controls(
+                    req.body, ctx.dory2->config().num_loops, ctx.dory2->config().max_loops,
+                    dory2_ctrl, dstatus, derr_json)) {
+                sink.send_json(dstatus, derr_json);
+                return;
+            }
+        }
+
         LocalGpuLease lease(ctx, true);
+        std::string dory2_guard_err;
+        strix::server::ScopedDory2LoopGuard<strix::Dory2Runner> dory2_guard(
+            (ctx.is_dory2 && ctx.dory2) ? ctx.dory2.get() : nullptr, dory2_ctrl, &dory2_guard_err);
+        if (!dory2_guard.ok()) {
+            sink.send_json(400, strix::server::make_openai_error_json(
+                dory2_guard_err.empty() ? "Failed to apply Dory 2.0 loop_count" : dory2_guard_err,
+                "invalid_request_error", "dory2_loop_error"));
+            return;
+        }
         if (!cache_prompt && ctx.is_dense_gqa && ctx.dense_gqa) {
             ctx.dense_gqa->clear_prefix_cache();
             ctx.dense_gqa->reset();
@@ -5304,7 +5474,7 @@ int main(int argc, char** argv) {
                 "[--host 127.0.0.1] [--port 8080] [--ctx 16384] [--batch 512] "
                 "[--arena-mb N] [--expert-vram-mb N | --vram-expert-mb N] [--gmoe-profile <path>] [--strixe2-dir <dir>] [--flatquant-factors <path>] [--eora <path>] [--no-async-prefetch] "
                 "[--moe-cpu-layers N] [--kv fp16|int8] [--kv-tier vram|horizon] [--horizon-kv-dir <dir>] [--horizon-kv-quota-gb N] [--horizon-kv-top-k K] "
-                "[--num-loops K] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
+                "[--dory-loops K] [--num-loops K] [--override-kv key=type:val] [--dory2-kv-mode per_loop|last_loop] [--force-cpu]\n",
                 argv[0]);
             return 0;
         }
@@ -5419,7 +5589,15 @@ int main(int argc, char** argv) {
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--cache-disk")             try_set_opt_cache_disk_dir(opts, next_val());
         else if (a == "--cache-disk-gb")          try_set_opt_cache_disk_gb(opts, std::max(0, std::atoi(next_val().c_str())));
-        else if (a == "--num-loops")              dory2_num_loops = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--num-loops" || a == "--dory-loops") dory2_num_loops = strix::server::clamp_dory2_loop_count(std::atoi(next_val().c_str()), 4);
+        else if (a == "--override-kv") {
+            std::string kv_spec = next_val();
+            std::string kv_err;
+            if (!strix::server::parse_dory2_kv_override(kv_spec, dory2_num_loops, dory2_kv_mode, kv_err)) {
+                std::fprintf(stderr, "[strix-serve] %s\n", kv_err.c_str());
+                return 2;
+            }
+        }
         else if (a == "--dory2-early-exit-tau")   dory2_early_exit_tau = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
         else if (a == "--dory2-min-loops")        dory2_min_loops = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--dory2-kv-mode") {
@@ -5695,6 +5873,31 @@ int main(int argc, char** argv) {
         if (!srv_ctx.dense_gqa->init(dgopts, model_path, &err)) {
             std::fprintf(stderr, "[strix-serve] DenseGqa (%s) INIT FAILED: %s\n", probed_arch.c_str(), err.c_str());
             return 1;
+        }
+        if (!mmproj_path.empty()) {
+            strix::GgufArchive mm_ar;
+            std::string mm_err;
+            if (!mm_ar.open(mmproj_path, &mm_err)) {
+                std::fprintf(stderr, "[strix-serve] WARNING: failed to open --mmproj %s: %s\n",
+                             mmproj_path.c_str(), mm_err.c_str());
+            } else {
+                if (strix::MuseGlimmerVisionTower::is_muse_glimmer_mmproj(mm_ar)) {
+                    auto vt = std::make_unique<strix::MuseGlimmerVisionTower>();
+                    if (vt->init_from_archive(mm_ar, &mm_err)) {
+                        std::printf("[strix-serve] Loaded Muse-Glimmer Vision mmproj %s (%s) | layers=%d hidden=%d merge=%d out=%d temporal=%s\n",
+                                    mmproj_path.c_str(), vt->projector_type().c_str(),
+                                    vt->num_layers(), vt->hidden_dim(), vt->spatial_merge_size(), vt->out_dim(),
+                                    vt->has_temporal_patch1() ? "pt2" : "pt1");
+                        srv_ctx.muse_glimmer_vision = std::move(vt);
+                    } else {
+                        std::fprintf(stderr, "[strix-serve] WARNING: Muse-Glimmer vision mmproj init failed: %s\n", mm_err.c_str());
+                    }
+                } else {
+                    std::fprintf(stderr, "[strix-serve] WARNING: unsupported --mmproj projector type '%s' for DenseGqa (%s)\n",
+                                 mm_ar.get_str("clip.vision.projector_type", "unknown").c_str(), probed_arch.c_str());
+                }
+                mm_ar.close();
+            }
         }
         if (enable_suffix_decoding) {
             const auto guard = strix::effective_suffix_max_nodes(suffix_max_nodes, 1, 1, false);
