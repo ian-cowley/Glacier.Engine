@@ -121,8 +121,15 @@ struct Dory2Config {
     bool rebuild_virtual_schedule(std::string* err = nullptr);
 
     // Parse & validate `dory2.*` GGUF metadata keys.
-    // `num_loops_override <= 0` keeps GGUF `dory2.num_loops`.
+    // `num_loops_override <= 0` keeps GGUF `dory2.num_loops`; positive values are clamped to [1, max_loops].
     // `kv_mode_override < 0` keeps GGUF `dory2.recurrent_kv_cache_mode`; 0 = per_loop, 1 = last_loop.
+    static int32_t clamp_num_loops(int32_t requested, int32_t max_loops) noexcept {
+        const int32_t hi = (max_loops > 0) ? max_loops : 4;
+        if (requested < 1) return 1;
+        if (requested > hi) return hi;
+        return requested;
+    }
+
     static bool from_archive(const GgufArchive& archive,
                              int32_t max_seq_len,
                              int32_t max_batch,

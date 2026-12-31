@@ -263,6 +263,7 @@ foreach(ENG_SRC
     src/speculative_drafter.cpp
     src/gemma4_runner.cpp
     src/gemma4_multimodal.cpp
+    src/muse_glimmer_vision.cpp
     src/dory2_runner.cpp
     src/nemotron_h_runner.cpp
     src/dense_gqa_runner.cpp)
@@ -681,6 +682,21 @@ if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gemma4
         add_dependencies(test_gemma4_multimodal strix_shaders)
     endif()
     add_test(NAME test_gemma4_multimodal COMMAND test_gemma4_multimodal)
+endif()
+
+if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_muse_glimmer_vision.cpp")
+    enable_testing()
+    add_executable(test_muse_glimmer_vision tests/test_muse_glimmer_vision.cpp)
+    target_include_directories(test_muse_glimmer_vision PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_options(test_muse_glimmer_vision PRIVATE ${STRIX_CXX_FLAGS})
+    if(WIN32)
+        target_compile_definitions(test_muse_glimmer_vision PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    endif()
+    target_link_libraries(test_muse_glimmer_vision PRIVATE strix_engine Threads::Threads)
+    if(TARGET strix_shaders)
+        add_dependencies(test_muse_glimmer_vision strix_shaders)
+    endif()
+    add_test(NAME test_muse_glimmer_vision COMMAND test_muse_glimmer_vision)
 endif()
 
 if(TARGET strix_engine AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_runner.cpp")

@@ -343,6 +343,16 @@ public:
                                    float* out_logits,
                                    bool compute_logits) = 0;
 
+    // Optional multimodal soft-token prefill (custom F32 embeddings [n_tokens, d_model]).
+    virtual bool prefill_embeds(const float* embeds,
+                                int32_t n_tokens,
+                                int32_t start_pos,
+                                float* out_logits,
+                                bool compute_logits) {
+        (void)embeds; (void)n_tokens; (void)start_pos; (void)out_logits; (void)compute_logits;
+        return false;
+    }
+
     // Optional speculative DraftTree verify/commit (return false to let DenseGqaRunner fall back cleanly).
     virtual bool forward_verify_tree(const DraftTree& tree,
                                      int32_t start_pos,
@@ -437,6 +447,23 @@ public:
                  int32_t start_pos,
                  float* out_logits = nullptr,
                  bool compute_logits = true);
+
+    // Multimodal soft-token embedding prefill (e.g., Muse-Glimmer-1.5 vision tokens [n_tokens, d_model]).
+    bool encode_image_tokens(const float* embeds,
+                             int32_t n_tokens,
+                             int32_t start_pos,
+                             std::string* err = nullptr);
+
+    // Generate text continuation after pre-encoded multimodal soft tokens starting at cur_pos_.
+    int32_t generate_continuation(const int32_t* prompt_tokens,
+                                  int32_t n_prompt,
+                                  const strix_gen_params_t& gen_params,
+                                  strix_token_cb_t callback,
+                                  void* user_data,
+                                  strix_metrics_t* out_metrics = nullptr,
+                                  const LogprobConfig* lp_cfg = nullptr,
+                                  TokenLogprobCallback lp_cb = nullptr,
+                                  void* lp_ud = nullptr);
 
     // Single-token decode step at `pos`. Writes logits if out_logits != nullptr; returns greedy argmax token (or -1 on error).
     int32_t forward_single(int32_t token_id,
@@ -535,7 +562,8 @@ private:
                             const DraftTree* tree,
                             float* out_logits,
                             bool compute_logits,
-                            bool is_verify);
+                            bool is_verify,
+                            const float* custom_embeds = nullptr);
 
     bool forward_tokens_vulkan(const int32_t* tokens,
                                int32_t n_tokens,
@@ -543,7 +571,8 @@ private:
                                const DraftTree* tree,
                                float* out_logits,
                                bool compute_logits,
-                               bool is_verify);
+                               bool is_verify,
+                               const float* custom_embeds = nullptr);
 
     bool commit_verify_path_vulkan(const int32_t* accept_nodes,
                                    int32_t n_accept,

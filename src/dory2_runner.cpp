@@ -1078,8 +1078,11 @@ bool Dory2Config::from_archive(const GgufArchive& archive,
     c.n_recurrent       = static_cast<int32_t>(archive.get_u32("dory2.recurrent_layer_count", 0));
     c.n_output          = static_cast<int32_t>(archive.get_u32("dory2.output_layer_count", 0));
     c.default_num_loops = static_cast<int32_t>(archive.get_u32("dory2.num_loops", 0));
-    c.num_loops         = (num_loops_override > 0) ? num_loops_override : c.default_num_loops;
     c.max_loops         = static_cast<int32_t>(archive.get_u32("dory2.loop_conditioning.max_loops", 0));
+    const int32_t raw_loops = (num_loops_override > 0) ? num_loops_override : c.default_num_loops;
+    c.num_loops         = (c.max_loops > 0 && raw_loops > 0)
+        ? Dory2Config::clamp_num_loops(raw_loops, c.max_loops)
+        : raw_loops;
     c.layer_pattern     = archive.get_str("dory2.layer_pattern", "");
 
     const std::string kv_mode_str = archive.get_str("dory2.recurrent_kv_cache_mode", "");
@@ -1558,12 +1561,16 @@ bool Dory2Runner::set_num_loops(int32_t num_loops, int32_t kv_cache_mode, std::s
         if (err) *err = "num_loops must be >= 1";
         return false;
     }
-    weights_.cfg.num_loops = num_loops;
-    if (kv_cache_mode == 0) {
-        weights_.cfg.kv_cache_mode = Dory2KvCacheMode::PerLoop;
-    } else if (kv_cache_mode == 1) {
-        weights_.cfg.kv_cache_mode = Dory2KvCacheMode::LastLoop;
+    const int32_t clamped_loops = Dory2Config::clamp_num_loops(num_loops, weights_.cfg.max_loops);
+    const Dory2KvCacheMode next_kv_mode =
+        (kv_cache_mode == 0) ? Dory2KvCacheMode::PerLoop
+        : ((kv_cache_mode == 1) ? Dory2KvCacheMode::LastLoop : weights_.cfg.kv_cache_mode);
+    if (clamped_loops == weights_.cfg.num_loops && next_kv_mode == weights_.cfg.kv_cache_mode) {
+        reset();
+        return true;
     }
+    weights_.cfg.num_loops     = clamped_loops;
+    weights_.cfg.kv_cache_mode = next_kv_mode;
     if (!weights_.cfg.rebuild_virtual_schedule(err)) {
         return false;
     }

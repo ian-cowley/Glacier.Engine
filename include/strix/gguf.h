@@ -157,6 +157,7 @@ public:
     std::vector<uint32_t>    get_u32_arr(const std::string& key) const;
     std::vector<uint64_t>    get_u64_arr(const std::string& key) const;
     std::vector<int32_t>     get_i32_arr(const std::string& key) const;
+    std::vector<float>       get_f32_arr(const std::string& key) const;
     std::vector<bool>        get_bool_arr(const std::string& key) const;
     std::vector<std::string> get_str_arr(const std::string& key) const;
 

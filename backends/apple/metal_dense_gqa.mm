@@ -541,6 +541,27 @@ public:
         return true;
     }
 
+    bool prefill_embeds(const float* embeds,
+                        int32_t n_tokens,
+                        int32_t start_pos,
+                        float* out_logits,
+                        bool compute_logits) override {
+        if (!initialized_ || !embeds || n_tokens <= 0) return false;
+        const size_t D = static_cast<size_t>(weights_->cfg.d_model);
+        int32_t done = 0;
+        while (done < n_tokens) {
+            const int32_t chunk = std::min<int32_t>(max_batch_, n_tokens - done);
+            const bool is_last  = (done + chunk == n_tokens);
+            const bool want_log = compute_logits && is_last;
+            if (!run_forward(nullptr, chunk, start_pos + done, nullptr, want_log, false,
+                             out_logits, nullptr, embeds + static_cast<size_t>(done) * D)) {
+                return false;
+            }
+            done += chunk;
+        }
+        return true;
+    }
+
     int32_t forward_single(int32_t token_id,
                            int32_t pos,
                            float* out_logits,
@@ -922,7 +943,8 @@ private:
                      bool compute_logits,
                      bool is_verify,
                      float* out_logits,
-                     int32_t* out_argmax) {
+                     int32_t* out_argmax,
+                     const float* custom_embeds = nullptr) {
         const DenseGqaConfig& cfg = weights_->cfg;
         const uint32_t uB  = static_cast<uint32_t>(batch);
         const uint32_t uD  = static_cast<uint32_t>(cfg.d_model);
@@ -935,7 +957,11 @@ private:
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const bool is_neox = (cfg.rope_type == DenseGqaRopeType::Neox);
 
-        std::memcpy(buf_tok_ids_.host_ptr, tokens, static_cast<size_t>(batch) * sizeof(int32_t));
+        if (custom_embeds) {
+            std::memcpy(buf_x_.host_ptr, custom_embeds, static_cast<size_t>(batch) * static_cast<size_t>(uD) * sizeof(float));
+        } else {
+            std::memcpy(buf_tok_ids_.host_ptr, tokens, static_cast<size_t>(batch) * sizeof(int32_t));
+        }
         if (is_verify && tree) {
             uint32_t* np = static_cast<uint32_t*>(buf_node_pos_.host_ptr);
             uint32_t* tm = static_cast<uint32_t*>(buf_tree_mask_.host_ptr);
@@ -948,8 +974,8 @@ private:
         void* cb  = mtl_.begin_step_command_buffer();
         void* enc = mtl_.begin_compute_encoder(cb);
 
-        // 1. Embedding lookup on GPU UMA
-        {
+        // 1. Embedding lookup on GPU UMA (skipped when pre-encoded multimodal embeddings provided)
+        if (!custom_embeds) {
             DenseOpsPc ep{uD, uB, embed_type_code(weights_->tok_embd.type), 0u, 0u, 0u, 1.0f, 0.0f};
             mtl_.encoder_set_pipeline(enc, mp_embed_lookup_);
             mtl_.encoder_set_bytes(enc, &ep, sizeof(ep), 0, cb);

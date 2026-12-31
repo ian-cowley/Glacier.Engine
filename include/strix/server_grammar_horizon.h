@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -738,6 +740,268 @@ private:
     strix::horizon::StorageProbeResult                               probe_{};
     std::unordered_map<std::string, HorizonResumedSessionRecord>     sessions_;
     bool                                                             initialized_ = false;
+};
+
+// ============================================================================
+// Dory 2.0 Elastic Latent Recurrence Controls (Per-Request loop_count & --override-kv)
+// ============================================================================
+
+struct Dory2RequestControls {
+    bool    has_loop_count       = false;
+    int32_t requested_loop_count = 0;
+    int32_t effective_loop_count = 0;
+    bool    clamped              = false;
+    int32_t kv_cache_mode        = -1; // -1 = keep server default; 0 = per_loop; 1 = last_loop
+    bool    has_early_exit_tau   = false;
+    float   early_exit_tau       = 0.0f;
+};
+
+inline int32_t clamp_dory2_loop_count(int32_t requested, int32_t max_loops) noexcept {
+    const int32_t hi = (max_loops > 0) ? max_loops : 4;
+    if (requested < 1) return 1;
+    if (requested > hi) return hi;
+    return requested;
+}
+
+// Parse `--override-kv` syntax matching llama.cpp / Dory 2.0 conventions:
+//   - "dory2.num_loops=int:2" (also accepts bare "dory2.num_loops=2")
+//   - "dory2.recurrent_kv_cache_mode=str:last_loop" (or "per_loop")
+inline bool parse_dory2_kv_override(const std::string& spec,
+                                    int32_t& out_num_loops,
+                                    int32_t& out_kv_mode,
+                                    std::string& out_err) {
+    out_err.clear();
+    const size_t eq = spec.find('=');
+    if (eq == std::string::npos) {
+        out_err = "Invalid --override-kv format '" + spec + "' (expected key=type:value)";
+        return false;
+    }
+    const std::string key = trim_copy(spec.substr(0, eq));
+    std::string rhs = trim_copy(spec.substr(eq + 1));
+    std::string type_prefix;
+    const size_t colon = rhs.find(':');
+    if (colon != std::string::npos) {
+        type_prefix = to_lower_copy(trim_copy(rhs.substr(0, colon)));
+        rhs = trim_copy(rhs.substr(colon + 1));
+    }
+
+    if (key == "dory2.num_loops") {
+        if (!type_prefix.empty() && type_prefix != "int" && type_prefix != "uint" && type_prefix != "i32" && type_prefix != "u32") {
+            out_err = "dory2.num_loops override requires integer type (e.g., dory2.num_loops=int:2)";
+            return false;
+        }
+        char* endp = nullptr;
+        const long v = std::strtol(rhs.c_str(), &endp, 10);
+        if (!endp || endp == rhs.c_str() || *endp != '\0') {
+            out_err = "Invalid integer value for dory2.num_loops: '" + rhs + "'";
+            return false;
+        }
+        out_num_loops = clamp_dory2_loop_count(static_cast<int32_t>(v), 4);
+        return true;
+    }
+
+    if (key == "dory2.recurrent_kv_cache_mode") {
+        if (!type_prefix.empty() && type_prefix != "str" && type_prefix != "string") {
+            out_err = "dory2.recurrent_kv_cache_mode override requires string type";
+            return false;
+        }
+        const std::string val = to_lower_copy(rhs);
+        if (val == "per_loop") {
+            out_kv_mode = 0;
+            return true;
+        }
+        if (val == "last_loop") {
+            out_kv_mode = 1;
+            return true;
+        }
+        out_err = "Invalid dory2.recurrent_kv_cache_mode '" + rhs + "' (expected per_loop|last_loop)";
+        return false;
+    }
+
+    out_err = "Unsupported --override-kv key '" + key + "' (supported: dory2.num_loops, dory2.recurrent_kv_cache_mode)";
+    return false;
+}
+
+// Parse per-request Dory 2.0 Elastic Latent Recurrence controls from HTTP JSON body.
+// Accepts top-level `loop_count` (or `dory2_loops`, `dory2.num_loops`) and optional nested
+// `"dory2": {"num_loops": K, "kv_cache_mode": "per_loop"|"last_loop", "early_exit_tau": 0.05}`.
+// Out-of-range integer values are safely clamped to [1, max_loops] with `out.clamped = true`;
+// non-numeric values return HTTP 400.
+inline bool parse_dory2_request_controls(const std::string& body,
+                                         int32_t default_loops,
+                                         int32_t max_loops,
+                                         Dory2RequestControls& out,
+                                         int& out_http_status,
+                                         std::string& out_error_json) {
+    out = Dory2RequestControls{};
+    const int32_t hi = (max_loops > 0) ? max_loops : 4;
+    out.effective_loop_count = clamp_dory2_loop_count(default_loops > 0 ? default_loops : hi, hi);
+    out_http_status = 200;
+    out_error_json.clear();
+
+    auto parse_int_token = [&](const std::string& raw, const char* field_name, int32_t& dst) -> bool {
+        const std::string t = trim_copy(raw);
+        if (t.empty() || t == "null") return true;
+        char* endp = nullptr;
+        const double dv = std::strtod(t.c_str(), &endp);
+        if (!endp || endp == t.c_str() || *endp != '\0' || !std::isfinite(dv)) {
+            out_http_status = 400;
+            out_error_json = make_openai_error_json(
+                std::string(field_name) + " must be a finite integer",
+                "invalid_request_error", "invalid_loop_count");
+            return false;
+        }
+        dst = static_cast<int32_t>(std::llround(dv));
+        out.has_loop_count = true;
+        return true;
+    };
+
+    std::string raw_val;
+    int32_t req_k = 0;
+    if (strix::team::find_top_level_value(body, "loop_count", raw_val)) {
+        if (!parse_int_token(raw_val, "loop_count", req_k)) return false;
+    } else if (strix::team::find_top_level_value(body, "dory2_loops", raw_val)) {
+        if (!parse_int_token(raw_val, "dory2_loops", req_k)) return false;
+    } else if (strix::team::find_top_level_value(body, "dory2.num_loops", raw_val)) {
+        if (!parse_int_token(raw_val, "dory2.num_loops", req_k)) return false;
+    }
+
+    std::string kv_raw;
+    if (strix::team::find_top_level_value(body, "dory2_kv_mode", kv_raw)) {
+        const std::string kv_str = to_lower_copy(trim_copy(strix::team::get_json_str(body, "dory2_kv_mode", "")));
+        if (!kv_str.empty()) {
+            if (kv_str == "per_loop") out.kv_cache_mode = 0;
+            else if (kv_str == "last_loop") out.kv_cache_mode = 1;
+            else {
+                out_http_status = 400;
+                out_error_json = make_openai_error_json(
+                    "dory2_kv_mode must be 'per_loop' or 'last_loop'",
+                    "invalid_request_error", "invalid_dory2_kv_mode");
+                return false;
+            }
+        }
+    }
+
+    std::string dory2_obj;
+    if (strix::team::find_top_level_value(body, "dory2", dory2_obj)) {
+        const std::string dt = trim_copy(dory2_obj);
+        if (!dt.empty() && dt != "null") {
+            if (dt[0] != '{') {
+                out_http_status = 400;
+                out_error_json = make_openai_error_json(
+                    "dory2 must be a JSON object", "invalid_request_error", "invalid_dory2_config");
+                return false;
+            }
+            if (!out.has_loop_count) {
+                std::string nk_raw;
+                if (strix::team::find_top_level_value(dt, "num_loops", nk_raw)) {
+                    if (!parse_int_token(nk_raw, "dory2.num_loops", req_k)) return false;
+                } else if (strix::team::find_top_level_value(dt, "loop_count", nk_raw)) {
+                    if (!parse_int_token(nk_raw, "dory2.loop_count", req_k)) return false;
+                }
+            }
+            const std::string km = to_lower_copy(trim_copy(strix::team::get_json_str(dt, "kv_cache_mode", "")));
+            if (!km.empty()) {
+                if (km == "per_loop") out.kv_cache_mode = 0;
+                else if (km == "last_loop") out.kv_cache_mode = 1;
+                else {
+                    out_http_status = 400;
+                    out_error_json = make_openai_error_json(
+                        "dory2.kv_cache_mode must be 'per_loop' or 'last_loop'",
+                        "invalid_request_error", "invalid_dory2_kv_mode");
+                    return false;
+                }
+            }
+            std::string tau_raw;
+            if (strix::team::find_top_level_value(dt, "early_exit_tau", tau_raw)) {
+                const std::string tt = trim_copy(tau_raw);
+                if (!tt.empty() && tt != "null") {
+                    char* endp = nullptr;
+                    const double dv = std::strtod(tt.c_str(), &endp);
+                    if (!endp || endp == tt.c_str() || *endp != '\0' || !std::isfinite(dv) || dv < 0.0) {
+                        out_http_status = 400;
+                        out_error_json = make_openai_error_json(
+                            "dory2.early_exit_tau must be a non-negative finite number",
+                            "invalid_request_error", "invalid_dory2_tau");
+                        return false;
+                    }
+                    out.has_early_exit_tau = true;
+                    out.early_exit_tau     = static_cast<float>(dv);
+                }
+            }
+        }
+    }
+
+    if (out.has_loop_count) {
+        out.requested_loop_count = req_k;
+        out.effective_loop_count = clamp_dory2_loop_count(req_k, hi);
+        out.clamped              = (out.effective_loop_count != out.requested_loop_count);
+    }
+    return true;
+}
+
+// Generic RAII guard applying a per-request Dory 2.0 (loop_count, kv_mode, early_exit_tau)
+// override and unconditionally restoring server defaults on scope exit.
+template <typename DoryRunner>
+class ScopedDory2LoopGuard {
+public:
+    ScopedDory2LoopGuard() = default;
+    ScopedDory2LoopGuard(DoryRunner* runner, const Dory2RequestControls& ctrl, std::string* err = nullptr)
+        : runner_(runner) {
+        if (!runner_) return;
+        prev_loops_   = runner_->config().num_loops;
+        prev_kv_mode_ = static_cast<int32_t>(runner_->config().kv_cache_mode);
+        prev_tau_     = runner_->config().early_exit_tau;
+        prev_min_k_   = runner_->config().early_exit_min_loops;
+
+        const int32_t target_k  = ctrl.has_loop_count ? ctrl.effective_loop_count : prev_loops_;
+        const int32_t target_kv = (ctrl.kv_cache_mode >= 0) ? ctrl.kv_cache_mode : prev_kv_mode_;
+        if (target_k != prev_loops_ || target_kv != prev_kv_mode_) {
+            if (!runner_->set_num_loops(target_k, target_kv, err)) {
+                ok_ = false;
+                runner_ = nullptr;
+                return;
+            }
+            changed_loops_ = true;
+        }
+        if (ctrl.has_early_exit_tau) {
+            runner_->set_early_exit(ctrl.early_exit_tau, prev_min_k_);
+            changed_tau_ = true;
+        }
+    }
+
+    ~ScopedDory2LoopGuard() {
+        restore();
+    }
+
+    ScopedDory2LoopGuard(const ScopedDory2LoopGuard&) = delete;
+    ScopedDory2LoopGuard& operator=(const ScopedDory2LoopGuard&) = delete;
+
+    void restore() noexcept {
+        if (!runner_) return;
+        if (changed_tau_) {
+            runner_->set_early_exit(prev_tau_, prev_min_k_);
+            changed_tau_ = false;
+        }
+        if (changed_loops_) {
+            std::string ignored;
+            (void)runner_->set_num_loops(prev_loops_, prev_kv_mode_, &ignored);
+            changed_loops_ = false;
+        }
+        runner_ = nullptr;
+    }
+
+    bool ok() const noexcept { return ok_; }
+
+private:
+    DoryRunner* runner_        = nullptr;
+    int32_t     prev_loops_    = 4;
+    int32_t     prev_kv_mode_  = 0;
+    float       prev_tau_      = 0.0f;
+    int32_t     prev_min_k_    = 2;
+    bool        changed_loops_ = false;
+    bool        changed_tau_   = false;
+    bool        ok_            = true;
 };
 
 } // namespace strix::server
