@@ -2,9 +2,17 @@
 
 All notable changes to `Glacier.Engine` *(formerly `Glacier.Strix`)* are documented here chronologically.
 
+## 2026-12-31
+
+### Added (`PR #159`)
+- **Dory 2.0 Loop Controls & `Muse-Glimmer-1.5` Vision:** Added Dory 2.0 loop controls, `Muse-Glimmer-1.5` `mmproj` vision support, and Session 6 `10/10` verification.
+
 ## 2026-12-30
 
-### Added & Changed
+### Added & Optimized (`PR #147`, `PR #149`, `PR #151`, `PR #153`, `PR #155`, `PR #157`)
+- **Async `Horizon` Cold MoE NVMe Streaming (`PR #153`, `PR #155`, `PR #157`):** Unified cold NVMe MoE expert streaming over `HorizonNvmePagePool` for `ExpertMemoryManager` and `DS41`, wired `--horizon-cold-moe` into `strix-ds41-verify` and `strix-ds41-server`, and overlapped async prefetch with shared-expert FFN and `L+1` lookahead.
+- **Pillar 25 Speculative-Safe Grammar Decoding (`PR #149`, `PR #151`):** Added speculative-safe zero-overhead grammar decoding engine (`grammar_bitmask.comp` 64-bit BDA row offset for `glslc vulkan1.3`), wired grammar + `HorizonKV` admin/CLI into `strix-serve`, and propagated grammar detach to drafters.
+- **Pillar 24 `HorizonKV` (`PR #147`):** Implemented sparse NVMe paging on 3-bit TurboQuant (`C++20` + Metal 4), ARM64 NEON RoPE bbox SIMD path, Metal 4 pipeline checks, and `HorizonResidentTracker` exact-partition boundary fix.
 - **Phase 6 Vulkan `Q4_K` Coalesced `LDG.E.128` GEMV (`PR #141`, `5a3d855`):** Rewrote `shaders/gemv_q4_k.comp` (`USE_DP4A=1`, `K >= 1024`) from 4 scalar lanes/superblock (`12.5%` sector utilization) to 8 lanes/superblock with 128-bit `Uvec4Buf` coalesced loads (`100%` sector utilization) and `2×` MLP unroll gated on `MAX_B == 1u`. Lifted `beast-108` RTX 3060 `Glacier-Architect-Coder-14B` decode from `21.43 -> 32.90 tok/s` (`182.6 -> 280.3 GB/s`, `77.9%` peak GDDR6, `+53.5%`) and `evo-200` RADV `Devstral-Small-2-24B` from `6.74 -> 6.89 tok/s` (`98.8 GB/s`, `89.0%` peak, `+2.2%`), passing both real-weight oracles. Tested and dropped `olmo2` Dual-Plane Residual DP4A after it hit `1.06×` (`< 1.25×` kill gate).
 - **External-Volume Double-Memory Fix & Child Exit Diagnostics (`PR #143`, `c59223a`):** Added `F_NOCACHE` + `MADV_SEQUENTIAL` and periodic `MADV_DONTNEED` eviction in `backends/apple/metal_dense_gqa.mm` during external/USB UMA staging (verified `+0.00 MB` swap spike loading `14.3 GB` `Devstral-Small-2-24B` off USB T7 on 32 GiB Apple M6; `90% -> 42% -> 90%` free RAM), and reported child `(exit_code=N)` / `(signal=N)` in `LazyModelSupervisor` startup failures.
 - **Proxy, macOS External-Mount & LZ77 Hardening (`PR #139`, `0b5f0f0`):** Added per-model `upstream_timeout_sec` overrides (`[5, 3600]`, deployed at `600s` for `olmo-3.1-32b-think`), macOS `is_external_storage_fd` guard skipping `wrap_no_copy` on external/USB volumes to prevent IOGPU wedges, and `StrixLink-PQ` LZ77 decompression-bomb hardening (removed upfront `64 MiB` `out.reserve(orig_len)` on tiny headers, added `(len - 4) * 255 + 20` upper bound and `fuzz_strix_parsers.cpp` coverage).
